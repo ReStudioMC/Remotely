@@ -10,7 +10,6 @@ import redxax.oxy.remotely.config.RemotelyConfigStore;
 import redxax.oxy.remotely.collaboration.CollaborationComposition;
 import redxax.oxy.remotely.collaboration.CollaborationGuestTarget;
 import redxax.oxy.remotely.data.flow.ReSyncNotificationLevel;
-import redxax.oxy.remotely.data.integrations.luckperms.ReSyncLuckPermsClient;
 import redxax.oxy.remotely.host.ApplicationHost;
 import redxax.oxy.remotely.network.NetworkDefinition;
 import redxax.oxy.remotely.network.NetworkRuntimeSnapshot;
@@ -26,10 +25,11 @@ import redxax.oxy.remotely.ui.settings.controllers.ReProxyAddresses;
 import redxax.oxy.remotely.ui.settings.controllers.ReProxyPicker;
 import redxax.oxy.remotely.ui.server.containers.PlayersContainer;
 import redxax.oxy.remotely.ui.widgets.InstanceResourceWidget;
-import redxax.oxy.remotely.ui.widgets.management.PlayerManagerController;
 import restudio.rebase.backend.FileExplorerProviders;
 import restudio.rebase.collaboration.CollaborationService.Identity;
 import restudio.rebase.collaboration.CollaborationService.Presence;
+import restudio.rebase.content.ContentModels.PackDraft;
+import restudio.rebase.content.app.PackInstalls;
 import restudio.rescreen.platform.Async;
 import restudio.rescreen.platform.Presentation;
 import restudio.rescreen.platform.TaskScheduler;
@@ -60,6 +60,7 @@ import restudio.rescreen.ui.core.ScreenManager;
 import restudio.rescreen.ui.desktop.DesktopWindowBehaviorProvider;
 import restudio.rescreen.ui.rescreen.*;
 import restudio.rescreen.ui.rescreen.layout.ManagedLayout;
+import restudio.rescreen.render.FrameSchedule;
 import restudio.rescreen.theme.ThemeManager;
 import restudio.rescreen.ui.widgets.IconButton;
 import restudio.rescreen.ui.widgets.IconMessage;
@@ -72,6 +73,7 @@ import restudio.rescreen.ui.widgets.SquareButtonWidget;
 import restudio.rescreen.ui.widgets.ToggleWidget;
 import restudio.rescreen.util.Identifier;
 import restudio.rescreen.util.Notification;
+import restudio.resync.permissions.LuckPermsManagementContract;
 import restudio.rescreen.util.UiTasks;
 
 import java.util.*;
@@ -91,6 +93,14 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
     private final RemotelyClient remotelyClient;
     private ServerScreenHost cachedServerHost;
     private final Object parent;
+    private PackInstalls<?> packInstalls;
+    private PackDraft pendingPack;
+    private String packWindowId;
+    private PackInstalls.Details<?> packDetails;
+    private ServerTerminal packTerminal;
+    private IconButton resumePackButton;
+    private IconButton discardPackButton;
+    private String lastPackText;
     private Object initialInstanceToOpen;
     private String collaborationInitialView = "";
     private Object collaborationInitialTarget;
@@ -349,6 +359,13 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         this.openDevelopmentOnStart = openDevelopmentOnStart;
     }
 
+    ServerDetailsScreen(Object parent, RemotelyClient client, PackInstalls<?> installs, PackDraft draft) {
+        this(parent, client);
+        packInstalls = installs;
+        pendingPack = draft;
+        packWindowId = "server-install:" + draft.id();
+    }
+
     static ServerDetailsScreen lifecycleOwner(ReScreen parent, RemotelyClient client) {
         ServerDetailsScreen owner = new ServerDetailsScreen(parent, client);
         owner.backgroundLifecycleOwner = true;
@@ -360,7 +377,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
     }
 
     public boolean servesLifecycle(RemotelyClient client) {
-        return !closed && remotelyClient == client;
+        return !closed && pendingPack == null && remotelyClient == client;
     }
 
     public static boolean reuse(Object parent, RemotelyClient client, Object target, boolean development) {
@@ -593,6 +610,10 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
 
     @Override
     public void init(){
+        if (pendingPack != null) {
+            initPackInstall();
+            return;
+        }
         ReLog.logger(LogTypes.USER_INTERFACE).component(ServerDetailsScreen.class).with("tabs", tabContexts.size()).debug("Server Details Initialized");
         terminalViewGeneration++;
         closeProxyObservation();
@@ -687,7 +708,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         if (remotelyClient.getComposition().assistantVisible()) assistantPanel = remotelyClient.getComposition().assistant(remotelyClient).mount(this, () -> {
             TabContext focused = getActiveContext();
             ServerDetailsTarget target = focused == null ? ServerDetailsTarget.unavailable(null) : detailsTarget(focused.instance);
-            return new AgentFocus("server", target.id(), "", "", "", target.name().isBlank() ? "Server" : target.name());
+            return new AgentFocus("server", target.agentTargetId(), "", "", "", target.name().isBlank() ? "Server" : target.name());
         }).bounds(() -> 60, () -> 20 + getTotalBottomSidePanelHeight());
         applyStatusBarForActiveTab();
         ScreenManager.getInstance().addPresentationListener(statusPresentation);
@@ -698,6 +719,124 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         if (context != null) {
             if (!context.views.isEmpty()) onViewChanged(context, context.views.get(Math.clamp(context.selectedViewIndex, 0, context.views.size() - 1)));
         }
+    }
+
+    private void initPackInstall() {
+        closePackDetails();
+        tabContexts.clear();
+        super.init();
+        closed = false;
+        tabs().clearTabs();
+        header().reset();
+        header().addRight("close.png", this::closeScreen, "Close");
+        resumePackButton = new IconButton.Builder().imagePath("download.png").label("Resume Install").size(18, 18)
+                .autoWidthOnTextChange(true).onClick(this::resumePack).build();
+        discardPackButton = new IconButton.Builder().imagePath("delete.png").label("Discard Draft").size(18, 18).autoWidthOnTextChange(true)
+                .accentType(ThemeManager.getAccent("danger")).onClick(this::confirmDiscardPack).build();
+        header().addLeft(resumePackButton);
+        header().addLeft(discardPackButton);
+        headerSearchMode = new SearchMode(false);
+        headerSearchMode.setPlaceholder("Search Logs...");
+        headerSearchMode.setSearchTarget(this::getActiveTerminalWidget);
+        header().setSearchMode(headerSearchMode, true);
+        statusBar().size(14).visible(false).build();
+        tabs().builder().position(5, 35).size(width - 10, 18).allowAdd(false).allowClose(false).allowReorder(false).allowRename(false).build();
+        Container terminal = terminalContainer(0);
+        packTerminal = ServerTerminal.installLog(5, 60, width - 10, Math.max(1, height - 65));
+        TabContext context = new TabContext(null, pendingPack);
+        context.mainContainer = terminal;
+        context.addView(packTerminal, "terminal.png", "Terminal", null);
+        registerTab(tabs().addTab(pendingPack.displayTitle(), terminal, "terminal.png"), context);
+        terminal.addWidget(packTerminal);
+        tabs().setActiveTab(0);
+        setActiveContainer(terminal);
+        layoutView(context);
+        packDetails = new PackInstalls.Details<>(packInstalls, pendingPack.id(), this::packInstalled, this::close, this::updatePackDetails);
+        updatePackDetails();
+        header().build();
+    }
+
+    private void updatePackDetails() {
+        PackInstalls.Details<?> details = packDetails;
+        if (closed || details == null || packTerminal == null) return;
+        PackDraft latest = details.draft();
+        if (latest != null) {
+            pendingPack = latest;
+            TabsManager.Tab tab = tabs().getActiveTab();
+            if (tab != null && !latest.displayTitle().equals(tab.getName())) tab.setName(latest.displayTitle());
+        }
+        String text = details.text();
+        if (!Objects.equals(lastPackText, text)) {
+            lastPackText = text;
+            if (text != null && !text.isBlank()) appendPackText(text);
+        }
+        PackInstalls.Status status = details.status();
+        boolean browser = status != null && status.browser();
+        boolean resumable = status != null && status.recoverable();
+        String action = browser ? "Continue Install" : "Resume Install";
+        if (!action.equals(resumePackButton.getMessage())) resumePackButton.setMessage(action);
+        resumePackButton.setVisible(browser || resumable);
+        resumePackButton.setActive(browser || !details.busy());
+        discardPackButton.setVisible(resumable);
+        discardPackButton.setActive(!details.busy());
+        header().requestLayoutUpdate();
+    }
+
+    private void appendPackText(String text) {
+        StringBuilder line = new StringBuilder(text.length() + 2);
+        for (int i = 0; i < text.length(); i++) {
+            char character = text.charAt(i);
+            if (character == '\n') line.append("\r\n");
+            else if (character == '\t' || !Character.isISOControl(character)) line.append(character);
+        }
+        packTerminal.appendOutput(line.append("\r\n").toString());
+    }
+
+    private void resumePack() {
+        if (packDetails != null) packDetails.resume();
+    }
+
+    private void confirmDiscardPack() {
+        PackInstalls.Details<?> details = packDetails;
+        if (details == null || details.busy() || details.draft() == null || details.status() == null || !details.status().recoverable()) return;
+        PackDraft draft = details.draft();
+        PopupWidget.Builder confirmation = new PopupWidget.Builder("Discard Install Draft").width(300).setAntiOutOfBound(true);
+        confirmation.addRow("Discard The Saved Progress For " + draft.displayTitle() + "?");
+        confirmation.addTitleAction("Discard Draft", () -> {
+            confirmation.getWidget().hide();
+            if (packDetails == details && draft.equals(details.draft())) details.discard();
+        }, PopupWidget.TitleActionRole.DESTRUCTIVE);
+        confirmation.build().centerOnOwner().show();
+    }
+
+    private void packInstalled(Object installed) {
+        if (closed || pendingPack == null) return;
+        closePackDetails();
+        setActiveContainer(null);
+        tabContexts.clear();
+        packInstalls = null;
+        pendingPack = null;
+        initialInstanceToOpen = installed;
+        init();
+    }
+
+    private void closePackDetails() {
+        if (packDetails != null) packDetails.close();
+        packDetails = null;
+        if (packTerminal != null) {
+            packTerminal.shutdown();
+            packTerminal = null;
+            terminalScrollbarController.handleMouseReleased();
+            terminalScrollbarController.setScrollController(null);
+            scrollbarTerminal = null;
+        }
+        lastPackText = null;
+    }
+
+    private Container terminalContainer(int statusPadding) {
+        Container terminal = createContainer("root", 5, 60, width - 10, Math.max(1, height - 65 - statusPadding));
+        terminal.layout(new ManagedLayout()).backgroundDrawing(true).disableScissorRegion(false).verticalSpacing(14).padding(0).setRelativeScissor(-1, -1, -1, -3);
+        return terminal;
     }
 
     private void finishTabRestore() {
@@ -770,20 +909,20 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
     }
 
     public String getDesktopAppId() {
-        return "server-details";
+        return packWindowId == null ? "server-details" : packWindowId;
     }
 
     public String getDesktopAppTitle() {
-        return "Terminal";
+        return pendingPack == null ? "Terminal" : pendingPack.displayTitle();
     }
 
     public String getDesktopAppIconPath() {
-        return "terminal.png";
+        return pendingPack == null ? "terminal.png" : "download.png";
     }
 
     @Override
     public DesktopWindowBehavior getDesktopWindowBehavior() {
-        return DesktopWindowBehavior.MERGE_INTO_EXISTING;
+        return packWindowId == null ? DesktopWindowBehavior.MERGE_INTO_EXISTING : DesktopWindowBehavior.SINGLETON;
     }
 
     @Override
@@ -856,6 +995,10 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
                     TabContext context = getActiveContext();
                     return context != null && context.instance != null && recoveryActionAvailable(detailsTarget(context.instance));
                 }, this::showRecovery)
+                .menuAction("Allow Background Reads", "Allow Regen To Read This Server When Remotely Is Closed", "Reactor.png", state -> {
+                    TabContext context = getActiveContext();
+                    return context != null && screenHost().backgroundRegenAvailable(context.instance);
+                }, this::approveBackgroundRegen)
                 .shiftAction("Restart Server", "Restart Server", "reload.png", this::restartAvailable);
         header().addLeft(startIconButton);
         resourcePoolButton = new IconButton.Builder().imagePath("Reactor.png").hint("Pool Resources")
@@ -919,6 +1062,15 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         header().setSearchMode(headerSearchMode, true);
         onViewChanged(null, null);
         header().build();
+    }
+
+    private void approveBackgroundRegen() {
+        TabContext context = getActiveContext();
+        if (context == null || !screenHost().backgroundRegenAvailable(context.instance)) return;
+        screenHost().approveBackgroundRegen(context.instance).whenComplete((ignored, failure) -> {
+            if (failure == null) new Notification("Background Reads Enabled", "Regen Can Read Server Status And Online Players", Notification.Type.INFO);
+            else if (!(failure instanceof Async.Cancellation)) new Notification("Background Reads Unavailable", failure.getMessage(), Notification.Type.INFO);
+        });
     }
 
     protected void setupTabs() {
@@ -1107,8 +1259,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         }
 
         int statusPad = inst != null ? 15 : 0;
-        Container main = createContainer("root", 5, 60, width - 10, height - 65 - statusPad);
-        main.layout(new ManagedLayout()).backgroundDrawing(true).disableScissorRegion(false).verticalSpacing(14).padding(0).setRelativeScissor(-1, -1, -1, -3);
+        Container main = terminalContainer(statusPad);
 
         TabContext ctx = inst != null ? new ServerTabStatusContext(inst, tabInfo) : new TabContext(null, tabInfo);
         ctx.mainContainer = main;
@@ -3104,9 +3255,9 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
                     .width(350).setResizable(false).setAntiOutOfBound(true);
             popup = builder.getWidget();
             launchButton = new IconButton.Builder().size(0, 18).label("Launch Server").imagePath("start.png")
-                    .accentType(ThemeManager.getAccent("nice")).onClick(() -> launch(false)).build();
+                    .autoWidthOnTextChange(true).accentType(ThemeManager.getAccent("nice")).onClick(() -> launch(false)).build();
             launchAnywayButton = new IconButton.Builder().size(0, 18).label("Launch Anyway").imagePath("report.png")
-                    .accentType(ThemeManager.getAccent("danger")).onClick(() -> launch(true)).build();
+                    .autoWidthOnTextChange(true).accentType(ThemeManager.getAccent("danger")).onClick(() -> launch(true)).build();
             launchRow = new PopupWidget.PopupRow.Builder("", launchButton).id("launch").build();
             launchAnywayRow = new PopupWidget.PopupRow.Builder("", launchAnywayButton).id("launch-anyway").build();
             refresh();
@@ -3471,13 +3622,14 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
 
     @Override
     public void render(IDrawContext context, int mouseX, int mouseY, float delta) {
-        updateKillConfirmationExpiry();
         super.render(context, mouseX, mouseY, delta);
         renderTerminalScrollbar(context, mouseX, mouseY);
     }
 
     private void updateKillConfirmationExpiry() {
-        if (killConfirmInstanceId == null || System.currentTimeMillis() <= killConfirmUntilMs) {
+        if (killConfirmInstanceId == null) return;
+        if (System.currentTimeMillis() <= killConfirmUntilMs) {
+            FrameSchedule.deadline(killConfirmUntilMs + 1);
             return;
         }
         killConfirmInstanceId = null;
@@ -3657,7 +3809,6 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
     @Override
     public void updatePositions() {
         super.updatePositions();
-
         if (developmentPanel != null) {
             developmentPanel.layout();
         }
@@ -3761,6 +3912,11 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
     @Override
     public void tick() {
         super.tick();
+        if (pendingPack != null) {
+            if (packDetails != null) packDetails.tick();
+            return;
+        }
+        updateKillConfirmationExpiry();
         if (assistantPanel != null) assistantPanel.tick();
         if (developmentPanel != null) developmentPanel.tick();
     }
@@ -4760,12 +4916,13 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
             info.add("CPU: " + Math.round(context.metrics.cpuPercent()) + "%");
             info.add("Players: " + context.metrics.players() + (context.metrics.maxPlayers() > 0 ? "/" + context.metrics.maxPlayers() : ""));
         }
-        ServerModels.ClientServerView server = screenHost().serverView(context.instance);
-        TerminalSession session = contextInfos.get(context);
-        if (server != null && session != null && session.current()) {
-            ReSyncLuckPermsClient luckPerms = PlayerManagerController.getOrCreate(context.instance,
-                    screenHost().capabilities(server)).getLuckPermsClient();
-            if (luckPerms != null) info.add("LuckPerms: " + (luckPerms.isAvailable() ? "Available" : "Unavailable"));
+        ServerView view = knownView(context);
+        var flows = remotelyClient.getFlowManager();
+        if (view != null && view.capabilities() != null && flows != null) {
+            var client = flows.existingFlowClient(view.capabilities().reSyncServerId(view.target()));
+            if (client != null && client.isConnectedState() && knownView(context) == view) {
+                info.add("LuckPerms: " + (client.isPluginChannelAvailable(LuckPermsManagementContract.CHANNEL_ID) ? "Available" : "Unavailable"));
+            }
         }
         info.add("View: " + currentViewName(context));
         return info;
@@ -4773,6 +4930,10 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
 
     @Override
     public void onSuspended() {
+        if (pendingPack != null) {
+            super.onSuspended();
+            return;
+        }
         proxySuspended = true;
         stopStatusScheduler();
         closeProxyObservation();
@@ -4784,6 +4945,10 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
     @Override
     public void onResumed() {
         super.onResumed();
+        if (pendingPack != null) {
+            packInstalls.refreshNow();
+            return;
+        }
         proxySuspended = false;
         updateStatusScheduler();
         ReLog.logger(LogTypes.USER_INTERFACE).component(ServerDetailsScreen.class).with("tabs", tabContexts.size())
@@ -4810,6 +4975,13 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
 
     @Override
     public void removed(){
+        if (pendingPack != null) {
+            closed = true;
+            closePackDetails();
+            tabContexts.clear();
+            super.removed();
+            return;
+        }
         presentPlayers(null);
         stopStatusScheduler();
         ScreenManager.getInstance().removePresentationListener(statusPresentation);

@@ -1,5 +1,6 @@
 package redxax.oxy.remotely.config;
 
+import redxax.oxy.remotely.DesktopRemotelyComposition;
 import redxax.oxy.remotely.RemotelyClient;
 import redxax.oxy.remotely.RemotelyManager;
 import redxax.oxy.remotely.discord.DiscordRpcBridge;
@@ -156,7 +157,7 @@ public final class DesktopSettingsScreenFactory {
                 new JvmBackupSettingsProvider(parent, null),
                 new JvmPresetSettingsProvider(),
                 new JvmResourceSettingsProvider(),
-                new JvmReStudioAccountSettingsProvider(),
+                new JvmReStudioAccountSettingsProvider(DesktopRemotelyComposition.controllerUpdateCheck()),
                 new CollaborationSettingsProvider() {},
                 new JvmLogSettingsProvider(),
                 null,

@@ -78,6 +78,10 @@ public final class DesktopRemotelyComposition {
     private DesktopRemotelyComposition() {
     }
 
+    public static synchronized Runnable controllerUpdateCheck() {
+        return installed == null ? null : installed.controllerUpdates::checkNow;
+    }
+
     public static RemotelyComposition.Builder create(ApplicationHost host) {
         return create(host, null);
     }
@@ -378,14 +382,17 @@ public final class DesktopRemotelyComposition {
                 if (Rebase.get() instanceof RemotelyManager manager) return manager.controller().refresh();
                 throw new IllegalStateException("The Local Controller Session Is Unavailable");
             });
+            if (client.getHost().managesPrimaryScreen()) {
+                client.observeControllerUpdateShortcut(controllerUpdates::handleCheckShortcut);
+            }
             if (Rebase.get() instanceof RemotelyManager manager) {
                 controllerObserved = manager.observeController(starting -> controllerUpdates.watch(starting, manager::start));
             } else controllerUpdates.check();
-            if (rpc == null) return;
             synchronized (DesktopRemotelyComposition.class) {
                 installed = this;
-                DiscordRpcBridge.install(rpc);
+                if (rpc != null) DiscordRpcBridge.install(rpc);
             }
+            if (rpc == null) return;
             instances.addChangeListener(rpcChanged);
             rpc.setManagerActive();
             rpcWork = Async.supplyAsync(() -> {
@@ -401,6 +408,7 @@ public final class DesktopRemotelyComposition {
             closed = true;
             if (lane != null) lane.close();
             if (controllerObserved != null) controllerObserved.run();
+            client.observeControllerUpdateShortcut(null);
             if (controllerUpdates != null) controllerUpdates.close();
             if (instances != null) {
                 if (networksChanged != null) instances.removeChangeListener(networksChanged);

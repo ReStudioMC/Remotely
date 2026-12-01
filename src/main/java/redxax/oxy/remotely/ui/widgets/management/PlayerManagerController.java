@@ -1,6 +1,7 @@
 package redxax.oxy.remotely.ui.widgets.management;
 
 import restudio.rebase.backend.player.PlayerSnapshot;
+import restudio.rebase.backend.player.PlayerRosterObservation;
 import restudio.rebase.backend.player.PlayerPolicies;
 import com.google.gson.JsonArray;
 import restudio.rebase.backend.player.PlayerHistory;
@@ -472,7 +473,7 @@ public class PlayerManagerController {
                 if (source instanceof ServerUiCapabilityProvider.ContentPlayerSource contentSource) {
                     standardFileSource = contentSource;
                     contentSource.onContent((name, content) -> {
-                        if (contentSource == standardFileSource && generation == serviceGeneration) handleFileUpdate(name, content);
+                        if (contentSource == standardFileSource && generation == serviceGeneration) applyFileUpdate(name, content, true);
                     });
                 }
                 DemandSource demand = new DemandSource(source);
@@ -669,19 +670,30 @@ public class PlayerManagerController {
     }
 
     public void handleFileUpdate(String fileName, String content) {
+        applyFileUpdate(fileName, content, false);
+    }
+
+    private void applyFileUpdate(String fileName, String content, boolean validated) {
         ServerUiCapabilityProvider provider = capabilities;
         Object target = instance;
         long generation = serviceGeneration;
         ScreenManager.getInstance().execute(() -> {
             if (provider != capabilities || target != instance || generation != serviceGeneration) return;
             String name = fileName == null ? "" : fileName.substring(fileName.lastIndexOf('/') + 1);
-            if (residentPlayers && List.of("server.properties", "ops.json", "banned-players.json", "banned-ips.json", "whitelist.json", "usercache.json").contains(name)) {
+            boolean policy = List.of("ops.json", "banned-players.json", "banned-ips.json").contains(name);
+            boolean members = "whitelist.json".equals(name);
+            boolean properties = "server.properties".equals(name);
+            boolean tracked = policy || members || "usercache.json".equals(name);
+            if (residentPlayers && (properties || tracked)) {
                 invalidatePolicyRead();
                 if (policyDemanded()) refreshPolicies().exceptionally(error -> null);
                 return;
             }
-            boolean policy = List.of("ops.json", "banned-players.json", "banned-ips.json").contains(name);
-            boolean whitelist = "server.properties".equals(name) || "whitelist.json".equals(name);
+            if (tracked && !validated && standardFileSource != null && policyDemanded()) {
+                standardFileSource.updateFromContent(name, content);
+                return;
+            }
+            boolean whitelist = properties || members;
             if (policy || whitelist) {
                 long ticket = ++updateToken;
                 fileUpdates.put(name, ticket);
@@ -691,19 +703,15 @@ public class PlayerManagerController {
                         && Objects.equals(fileUpdates.get(name), ticket);
                 prepareFiles(next -> {
                     if (policy) next.accept(name, true, content);
-                    else if ("server.properties".equals(name)) next.properties(content);
+                    else if (properties) next.properties(content);
                     else next.members(content);
                 }, current).thenCompose(ignored -> projectFiles().exceptionally(error -> null)).whenComplete((ignored, failure) -> ScreenManager.getInstance().execute(() -> {
                     if (!current.getAsBoolean()) return;
-                    if (failure != null) {
-                        if (whitelist) playerFiles.clearWhitelist();
-                        else Notification.error("Player File Could Not Load", failure);
-                    }
+                    if (failure != null && policyDemanded()) Notification.error("Player File Could Not Load", failure);
                     syncPlayers();
-                    if ("server.properties".equals(name) && isWhitelistEnabled() && !playerFiles.snapshot().ready()) refreshWhitelist().exceptionally(error -> null);
+                    if (properties && isWhitelistEnabled() && !playerFiles.snapshot().ready()) refreshWhitelist().exceptionally(error -> null);
                 }));
             }
-            if (standardFileSource != null) standardFileSource.updateFromContent(fileName, content);
         });
     }
 
@@ -1758,7 +1766,6 @@ public class PlayerManagerController {
         return read.handle((ignored, failure) -> failure).thenCompose(failure -> onUi(() -> {
             if (!current.getAsBoolean()) throw new IllegalStateException("Whitelist Changed. Try Again");
             if (failure != null) {
-                playerFiles.clearWhitelist();
                 throw new IllegalStateException("Whitelist Could Not Be Loaded", failure);
             }
             syncPlayers();
@@ -2872,6 +2879,8 @@ public class PlayerManagerController {
         private Async<PlayerSnapshot> snapshotRead;
         private TaskScheduler.ScheduledTask poll;
         private TaskScheduler.ScheduledTask expiry;
+        private Object rosterOwner;
+        private PlayerRosterObservation rosterObservation;
 
         private UnifiedPlayerSource(ServerUiCapabilityProvider capabilities, Object instance) {
             this.capabilities = capabilities;
@@ -2897,9 +2906,10 @@ public class PlayerManagerController {
 
         private void setDemand(boolean value) {
             Async<PlayerSnapshot> cancel = null;
+            PlayerRosterObservation retire = null;
             synchronized (this) {
                 value &= enabled;
-                if (demanded == value && (value || snapshotRead == null && expiry == null)) return;
+                if (demanded == value && (value || snapshotRead == null && expiry == null && rosterObservation == null)) return;
                 demanded = value;
                 if (!value) {
                     request++;
@@ -2908,6 +2918,9 @@ public class PlayerManagerController {
                     refreshDelay = 1000;
                     cancel = snapshotRead;
                     snapshotRead = null;
+                    rosterOwner = null;
+                    retire = rosterObservation;
+                    rosterObservation = null;
                     if (poll != null) poll.cancel();
                     poll = null;
                     if (expiry != null) expiry.cancel();
@@ -2918,6 +2931,7 @@ public class PlayerManagerController {
                 }
             }
             if (cancel != null) cancel.cancel();
+            if (retire != null) retire.close();
             if (value) refresh();
         }
 
@@ -2933,6 +2947,12 @@ public class PlayerManagerController {
 
         private synchronized void refresh(boolean fast) {
             if (!enabled || !demanded || service == null || this != unifiedPlayerSource) return;
+            if (rosterObservation != null && !rosterObservation.active()) {
+                rosterObservation.close();
+                rosterObservation = null;
+                rosterOwner = null;
+            }
+            if (rosterOwner == null) startRosterObservation();
             if (fast) refreshDelay = 1000;
             if (reading) {
                 refreshAgain |= fast;
@@ -2984,14 +3004,20 @@ public class PlayerManagerController {
 
         private void scheduleRefresh() {
             if (!enabled || !demanded || this != unifiedPlayerSource) return;
+            boolean watching = rosterObservation != null && rosterObservation.active();
+            long now = System.currentTimeMillis();
             long delay = refreshDelay;
-            ReSyncPlayerSource live = reSyncPlayerSource;
-            boolean stopped = backendPlayers != null && backendPlayers.availability().status() == PlayerSnapshot.Status.STOPPED;
-            if ((live == null || !live.currentRoster() || stopped) && capabilities.serverRunning(instance)) {
-                delay = Math.min(delay, capabilities.playerFallbackPollMillis(instance));
-            }
-            if (backendPlayers != null && backendPlayers.presenceCurrent(System.currentTimeMillis())) {
-                delay = Math.min(delay, Math.max(1000, backendPlayers.freshUntil() - System.currentTimeMillis() - 1000));
+            boolean present = backendPlayers != null && backendPlayers.presenceCurrent(now);
+            if (watching) {
+                if (!present) return;
+                delay = Math.max(1000, backendPlayers.freshUntil() - now - 1000);
+            } else {
+                ReSyncPlayerSource live = reSyncPlayerSource;
+                boolean stopped = backendPlayers != null && backendPlayers.availability().status() == PlayerSnapshot.Status.STOPPED;
+                if ((live == null || !live.currentRoster() || stopped) && capabilities.serverRunning(instance)) {
+                    delay = Math.min(delay, capabilities.playerFallbackPollMillis(instance));
+                }
+                if (present) delay = Math.min(delay, Math.max(1000, backendPlayers.freshUntil() - now - 1000));
             }
             long ticket = request;
             poll = TaskSchedulers.current().schedule(() -> {
@@ -3001,12 +3027,37 @@ public class PlayerManagerController {
                     refresh(false);
                 }
                 ReSyncPlayerSource source = reSyncPlayerSource;
-                if (source != null) source.refresh();
+                if (!watching && source != null) source.refresh();
             }, Duration.ofMillis(delay));
+        }
+
+        private void startRosterObservation() {
+            Object owner = new Object();
+            rosterOwner = owner;
+            try {
+                rosterObservation = capabilities.observePlayerRoster(instance, () -> ScreenManager.getInstance().execute(() -> {
+                    synchronized (UnifiedPlayerSource.this) {
+                        if (rosterOwner == owner) refresh(true);
+                    }
+                }), failure -> ScreenManager.getInstance().execute(() -> {
+                    synchronized (UnifiedPlayerSource.this) {
+                        if (rosterOwner != owner) return;
+                        rosterObservation = null;
+                        presenceAdmitted = false;
+                        backendPlayers = null;
+                        service.clearSnapshot();
+                        refresh(true);
+                    }
+                }));
+                if (rosterObservation == null && rosterOwner == owner) rosterOwner = null;
+            } catch (RuntimeException unavailable) {
+                rosterObservation = null;
+            }
         }
 
         private void apply(PlayerSnapshot snapshot) {
             if (!enabled || service == null || snapshot == null) return;
+            long now = System.currentTimeMillis();
             PlayerSnapshot previous = backendPlayers;
             boolean policyOwnerChanged;
             synchronized (playerFiles) {
@@ -3020,7 +3071,6 @@ public class PlayerManagerController {
                 if (playerManagementService != null) playerManagementService.invalidateData();
                 if (playerAnalytics != null) playerAnalytics.invalidateStatistics();
             }
-            long now = System.currentTimeMillis();
             boolean changed = previous == null || !previous.stamp().equals(snapshot.stamp()) || !previous.availability().equals(snapshot.availability())
                     || presenceAdmitted != snapshot.presenceCurrent(now);
             if (changed) service.applySnapshot(snapshot);
@@ -3038,6 +3088,8 @@ public class PlayerManagerController {
                     if (enabled && backendPlayers == snapshot && !snapshot.presenceCurrent(System.currentTimeMillis())) {
                         presenceAdmitted = false;
                         service.clearSnapshot();
+                        if (rosterObservation != null && rosterObservation.active()) refresh(false);
+                        else if (poll == null) scheduleRefresh();
                     }
                 }
             }), Duration.ofMillis(remaining + 1));

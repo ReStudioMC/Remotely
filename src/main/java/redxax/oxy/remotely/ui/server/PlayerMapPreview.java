@@ -14,11 +14,14 @@ import restudio.rebase.ui.worldmap.WorldMapProvider;
 import restudio.rebase.ui.worldmap.WorldMapMarker;
 import restudio.rebase.ui.worldmap.WorldMapScreen;
 import restudio.rebase.ui.worldmap.WorldMapSource;
+import redxax.oxy.remotely.data.flow.FlowManagerUiAdapter;
+import redxax.oxy.remotely.host.ApplicationHostRegistry;
 import restudio.rebase.ui.worldmap.WorldMapSession;
 import restudio.rescreen.platform.IDrawContext;
 import restudio.rescreen.platform.input.ReMouseButton;
 import restudio.rescreen.platform.input.ReMouseEvent;
 import restudio.rescreen.platform.input.ReScrollEvent;
+import restudio.rescreen.render.FrameSchedule;
 import restudio.rescreen.ui.core.ScreenManager;
 import restudio.rescreen.ui.core.WidgetCleanup;
 import restudio.rescreen.ui.widgets.AnimatedWidget;
@@ -81,8 +84,10 @@ final class PlayerMapPreview extends AnimatedWidget implements WidgetCleanup {
         String dimension = next.dimension() == null ? "" : next.dimension();
         FlowManager flows = manager();
         ReSyncFlowClient flow = !online || flows == null ? null : flows.ensureReSyncFlowClient(screen.controller.getReSyncServerId());
-        if (online) dimension = liveWorld(dimension, snapshot == null ? null : snapshot.dossier(),
-            name -> flow != null && flow.hasWorld(name));
+        if (online) {
+            String resolved = liveWorld(dimension, snapshot.dossier(), name -> flow != null && flow.hasWorld(name));
+            if (!resolved.isBlank()) dimension = resolved;
+        }
         if (dimension.isBlank()) return;
         if (!dimension.equals(world) || connected != online) {
             release();
@@ -94,12 +99,11 @@ final class PlayerMapPreview extends AnimatedWidget implements WidgetCleanup {
         position = next;
         target(player, next.x(), next.z());
         if (session != null) return;
-        Object source = screen.controller.getInstance();
-        if (connected) {
-            live = new ReSyncWorldMapDataProvider(manager(), screen.controller.getReSyncServerId());
-            source = new WorldMapSource(screen.controller.getInstance(), live);
+        if (connected && flows != null) {
+            live = new ReSyncWorldMapDataProvider(flows, screen.controller.getReSyncServerId());
             live.setActive(activeMap);
         }
+        WorldMapSource source = runtime(flows).worldMapSource(screen.controller.getInstance(), world, live);
         session = WorldMapProvider.current().open(source, world, null, null);
         session.renderer().setVisibleOnly(true);
     }
@@ -124,8 +128,13 @@ final class PlayerMapPreview extends AnimatedWidget implements WidgetCleanup {
         if (!activeMap || closed || session == null || position == null) return;
         zoomScale = animationsEnabled ? zoomScale + (targetZoom - zoomScale) * (float) (1 - Math.exp(-10 * Math.max(0, deltaTime))) : targetZoom;
         if (Math.abs(targetZoom - zoomScale) < 0.001f) zoomScale = targetZoom;
+        else FrameSchedule.animate();
+        if (reading) return;
         long now = System.currentTimeMillis();
-        if (reading || now < refreshAt) return;
+        if (now < refreshAt) {
+            FrameSchedule.deadline(refreshAt);
+            return;
+        }
         refreshAt = now + (connected ? 250 : 2000);
         reading = true;
         long ticket = generation;
@@ -168,7 +177,9 @@ final class PlayerMapPreview extends AnimatedWidget implements WidgetCleanup {
             return;
         }
         if (activeMap) {
-            for (WorldMapMarker marker : markers.values()) marker.advance(deltaTime);
+            boolean moving = false;
+            for (WorldMapMarker marker : markers.values()) moving |= marker.advance(deltaTime);
+            if (moving) FrameSchedule.animate();
             WorldMapMarker selected = markers.get(player);
             if (selected != null) {
                 centerX = selected.x();
@@ -243,25 +254,21 @@ final class PlayerMapPreview extends AnimatedWidget implements WidgetCleanup {
 
     void open() {
         if (closed || position == null || world.isBlank()) return;
-        ReSyncWorldMapDataProvider provider = connected ? new ReSyncWorldMapDataProvider(manager(), screen.controller.getReSyncServerId()) : null;
-        Object source = provider == null ? screen.controller.getInstance() : new WorldMapSource(screen.controller.getInstance(), provider);
-        WorldMapScreen map = new WorldMapScreen(screen, source, world, location -> {
-            if (ScreenManager.getInstance().getCurrentScreen() instanceof WorldMapScreen current) current.close();
-            screen.selectPlayer(location.uuid());
-        }) {
-            @Override public void removed() {
-                if (provider != null) provider.close();
-                super.removed();
-            }
-            @Override public void close() {
-                if (provider != null) provider.close();
-                super.close();
-            }
-        };
+        FlowManager manager = manager();
+        var runtime = runtime(manager);
+        WorldMapScreen map = PlayerManagementScreen.worldMap(screen, screen.controller.getInstance(), world, manager,
+                screen.controller.getReSyncServerId(), runtime::worldMapSource, location -> {
+                    if (ScreenManager.getInstance().getCurrentScreen() instanceof WorldMapScreen current) current.close();
+                    screen.selectPlayer(location.uuid());
+                });
         double x = position.x();
         double z = position.z();
         ScreenManager.getInstance().setScreen(map);
         map.centerOn(x, z);
+    }
+
+    private static FlowManagerUiAdapter runtime(FlowManager manager) {
+        return FlowManagerUiAdapter.forHost(manager == null ? ApplicationHostRegistry.current() : manager.getApplicationHost());
     }
 
     private FlowManager manager() {

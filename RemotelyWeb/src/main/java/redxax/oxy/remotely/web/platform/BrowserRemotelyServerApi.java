@@ -6,6 +6,11 @@ import restudio.rebase.minecraft.PlayerRead;
 import restudio.rebase.minecraft.PlayerReadWire;
 
 import restudio.rebase.backend.player.PlayerSnapshot;
+import restudio.rebase.backend.player.PlayerDetails.Mode;
+import restudio.rebase.backend.player.PlayerDetails.Request;
+import restudio.rebase.backend.player.PlayerDetails.Result;
+import restudio.rebase.backend.player.PlayerDetailsWire;
+import restudio.rebase.backend.player.PlayerSavedWire;
 import restudio.rebase.backend.player.PlayerHistory;
 import restudio.rebase.backend.player.PlayerCommand;
 import restudio.rebase.backend.player.PlayerActionResult;
@@ -34,6 +39,10 @@ import restudio.rebase.backend.CapabilityDescriptor;
 import restudio.rebase.backend.CapabilityIds;
 import restudio.rebase.backend.DeveloperCapabilityProvider;
 import restudio.rebase.backend.feature.BackupOperations;
+import restudio.rebase.capability.CapabilityPrincipal;
+import restudio.rebase.controller.HostedCapabilityAccess;
+import restudio.rebase.controller.HostedCapabilityTransport;
+import restudio.rebase.controller.HostedManagementClient;
 import restudio.rebase.backend.GitJobProvider;
 import restudio.rebase.backend.RemoteFileSystemProvider;
 import restudio.rebase.backend.RemotePath;
@@ -56,6 +65,8 @@ import restudio.rebase.backend.TransferSource;
 import restudio.rescreen.platform.Async;
 import restudio.rescreen.platform.Clock;
 import restudio.rescreen.platform.TaskScheduler;
+import restudio.rescreen.platform.http.HttpHeaders;
+import restudio.rebase.schedule.ServerScheduleWireCodec;
 import restudio.rescreen.platform.http.HttpRequest;
 import restudio.rescreen.platform.http.HttpResponse;
 import restudio.rescreen.platform.http.HttpTransport;
@@ -137,6 +148,7 @@ public final class BrowserRemotelyServerApi implements RemotelyServerApi, Hosted
     private static final long ARCHIVE_TIMEOUT_MILLIS = Duration.ofMinutes(15).toMillis();
     private static final long RESOURCE_TOGGLE_FOLLOW_UP_MILLIS = 90_000;
     private final HttpTransport transport;
+    private final PlayerSavedWire savedPlayers = new PlayerSavedWire();
     private final Supplier<BrowserLaunchSession.Metadata> sessionSource;
     private final Clock clock;
     private final TaskScheduler scheduler;
@@ -190,6 +202,8 @@ public final class BrowserRemotelyServerApi implements RemotelyServerApi, Hosted
         }
     };
     private final ServerScheduleCapabilityClient scheduleClient;
+    private final Map<String, HostedManagementClient> hostedManagement = new LinkedHashMap<>(32, 0.75f, true);
+    private String hostedAuthority = "";
     private final ResourcePoolClient resourcePools;
     private final Map<String, Consumer<DeveloperCapabilityProvider.JobProgress>> developerProgress = new LinkedHashMap<>();
     private final Set<TerminalTransport> activeTerminalTransports = new HashSet<>();
@@ -1100,6 +1114,19 @@ public final class BrowserRemotelyServerApi implements RemotelyServerApi, Hosted
 
     @Override
     public Async<ServerModels.ServerStatus> getServerStatus(String serverId) {
+        var hosted = hostedManagement(serverId);
+        if (hosted != null) return hosted.read(HostedManagementClient.Fact.STATUS, value -> {
+            JsonObject result = value.getAsJsonObject();
+            ServerModels.ServerStatus status = new ServerModels.ServerStatus();
+            status.currentState = BrowserJson.string(result, "currentState", "offline");
+            status.suspended = BrowserJson.bool(result, "suspended", false);
+            status.installing = BrowserJson.bool(result, "installing", false);
+            return status;
+        }, () -> legacyStatus(serverId));
+        return legacyStatus(serverId);
+    }
+
+    private Async<ServerModels.ServerStatus> legacyStatus(String serverId) {
         return getServerHealth(serverId).thenApply(health -> {
             ServerModels.ServerStatus status = new ServerModels.ServerStatus();
             status.currentState = health == null || health.status == null ? "offline" : health.status;
@@ -1125,7 +1152,13 @@ public final class BrowserRemotelyServerApi implements RemotelyServerApi, Hosted
 
     @Override
     public Async<Void> setServerPower(String serverId, String signal) {
-        return job("/servers/" + path(serverId) + "/power", Map.of("signal", signal == null ? "" : signal));
+        Supplier<Async<ServerModels.CapabilityJob>> legacy = () -> post("/servers/" + path(serverId) + "/power",
+                Map.of("signal", signal == null ? "" : signal), BrowserRemotelyServerApi::capabilityJob);
+        var hosted = hostedManagement(serverId);
+        var command = HostedManagementClient.Command.power(signal);
+        if (hosted == null || command == null) return legacy.get().thenCompose(this::await);
+        return hosted.command(command, UUID.randomUUID().toString(), new JsonObject(), value -> capabilityJob(value.getAsJsonObject()), legacy)
+                .thenCompose(this::await);
     }
 
     @Override
@@ -1136,8 +1169,33 @@ public final class BrowserRemotelyServerApi implements RemotelyServerApi, Hosted
     @Override
     public Async<PlayerRead.Result> readPlayer(String serverId, PlayerRead.Request request) {
         if (sessionSource.get().demo()) return Async.completed(PlayerRead.Result.unavailable(request, "Player Data Is Unavailable In Reactor Demo"));
-        return request("POST", "/servers/" + path(serverId) + "/players/data", PlayerReadWire.json(request).toString())
+        JsonObject input = PlayerReadWire.json(request);
+        Supplier<Async<PlayerRead.Result>> legacy = () -> request("POST", "/servers/" + path(serverId) + "/players/data", input.toString())
                 .thenApply(body -> PlayerReadWire.checked(request, PlayerReadWire.result(body)));
+        var hosted = hostedManagement(serverId);
+        return hosted == null ? legacy.get() : hosted.read(HostedManagementClient.Fact.PLAYER_READ, input,
+                value -> PlayerReadWire.checked(request, PlayerReadWire.result(value.getAsJsonObject())), legacy);
+    }
+
+    @Override
+    public Async<Result> readSavedPlayer(String serverId, Request request) {
+        BrowserLaunchSession.Metadata authority = session();
+        if (authority.demo() || request.mode() != Mode.SAVED || request.expected() == null) {
+            return Async.failed(new IllegalStateException("Saved Player Data Is Unavailable"));
+        }
+        String endpoint = "/servers/" + path(serverId) + "/players/saved";
+        JsonObject input = PlayerDetailsWire.json(request);
+        Supplier<Async<Result>> legacy = () -> requestOnce("POST", endpoint, input.toString(), true, null, Duration.ofSeconds(20),
+                () -> authority.sameAuthority(session()), PlayerSavedWire.MAX_RESPONSE_BYTES).thenCompose(body -> Async.supplyAsync(() -> {
+            if (!authority.sameAuthority(session())) throw new Async.Cancellation();
+            return savedPlayers.decode(serverId, request, body);
+        }));
+        var hosted = hostedManagement(serverId);
+        return hosted == null ? legacy.get() : hosted.readAsync(HostedManagementClient.Fact.PLAYER_SAVED, input,
+                value -> Async.supplyAsync(() -> {
+                    if (!authority.sameAuthority(session())) throw new Async.Cancellation();
+                    return savedPlayers.decode(serverId, request, value.getAsJsonObject());
+                }), legacy);
     }
 
     @Override
@@ -1149,19 +1207,28 @@ public final class BrowserRemotelyServerApi implements RemotelyServerApi, Hosted
             return new PlayerSnapshot(serverId, "demo", "0", "0", now, now + 10000, new PlayerSnapshot.Availability(PlayerSnapshot.Status.AVAILABLE, ""),
                     true, players, PlayerHistory.Coverage.unknown(), Set.of());
         });
-        return get("/servers/" + path(serverId) + "/players/snapshot", PlayerWire::snapshot);
+        var hosted = hostedManagement(serverId);
+        Supplier<Async<PlayerSnapshot>> legacy = () -> get("/servers/" + path(serverId) + "/players/snapshot", PlayerWire::snapshot);
+        return hosted == null ? legacy.get() : hosted.read(HostedManagementClient.Fact.PLAYERS, value -> PlayerWire.snapshot(value.toString()), legacy);
     }
 
     @Override
     public Async<PlayerHistory> getPlayerHistory(String serverId, PlayerHistory.Query request) {
         String player = request.playerId() == null ? "" : request.playerId().toString();
-        return get("/servers/" + path(serverId) + "/players/history?playerId=" + player + "&since=" + request.since() + "&until=" + request.until()
+        Supplier<Async<PlayerHistory>> legacy = () -> get("/servers/" + path(serverId) + "/players/history?playerId=" + player + "&since=" + request.since() + "&until=" + request.until()
                 + "&limit=" + request.limit() + "&cursor=" + query(request.cursor()), PlayerWire::history);
+        var hosted = hostedManagement(serverId);
+        return hosted == null ? legacy.get() : hosted.read(HostedManagementClient.Fact.PLAYER_HISTORY, HostedManagementClient.historyInput(request),
+                value -> PlayerWire.history(value.toString()), legacy);
     }
 
     @Override
     public Async<PlayerActionResult> executePlayerCommand(String serverId, PlayerCommand command) {
-        return post("/servers/" + path(serverId) + "/players/action", PlayerWire.json(command), PlayerWire::result);
+        JsonObject input = PlayerWire.json(command);
+        Supplier<Async<PlayerActionResult>> legacy = () -> post("/servers/" + path(serverId) + "/players/action", input, PlayerWire::result);
+        var hosted = hostedManagement(serverId);
+        return hosted == null ? legacy.get() : hosted.command(HostedManagementClient.Command.PLAYER_ACTION, command.operationId(), input,
+                value -> PlayerWire.result(value.toString()), legacy);
     }
 
     @Override
@@ -1667,7 +1734,11 @@ public final class BrowserRemotelyServerApi implements RemotelyServerApi, Hosted
 
     @Override
     public Async<List<ServerModels.Backup>> getBackups(String serverId) {
-        return getList("/servers/" + path(serverId) + "/backups", BrowserRemotelyServerApi::backup).thenApply(value -> value == null ? List.of() : value);
+        var hosted = hostedManagement(serverId);
+        Supplier<Async<List<ServerModels.Backup>>> legacy = () -> getList("/servers/" + path(serverId) + "/backups", BrowserRemotelyServerApi::backup)
+                .thenApply(value -> value == null ? List.of() : value);
+        return hosted == null ? legacy.get() : hosted.read(HostedManagementClient.Fact.BACKUPS,
+                value -> value.getAsJsonArray().asList().stream().map(item -> backup(item.getAsJsonObject())).toList(), legacy);
     }
 
     @Override
@@ -1681,15 +1752,18 @@ public final class BrowserRemotelyServerApi implements RemotelyServerApi, Hosted
         Objects.requireNonNull(operation, "operation");
         String body = json(Map.of("request_id", operation.requestId(), "name", operation.name(),
                 "ignored", operation.ignored(), "locked", operation.locked()));
-        return mutation("POST", "/servers/" + path(operation.serverId()) + "/backups", body, operation.requestId())
+        Supplier<Async<BackupOperations.CreateResult>> legacy = () -> mutation("POST", "/servers/" + path(operation.serverId()) + "/backups", body, operation.requestId())
                 .thenApply(response -> {
                     JsonObject value = BrowserJson.object(response);
                     if (value.has("requestId") || value.has("state")) {
                         return BackupOperations.create(backupCreateObservation(value), operation);
                     }
                     return BackupOperations.created(operation, backup(value));
-                })
-                .handle((result, failure) -> failure == null ? result
+                });
+        var hosted = hostedManagement(operation.serverId());
+        var command = hosted == null ? legacy.get() : hosted.createBackup(operation,
+                value -> BackupOperations.create(backupCreateObservation(value.getAsJsonObject()), operation), legacy);
+        return command.handle((result, failure) -> failure == null ? result
                         : BackupOperations.createFailure(operation, failure, capabilityStatus(failure)));
     }
 
@@ -1714,14 +1788,18 @@ public final class BrowserRemotelyServerApi implements RemotelyServerApi, Hosted
     @Override
     public Async<List<ServerScheduleModels.Schedule>> listSchedules(String serverId) {
         if (BrowserLaunchSession.metadata().demo()) return Async.completed(List.of());
-        return scheduleClient.list(serverId);
+        var hosted = hostedManagement(serverId);
+        return hosted == null ? scheduleClient.list(serverId) : hosted.read(HostedManagementClient.Fact.SCHEDULES,
+                value -> ServerScheduleWireCodec.schedules(value.toString()), () -> scheduleClient.list(serverId));
     }
 
     @Override
     public Async<ServerScheduleModels.Schedule> createSchedule(String serverId, ServerScheduleModels.Mutation mutation,
                                                                 String idempotencyKey) {
         if (BrowserLaunchSession.metadata().demo()) return Async.failed(new IllegalStateException("Scheduling Is Not Available In Reactor Demo"));
-        return scheduleClient.create(serverId, mutation, idempotencyKey);
+        var hosted = hostedManagement(serverId);
+        Supplier<Async<ServerScheduleModels.Schedule>> legacy = () -> scheduleClient.create(serverId, mutation, idempotencyKey);
+        return hosted == null ? legacy.get() : hosted.createSchedule(mutation, idempotencyKey, legacy);
     }
 
     @Override
@@ -1729,19 +1807,25 @@ public final class BrowserRemotelyServerApi implements RemotelyServerApi, Hosted
                                                                 ServerScheduleModels.Mutation mutation,
                                                                 String expectedRevision, String idempotencyKey) {
         if (BrowserLaunchSession.metadata().demo()) return Async.failed(new IllegalStateException("Scheduling Is Not Available In Reactor Demo"));
-        return scheduleClient.update(serverId, scheduleId, mutation, expectedRevision, idempotencyKey);
+        var hosted = hostedManagement(serverId);
+        Supplier<Async<ServerScheduleModels.Schedule>> legacy = () -> scheduleClient.update(serverId, scheduleId, mutation, expectedRevision, idempotencyKey);
+        return hosted == null ? legacy.get() : hosted.updateSchedule(scheduleId, mutation, expectedRevision, idempotencyKey, legacy);
     }
 
     @Override
     public Async<Void> deleteSchedule(String serverId, String scheduleId, String expectedRevision, String idempotencyKey) {
         if (BrowserLaunchSession.metadata().demo()) return Async.failed(new IllegalStateException("Scheduling Is Not Available In Reactor Demo"));
-        return scheduleClient.delete(serverId, scheduleId, expectedRevision, idempotencyKey);
+        var hosted = hostedManagement(serverId);
+        Supplier<Async<Void>> legacy = () -> scheduleClient.delete(serverId, scheduleId, expectedRevision, idempotencyKey);
+        return hosted == null ? legacy.get() : hosted.deleteSchedule(scheduleId, expectedRevision, idempotencyKey, legacy);
     }
 
     @Override
     public Async<ServerScheduleModels.Run> runSchedule(String serverId, String scheduleId, String idempotencyKey) {
         if (BrowserLaunchSession.metadata().demo()) return Async.failed(new IllegalStateException("Scheduling Is Not Available In Reactor Demo"));
-        return scheduleClient.run(serverId, scheduleId, idempotencyKey);
+        var hosted = hostedManagement(serverId);
+        Supplier<Async<ServerScheduleModels.Run>> legacy = () -> scheduleClient.run(serverId, scheduleId, idempotencyKey);
+        return hosted == null ? legacy.get() : hosted.runSchedule(scheduleId, idempotencyKey, legacy);
     }
 
     @Override
@@ -1762,9 +1846,15 @@ public final class BrowserRemotelyServerApi implements RemotelyServerApi, Hosted
     @Override
     public Async<BackupOperations.RestoreResult> restoreBackup(BackupOperations.RestoreRequest operation) {
         Objects.requireNonNull(operation, "operation");
-        return mutation("POST", "/servers/" + path(operation.serverId()) + "/backups/" + path(operation.backupId()) + "/restore",
-                json(Map.of("truncate", operation.truncate())), operation.requestId())
-                .thenApply(response -> BackupOperations.restore(capabilityJob(BrowserJson.object(response)), operation))
+        Supplier<Async<ServerModels.CapabilityJob>> legacy = () -> mutation("POST", "/servers/" + path(operation.serverId()) + "/backups/" + path(operation.backupId()) + "/restore",
+                json(Map.of("truncate", operation.truncate())), operation.requestId()).thenApply(response -> capabilityJob(BrowserJson.object(response)));
+        var hosted = hostedManagement(operation.serverId());
+        JsonObject input = new JsonObject();
+        input.addProperty("backupId", operation.backupId());
+        input.addProperty("truncate", operation.truncate());
+        var command = hosted == null ? legacy.get() : hosted.command(HostedManagementClient.Command.BACKUP_RESTORE, operation.requestId(), input,
+                value -> capabilityJob(value.getAsJsonObject()), legacy);
+        return command.thenApply(job -> BackupOperations.restore(job, operation))
                 .handle((result, failure) -> failure == null ? result
                         : BackupOperations.restoreFailure(operation, failure, capabilityStatus(failure)));
     }
@@ -2051,8 +2141,13 @@ public final class BrowserRemotelyServerApi implements RemotelyServerApi, Hosted
 
     public Async<HostedModpackJob> unlockHostedModpack(String serverId, String provider, String idempotencyKey) {
         if (blank(serverId) || blank(provider) || blank(idempotencyKey)) return Async.failed(new IllegalArgumentException("Server, Provider, And Idempotency Key Are Required"));
-        return request("POST", "/servers/" + path(serverId) + "/modpacks/unlock",
+        Supplier<Async<HostedModpackJob>> legacy = () -> request("POST", "/servers/" + path(serverId) + "/modpacks/unlock",
                 json(Map.of("provider", provider, "idempotencyKey", idempotencyKey))).thenApply(value -> hostedModpackJob(BrowserJson.object(value)));
+        var hosted = hostedManagement(serverId);
+        JsonObject input = new JsonObject();
+        input.addProperty("provider", provider);
+        return hosted == null ? legacy.get() : hosted.command(HostedManagementClient.Command.PACK_UNLOCK, idempotencyKey, input,
+                value -> hostedModpackJob(value.getAsJsonObject()), legacy);
     }
 
     public Async<HostedModpackJob> getHostedModpackJob(String jobId) {
@@ -2076,8 +2171,18 @@ public final class BrowserRemotelyServerApi implements RemotelyServerApi, Hosted
         if (!blank(value.modpackResolutionId())) body.put("modpackResolutionId", value.modpackResolutionId());
         if (!blank(value.javaDockerImage())) body.put("javaDockerImage", value.javaDockerImage());
         body.put("idempotencyKey", value.idempotencyKey());
-        return request("POST", "/servers/" + path(serverId) + "/modpacks/" + operation, json(body))
+        Supplier<Async<HostedModpackJob>> legacy = () -> request("POST", "/servers/" + path(serverId) + "/modpacks/" + operation, json(body))
                 .thenApply(response -> hostedModpackJob(BrowserJson.object(response)));
+        var hosted = hostedManagement(serverId);
+        var command = switch (operation) {
+            case "install" -> HostedManagementClient.Command.PACK_INSTALL;
+            case "change" -> HostedManagementClient.Command.PACK_CHANGE;
+            default -> null;
+        };
+        if (hosted == null || command == null) return legacy.get();
+        JsonObject input = BrowserJson.object(json(body));
+        input.remove("idempotencyKey");
+        return hosted.command(command, value.idempotencyKey(), input, result -> hostedModpackJob(result.getAsJsonObject()), legacy);
     }
 
     @Override
@@ -4673,12 +4778,62 @@ public final class BrowserRemotelyServerApi implements RemotelyServerApi, Hosted
         return baseUrl;
     }
 
-    Async<String> rewindRequest(String method, String endpoint, String body, BooleanSupplier authority) {
-        String operationId = body == null ? null : nullableString(BrowserJson.object(body), "operation_id");
-        return requestOnce(method, endpoint, body, "GET".equals(method), operationId, Duration.ofSeconds(20), authority).thenApply(value -> {
-            if (endpoint.endsWith("/restore") || endpoint.endsWith("/recover")) invalidateBrowserReadCache();
-            return value;
+    HostedCapabilityAccess hostedCapabilities(String userId, String serverId, BooleanSupplier authority) {
+        URI origin = URI.create(BrowserLaunchSession.backendOrigin());
+        HttpTransport authorized = new HttpTransport() {
+            @Override public <T> Async<HttpResponse<T>> sendAsync(HttpRequest request, HttpResponse.BodyHandler<T> handler) {
+                return hostedRequest(request, handler, authority, true);
+            }
+
+            @Override public Async<HttpResponse<Void>> sendStreaming(HttpRequest request, HttpResponse.ChunkConsumer consumer) {
+                if (!authority.getAsBoolean()) return Async.failed(new Async.Cancellation());
+                return transport.sendStreaming(request, consumer).thenApply(reply -> {
+                    if (!authority.getAsBoolean()) throw new Async.Cancellation();
+                    return reply;
+                });
+            }
+        };
+        return new HostedCapabilityAccess(authorized, origin, () -> {
+            String ticket = session().ticket();
+            if (!authority.getAsBoolean() || ticket.isBlank() || !origin.toString().equals(BrowserLaunchSession.backendOrigin())) throw new Async.Cancellation();
+            return HttpHeaders.empty().with("X-Remotely-Web-Ticket", ticket);
+        }, new CapabilityPrincipal(userId), serverId, scheduler);
+    }
+
+    private <T> Async<HttpResponse<T>> hostedRequest(HttpRequest request, HttpResponse.BodyHandler<T> handler, BooleanSupplier authority, boolean retry) {
+        if (!authority.getAsBoolean()) return Async.failed(new Async.Cancellation());
+        return send(request, handler).thenCompose(reply -> {
+            if (!authority.getAsBoolean()) return Async.failed(new Async.Cancellation());
+            if (reply.statusCode() != 401) return Async.completed(reply);
+            if (!retry || !BrowserLaunchSession.authenticated()) return sessionExpired(new IllegalStateException("Browser Session Expired"));
+            return renewAndRetry(() -> {
+                HttpRequest.Builder next = HttpRequest.newBuilder(request.uri());
+                request.timeout().ifPresent(next::timeout);
+                request.headers().map().forEach((name, values) -> {
+                    if (!"X-Remotely-Web-Ticket".equalsIgnoreCase(name)) values.forEach(value -> next.header(name, value));
+                });
+                next.header("X-Remotely-Web-Ticket", session().ticket());
+                next.method(request.method(), request.bodyPublisher().orElse(null));
+                return hostedRequest(next.build(), handler, authority, false);
+            });
         });
+    }
+
+    private HostedManagementClient hostedManagement(String serverId) {
+        var owner = session();
+        String key = BrowserLaunchSession.authorityKey();
+        if (closed || key.isBlank() || owner.demo() || owner.subjectId().isBlank() || serverId == null || serverId.isBlank()) return null;
+        if (!hostedAuthority.equals(key)) {
+            hostedManagement.clear();
+            hostedAuthority = key;
+        }
+        HostedManagementClient current = hostedManagement.get(serverId);
+        if (current != null) return current;
+        if (hostedManagement.size() >= 64) hostedManagement.remove(hostedManagement.keySet().iterator().next());
+        current = new HostedManagementClient(hostedCapabilities(owner.subjectId(), serverId,
+                () -> !closed && key.equals(BrowserLaunchSession.authorityKey()) && owner.sameAuthority(session())));
+        hostedManagement.put(serverId, current);
+        return current;
     }
 
     private static IllegalStateException rewindFailure(int status, String body) {
@@ -4895,6 +5050,7 @@ public final class BrowserRemotelyServerApi implements RemotelyServerApi, Hosted
         Throwable current = failure;
         while (current != null) {
             if (current instanceof RemotelyCapabilityException exception) return exception.status();
+            if (current instanceof HostedCapabilityTransport.HttpFailure exception) return exception.status();
             if (current.getCause() == current) break;
             current = current.getCause();
         }
@@ -4912,6 +5068,11 @@ public final class BrowserRemotelyServerApi implements RemotelyServerApi, Hosted
 
     private Async<String> requestOnce(String method, String endpoint, String body, boolean retry, String idempotencyKey,
                                       Duration timeout, BooleanSupplier authority) {
+        return requestOnce(method, endpoint, body, retry, idempotencyKey, timeout, authority, 0);
+    }
+
+    private Async<String> requestOnce(String method, String endpoint, String body, boolean retry, String idempotencyKey,
+                                      Duration timeout, BooleanSupplier authority, int maxBytes) {
         synchronized (browserReadLock) {
             if (closed || !authority.getAsBoolean()) return Async.failed(new Async.Cancellation());
         }
@@ -4925,13 +5086,15 @@ public final class BrowserRemotelyServerApi implements RemotelyServerApi, Hosted
         }
         if (idempotencyKey != null) builder.header("Idempotency-Key", idempotencyKey);
         builder.method(method, body == null ? HttpRequest.BodyPublishers.noBody() : HttpRequest.BodyPublishers.ofString(body));
-        return send(builder.build(), HttpResponse.BodyHandlers.ofString()).thenCompose(response -> {
+        HttpRequest request = builder.build();
+        Async<HttpResponse<String>> sent = maxBytes > 0 ? sendBounded(request, maxBytes) : send(request, HttpResponse.BodyHandlers.ofString());
+        return sent.thenCompose(response -> {
             if (!authority.getAsBoolean()) return Async.failed(new Async.Cancellation());
             if (response.statusCode() >= 200 && response.statusCode() < 300) {
                 return Async.completed(response.body() == null ? "" : response.body());
             }
             if (response.statusCode() == 401 && retry && BrowserLaunchSession.authenticated()) {
-                return renewAndRetry(() -> requestOnce(method, endpoint, body, false, idempotencyKey, timeout, authority));
+                return renewAndRetry(() -> requestOnce(method, endpoint, body, false, idempotencyKey, timeout, authority, maxBytes));
             }
             if (response.statusCode() < 200 || response.statusCode() >= 300) {
                 if (response.statusCode() == 401) {

@@ -7,9 +7,12 @@ import redxax.oxy.remotely.util.BrowserSafeState;
 import redxax.oxy.remotely.util.TaskSchedulers;
 import restudio.rebase.api.RebaseApiFactory;
 import restudio.rebase.backend.BackendConfig;
+import restudio.rebase.backend.impl.LocalHostFileSystem;
 import restudio.rebase.hosting.RemoteHost;
 import restudio.rebase.instance.Instance;
+import restudio.rebase.instance.InstanceManager;
 import restudio.rebase.platform.jvm.JvmAsyncBridge;
+import restudio.rebase.platform.jvm.JvmFileAccess;
 import restudio.rescreen.config.AppStoragePaths;
 import restudio.rescreen.platform.Async;
 import restudio.rescreen.platform.TaskScheduler;
@@ -231,7 +234,10 @@ public final class DesktopServerIconProvider implements ServerIconProvider, Auto
             }
             if (active) {
                 BufferedImage image = loadFromCache(load.source.key());
-                if (image == null) image = loadFromInstance(load.source);
+                if (image == null && load.source.local()) {
+                    image = loadFromInstance(instance, load.source);
+                    if (image != null) saveToCache(instance, image, load.source.key(), load.generation);
+                }
                 synchronized (assets) {
                     if (activeLoad(instance, load) && !assets.icons.containsKey(load.source.key())) {
                         if (image == null) assets.icons.put(load.source.key(), Optional.empty());
@@ -371,7 +377,6 @@ public final class DesktopServerIconProvider implements ServerIconProvider, Auto
                 resolved = assets.paths.get(key);
                 if (resolved == null) {
                     resolved = resolveCachedIconPath(key);
-                    if (resolved.isEmpty()) resolved = resolveLocalIconPath(instance);
                     if (!key.equals(getInstanceUniqueId(instance))) continue;
                     assets.paths.put(key, resolved);
                 }
@@ -379,9 +384,9 @@ public final class DesktopServerIconProvider implements ServerIconProvider, Auto
             }
         }
         if (resolved.isPresent()) return resolved;
-        BackendConfig backendConfig = instance.getBackendConfig();
-        if (loadRemote && backendConfig != null && !"LOCAL".equalsIgnoreCase(backendConfig.type)) {
-            loadRemoteIconAsync(instance, onLoaded);
+        if (loadRemote) {
+            if (iconSource(instance).local()) loadIconIdAsync(instance, ignored -> { if (onLoaded != null) onLoaded.run(); });
+            else loadRemoteIconAsync(instance, onLoaded);
         }
         return Optional.empty();
     }
@@ -420,46 +425,27 @@ public final class DesktopServerIconProvider implements ServerIconProvider, Auto
             showErrorNotification("Icon Could Not Load", "Choose Another Icon And Try Again");
             return Async.failed(new IllegalArgumentException("Failed To Resolve Icon"));
         }
-        icon = centerCrop(icon);
-        try {
-            saveToCache(instance, icon);
+        BufferedImage replacement = centerCrop(icon);
+        IconSource source = iconSource(instance);
+        Async<Void> result = Async.pending();
+        JvmAsyncBridge.fromFuture(JvmFileAccess.<Void>work(() -> {
+            publishIcon(instance, source, replacement);
             RemoteIcon previous;
-            synchronized (assets) {
-                previous = assets.remoteIconsLoaded.remove(getInstanceUniqueId(instance));
-            }
+            synchronized (assets) { previous = assets.remoteIconsLoaded.remove(source.key()); }
             if (previous != null) previous.completion.cancel();
-            BackendConfig backendConfig = instance.getBackendConfig();
-            if (backendConfig == null || "LOCAL".equalsIgnoreCase(backendConfig.type)) {
-                File iconFile = new File(instance.getPath(), "icon.png");
-                iconFile.getParentFile().mkdirs();
-                ImageIO.write(icon, "png", iconFile);
-                showSuccessNotification("Icon Updated", "Custom icon set.");
-                if (onComplete != null) {
-                    onComplete.run();
-                }
-                return Async.completed(null);
+            if (!saveToCache(instance, replacement, source.key(), null)) throw new IOException("Server Icon View Changed");
+            return null;
+        })).whenComplete((ignored, failure) -> ScreenManager.getInstance().execute(() -> {
+            if (failure == null) {
+                showSuccessNotification("Icon Updated", "Custom Icon Set");
+                result.complete(null);
             } else {
-                Async<Void> result = Async.pending();
-                uploadToRemote(instance, icon).whenComplete((success, failure) -> ScreenManager.getInstance().execute(() -> {
-                    if (failure != null) {
-                        showErrorNotification("Icon Upload Failed", "Check The Server Connection And Try Again", failure);
-                        result.fail(failure);
-                    } else if (!Boolean.TRUE.equals(success)) {
-                        String message = "The Icon Could Not Be Uploaded. Check The Server Connection And Try Again";
-                        showErrorNotification("Icon Upload Failed", message);
-                        result.fail(new IllegalStateException(message));
-                    } else {
-                        showSuccessNotification("Icon Updated", "Custom icon set.");
-                        result.complete(null);
-                    }
-                    if (onComplete != null) onComplete.run();
-                }));
-                return result;
+                showErrorNotification("Icon Save Failed", "Check Server File Access And Try Again", failure);
+                result.fail(failure);
             }
-        } catch (IOException exception) {
-            showErrorNotification("Icon Save Failed", "Check Folder Permissions And Try Again", exception);
-            return Async.failed(exception);
-        }
+            if (onComplete != null && (failure == null || !source.local())) onComplete.run();
+        }));
+        return result;
     }
 
     @Override
@@ -621,23 +607,6 @@ public final class DesktopServerIconProvider implements ServerIconProvider, Auto
         return Optional.empty();
     }
 
-    private Optional<Path> resolveLocalIconPath(Instance instance) {
-        try {
-            BackendConfig backendConfig = instance.getBackendConfig();
-            if (backendConfig != null && !"LOCAL".equalsIgnoreCase(backendConfig.type)) {
-                return Optional.empty();
-            }
-            for (String candidate : List.of("icon.png", "server-icon.png")) {
-                Path path = Path.of(instance.getPath(), candidate);
-                if (Files.isRegularFile(path) && Files.size(path) > 0) {
-                    return Optional.of(path);
-                }
-            }
-        } catch (Exception ignored) {
-        }
-        return Optional.empty();
-    }
-
     private String getInstanceUniqueId(Instance instance) {
         return iconSource(instance).key();
     }
@@ -696,23 +665,42 @@ public final class DesktopServerIconProvider implements ServerIconProvider, Auto
         return null;
     }
 
-    private BufferedImage loadFromInstance(IconSource source) {
+    private BufferedImage loadFromInstance(Instance instance, IconSource source) {
+        Path stage = null;
         try {
-            if (source.local()) {
-                File iconFile = new File(source.path(), "icon.png");
-                if (iconFile.exists() && iconFile.isFile()) {
-                    BufferedImage icon = ImageIO.read(iconFile);
+            Path root = Path.of(source.path());
+            InstanceManager manager;
+            try { manager = InstanceManager.getInstance(); }
+            catch (IllegalStateException uninitialized) { manager = null; }
+            Instance.Binding binding = manager == null ? null : manager.localExternalOpenTarget(root);
+            if (binding != null && binding.owner() != instance) return null;
+            boolean device = binding == null;
+            if (!device) stage = JvmFileAccess.stage();
+            for (String name : List.of("icon.png", "server-icon.png")) {
+                if (!source.equals(iconSource(instance))) return null;
+                try {
+                    Path path = root.resolve(name);
+                    BufferedImage icon;
+                    if (device) {
+                        LocalHostFileSystem files = LocalHostFileSystem.device();
+                        var selected = files.inspect(path);
+                        if (!selected.regular()) continue;
+                        try (InputStream input = files.openBytes(path, selected.bytes())) { icon = ImageIO.read(input); }
+                    } else {
+                        RebaseApiFactory.get(instance).download(List.of(path), stage).join();
+                        icon = ImageIO.read(stage.resolve(name).toFile());
+                    }
                     if (icon != null) return icon;
+                } catch (Exception failure) {
+                    devPrint("Failed to load server icon: " + failure.getMessage());
                 }
             }
-        } catch (Exception exception) {
-            devPrint("Failed to load from instance: " + exception.getMessage());
+        } catch (IOException failure) {
+            devPrint("Could not prepare server icon storage: " + failure.getMessage());
+        } finally {
+            if (stage != null) JvmFileAccess.cleanupStage(stage);
         }
         return null;
-    }
-
-    private void saveToCache(Instance instance, BufferedImage icon) throws IOException {
-        saveToCache(instance, icon, null, null);
     }
 
     private boolean saveToCache(Instance instance, BufferedImage icon, String expectedKey, Long expectedGeneration) throws IOException {
@@ -794,25 +782,18 @@ public final class DesktopServerIconProvider implements ServerIconProvider, Auto
         }
     }
 
-    private Async<Boolean> uploadToRemote(Instance instance, BufferedImage icon) {
-        return AsyncTools.supply(TaskSchedulers.current(), () -> {
-            try {
-                Path tempDir = Files.createTempDirectory("icon_upload");
-                Path tempFile = tempDir.resolve("icon.png");
-                Path serverIconFile = tempDir.resolve("server-icon.png");
-                try {
-                    ImageIO.write(icon, "png", tempFile.toFile());
-                    Files.copy(tempFile, serverIconFile, StandardCopyOption.REPLACE_EXISTING);
-                    RebaseApiFactory.get(instance).upload(List.of(tempFile, serverIconFile), Path.of(instance.getPath())).join();
-                    return true;
-                } finally {
-                    deleteDirectoryQuietly(tempDir);
-                }
-            } catch (Exception exception) {
-                devPrint("Failed to upload icon: " + exception.getMessage());
-                return false;
-            }
-        });
+    private void publishIcon(Instance instance, IconSource source, BufferedImage icon) throws IOException {
+        Path stage = JvmFileAccess.stage();
+        try {
+            Path iconFile = stage.resolve("icon.png");
+            if (!ImageIO.write(icon, "png", iconFile.toFile())) throw new IOException("Could Not Encode Server Icon");
+            List<Path> icons = List.of(iconFile);
+            if (!source.local()) icons = List.of(iconFile, Files.copy(iconFile, stage.resolve("server-icon.png")));
+            if (!source.equals(iconSource(instance))) throw new IOException("Server Icon Destination Changed");
+            RebaseApiFactory.get(instance).upload(icons, Path.of(source.path())).join();
+        } finally {
+            JvmFileAccess.cleanupStage(stage);
+        }
     }
 
     private void deleteDirectoryQuietly(Path dir) {

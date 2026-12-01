@@ -1,6 +1,9 @@
 package redxax.oxy.remotely.ui.server;
 
 import restudio.rebase.instance.InstanceState;
+import restudio.rebase.content.ContentModels.Namespace;
+import restudio.rebase.content.ContentModels.PackDraft;
+import restudio.rebase.content.app.PackInstalls;
 import restudio.rebase.backend.DeveloperCapabilityProviders;
 import restudio.rebase.backend.DeveloperCapabilityProvider;
 import restudio.rebase.backend.FileExplorerProviders;
@@ -87,6 +90,7 @@ import java.util.stream.Stream;
 import static restudio.rescreen.util.SoundUtils.playSound;
 
 public class ServerManagerScreen extends DesktopShellScreen {
+    private static final Identifier PACK_FALLBACK = Identifier.icon("download.png");
     private static WeakReference<ControllerPicker> controllerPicker = new WeakReference<>(null);
     @Override
     protected HttpTransport desktopWeatherTransport() { return serverHost().weatherTransport(); }
@@ -257,6 +261,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
     private static final int SERVER_ICON_BATCH = 12;
     private static final long SERVER_ICON_BUDGET_NANOS = 2_000_000L;
     private final Map<TabsManager.Tab, ServerLoad> serverLoads = new IdentityHashMap<>();
+    private final Map<TabsManager.Tab, PackList> packLists = new IdentityHashMap<>();
     private final Set<TabsManager.Tab> dirtyTabs = Collections.newSetFromMap(new IdentityHashMap<>());
     private final Map<TabsManager.Tab, Set<Object>> hostRefreshes = new IdentityHashMap<>();
     private final Map<TabsManager.Tab, Long> tabChanges = new IdentityHashMap<>();
@@ -413,9 +418,11 @@ public class ServerManagerScreen extends DesktopShellScreen {
             }
             TabsManager.Tab activeTab = tabs().getActiveTab();
             if (activeTab != null) setActiveContainer(activeTab.getContainer());
+            updateManagerActionControls();
             updatePositions();
             if (networkAccountChanged()) refreshForAuthStateChange();
             else if (networkRefreshRequired) refreshNetworks();
+            if (reactorOnlyServerManager()) loadBrowserHostTabs();
             loadServersForCurrentTab();
             return;
         }
@@ -538,6 +545,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
         applyDesktopContentBounds();
         updatePositions();
         initializedOnce = true;
+        if (remoteHostEditorRequested) openRemoteHostEditor();
     }
 
     protected void setupNoServersOverlay(Container overlayContainer) {
@@ -871,8 +879,10 @@ public class ServerManagerScreen extends DesktopShellScreen {
         if (!reactiveRefreshEnabled) {
             return;
         }
+        updateManagerActionControls();
         boolean authenticated = authenticated();
         boolean changed = networkAccountChanged();
+        if (reactorOnlyServerManager()) loadBrowserHostTabs();
         if (changed) {
             networkViews = List.of();
             networkViewsAccount = null;
@@ -1003,6 +1013,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
                 setActiveContainer(activeTab.getContainer());
             }
             loadServersForAllTabs();
+            loadBrowserHostTabs();
             return;
         }
         TabsManager.Tab local = addHostTab("Local", activeContainer, null);
@@ -1392,7 +1403,10 @@ public class ServerManagerScreen extends DesktopShellScreen {
     }
 
     private void addHostTab(ServerScreenHost.HostView host) {
-        TabsManager.Tab tab = createRemoteHostTab(host);
+        TabsManager.Tab tab = tabs().getTabs().stream().filter(value -> hostTabKey(value.getData()).equals(hostTabKey(host)))
+                .findFirst().orElseGet(() -> createRemoteHostTab(host));
+        tab.setName(host.name());
+        tab.setData(host);
         tabs().setActiveTab(tabs().getTabs().indexOf(tab));
         loadServersForTab(tab);
     }
@@ -1435,7 +1449,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
         startInventoryAuthority = startSources().authority();
         startInventoryApi = remotelyClient.getApiClient();
         startSources().changed();
-        updateNoServersOverlayVisibility(servers.isEmpty());
+        updateNoServersOverlayVisibility(servers.isEmpty() && !hasPackInstalls(tab));
     }
 
     private void loadDirtyTab(TabsManager.Tab tab) {
@@ -1530,6 +1544,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
         load.visible = List.copyOf(instances);
         if (tab == tabs().getActiveTab()) {
             currentServerViews = load.visible;
+            updateManagerActionControls();
             startInventoryAuthority = startSources().authority();
             startInventoryApi = remotelyClient.getApiClient();
             startSources().changed();
@@ -1670,6 +1685,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
         String gridContext = "remotely:" + hostTabKey(tabData);
         if ("RESTUDIO_MARKER".equals(tabData) || "RECOLLAB_MARKER".equals(tabData)) gridContext += ":" + accountKey(serverHost().accountIdentity());
         toKeep = desktopWidgets(targetContainer, config, gridContext, this::desktopWidgetKey, toKeep, !isPteroTab && !collaboration ? "create" : null);
+        toKeep = withPackCards(tab, toKeep);
         contextMenuRequestGeneration++;
         targetContainer.replaceWidgets(toKeep);
         if (tabData == null) {
@@ -1684,7 +1700,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
             if (tab == tabs().getActiveTab()) scheduleStatusPolling();
         }
         if (tab == tabs().getActiveTab()) {
-            updateNoServersOverlayVisibility(instances.isEmpty());
+            updateNoServersOverlayVisibility(instances.isEmpty() && !hasPackInstalls(tab));
             if (tabData == null) {
                 pollPersistentLocalServerStates();
             }
@@ -1699,6 +1715,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
     }
 
     private void closeServerTab(TabsManager.Tab tab) {
+        closePackList(tab);
         dirtyTabs.remove(tab);
         cancelServerLoad(tab);
         loadedTabs.remove(tab);
@@ -1710,6 +1727,119 @@ public class ServerManagerScreen extends DesktopShellScreen {
         directInventory.remove(tab);
         visibleInventory.remove(tab);
         sshStatusCards.remove(tab);
+    }
+
+    private void refreshPackList(TabsManager.Tab tab) {
+        if (tab == null || tab.getContainer() == null) return;
+        Object target = tab.getData();
+        ServerScreenHost.HostView host = target instanceof ServerScreenHost.HostView value ? value : null;
+        boolean local = target == null && !reactorOnlyServerManager();
+        var source = local || host != null ? serverHost().packInstallSource(host) : null;
+        PackList list = packLists.get(tab);
+        if (list != null && list.source != source) {
+            closePackList(tab);
+            updatePackCards(tab);
+            list = null;
+        }
+        if (list == null && source != null) {
+            list = new PackList(tab, source);
+            packLists.put(tab, list);
+        }
+        if (list != null) list.installs.refresh();
+    }
+
+    private void closePackList(TabsManager.Tab tab) {
+        PackList list = packLists.remove(tab);
+        if (list != null) list.unlisten.run();
+    }
+
+    private boolean hasPackInstalls(TabsManager.Tab tab) {
+        PackList list = packLists.get(tab);
+        return list != null && list.installs.drafts().stream().anyMatch(draft -> draft.install().namespace() == Namespace.SERVER);
+    }
+
+    private void updatePackCards(TabsManager.Tab tab) {
+        Container container = tab.getContainer();
+        if (container == null || !isCurrentTab(tab)) return;
+        List<AnimatedWidget> current = container.getWidgets();
+        List<AnimatedWidget> normal = current.stream().filter(widget -> !isPackCard(widget)).toList();
+        List<AnimatedWidget> next = withPackCards(tab, normal);
+        if (!current.equals(next)) {
+            boolean removed = next.stream().filter(ServerManagerScreen::isPackCard).count() < current.stream().filter(ServerManagerScreen::isPackCard).count();
+            container.replaceWidgets(next);
+            if (removed) {
+                invalidateTab(tab);
+                loadServersForTab(tab);
+            }
+        }
+        if (tab == tabs().getActiveTab()) updateNoServersOverlayVisibility(currentServerViews.isEmpty() && !hasPackInstalls(tab));
+    }
+
+    private List<AnimatedWidget> withPackCards(TabsManager.Tab tab, List<AnimatedWidget> widgets) {
+        PackList list = packLists.get(tab);
+        if (list == null) return widgets;
+        Map<String, DesktopIconWidget<PackDraft>> cards = new LinkedHashMap<>();
+        for (PackDraft draft : list.installs.drafts()) {
+            if (draft.install().namespace() != Namespace.SERVER) continue;
+            DesktopIconWidget<PackDraft> card = list.cards.get(draft.id());
+            if (card == null) {
+                card = new DesktopIconWidget.Builder<>(draft, PACK_FALLBACK, draft.displayTitle())
+                        .onClick((widget, button) -> {
+                            if (button == 0 && packLists.get(tab) == list) {
+                                serverHost().application().setScreen(new ServerDetailsScreen(this, remotelyClient, list.installs, widget.getItem()));
+                            }
+                        }).build();
+                DesktopIconWidget<PackDraft> selected = card;
+                card.setDetails(() -> PackInstalls.status(selected.getItem()).title(), () -> packCardProgress(selected.getItem()));
+            }
+            String artwork = list.installs.artwork(draft);
+            String previousArtwork = list.artwork.put(draft.id(), artwork);
+            if (!Objects.equals(previousArtwork, artwork) || card.getIconId() == null) {
+                var assets = ScreenManager.getInstance().imageAssets();
+                Identifier image = artwork == null || artwork.isBlank() ? null : assets.acquireRemoteImage(artwork);
+                if (image == null) card.setIcon(PACK_FALLBACK);
+                else {
+                    card.setGeneratedIcon(image);
+                    assets.releaseImage(image);
+                }
+            }
+            var status = PackInstalls.status(draft);
+            card.setItem(draft);
+            if (!Objects.equals(card.getMessage(), draft.displayTitle())) card.setMessage(draft.displayTitle());
+            card.setHint(status.detail());
+            card.accentType = status.recoverable() ? ThemeManager.getAccent("danger") : ThemeManager.getAccent("calm");
+            cards.put(draft.id(), card);
+        }
+        list.artwork.keySet().retainAll(cards.keySet());
+        list.cards = cards;
+        if (cards.isEmpty()) return widgets;
+        List<AnimatedWidget> withInstalls = new ArrayList<>(widgets);
+        int at = !widgets.isEmpty() && "create".equals(desktopWidgetKey(widgets.getFirst())) ? 1 : 0;
+        withInstalls.addAll(at, cards.values());
+        return withInstalls;
+    }
+
+    private static String packCardProgress(PackDraft draft) {
+        int progress = PackInstalls.status(draft).progress();
+        return progress < 0 ? "" : progress / 10 + "%";
+    }
+
+    private static boolean isPackCard(AnimatedWidget widget) {
+        return widget instanceof DesktopIconWidget<?> card && card.getItem() instanceof PackDraft;
+    }
+
+    private final class PackList {
+        private final PackInstalls.Source<?> source;
+        private final PackInstalls<?> installs;
+        private final Runnable unlisten;
+        private final Map<String, String> artwork = new HashMap<>();
+        private Map<String, DesktopIconWidget<PackDraft>> cards = new LinkedHashMap<>();
+
+        private PackList(TabsManager.Tab tab, PackInstalls.Source<?> source) {
+            this.source = source;
+            installs = new PackInstalls<>(source);
+            unlisten = installs.listen(() -> updatePackCards(tab));
+        }
     }
 
     private static HostResult hostResult(ServerScreenHost host, List<ServerModels.ClientServerView> values,
@@ -1792,10 +1922,23 @@ public class ServerManagerScreen extends DesktopShellScreen {
             hostRequest = Async.supplyAsync(() -> host.hostServers(remote)).thenCompose(value -> value)
                     .thenCompose(values -> Async.supplyAsync(() -> hostResult(host, values, stamp.networks())));
             hostRequest.whenComplete((result, failure) -> ScreenManager.getInstance().execute(() -> {
-                if (!current() || failure != null) {
+                if (!current()) {
                     stop();
                     return;
                 }
+                if (failure != null) {
+                    stop();
+                    if (host.browserSshHostSetup() && tabs().getActiveTab() == tab && !(failure instanceof Async.Cancellation)) {
+                        if (tab.getWidget() != null) tab.getWidget().setAccent(ThemeManager.getAccent("danger"));
+                        new Notification("SSH Host Connection Failed", rootMessage(failure), Notification.Type.WARN, () -> {
+                            if (tabs().getActiveTab() != tab || !isCurrentTab(tab)) return;
+                            invalidateTab(tab);
+                            loadServersForTab(tab);
+                        });
+                    }
+                    return;
+                }
+                if (host.browserSshHostSetup() && tab.getWidget() != null) tab.getWidget().setAccent(ThemeManager.getDefaultAccent());
                 rows = result.rows();
                 try {
                     prepare(result.servers());
@@ -2061,6 +2204,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
     private String desktopWidgetKey(AnimatedWidget widget) {
         if (widget instanceof DesktopGroupWidget<?> group) return "group:" + group.getGroup().id();
         if (widget instanceof DesktopIconWidget<?> icon && icon.getItem() instanceof ServerModels.ClientServerView server) return "server:" + getWidgetKey(server);
+        if (widget instanceof DesktopIconWidget<?> icon && icon.getItem() instanceof PackDraft draft) return "install:" + draft.id();
         return "create";
     }
 
@@ -2271,6 +2415,11 @@ public class ServerManagerScreen extends DesktopShellScreen {
             return;
         }
         if (tabs().getActiveTab() != tab) {
+            return;
+        }
+        if (serverHost().browserSshHostSetup()) {
+            if (tab.getWidget() != null) tab.getWidget().setAccent(ThemeManager.getAccent("calm"));
+            invalidateTab(tab);
             return;
         }
         boolean connected = host.connected();
@@ -3338,6 +3487,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
     }
 
     private void showServerCreationOptions() {
+        updateManagerActionControls();
         Object data = tabs().getActiveTab() == null ? null : tabs().getActiveTab().getData();
         boolean isPanelTab = data instanceof ServerScreenHost.HostView host && host.panel();
         addServerPopup.setRowVisibility("createServerRow", !isPanelTab);
@@ -3422,7 +3572,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
         applyManagerAction(relaunchedSyncServerButton, ServerScreenHost.Action.RELAUNCHED_SYNC_SERVER, target, "Sync From Relaunched");
         applyManagerAction(importServerButton, ServerScreenHost.Action.IMPORT_SERVER, target, "Import Existing Server");
         if (tabs().getPlusButton() != null) {
-            applyManagerAction(tabs().getPlusButton(), ServerScreenHost.Action.REMOTE_HOST, target, "Remote Host");
+            applyManagerAction(tabs().getPlusButton(), ServerScreenHost.Action.REMOTE_HOST, target, "Add Remote Host");
         }
     }
 
@@ -3431,9 +3581,10 @@ public class ServerManagerScreen extends DesktopShellScreen {
             return;
         }
         ServerScreenHost.ActionAvailability availability = serverHost().managerAction(action, target);
-        boolean available = availability.available() && (!"RECOLLAB_MARKER".equals(target) || action == ServerScreenHost.Action.REMOTE_HOST);
+        boolean blockedByTab = "RECOLLAB_MARKER".equals(target) && action != ServerScreenHost.Action.REMOTE_HOST;
+        boolean available = availability.available() && !blockedByTab;
         control.setActive(available);
-        control.setHint(available ? availableHint : "RECOLLAB_MARKER".equals(target) ? "Create Servers From Local Or Reactors" : availability.reason());
+        control.setHint(available ? availableHint : blockedByTab ? "Create Servers From Local Or Reactors" : availability.reason());
     }
 
     private void runManagerAction(ServerScreenHost.Action action, Runnable operation) {
@@ -4527,6 +4678,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
         serverLoadsSuspended = true;
         cancelServerLoads();
         clearLoadedTabs();
+        List.copyOf(packLists.keySet()).forEach(this::closePackList);
         if (collaborationListening) {
             if (remotelyClient.collaborationRuntime() != null) remotelyClient.collaborationRuntime().removeListener(collaborationListener);
             collaborationListening = false;
@@ -4630,6 +4782,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
     @Override
     public void tick() {
         super.tick();
+        if (isActiveScreen() && !serverLoadsSuspended && tabsManager != null) refreshPackList(tabs().getActiveTab());
         if (!dirtyTabs.isEmpty() && isActiveScreen() && !serverLoadsSuspended) {
             List<TabsManager.Tab> pending = List.copyOf(dirtyTabs);
             for (TabsManager.Tab tab : pending) {

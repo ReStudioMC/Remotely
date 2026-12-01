@@ -271,7 +271,6 @@ public final class RemotelyBrowserComposition {
                             }
                         });
                     });
-                    collaboration.attach(value);
                     Runnable changed = collaboration::accountChanged;
                     BrowserLaunchSession.addAuthStateListener(changed);
                     BrowserLaunchSession.addTicketListener(changed);
@@ -308,6 +307,7 @@ public final class RemotelyBrowserComposition {
             }
             ReProxyManager.configure(serverApi.reProxy().client(), serverApi.reProxy().connector());
             client.initialize();
+            if (client.collaboration() != null) client.collaboration().attach(client);
             serverSettingsStorage = composition.serverSettingsRegistryStorageSnapshot();
             if (demo) host.notify("Reactor Demo", "Shared With Other Visitors. Resets When Everyone Is Idle", ReSyncNotificationLevel.INFO);
             browserRoot = host.getCurrentScreen();

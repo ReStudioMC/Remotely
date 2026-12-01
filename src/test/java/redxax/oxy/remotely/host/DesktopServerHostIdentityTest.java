@@ -90,12 +90,15 @@ class DesktopServerHostIdentityTest {
         ServerScreenHost.LocalStatus oldStopping = new ServerScreenHost.LocalStatus(true, true, false, "STOPPING", "STOPPED",
                 null, "", 42, 42, 42, List.of(42L), 1_000);
         ServerScreenHost.LocalStatus newCrash = status("CRASHED", "RUNNING", 2_500);
+        ServerScreenHost.LocalStatus failedBeforeLaunch = new ServerScreenHost.LocalStatus(true, true, false, "CRASHED", "STOPPED",
+                null, "Connection reset", 0, 0, 0, List.of(), 0, 2_500, null, "", 0, 0, () -> true, Runnable::run);
         ServerScreenHost.LocalStatus oldStart = status("STARTING", "RUNNING", 2_500);
         ServerScreenHost.LocalStatus stopping = status("STOPPING", "STOPPED", 2_500);
 
         assertTrue(DesktopServerHost.isStaleLocalStatus(start, oldStop));
         assertTrue(DesktopServerHost.isStaleLocalStatus(start, oldStopping));
         assertFalse(DesktopServerHost.isStaleLocalStatus(start, newCrash));
+        assertFalse(DesktopServerHost.isStaleLocalStatus(start, failedBeforeLaunch));
         assertTrue(DesktopServerHost.isStaleLocalStatus(stop, oldStart));
         assertFalse(DesktopServerHost.isStaleLocalStatus(stop, stopping));
     }

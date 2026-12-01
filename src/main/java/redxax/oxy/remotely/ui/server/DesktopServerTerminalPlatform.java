@@ -298,7 +298,7 @@ public final class DesktopServerTerminalPlatform implements ServerTerminalPlatfo
     public boolean isStaleLocalControllerStatus(Object value) {
         if (!(value instanceof LocalServerControllerModels.StatusResponse status)) return false;
         if (!status.current(instance)) return true;
-        if (lastStartRequested <= 0 || status.startTimeMs >= lastStartRequested) return false;
+        if (lastStartRequested <= 0 || Math.max(status.startTimeMs, status.lastExitAtMs) >= lastStartRequested) return false;
         String state = status.state == null ? "" : status.state.trim().toUpperCase(Locale.ROOT);
         boolean stale = "STOPPING".equals(state) || "STOPPED".equals(state) || "CRASHED".equals(state);
         InstanceOperation operation = instance == null ? null : instance.getOperation();

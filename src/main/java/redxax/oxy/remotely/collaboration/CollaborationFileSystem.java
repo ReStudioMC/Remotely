@@ -191,7 +191,7 @@ public final class CollaborationFileSystem implements RemoteFileSystemProvider, 
 
     private Async<BoundedText> readText(String path, long start, int maxBytes, ByteArrayOutputStream bytes) {
         long[] offset = { start };
-        return repeat(() -> {
+        return Async.repeat(() -> {
             int limit = Math.min(readLimit(path), maxBytes + 1 - bytes.size());
             return readChunk(path, offset[0], limit).thenApply(chunk -> {
                 bytes.write(chunk.bytes(), 0, chunk.size());
@@ -225,7 +225,7 @@ public final class CollaborationFileSystem implements RemoteFileSystemProvider, 
             ByteArrayOutputStream bytes = new ByteArrayOutputStream();
             String[] identity = { "" };
             long[] offset = { 0 };
-            return track(() -> repeat(() -> {
+            return track(() -> Async.repeat(() -> {
                 JsonObject arguments = new JsonObject();
                 arguments.addProperty("offset", Long.toString(offset[0]));
                 arguments.addProperty("maxBytes", Math.min(chunkBytes, MAX_TEXT_BYTES + 1 - bytes.size()));
@@ -277,7 +277,7 @@ public final class CollaborationFileSystem implements RemoteFileSystemProvider, 
     private Async<Void> writeBytes(String action, String path, byte[] bytes, int start, long initialOffset, boolean last, String expectedIdentity) {
         int[] index = { start };
         long[] offset = { initialOffset };
-        return repeat(() -> {
+        return Async.repeat(() -> {
             JsonObject arguments = new JsonObject();
             arguments.addProperty("offset", Long.toString(offset[0]));
             if (offset[0] == 0 && !expectedIdentity.isEmpty()) arguments.addProperty("expectedIdentity", expectedIdentity);
@@ -318,7 +318,7 @@ public final class CollaborationFileSystem implements RemoteFileSystemProvider, 
 
     private Async<Void> uploadChunk(TransferSource source, String path, long start, BiConsumer<Long, Long> progress) {
         long[] offset = { start };
-        return repeat(() -> source.next().thenCompose(chunk -> {
+        return Async.repeat(() -> source.next().thenCompose(chunk -> {
             long next = Math.addExact(offset[0], chunk.size());
             if (next > MAX_TRANSFER_BYTES || source.size() >= 0 && (next > source.size() || chunk.last() && next != source.size()) || chunk.size() == 0 && !chunk.last()) throw new IllegalArgumentException("Shared Transfer Source Is Invalid");
             if (!target.active()) return Async.failed(new IllegalStateException("Collaboration Session Has Ended"));
@@ -350,7 +350,7 @@ public final class CollaborationFileSystem implements RemoteFileSystemProvider, 
 
     private Async<Void> downloadChunk(String path, TransferSink sink, long start, BiConsumer<Long, Long> progress, BooleanSupplier cancelled) {
         long[] offset = { start };
-        return repeat(() -> {
+        return Async.repeat(() -> {
             if (cancelled.getAsBoolean()) return Async.failed(new Async.Cancellation());
             return readChunk(path, offset[0], readLimit(path)).thenCompose(chunk -> {
                 if (cancelled.getAsBoolean() || !target.active()) return Async.failed(new Async.Cancellation());
@@ -531,50 +531,6 @@ public final class CollaborationFileSystem implements RemoteFileSystemProvider, 
             });
         } catch (Throwable failure) { result.fail(failure); }
         return result;
-    }
-
-    private static <T> Async<T> repeat(Supplier<Async<Boolean>> step, Supplier<T> value) {
-        class Cycle {
-            private final Async<T> result = Async.pending();
-            private Async<Boolean> pending;
-            private boolean draining;
-            private boolean requested;
-
-            private void drain() {
-                synchronized (this) {
-                    if (draining) { requested = true; return; }
-                    draining = true;
-                }
-                for (;;) {
-                    synchronized (this) { requested = false; }
-                    if (!result.isDone()) {
-                        try {
-                            Async<Boolean> operation = step.get();
-                            synchronized (this) { pending = operation; }
-                            if (result.isDone()) operation.cancel();
-                            operation.whenComplete((done, failure) -> {
-                                if (failure != null) result.fail(failure);
-                                else if (Boolean.TRUE.equals(done)) {
-                                    try { result.complete(value.get()); }
-                                    catch (Throwable error) { result.fail(error); }
-                                } else drain();
-                            });
-                        } catch (Throwable failure) { result.fail(failure); }
-                    }
-                    synchronized (this) {
-                        if (!requested || result.isDone()) { draining = false; return; }
-                    }
-                }
-            }
-        }
-        Cycle cycle = new Cycle();
-        cycle.result.onCancel(() -> {
-            Async<Boolean> operation;
-            synchronized (cycle) { operation = cycle.pending; }
-            if (operation != null) operation.cancel();
-        });
-        cycle.drain();
-        return cycle.result;
     }
 
     @Override public void close() {

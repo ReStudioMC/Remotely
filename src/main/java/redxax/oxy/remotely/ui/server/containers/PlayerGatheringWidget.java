@@ -80,6 +80,7 @@ public final class PlayerGatheringWidget extends AnimatedWidget implements Widge
     private EquipmentFade focusedGear;
     private EquipmentFade outgoingGear;
     private long focusTagUntil;
+    private long focusEquipmentUntil;
     private boolean focusPending;
     private boolean closed;
 
@@ -297,7 +298,10 @@ public final class PlayerGatheringWidget extends AnimatedWidget implements Widge
         PlayerGatheringStage.FloorBounds floor = stage.visibleFloor();
         PlayerGatheringStage.FloorPoint center = stage.floor(sceneWidth() / 2f, sceneHeight() / 2f);
         crowdSkins.hydrate(layout, stage, floor, center, sceneWidth(), sceneHeight());
-        if (showEquipment) crowdEquipment.hydrate(layout, stage, floor, center, sceneWidth(), sceneHeight());
+        if (showEquipment) {
+            long deferUntil = focusedGear != null && focusedGear.items == null ? focusEquipmentUntil : 0;
+            crowdEquipment.hydrate(layout, stage, floor, center, sceneWidth(), sceneHeight(), focusPlayer, deferUntil);
+        }
 
         float step = Config.animationsEnabled ? Math.clamp(Config.deltaTime, 0f, .1f) * 6 : 1;
         if (focusedGear != null) focusedGear.advance(true, step);
@@ -345,6 +349,7 @@ public final class PlayerGatheringWidget extends AnimatedWidget implements Widge
         clearFocusedPlayer();
         focusPlayer = player.getUuid();
         focusTagUntil = System.nanoTime() + FOCUS_LINGER;
+        focusEquipmentUntil = System.currentTimeMillis() + 2_000;
         EquipmentFade gear = outgoingGear != null && outgoingGear.matches(player) ? outgoingGear : new EquipmentFade(player);
         if (gear == outgoingGear) outgoingGear = null;
         if (gear.items == null) gear.items = crowdEquipment.known(player);
@@ -361,6 +366,7 @@ public final class PlayerGatheringWidget extends AnimatedWidget implements Widge
         stage.releaseFocus();
         focusPlayer = null;
         focusTagUntil = 0;
+        focusEquipmentUntil = 0;
         focusPending = false;
         if (profilePrewarm != null) {
             profilePrewarm.close();

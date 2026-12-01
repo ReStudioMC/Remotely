@@ -168,9 +168,21 @@ public class ServerTerminal extends TerminalWidget implements ServerTerminalLife
 
     public ServerTerminal(ServerScreenHost host, RemotelyServerApi api, ServerModels.ClientServerView server,
                            int x, int y, int width, int height, TerminalSessionProvider provider) {
+        this(host, api, server, x, y, width, height, provider, null);
+    }
+
+    static ServerTerminal installLog(int x, int y, int width, int height) {
+        var terminal = new ServerTerminal(null, null, null, x, y, width, height, null, ServerTerminalPlatform.OUTPUT);
+        terminal.retainTerminalPaint();
+        terminal.setCursorVisible(false);
+        return terminal;
+    }
+
+    private ServerTerminal(ServerScreenHost host, RemotelyServerApi api, ServerModels.ClientServerView server,
+                           int x, int y, int width, int height, TerminalSessionProvider provider, ServerTerminalPlatform override) {
         super(x, y, width, height, provider);
         this.host = host == null ? ServerScreenHost.of(EMPTY_APPLICATION) : host;
-        ServerTerminalPlatform configuredPlatform = this.host.terminalPlatform(api, server);
+        ServerTerminalPlatform configuredPlatform = override == null ? this.host.terminalPlatform(api, server) : override;
         this.platform = configuredPlatform == null ? ServerTerminalPlatform.NONE : configuredPlatform;
         this.api = api;
         this.server = server;

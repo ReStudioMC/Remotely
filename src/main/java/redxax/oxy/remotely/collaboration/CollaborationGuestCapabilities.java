@@ -29,6 +29,7 @@ import restudio.rebase.backend.RemotePath;
 import restudio.rebase.backend.TerminalSession;
 import restudio.rebase.backend.TerminalSize;
 import restudio.rebase.backend.player.PlayerSnapshot;
+import restudio.rebase.backend.player.PlayerRosterObservation;
 import restudio.rebase.backend.player.PlayerWire;
 import restudio.rebase.restudio.api.models.ServerModels;
 import restudio.rescreen.platform.Async;
@@ -265,6 +266,10 @@ public final class CollaborationGuestCapabilities implements ServerUiCapabilityP
         if (!owns(server)) return unavailable();
         if (target.controllerAvailable()) return target.controller().ready().thenCompose(ignored -> target.players().snapshot(UUID.randomUUID().toString()));
         return playerPage("", null, new JsonArray(), new LinkedHashSet<>());
+    }
+
+    @Override public PlayerRosterObservation observePlayerRoster(Object server, Runnable changed, Consumer<Throwable> failure) {
+        return owns(server) && action("players.list").available() ? target.observePlayerRoster(changed, failure) : null;
     }
 
     @Override public Async<ServerModels.ServerStats> stats(ServerModels.ClientServerView server) {

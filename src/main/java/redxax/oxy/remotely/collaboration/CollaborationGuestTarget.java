@@ -57,6 +57,7 @@ import redxax.oxy.remotely.ui.server.ServerDetailsTarget;
 import redxax.oxy.remotely.ui.server.ServerScreenHost;
 import redxax.oxy.remotely.ui.server.ServerIconProvider;
 import restudio.rebase.backend.CapabilityDescriptor;
+import restudio.rebase.backend.player.PlayerRosterObservation;
 import restudio.rebase.backend.feature.RewindFeature;
 import restudio.rebase.rewind.ControllerRewindClient;
 import restudio.rebase.rewind.RewindFeatures;
@@ -593,6 +594,10 @@ public final class CollaborationGuestTarget implements ServerDetailsTarget, Auto
         } catch (Throwable failure) {
             return Async.failed(failure);
         }
+    }
+
+    PlayerRosterObservation observePlayerRoster(Runnable changed, Consumer<Throwable> failure) {
+        return active() ? access.observePlayerRoster(changed, failure) : null;
     }
 
     int argumentBytes(String action, String path, JsonObject arguments) {

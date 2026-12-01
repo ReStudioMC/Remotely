@@ -16,11 +16,11 @@ import java.util.Objects;
 import java.util.UUID;
 
 final class PlayerCrowdEquipment {
-    private static final int IN_FLIGHT = 8;
+    private static final int IN_FLIGHT = 3;
     private static final long RETRY_MILLIS = 15_000;
     private record Gear(UnifiedPlayer player, Map<String, MinecraftRenderItem> items, long retry) {}
     private record Read(UnifiedPlayer player, Async<Map<String, MinecraftRenderItem>> result) {}
-    private record View(int x0, int z0, int x1, int z1, int focusX, int focusZ, int yaw, int pitch, int distance, int width, int height) {}
+    private record View(int x0, int z0, int x1, int z1, int focusX, int focusZ, int yaw, int pitch, int distance, int width, int height, UUID focused) {}
 
     private final PlayerManagerController controller;
     private final Runnable changed;
@@ -48,7 +48,7 @@ final class PlayerCrowdEquipment {
     }
 
     void hydrate(PlayerCrowdLayout current, PlayerGatheringStage stage, PlayerGatheringStage.FloorBounds floor,
-                 PlayerGatheringStage.FloorPoint center, int width, int height) {
+                 PlayerGatheringStage.FloorPoint center, int width, int height, UUID focused, long deferUntil) {
         PlayerDataManager source = controller.getPlayerDataManager();
         if (source == null) return;
         long epoch = source.identityRevision();
@@ -63,7 +63,7 @@ final class PlayerCrowdEquipment {
         if (center == null) center = new PlayerGatheringStage.FloorPoint(camera.x(), camera.z());
         View next = new View(cell(floor.minX(), 24), cell(floor.minZ(), 24), cell(floor.maxX(), 24), cell(floor.maxZ(), 24),
                 cell(center.x(), 5), cell(center.z(), 5), cell(camera.yaw(), 8), cell(camera.pitch(), 8),
-                (int) (Math.log(camera.distance()) * 6), width, height);
+                (int) (Math.log(camera.distance()) * 6), width, height, focused);
         long now = System.currentTimeMillis();
         boolean geometryChanged = !current.sharesGeometry(layout);
         rosterChanged |= layout != current;
@@ -74,6 +74,10 @@ final class PlayerCrowdEquipment {
             chunk = member = 0;
             retry = 0;
             rosterChanged = false;
+        }
+        if (now < deferUntil) {
+            FrameSchedule.deadline(deferUntil);
+            return;
         }
         float focal = height / (2 * (float) Math.tan(Math.toRadians(camera.fov()) * .5));
         long deadline = System.nanoTime() + 1_500_000L;
@@ -101,7 +105,7 @@ final class PlayerCrowdEquipment {
                 gear.remove(id);
                 layout.rememberEquipment(index, Map.of());
             }
-            if (!reads.containsKey(id)) request(player);
+            if (!id.equals(focused) && !reads.containsKey(id)) request(player);
         }
         if (reads.size() < IN_FLIGHT && (chunk < chunks.size() || rosterChanged)) FrameSchedule.animate();
         else if (retry != 0 && chunk == chunks.size()) FrameSchedule.deadline(retry);

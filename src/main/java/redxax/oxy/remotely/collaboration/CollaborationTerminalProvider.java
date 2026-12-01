@@ -96,7 +96,6 @@ public final class CollaborationTerminalProvider implements TerminalSessionProvi
         private boolean admitted;
         private boolean disposed;
         private boolean draining;
-        private boolean reported;
         private boolean disconnected;
 
         private void admit() {
@@ -137,8 +136,7 @@ public final class CollaborationTerminalProvider implements TerminalSessionProvi
         @Override public void start(Consumer<String> output, Consumer<String> disconnect) { onOutput(output); onDisconnect(disconnect); }
         @Override public void onOutput(Consumer<String> listener) {
             Objects.requireNonNull(listener);
-            synchronized (this) { if (!disposed || !reported) output = listener; }
-            notice();
+            synchronized (this) { if (!disposed) output = listener; }
             drain();
         }
         @Override public void onDisconnect(Consumer<String> listener) {
@@ -176,16 +174,13 @@ public final class CollaborationTerminalProvider implements TerminalSessionProvi
             }
         }
         private void notice() {
-            Consumer<String> message = null;
             Consumer<String> ended = null;
             String text;
             synchronized (this) {
                 if (!disposed) return;
                 text = reason;
-                if (failure != null && output != null && !reported) { reported = true; message = output; output = null; }
                 if (disconnect != null && !disconnected) { disconnected = true; ended = disconnect; disconnect = null; }
             }
-            if (message != null) try { message.accept("Terminal Unavailable: " + text + "\n"); } catch (RuntimeException ignored) { }
             if (ended != null) try { ended.accept(text); } catch (RuntimeException ignored) { }
         }
         private void stop(Throwable error, String fallback) {
@@ -198,6 +193,7 @@ public final class CollaborationTerminalProvider implements TerminalSessionProvi
                 failure = error;
                 String message = error == null ? null : error.getMessage();
                 reason = message == null || message.isBlank() ? fallback : message.substring(0, Math.min(1024, message.length()));
+                output = null;
                 queue.clear();
                 queuedBytes = 0;
                 operation = admission;

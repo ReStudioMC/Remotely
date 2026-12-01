@@ -5,6 +5,7 @@ import restudio.rebase.minecraft.PlayerReadWire;
 
 import restudio.rebase.backend.player.PlayerHistory;
 import restudio.rebase.backend.player.PlayerSnapshot;
+import restudio.rebase.backend.player.PlayerRosterObservation;
 import restudio.rebase.backend.player.PlayerCommand;
 import restudio.rebase.backend.player.PlayerActionResult;
 import restudio.rebase.backend.player.PlayerPolicies;
@@ -39,6 +40,7 @@ import java.util.Optional;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.function.BiConsumer;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.function.BooleanSupplier;
@@ -247,6 +249,8 @@ public interface ServerUiCapabilityProvider {
         return Async.completed(PlayerSnapshot.unavailable(serverId(server), "Player State Is Unavailable"));
     }
 
+    default PlayerRosterObservation observePlayerRoster(Object server, Runnable changed, Consumer<Throwable> failure) { return null; }
+
     default Async<PlayerHistory> playerHistory(Object server, PlayerHistory.Query query) {
         return Async.completed(PlayerHistory.unavailable(serverId(server), "Player History Is Unavailable"));
     }
@@ -381,6 +385,7 @@ public interface ServerUiCapabilityProvider {
                 PlayerSnapshot captured = current.get();
                 if (captured == null || !valid.getAsBoolean()) return Async.completed(null);
                 PlayerSnapshot.Stamp expected = captured.stamp();
+                if (expected.owner().isBlank() || expected.epoch().isBlank()) return Async.completed(null);
                 PlayerDetails.Request request = new PlayerDetails.Request(playerId, name, PlayerDetails.Mode.SAVED, expected);
                 return playerDetails(server, request).thenApply(result -> {
                     PlayerSnapshot latest = current.get();
@@ -635,6 +640,12 @@ public interface ServerUiCapabilityProvider {
         @Override
         public Async<PlayerRead.Result> playerRead(Object server, PlayerRead.Request request) {
             return requiredApi().readPlayer(serverId(server), request);
+        }
+
+        @Override
+        public Async<PlayerDetails.Result> playerDetails(Object server, PlayerDetails.Request request) {
+            if (request.mode() == PlayerDetails.Mode.SAVED) return requiredApi().readSavedPlayer(serverId(server), request);
+            return ServerUiCapabilityProvider.super.playerDetails(server, request);
         }
 
         @Override

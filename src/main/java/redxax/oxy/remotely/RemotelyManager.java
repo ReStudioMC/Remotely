@@ -210,6 +210,7 @@ public class RemotelyManager implements IRebaseManager, AutoCloseable {
         StartupTiming.mark("remotely.backups.begin");
         StartupTiming.mark("remotely.backups.ready");
         try {
+            this.applicationUpdateManager = new ApplicationUpdateManager(applicationDir, this, "remotely", "remotely-dev");
             this.cacheManager = new CacheManager(applicationDir);
             this.controller = session(applicationDir);
             this.controller.serverOwners(controllerOwners);
@@ -230,7 +231,6 @@ public class RemotelyManager implements IRebaseManager, AutoCloseable {
             this.resourceListManager = new ResourceListManager(applicationDir);
             this.resourceMetadataManager = new ResourceMetadataManager(applicationDir);
             this.resourceStateManager = new ResourceStateManager();
-            this.applicationUpdateManager = new ApplicationUpdateManager(applicationDir, this, "remotely", "remotely-dev");
             this.twinManager = new ServerTwinManager(applicationDir);
 
 
@@ -247,7 +247,7 @@ public class RemotelyManager implements IRebaseManager, AutoCloseable {
             instanceManager.installPackRuntime(new DesktopPackRuntime(controller, applicationDir, instanceManager, javaManager, resourceMetadataManager, resourceProviders, ignored -> contentPacks.packs()), isServerEnvironment());
             init();
             instanceManager.addChangeListener(controllerInstances);
-            instanceManager.localServerRetirement(server -> controller.retireLocalServer(server, Instant.now().plus(CONTROLLER_DRAIN)));
+            instanceManager.localInstanceRetirement(instance -> controller.retireLocalInstance(instance, Instant.now().plus(CONTROLLER_DRAIN)));
             instanceManager.sshServerRemoval(this::removeSshServer);
             controller.serverAvailabilityChanged(this::controllerProjectionChanged);
             controller.projection().addChangeListener(controllerChanges);

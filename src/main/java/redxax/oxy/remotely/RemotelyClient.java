@@ -39,6 +39,7 @@ import restudio.rebase.restudio.api.models.ServerModels.ClientServerView;
 import restudio.rescreen.util.Notification;
 
 import java.util.*;
+import java.util.function.Consumer;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 
@@ -79,8 +80,12 @@ public class RemotelyClient {
     private boolean installed;
     private boolean detached;
     private final Supplier<Screen> primaryScreenSupplier = () -> new ServerManagerScreen(null, this);
-    private final Predicate<ReKeyEvent> recoveryShortcut = event -> {
-        if (INSTANCE != this || !initialized || !RECOVERY_SHORTCUT.matches(event)) return false;
+    private volatile Consumer<ReKeyEvent> controllerUpdateShortcut;
+    private final Predicate<ReKeyEvent> controllerShortcuts = event -> {
+        if (INSTANCE != this || !initialized) return false;
+        Consumer<ReKeyEvent> update = controllerUpdateShortcut;
+        if (update != null) update.accept(event);
+        if (!RECOVERY_SHORTCUT.matches(event)) return false;
         if (!event.repeat()) ServerManagerScreen.showControllerRecovery(getHost().serverScreenHost(this));
         return true;
     };
@@ -94,6 +99,8 @@ public class RemotelyClient {
     public StorageBreakdownIndex storageBreakdownIndex() {
         return storageBreakdownIndex;
     }
+
+    void observeControllerUpdateShortcut(Consumer<ReKeyEvent> observer) { controllerUpdateShortcut = observer; }
 
     public synchronized ServerImportCoordinator serverImports() {
         if (stopping || resourcesClosed) throw new IllegalStateException("Remotely Is Closing");
@@ -230,7 +237,7 @@ public class RemotelyClient {
                     screens.setDesktopSuperScreen(primary);
                 }
                 screens.setDesktopSuperScreenSupplier(primaryScreenSupplier);
-                screens.setKeyShortcutHandler(recoveryShortcut);
+                screens.setKeyShortcutHandler(controllerShortcuts);
             }
             if (rootScreen != null) host.setScreen(rootScreen);
             composition.initializePlatform(this);
@@ -515,7 +522,7 @@ public class RemotelyClient {
         if (installed) {
             ScreenManager screens = ScreenManager.getInstance();
             screens.clearDesktopSuperScreenSupplier(primaryScreenSupplier);
-            screens.clearKeyShortcutHandler(recoveryShortcut);
+            screens.clearKeyShortcutHandler(controllerShortcuts);
             synchronized (RemotelyClient.class) {
                 if (clearedOwner == null) {
                     clearedOwner = clearIfCurrent(this);

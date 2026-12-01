@@ -16,6 +16,8 @@ import restudio.rescreen.platform.Async;
 import restudio.rescreen.platform.TaskScheduler;
 import restudio.rescreen.util.JsonTreeParser;
 import restudio.rebase.platform.jvm.JvmAsyncBridge;
+import restudio.rebase.backend.player.PlayerDetails.Request;
+import restudio.rebase.backend.player.PlayerDetails.Result;
 import restudio.rebase.backend.feature.BackupOperations;
 import restudio.rebase.restudio.ReStudio;
 import restudio.rebase.restudio.live.ReactorSessions;
@@ -501,6 +503,11 @@ public class ReStudioServerApi implements RemotelyServerApi {
     @Override
     public Async<PlayerList> getPlayers(String serverId) {
         return Async.failed(new UnsupportedOperationException("Player Management Requires A Server Instance"));
+    }
+
+    @Override
+    public Async<Result> readSavedPlayer(String serverId, Request request) {
+        return delegate.async().readSavedPlayer(serverId, request);
     }
 
     @Override

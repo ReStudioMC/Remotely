@@ -5,6 +5,7 @@ import org.teavm.jso.JSFunctor;
 import org.teavm.jso.JSObject;
 import restudio.rebase.backend.feature.RewindFeature;
 import restudio.rebase.rewind.RewindClient;
+import restudio.rebase.rewind.HostedRewindEndpoint;
 import restudio.rebase.rewind.RewindFeatures;
 import restudio.rebase.rewind.RewindOperations;
 import restudio.rescreen.config.ConfigStore;
@@ -47,7 +48,7 @@ public final class BrowserRewindTransport implements AutoCloseable {
         if (!(target instanceof BrowserServerConfigurationTarget server) || !"RESTUDIO".equalsIgnoreCase(server.backendType())
                 || server.id().isBlank() || owner == null || owner.authority.demo()) return RewindFeatures.unavailable();
         String id = server.id();
-        return new RewindClient(id, owner::request,
+        return new RewindClient(endpoint(owner, id),
                 () -> owner.active() && "RESTUDIO".equalsIgnoreCase(server.backendType()) && id.equals(server.id()), operations(owner, id));
     }
 
@@ -55,7 +56,11 @@ public final class BrowserRewindTransport implements AutoCloseable {
         rotate();
         Owner owner = current;
         return owner != null && !owner.authority.demo()
-                ? new RewindClient(serverId, owner::request, owner::active, operations(owner, serverId)) : RewindFeatures.unavailable();
+                ? new RewindClient(endpoint(owner, serverId), owner::active, operations(owner, serverId)) : RewindFeatures.unavailable();
+    }
+
+    private HostedRewindEndpoint endpoint(Owner owner, String serverId) {
+        return new HostedRewindEndpoint(api.hostedCapabilities(owner.authority.subjectId(), serverId, owner::active), api::invalidateBrowserReadCache);
     }
 
     private void rotate() {
@@ -190,10 +195,6 @@ public final class BrowserRewindTransport implements AutoCloseable {
             return true;
         }
 
-        private Async<String> request(String method, String path, String body) {
-            if (!active()) return Async.failed(new Async.Cancellation());
-            return api.rewindRequest(method, path, body, this::active);
-        }
     }
 
     @JSBody(script = "if (!window.crypto || !window.crypto.getRandomValues) throw new Error('Secure Browser Entropy Is Unavailable'); var b = new Uint8Array(16); window.crypto.getRandomValues(b); b[6] = (b[6] & 15) | 64; b[8] = (b[8] & 63) | 128; var s = Array.from(b, function(v) { return v.toString(16).padStart(2, '0'); }).join(''); return s.slice(0,8)+'-'+s.slice(8,12)+'-'+s.slice(12,16)+'-'+s.slice(16,20)+'-'+s.slice(20);")

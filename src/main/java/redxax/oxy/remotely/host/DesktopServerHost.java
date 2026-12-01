@@ -61,6 +61,7 @@ import restudio.rebase.controller.ControllerLocalWorkspace;
 import restudio.rebase.controller.ControllerBinding;
 import restudio.rebase.controller.ControllerClients;
 import restudio.rebase.controller.ControllerOwner;
+import restudio.rebase.controller.ControllerReady;
 import restudio.rebase.controller.ControllerUpdateNotice;
 import restudio.rebase.controller.jvm.DesktopControllerSession;
 import redxax.oxy.remotely.ui.settings.controllers.ServerCollaborationSettingsProvider;
@@ -73,6 +74,7 @@ import redxax.oxy.remotely.config.RemotelyConfigStore;
 import redxax.oxy.remotely.config.RemotelyGroup;
 import redxax.oxy.remotely.config.RemotelyRecentItem;
 import redxax.oxy.remotely.config.DesktopSettingsScreenFactory;
+import redxax.oxy.remotely.data.flow.FlowManagerUiAdapter;
 import redxax.oxy.remotely.data.flow.ReSyncNotificationLevel;
 import redxax.oxy.remotely.session.TerminalSession;
 import redxax.oxy.remotely.session.TerminalObservation;
@@ -247,6 +249,7 @@ import restudio.rebase.resource.marketplace.ResourceMarketplaceProvider;
 import restudio.rebase.resource.marketplace.ResourceOverviewProvider.VersionDefaults;
 import restudio.rebase.resource.marketplace.ResourceBrowserContext;
 import restudio.rebase.ui.screens.resources.ResourceContainer;
+import restudio.rebase.content.app.PackInstalls;
 import restudio.rebase.ui.screens.resources.DesktopResourceContainerProvider;
 import restudio.rebase.ui.screens.resources.ResourceContainerProvider;
 import restudio.rebase.backend.feature.ControllerUiAccess;
@@ -332,7 +335,7 @@ public final class DesktopServerHost implements ServerScreenHost {
     public HttpTransport weatherTransport() { return weatherTransport; }
     private static final String DESKTOP_HOST_ID = "remotely.desktopHostId";
     private static final String HOSTED_NETWORK_PREFIX = "hosted:";
-    private static final String SSH_UPDATE_DETAIL = "Servers Stop Gracefully And Restart.";
+    private static final String SSH_UPDATE_DETAIL = "Running Servers Stay Online When The Host Supports Live Updates. Otherwise The Update Waits.";
     private final RemotelyClient client;
     private final Map<Instance, ContentResourceUi> controllerResources = new IdentityHashMap<>();
     private final Map<Instance, ControllerUiAccess> controllerResourceAccess = new IdentityHashMap<>();
@@ -1111,6 +1114,10 @@ public final class DesktopServerHost implements ServerScreenHost {
     }
 
     private CompletableFuture<Boolean> controllerApprovalConsent(ControllerApproval.Consent consent) {
+        return controllerApprovalConsent(consent, true);
+    }
+
+    private CompletableFuture<Boolean> controllerApprovalConsent(ControllerApproval.Consent consent, boolean collaboration) {
         CompletableFuture<Boolean> result = new CompletableFuture<>();
         application().execute(() -> {
             if (result.isDone()) return;
@@ -1124,7 +1131,7 @@ public final class DesktopServerHost implements ServerScreenHost {
             consentText(builder, "Account Service: " + consent.accountService(), 450);
             consentText(builder, "Access: " + consent.access(), 450);
             consentText(builder, "Expires: " + DateTimeFormatter.ofPattern("dd MMM uuuu, HH:mm z").withZone(ZoneId.systemDefault()).format(consent.expires()), 450);
-            consentText(builder, "You Choose Who Can Join And What They Can Access In ReCollab.", 450);
+            if (collaboration) consentText(builder, "You Choose Who Can Join And What They Can Access In ReCollab.", 450);
             builder.addTitleAction("Approve", () -> { result.complete(true); popup[0].hide(); }, PopupWidget.TitleActionRole.PRIMARY);
             builder.addTitleAction("Cancel", () -> { result.complete(false); popup[0].hide(); }, PopupWidget.TitleActionRole.SECONDARY);
             popup[0] = builder.build();
@@ -1133,6 +1140,156 @@ public final class DesktopServerHost implements ServerScreenHost {
             popup[0].show();
         });
         return result;
+    }
+
+    @Override public boolean backgroundRegenAvailable(Object value) {
+        Instance selected = instance(value);
+        ReStudio studio = ReStudio.getInstance();
+        if (selected == null || studio == null || !studio.isAuthenticated() || studio.getEnvironment() == ReStudioEnvironment.LOCAL
+                || !(Rebase.get() instanceof RemotelyManager manager)) return false;
+        try {
+            if (isSshInstance(selected)) {
+                var access = selected.currentBackend() == null ? null : selected.currentBackend().getFeature(ControllerUiAccess.class).orElse(null);
+                var ssh = manager.existingSshController(selected);
+                if (access == null || ssh == null || studio.authority() == null) return false;
+                var binding = access.binding();
+                var association = binding.association();
+                var peer = ssh.projection();
+                if (association.state() != ControllerAssociation.State.LINKED || association.source() != ControllerAssociation.Source.SSH
+                        || !association.ownerId().equals(studio.authority().userId()) || !association.sourceId().equals(collaborationSource(selected))
+                        || !binding.equals(peer.workspace(binding.scope().workspaceId()).binding()) || !deviceReady(peer, binding)) return false;
+            } else if (restudioInstances().stream().noneMatch(candidate -> candidate == selected)) return false;
+            var controller = manager.controller();
+            var feature = controller.projection().feature(controller.profile().scope().workspaceId(), "device");
+            return feature != null && feature.owner() == ControllerOwner.SERVICE && feature.ready() == ControllerReady.READY;
+        } catch (RuntimeException unavailable) { return false; }
+    }
+
+    @Override public Async<Void> approveBackgroundRegen(Object value) {
+        if (!backgroundRegenAvailable(value)) return Async.failed(new IllegalStateException("Background Regen Requires An Owned Server And A Ready Controller"));
+        Instance selected = instance(value);
+        ReStudio studio = ReStudio.getInstance();
+        ReStudio.Authority authority = studio.authority();
+        if (authority == null) return Async.failed(new SecurityException("The Signed In Account Changed"));
+        ReStudioEnvironment environment = studio.getEnvironment();
+        if (isSshInstance(selected)) return approveSshRegen(selected, studio, authority, environment);
+        String server = restudioIdentifier(selected);
+        String account = authority.userId();
+        var controller = ((RemotelyManager) Rebase.get()).controller();
+        var projection = controller.projection();
+        ControllerBinding binding = controller.profile().binding();
+        var feature = projection.feature(binding.scope().workspaceId(), "device");
+        if (server.isBlank() || feature == null) return Async.failed(new IllegalStateException("Background Regen Target Is Unavailable"));
+        Supplier<ControllerBinding> current = () -> {
+            var session = studio.authority();
+            if (closed || ReStudio.getInstance() != studio || studio.getEnvironment() != environment || session == null
+                    || !account.equals(session.userId()) || !authority.sessionId().equals(session.sessionId())
+                    || !binding.equals(controller.profile().binding()) || restudioInstances().stream().noneMatch(candidate -> candidate == selected)) {
+                throw new SecurityException("The Controller Or Signed In Account Changed");
+            }
+            return binding;
+        };
+        ControllerDeviceClient device = new ControllerDeviceClient(projection.transport(), current,
+                () -> projection.feature(current.get().scope().workspaceId(), "device").revision(), environment);
+        ControllerOwnerPairing pairing = new ControllerOwnerPairing(studio.getApi().async(), () -> { current.get(); return account; });
+        ServerCollaborationClient cloud = new ServerCollaborationClient(new ServerCollaborationClient.Transport() {
+            @Override public Async<String> request(String method, String path, String body) { return ReStudioCommunityProviders.current().collaborationRequest(method, path, body); }
+            @Override public Async<String> requestDrain(String path, String body, String proof) { return ReStudioCommunityProviders.current().collaborationDrainRequest(path, body, proof); }
+        });
+        Instant expires = Instant.ofEpochMilli(System.currentTimeMillis() + Duration.ofDays(ControllerApproval.APPROVAL_DAYS).toMillis());
+        String grant = UUID.randomUUID().toString();
+        var consent = new ControllerApproval.Consent("Allow Regen Background Reads", "Let Regen read this server after Remotely closes.", selected.getName(),
+                "Server Status And Online Players", expires, ControllerApproval.accountService(environment));
+        return JvmAsyncBridge.fromFuture(controllerApprovalConsent(consent, false).thenCompose(approved -> {
+            if (!approved) return CompletableFuture.failedFuture(new Async.Cancellation());
+            current.get();
+            return JvmAsyncBridge.toFuture(cloud.register(new Registration(server, "HOSTED", selected.getName()))).thenCompose(registered -> {
+                current.get();
+                if (!server.equals(registered.id()) || !server.equals(registered.sourceId()) || !account.equals(registered.ownerId()) || !"HOSTED".equals(registered.kind())) {
+                    throw new SecurityException("The Owned Reactor Server Changed");
+                }
+                return device.status().thenCompose(status -> {
+                    current.get();
+                    if (status.kind() != ControllerDeviceAccess.StatusKind.READY) {
+                        return pairing.pairRegen(projection, device, current, account, server, grant, expires, ignored -> CompletableFuture.completedFuture(true)).thenAccept(snapshot -> {
+                            current.get();
+                            if (snapshot.grants().stream().noneMatch(valueGrant -> grant.equals(valueGrant.id()) && server.equals(valueGrant.resourceId())
+                                    && "REGEN_BACKGROUND".equals(valueGrant.scope()))) throw new SecurityException("The Approved Regen Grant Is Missing");
+                        });
+                    }
+                    return pairing.grantRegen(device, account, server, grant, expires, ignored -> CompletableFuture.completedFuture(true)).thenAccept(ignored -> current.get());
+                });
+            });
+        }));
+    }
+
+    private static boolean deviceReady(ControllerProjection projection, ControllerBinding binding) {
+        var feature = projection.feature(binding.scope().workspaceId(), "device");
+        return feature != null && feature.owner() == ControllerOwner.SERVICE && feature.ready() == ControllerReady.READY;
+    }
+
+    private Async<Void> approveSshRegen(Instance selected, ReStudio studio, ReStudio.Authority authority, ReStudioEnvironment environment) {
+        var manager = (RemotelyManager) Rebase.get();
+        var local = manager.controller();
+        var remote = manager.existingSshController(selected);
+        var access = selected.currentBackend().getFeature(ControllerUiAccess.class).orElseThrow();
+        ControllerBinding readerBinding = local.profile().binding();
+        ControllerBinding peerBinding = access.binding();
+        ControllerProjection readerProjection = local.projection();
+        ControllerProjection peerProjection = remote.projection();
+        BooleanSupplier current = () -> {
+            var session = studio.authority();
+            return !closed && ReStudio.getInstance() == studio && studio.getEnvironment() == environment && session != null
+                    && authority.userId().equals(session.userId()) && authority.sessionId().equals(session.sessionId())
+                    && selected.currentBackend() != null && selected.currentBackend().getFeature(ControllerUiAccess.class).orElse(null) == access
+                    && manager.existingSshController(selected) == remote && readerBinding.equals(local.profile().binding()) && peerBinding.equals(access.binding())
+                    && peerBinding.equals(peerProjection.workspace(peerBinding.scope().workspaceId()).binding());
+        };
+        var reader = new ControllerDeviceClient(readerProjection.transport(), () -> readerBinding,
+                () -> readerProjection.feature(readerBinding.scope().workspaceId(), "device").revision(), environment);
+        var peer = new ControllerDeviceClient(peerProjection.transport(), () -> peerBinding,
+                () -> peerProjection.feature(peerBinding.scope().workspaceId(), "device").revision(), environment);
+        return JvmAsyncBridge.fromFuture(reader.status().thenCombine(peer.status(), (source, target) -> {
+            if (!current.getAsBoolean() || source.kind() != ControllerDeviceAccess.StatusKind.READY || target.kind() != ControllerDeviceAccess.StatusKind.READY) {
+                throw new IllegalStateException("Pair Both Controllers Before Approving Background Reads");
+            }
+            var from = source.snapshot().device();
+            var to = target.snapshot().device();
+            if (from.deviceId().equals(to.deviceId()) || !from.ownerId().equals(to.ownerId()) || !authority.userId().equals(from.ownerId().toString())) {
+                throw new SecurityException("The Paired Controller Owner Changed");
+            }
+            String grant = UUID.randomUUID().toString();
+            Instant expires = Instant.ofEpochMilli(System.currentTimeMillis() + Duration.ofDays(ControllerApproval.APPROVAL_DAYS).toMillis());
+            JsonObject body = new JsonObject();
+            body.addProperty("grantId", grant);
+            body.addProperty("reader", from.deviceId().toString());
+            body.addProperty("readerRevision", from.revision());
+            body.addProperty("peer", to.deviceId().toString());
+            body.addProperty("peerRevision", to.revision());
+            body.addProperty("resourceId", peerBinding.association().resourceId());
+            body.addProperty("sourceId", peerBinding.association().sourceId());
+            body.addProperty("serviceId", peerBinding.scope().serviceId());
+            body.addProperty("workspaceId", peerBinding.scope().workspaceId());
+            body.addProperty("expiresAt", expires.toString());
+            var consent = new ControllerApproval.Consent("Allow Regen Background Reads", "Let this controller read the paired SSH server after Remotely closes.",
+                    selected.getName(), "Server Status And Online Players", expires, ControllerApproval.accountService(environment));
+            return controllerApprovalConsent(consent, false).thenCompose(approved -> {
+                if (!approved || !current.getAsBoolean()) return CompletableFuture.<Void>failedFuture(new Async.Cancellation());
+                return JvmAsyncBridge.toFuture(studio.getApi().async().communityRequest("POST", "/controller-device/regen-ssh/approve", body.toString(), current))
+                        .thenCompose(reply -> {
+                            if (!current.getAsBoolean() || !grant.equals(JsonParser.parseString(reply).getAsJsonObject().get("grantId").getAsString())) {
+                                throw new SecurityException("The Approved SSH Grant Changed");
+                            }
+                            var approval = new ControllerDeviceAccess.SshGrantAdmission(UUID.fromString(grant), from, to, peerBinding.scope().serviceId(),
+                                    peerBinding.scope().workspaceId(), peerBinding.association().sourceId(), peerBinding.association().resourceId(), expires.toString(), environment.name());
+                            return reader.admitSsh(approval).thenAccept(snapshot -> {
+                                if (!current.getAsBoolean() || snapshot.grants().stream().noneMatch(scope -> grant.equals(scope.id()) && "REGEN_SSH".equals(scope.scope()))) {
+                                    throw new SecurityException("The Local Controller Did Not Retain The Approved SSH Grant");
+                                }
+                            });
+                        });
+            });
+        }).thenCompose(value -> value));
     }
 
     private static void consentText(PopupWidget.Builder builder, String text, int width) {
@@ -1509,7 +1666,7 @@ public final class DesktopServerHost implements ServerScreenHost {
         LocalServerControllerModels.Observation observation = status.observation();
         return new ServerScreenHost.LocalStatus(status.ok, status.knownSession, status.ready, status.state,
                 status.desiredState, status.exitCode, status.lastError, status.pid, status.wrapperPid,
-                status.serverPid, status.pids, status.startTimeMs,
+                status.serverPid, status.pids, status.startTimeMs, status.lastExitAtMs,
                 observation == null ? null : observation.owner(), observation == null ? "" : observation.epoch(),
                 observation == null ? 0 : observation.generation(), observation == null ? 0 : observation.revision(),
                 () -> status.current(target), action -> status.apply(target, action));
@@ -1529,7 +1686,7 @@ public final class DesktopServerHost implements ServerScreenHost {
         if (operation == null || !operation.isActive()) return false;
         if (operation.type() == InstanceOperation.Type.START) {
             String state = status.state().trim().toUpperCase(Locale.ROOT);
-            return status.startTimeMs() < operation.startedAt()
+            return Math.max(status.startTimeMs(), status.stopTimeMs()) < operation.startedAt()
                     && ("STOPPING".equals(state) || "STOPPED".equals(state) || "CRASHED".equals(state));
         }
         if (operation.type() == InstanceOperation.Type.STOP && "RUNNING".equalsIgnoreCase(status.desiredState())) {
@@ -2336,6 +2493,17 @@ public final class DesktopServerHost implements ServerScreenHost {
             return;
         }
         openModpackBrowser(current, remoteHost, reStudioContext);
+    }
+
+    @Override
+    public PackInstalls.Source<Instance> packInstallSource(ServerScreenHost.HostView host) {
+        if (closed || impersonating() || !(Rebase.get() instanceof RemotelyManager manager)) return null;
+        if (host == null) return manager.contentPacks().installDrafts();
+        if (host.panel() || !host.connected() || !"SSH".equalsIgnoreCase(host.type())) return null;
+        RemoteHost remote = findHost(host);
+        if (remote == null) return null;
+        DesktopSshController selected = manager.connectedSshController(remote);
+        return selected == null ? null : selected.installDrafts();
     }
 
     @Override
@@ -4879,9 +5047,9 @@ public final class DesktopServerHost implements ServerScreenHost {
         return ssh != null && ssh.captureConnection().current() ? Async.completed(null) : testRemoteHost(host);
     }
 
-    private CompletableFuture<Instance> installSshPack(RemoteHost host, ContentModels.PackInstall selection, String title) {
+    private CompletableFuture<Instance> installSshPack(RemoteHost host, ContentModels.PackInstall selection, String title, String artwork) {
         return JvmAsyncBridge.toFuture(readySshController(host, null).thenCompose(controller ->
-                JvmAsyncBridge.fromFuture(controller.installPack(selection, title))));
+                JvmAsyncBridge.fromFuture(controller.installPack(selection, title, artwork))));
     }
 
     private Async<Void> restoreControllerConsent(RemoteHost remoteHost, boolean install, ControllerBackupManager.Restore restore, Consumer<ControllerScope> bound) {
@@ -6066,15 +6234,20 @@ public final class DesktopServerHost implements ServerScreenHost {
         return JvmAsyncBridge.fromFuture(CompletableFuture.supplyAsync(() -> {
             try {
                 LocalServerControllerModels.EventsResponse response = LocalServerControllerClient.events(instance, 0, 0);
+                if (response == null || !response.current(instance)) return "";
+                switch (ServerScreenHost.ServerState.parse(response.state)) {
+                    case STARTING, RUNNING, STOPPING -> { return ""; }
+                    default -> { }
+                }
                 StringBuilder output = new StringBuilder();
-                if (response != null && response.events != null) {
+                if (response.events != null) {
                     response.events.forEach(event -> {
                         if (event != null && event.text != null) {
                             output.append(event.text);
                         }
                     });
                 }
-                if (output.isEmpty() && response != null && response.lastError != null && !response.lastError.isBlank()) {
+                if (output.isEmpty() && response.lastError != null && !response.lastError.isBlank()) {
                     output.append(response.lastError).append(System.lineSeparator());
                 }
                 return output.toString();
@@ -6473,12 +6646,36 @@ public final class DesktopServerHost implements ServerScreenHost {
 
     @Override
     public void openWorld(Screen current, ServerModels.ClientServerView server) {
+        if (isReStudioTarget(server) || server != null && "REACTOR".equalsIgnoreCase(server.backendType)) {
+            String id = serverId(server);
+            Instance bridge = id == null || id.isBlank() ? null : restudioBridgeInstances.get(id);
+            if (bridge != null && id.equals(restudioIdentifier(bridge))) {
+                application().setScreen(PlayerManagementScreen.worldMap(current, bridge, "world", client.getFlowManager(), id));
+            } else {
+                FlowManagerUiAdapter.forHost(application()).openWorldMap(client.getFlowManager(), application(), id, server, "world", current);
+            }
+            return;
+        }
         Instance instance = resolve(server);
         if (instance == null) {
             unavailable(Action.WORLD);
             return;
         }
-        application().setScreen(PlayerManagementScreen.worldMap(current, instance, "world", client.getFlowManager(), serverId(server)));
+        ApplicationHost app = application();
+        String id = serverId(server);
+        Runnable open = () -> app.setScreen(PlayerManagementScreen.worldMap(current, instance, "world", client.getFlowManager(), id));
+        if (isSshInstance(instance)) {
+            readySshServer(instance).whenComplete((backend, failure) -> app.execute(() -> {
+                if (closed || current != null && !ScreenManager.getInstance().isScreenActive(current) || resolve(server) != instance) return;
+                if (failure != null) {
+                    app.notify("World Map Unavailable", NotificationDetails.describe(failure), ReSyncNotificationLevel.WARN, failure);
+                } else if (connectedSshBackend(instance) != backend) {
+                    unavailable(Action.WORLD);
+                } else open.run();
+            }));
+            return;
+        }
+        open.run();
     }
 
     private NbtEditorSource savedNbtFile(Object target, RemoteFileSystemProvider provider, RemotePath path) {

@@ -28,12 +28,16 @@ class BrowserManagerCapabilityTest {
     void keepsUnavailableManagerActionsVisibleWithSpecificReasons() {
         for (ServerScreenHost.Action action : new ServerScreenHost.Action[]{
                 ServerScreenHost.Action.NETWORK_IMPORT,
-                ServerScreenHost.Action.IMPORT_SERVER,
-                ServerScreenHost.Action.REMOTE_HOST}) {
+                ServerScreenHost.Action.IMPORT_SERVER}) {
             ServerScreenHost.ActionAvailability availability = BrowserServerScreenHost.browserManagerAction(action, "RESTUDIO_MARKER", true);
             assertFalse(availability.available());
             assertFalse(availability.reason().isBlank());
         }
+        assertTrue(BrowserServerScreenHost.remoteHostAvailability(true, false, true).available());
+        assertEquals("SSH Host Setup Requires The Owner Account",
+                BrowserServerScreenHost.remoteHostAvailability(true, true, true).reason());
+        assertEquals("Reconnect Your Account To Add An SSH Host",
+                BrowserServerScreenHost.remoteHostAvailability(true, false, false).reason());
     }
 
     @Test

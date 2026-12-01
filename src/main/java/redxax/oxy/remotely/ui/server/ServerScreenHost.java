@@ -1,6 +1,7 @@
 package redxax.oxy.remotely.ui.server;
 
 import restudio.rebase.backend.feature.RewindFeature;
+import restudio.rebase.content.app.PackInstalls;
 import restudio.rebase.controller.ControllerTransport;
 import restudio.rebase.rewind.RewindFeatures;
 import restudio.rebase.platform.ExternalOpenResult;
@@ -237,13 +238,13 @@ public interface ServerScreenHost {
     }
 
     record LocalStatus(boolean controllerAvailable, boolean knownSession, boolean ready, String state, String desiredState,
-                       Integer exitCode, String lastError, long pid, long wrapperPid, long serverPid, List<Long> pids, long startTimeMs,
+                       Integer exitCode, String lastError, long pid, long wrapperPid, long serverPid, List<Long> pids, long startTimeMs, long stopTimeMs,
                        Object observationOwner, String epoch, long generation, long revision,
                        BooleanSupplier observationCurrent, Consumer<Runnable> observationApply) {
         public LocalStatus(boolean controllerAvailable, boolean knownSession, boolean ready, String state, String desiredState,
                            Integer exitCode, String lastError, long pid, long wrapperPid, long serverPid, List<Long> pids, long startTimeMs) {
             this(controllerAvailable, knownSession, ready, state, desiredState, exitCode, lastError, pid, wrapperPid, serverPid, pids, startTimeMs,
-                    null, "", 0, 0, () -> true, Runnable::run);
+                    0, null, "", 0, 0, () -> true, Runnable::run);
         }
 
         public boolean current() {
@@ -756,6 +757,12 @@ public interface ServerScreenHost {
 
     default Object iconTarget(ServerModels.ClientServerView server) {
         return server;
+    }
+
+    default boolean backgroundRegenAvailable(Object target) { return false; }
+
+    default Async<Void> approveBackgroundRegen(Object target) {
+        return Async.failed(new UnsupportedOperationException("Background Regen Is Unavailable"));
     }
 
     default ServerDetailsTarget detailsTarget(Object target) {
@@ -1691,6 +1698,8 @@ public interface ServerScreenHost {
     default void openModpackBrowser(Screen current, HostView remoteHost, boolean reStudioContext) {
         openModpackBrowser(current);
     }
+
+    default PackInstalls.Source<?> packInstallSource(HostView remoteHost) { return null; }
 
     default void createServerFromRelaunched(Screen current, HostView remoteHost, boolean reStudioContext) {
         unavailable(Action.RELAUNCHED_SYNC_SERVER);

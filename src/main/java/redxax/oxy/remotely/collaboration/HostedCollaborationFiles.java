@@ -51,6 +51,11 @@ public final class HostedCollaborationFiles implements FileAccess {
     }
 
     @Override
+    public boolean validatesResolutionAnchors() {
+        return true;
+    }
+
+    @Override
     public Async<Resolved> resolve(String semantic, boolean allowMissing) {
         return Async.failed(new UnsupportedOperationException("Current Execution Admission Is Required"));
     }

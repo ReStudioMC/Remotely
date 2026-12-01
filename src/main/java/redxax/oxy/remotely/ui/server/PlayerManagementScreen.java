@@ -1,9 +1,12 @@
 package redxax.oxy.remotely.ui.server;
 
 import redxax.oxy.remotely.data.flow.FlowManager;
+import redxax.oxy.remotely.data.flow.FlowManagerUiAdapter;
+import redxax.oxy.remotely.host.ApplicationHostRegistry;
 import redxax.oxy.remotely.data.flow.ReSyncWorldMapDataProvider;
 import restudio.rebase.ui.worldmap.WorldMapScreen;
 import restudio.rebase.ui.worldmap.WorldMapSource;
+import restudio.rebase.minecraft.MinecraftPlayerLocation;
 
 import redxax.oxy.remotely.RemotelyClient;
 import redxax.oxy.remotely.util.AsyncTools;
@@ -158,9 +161,13 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
     }
 
     public static WorldMapScreen worldMap(Screen parent, Object server, String worldName, FlowManager manager, String serverId) {
-        ReSyncWorldMapDataProvider provider = manager != null && manager.isFlowClientReady(serverId) ? new ReSyncWorldMapDataProvider(manager, serverId) : null;
-        Object source = provider == null ? server : new WorldMapSource(server, provider);
-        return new WorldMapScreen(parent, source, worldName, location -> {
+        var runtime = FlowManagerUiAdapter.forHost(manager == null ? ApplicationHostRegistry.current() : manager.getApplicationHost());
+        return worldMap(parent, server, worldName, manager, serverId, runtime::worldMapSource);
+    }
+
+    public static WorldMapScreen worldMap(Screen parent, Object server, String worldName, FlowManager manager, String serverId,
+                                          WorldMapComposition composition) {
+        return worldMap(parent, server, worldName, manager, serverId, composition, location -> {
             if (location == null || location.uuid() == null) return;
             if (ScreenManager.getInstance().getCurrentScreen() instanceof WorldMapScreen current) current.close();
             PlayerManagerController controller = PlayerManagerController.getOrCreate(server);
@@ -168,7 +175,19 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
             UnifiedPlayer player = controller.getOnlinePlayers().stream().filter(value -> value.getUuid().equals(location.uuid())).findFirst()
                     .orElseGet(() -> new UnifiedPlayer(location.uuid(), location.name()));
             ScreenManager.getInstance().setScreen(new PlayerManagementScreen(player, controller, parent));
-        }) {
+        });
+    }
+
+    @FunctionalInterface
+    public interface WorldMapComposition {
+        WorldMapSource source(Object server, String worldName, ReSyncWorldMapDataProvider live);
+    }
+
+    static WorldMapScreen worldMap(Screen parent, Object server, String worldName, FlowManager manager, String serverId,
+                                   WorldMapComposition composition, Consumer<MinecraftPlayerLocation> selected) {
+        ReSyncWorldMapDataProvider provider = manager != null && serverId != null && !serverId.isBlank()
+                ? new ReSyncWorldMapDataProvider(manager, serverId) : null;
+        return new WorldMapScreen(parent, composition.source(server, worldName, provider), worldName, selected) {
             @Override public void removed() {
                 if (provider != null) provider.close();
                 super.removed();
