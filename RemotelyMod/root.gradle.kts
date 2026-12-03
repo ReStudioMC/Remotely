@@ -4,6 +4,10 @@ plugins {
     id("dev.deftu.gradle.multiversion-root")
 }
 
+if (providers.gradleProperty("remotely.universalProof").orNull == "true") {
+    apply(from = "gradle/universal-proof.gradle")
+}
+
 val versionProjectPattern = Regex("""^\d+\.\d+(?:\.\d+)?(?:-(?:snapshot|pre|rc)-\d+)?-(?:fabric|neoforge|forge)$|^\d+\.\d+(?:-(?:snapshot|pre|rc)-\d+)?-(?:fabric|neoforge|forge)$""")
 
 fun versionProjects(loader: String? = null) = subprojects

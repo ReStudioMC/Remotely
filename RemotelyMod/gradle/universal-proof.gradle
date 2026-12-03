@@ -1,0 +1,401 @@
+import groovy.json.JsonOutput
+import groovy.json.JsonSlurper
+import org.objectweb.asm.AnnotationVisitor
+import org.objectweb.asm.ClassReader
+import org.objectweb.asm.ClassVisitor
+import org.objectweb.asm.ClassWriter
+import org.objectweb.asm.Opcodes
+import org.objectweb.asm.commons.ClassRemapper
+import org.objectweb.asm.commons.SimpleRemapper
+
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.time.LocalDateTime
+import java.util.jar.Manifest
+import java.util.regex.Pattern
+import java.util.zip.CRC32
+import java.util.zip.ZipEntry
+import java.util.zip.ZipFile
+import java.util.zip.ZipInputStream
+import java.util.zip.ZipOutputStream
+
+buildscript {
+    repositories { mavenCentral() }
+    dependencies { classpath 'org.ow2.asm:asm-commons:9.9.1' }
+}
+
+def loaders = ['fabric', 'neoforge']
+def targetVersions = subprojects.findAll { it.name ==~ /\d+(?:\.\d+){1,2}-(fabric|neoforge)/ }
+        .sort { it.name }
+        .collectEntries { target -> [target.name, target.name.split('-', 2)] }
+def targets = targetVersions.keySet()
+def versions = loaders.collectEntries { loader ->
+    [loader, targetVersions.values().findAll { it[1] == loader }.collect { it[0] }.sort { version ->
+        version.tokenize('.').collect { it.padLeft(5, '0') }.join('.')
+    }]
+}
+def version = property('mod.version')
+def base = 'redxax/oxy/remotely/'
+def baseMixin = base + 'mixin/'
+def bootstrap = base + 'universal/'
+def bootstrapClass = 'redxax.oxy.remotely.universal'
+def fabricMetadata = 'fabric.mod.json'
+def neoForgeMetadata = 'META-INF/neoforge.mods.toml'
+def nestedMetadata = 'META-INF/jarjar/metadata.json'
+def mixinConfig = 'mixins.remotely.json'
+def control = [fabricMetadata, neoForgeMetadata, nestedMetadata, mixinConfig, 'META-INF/MANIFEST.MF', 'META-INF/mods.toml', 'remotely.accesswidener'] as Set
+def archives = targets.collectEntries { name ->
+    [name, project(":${name}").layout.buildDirectory.file("libs/Remotely-${version}+${name}.jar")]
+}
+def bootstrapProjects = loaders.collectEntries { loader -> [loader, project(":${versions[loader].first()}-${loader}")] }
+def bootstrapFolders = bootstrapProjects.collectEntries { loader, target -> [loader, target.layout.buildDirectory.dir('classes/java/universal')] }
+bootstrapProjects.each { loader, target ->
+    target.plugins.withId('java') {
+        target.tasks.register('compileUniversalBootstrap', JavaCompile) {
+            source rootProject.file("src/universal/${loader}/java")
+            classpath = target.configurations.named('compileClasspath').get()
+            if (loader == 'fabric') {
+                source rootProject.file('src/universal/common/java')
+            } else {
+                dependsOn "${bootstrapProjects.fabric.path}:compileUniversalBootstrap"
+                classpath += target.files(bootstrapFolders.fabric)
+            }
+            options.release = 21
+            options.compilerArgs.add('-proc:none')
+            destinationDirectory = bootstrapFolders[loader]
+        }
+    }
+}
+
+tasks.register('universalProof') {
+    group = 'build'
+    description = 'Builds one RemotelyMod JAR for the configured Fabric and NeoForge versions.'
+    dependsOn targetVersions.collect { target, parts ->
+        def obfuscatedFabric = parts[1] == 'fabric' && parts[0].startsWith('1.')
+        ":${target}:${obfuscatedFabric ? 'remapJar' : 'jar'}"
+    }
+    dependsOn loaders.collect { ":${versions[it].first()}-${it}:compileUniversalBootstrap" }
+    inputs.files(archives.values(), bootstrapFolders.values())
+    def sources = fileTree('src/main/java') { include '**/*.java' }
+    inputs.files(sources).withPathSensitivity(PathSensitivity.RELATIVE)
+    def output = layout.buildDirectory.file("universal/Remotely-${version}.jar")
+    outputs.file(output)
+
+    doLast {
+        def json = new JsonSlurper()
+        def sourceNames = sources.files.collect {
+            file('src/main/java').toPath().relativize(it.toPath()).toString().replace(File.separatorChar, '/' as char).replaceFirst(/\.java$/, '')
+        } as Set
+        def zips = [:]
+        try {
+            archives.each { name, archive -> zips[name] = new ZipFile(archive.get().asFile) }
+            def variants = zips.collectEntries { target, zip ->
+                def classes = entries(zip).findAll { path, entry ->
+                    path.endsWith('.class') && sourceNames.contains(path.substring(0, path.length() - 6).split('\\$', 2)[0])
+                }
+                def config = json.parseText(new String(read(zip, mixinConfig), 'UTF-8').replaceAll(/(?m)^\s*\/\/.*$/, ''))
+                if (config.package != 'redxax.oxy.remotely.mixin' || config.plugin != 'redxax.oxy.remotely.mixin.ModelMixinPlugin' ||
+                        config.mixins || config.server || config.refmap || !config.client) {
+                    throw new GradleException("Unexpected mixin configuration in ${target}")
+                }
+                def required = config.client.collect { baseMixin + it.replace('.', '/') + '.class' }
+                required += [base + 'Entrypoint.class', baseMixin + 'ModelMixinPlugin.class']
+                if (!classes.keySet().containsAll(required)) {
+                    throw new GradleException("Missing version classes in ${target}: ${required - classes.keySet()}")
+                }
+                [target, [classes: classes, mixins: config.client]]
+            }
+
+            def fabric = zips[versions.fabric.last() + '-fabric']
+            def neoForge = zips[versions.neoforge.last() + '-neoforge']
+            def fabricInfo = json.parse(read(fabric, fabricMetadata), 'UTF-8')
+            def neoForgeInfo = new String(read(neoForge, neoForgeMetadata), 'UTF-8')
+            def onlyNewest = Pattern.quote("[${versions.neoforge.last()},)")
+            def versionRange = (neoForgeInfo =~ /(?m)^(versionRange[ \t]*=[ \t]*)"${onlyNewest}"[ \t]*$/)
+            if (!versionRange.find()) throw new GradleException('Missing Minecraft version range in NeoForge metadata')
+            def supported = versions.neoforge.collect { "[${it}]" }.join(',')
+            neoForgeInfo = versionRange.replaceFirst('$1"' + supported + '"')
+                    .replace(mixinConfig, 'remotely.neoforge.mixins.json')
+                    .replace('logoFile="assets/Remotely.png"', 'logoFile="assets/Remotely.png"\niconFile="assets/Remotely.png"')
+            def fabricLibs = [:]
+            def neoForgeLibs = [:]
+            zips.each { target, zip ->
+                def isFabric = target.endsWith('-fabric')
+                def metadata = isFabric
+                        ? json.parse(read(zip, fabricMetadata), 'UTF-8').jars
+                        : json.parse(read(zip, nestedMetadata), 'UTF-8').jars
+                def libraries = isFabric ? fabricLibs : neoForgeLibs
+                metadata.each { info ->
+                    String path = isFabric ? info.file : info.path
+                    String name = path.substring(path.lastIndexOf('/') + 1)
+                    def previous = libraries[name]
+                    if (previous != null && !sameLibrary(previous.zip, previous.path, zip, path)) {
+                        throw new GradleException("Different ${name} payloads on ${target} and ${previous.target}")
+                    }
+                    libraries.putIfAbsent(name, [zip: zip, path: path, info: info, target: target])
+                }
+            }
+
+            def nestedOwners = [:]
+            neoForgeLibs.each { name, library ->
+                library.contents = libraryEntries(read(library.zip, library.path))
+                library.contents.keySet().collect { packageName(it) }.findAll().toSet().each { owner ->
+                    def previous = nestedOwners.putIfAbsent(owner, name)
+                    if (previous != null) throw new GradleException("NeoForge package ${owner} is present in ${previous} and ${name}")
+                }
+            }
+            def moved = [] as Set
+            def fabricCovered = [] as Set
+            def outer = new TreeMap<String, Map>()
+            zips.each { target, zip ->
+                def variantClasses = variants[target].classes
+                entries(zip).each { path, entry ->
+                    if (control.contains(path) || path.startsWith('META-INF/jars/') || path.startsWith('META-INF/jarjar/') ||
+                            variantClasses.containsKey(path)) return
+                    def library = nestedOwners[packageName(path)]
+                    if (library != null) {
+                        verifyEntry(neoForgeLibs[library].contents[path], entry.size, entry.crc, path, target)
+                        moved.add(library)
+                        return
+                    }
+                    def previous = outer.putIfAbsent(path, [zip: zip, entry: entry])
+                    if (previous != null) verifyEntry([previous.entry.size, previous.entry.crc], entry.size, entry.crc, path, target)
+                }
+            }
+            fabricLibs.each { name, library ->
+                if (neoForgeLibs.containsKey(name)) return
+                def contents = libraryEntries(read(library.zip, library.path))
+                def owners = contents.keySet().collect { packageName(it) }.findAll().collect { nestedOwners[it] }.toSet()
+                if (owners.size() == 1 && owners.first() != null && contents.every { path, summary ->
+                    neoForgeLibs[owners.first()].contents[path] == summary
+                }) {
+                    fabricCovered.add(name)
+                    moved.add(owners.first())
+                }
+            }
+            moved.each { name ->
+                def library = neoForgeLibs[name]
+                removeSharedResources(outer, read(library.zip, library.path))
+            }
+
+            def clientMixins = [
+                required: true,
+                minVersion: '0.8',
+                package: 'redxax.oxy.remotely.universal.mixins',
+                compatibilityLevel: 'JAVA_21',
+                injectors: [defaultRequire: 1]
+            ]
+            def manifest = new Manifest()
+            manifest.mainAttributes.putValue('Manifest-Version', '1.0')
+            manifest.mainAttributes.putValue('Fabric-Loom-Mixin-Remap-Type', 'static')
+            if (outer.keySet().any { it.startsWith('META-INF/versions/') }) manifest.mainAttributes.putValue('Multi-Release', 'true')
+            def manifestBytes = new ByteArrayOutputStream()
+            manifest.write(manifestBytes)
+            def index = new StringBuilder()
+            def loaderMixins = [fabric: 'FabricMixins', neoforge: 'NeoForgeMixins']
+            def pending = output.get().asFile
+            pending.parentFile.mkdirs()
+            def temporary = new File(pending.parentFile, pending.name + '.tmp')
+            try {
+                temporary.withOutputStream { stream ->
+                    new ZipOutputStream(stream).withCloseable { jar ->
+                        put(jar, 'META-INF/MANIFEST.MF', manifestBytes.toByteArray())
+                        outer.each { path, content -> put(jar, path, read(content.zip, path)) }
+                        def stable = [:]
+                        bootstrapFolders.values().each { folder ->
+                            def directory = folder.get().asFile
+                            fileTree(directory).matching { include '**/*.class' }.files.sort().each { compiled ->
+                                String path = directory.toPath().relativize(compiled.toPath()).toString().replace(File.separatorChar, '/' as char)
+                                byte[] bytes = compiled.bytes
+                                byte[] previous = stable.putIfAbsent(path, bytes)
+                                if (!path.startsWith(bootstrap) || previous != null) {
+                                    throw new GradleException("Conflicting bootstrap class ${path}")
+                                }
+                            }
+                        }
+                        stable.each { path, bytes -> put(jar, path, bytes) }
+
+                        variants.eachWithIndex { target, variant, number ->
+                            String id = "v${number}"
+                            int split = target.lastIndexOf('-')
+                            String minecraft = target.substring(0, split)
+                            String loader = target.substring(split + 1)
+                            index.append("${loader}.${minecraft}=${id}\n")
+                            index.append("${id}.client=${variant.mixins.join(',')}\n")
+                            if (loader == 'fabric') {
+                                String minimum = json.parse(read(zips[target], fabricMetadata), 'UTF-8').depends.fabricloader
+                                index.append("${id}.fabricLoader=${minimum.replaceFirst(/^>=/, '')}\n")
+                            }
+                            def relocation = variant.classes.keySet().collectEntries { path ->
+                                String name = path.substring(0, path.length() - 6)
+                                def relocated = name.startsWith(baseMixin) && name != baseMixin + 'ModelMixinPlugin'
+                                        ? bootstrap + "mixins/${id}/" + name.substring(baseMixin.length())
+                                        : bootstrap + "variant/${id}/" + name.substring(base.length())
+                                [name, relocated]
+                            }
+                            variant.classes.keySet().sort().each { path ->
+                                String type = path.substring(0, path.length() - 6)
+                                byte[] bytes = read(zips[target], path)
+                                def reader = new ClassReader(bytes)
+                                if (reader.readUnsignedShort(6) > 65) throw new GradleException("Java 21 cannot scan ${target} ${path}")
+                                def writer = new ClassWriter(0)
+                                reader.accept(new VariantRemapper(writer, new SimpleRemapper(relocation)), 0)
+                                put(jar, relocation[type] + '.class', writer.toByteArray())
+                            }
+                        }
+                        put(jar, 'remotely-variants.properties', index.toString().getBytes('UTF-8'))
+                        loaderMixins.each { loader, name ->
+                            put(jar, "remotely.${loader}.mixins.json", jsonBytes(clientMixins + [plugin: bootstrapClass + '.' + name]))
+                        }
+
+                        def fabricPaths = []
+                        def neoForgePaths = []
+                        neoForgeLibs.each { name, library ->
+                            def fabricLibrary = fabricLibs[name]
+                            def shared = fabricLibrary != null && sameLibrary(library.zip, library.path, fabricLibrary.zip, fabricLibrary.path)
+                            byte[] bytes = read(library.zip, library.path)
+                            if (shared || moved.contains(name)) {
+                                byte[] descriptor = shared ? nestedMetadataBytes(read(fabricLibrary.zip, fabricLibrary.path)) : jsonBytes([
+                                    schemaVersion: 1, id: "remotely_shared_${name.replaceAll(/[^a-z0-9]/, '_').toLowerCase(Locale.ROOT)}".toString(),
+                                    version: library.info.version.artifactVersion, environment: '*'
+                                ])
+                                bytes = withFabricMetadata(bytes, descriptor)
+                                fabricPaths.add([file: library.path])
+                                if (shared) fabricCovered.add(name)
+                            }
+                            put(jar, library.path, bytes)
+                            neoForgePaths.add(library.info)
+                        }
+                        fabricLibs.each { name, library ->
+                            if (!fabricCovered.contains(name)) {
+                                put(jar, library.path, read(library.zip, library.path))
+                                fabricPaths.add(library.info)
+                            }
+                        }
+                        fabricInfo.depends.minecraft = versions.fabric
+                        fabricInfo.depends.fabricloader = json.parse(read(zips[versions.fabric.first() + '-fabric'], fabricMetadata), 'UTF-8').depends.fabricloader
+                        fabricInfo.depends.java = '>=21'
+                        def entrypoint = [bootstrapClass + '.FabricEntrypoint']
+                        def requiredEntrypoints = [main: [base.replace('/', '.') + 'Entrypoint'], client: [base.replace('/', '.') + 'Entrypoint']]
+                        if (fabricInfo.entrypoints != requiredEntrypoints) throw new GradleException('Unexpected Fabric entrypoints')
+                        fabricInfo.entrypoints = [main: entrypoint, client: entrypoint]
+                        fabricInfo.mixins = ['remotely.fabric.mixins.json']
+                        fabricInfo.jars = fabricPaths
+                        put(jar, fabricMetadata, jsonBytes(fabricInfo))
+                        put(jar, nestedMetadata, jsonBytes([jars: neoForgePaths]))
+                        put(jar, neoForgeMetadata, neoForgeInfo.getBytes('UTF-8'))
+                    }
+                }
+                Files.move(temporary.toPath(), pending.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            } finally {
+                temporary.delete()
+            }
+        } finally {
+            zips.values().each { it.close() }
+        }
+    }
+}
+
+class VariantRemapper extends ClassRemapper {
+    VariantRemapper(ClassVisitor delegate, SimpleRemapper remapper) {
+        super(Opcodes.ASM9, delegate, remapper)
+    }
+
+    @Override
+    AnnotationVisitor visitAnnotation(String descriptor, boolean visible) {
+        return descriptor == 'Lnet/neoforged/fml/common/Mod;' ? null : super.visitAnnotation(descriptor, visible)
+    }
+}
+
+Map entries(ZipFile zip) {
+    Collections.list(zip.entries()).findAll { !it.directory }.collectEntries { [(it.name): it] }
+}
+
+byte[] read(ZipFile zip, String path) {
+    def entry = zip.getEntry(path)
+    if (entry == null) throw new GradleException("Missing ${path} in ${zip.name}")
+    zip.getInputStream(entry).withCloseable { it.readAllBytes() }
+}
+
+String packageName(String path) {
+    String name = path.replaceFirst(/^META-INF\/versions\/\d+\//, '')
+    int last = name.lastIndexOf('/')
+    name.endsWith('.class') && last > 0 && !name.startsWith('META-INF/') ? name.substring(0, last) : null
+}
+
+Map libraryEntries(byte[] bytes) {
+    def result = [:]
+    new ZipInputStream(new ByteArrayInputStream(bytes)).withCloseable { input ->
+        for (def entry = input.nextEntry; entry != null; entry = input.nextEntry) {
+            input.closeEntry()
+            if (!entry.directory && !['fabric.mod.json', 'META-INF/MANIFEST.MF'].contains(entry.name)) {
+                result[entry.name] = [entry.size, entry.crc]
+            }
+        }
+    }
+    result
+}
+
+boolean sameLibrary(ZipFile first, String firstPath, ZipFile second, String secondPath) {
+    def left = first.getEntry(firstPath)
+    def right = second.getEntry(secondPath)
+    (left.size == right.size && left.crc == right.crc) ||
+            libraryEntries(read(first, firstPath)) == libraryEntries(read(second, secondPath))
+}
+
+void verifyEntry(List expected, long size, long crc, String path, String target) {
+    if (expected != [size, crc]) throw new GradleException("Runtime entry ${path} differs in ${target}")
+}
+
+void removeSharedResources(Map outer, byte[] library) {
+    new ZipInputStream(new ByteArrayInputStream(library)).withCloseable { input ->
+        for (def entry = input.nextEntry; entry != null; entry = input.nextEntry) {
+            String path = entry.name
+            if (!path.startsWith('restudio/controller/') && !path.startsWith('minecraft/entities/')) continue
+            def source = outer[path]
+            if (source != null && Arrays.equals(input.readAllBytes(), read(source.zip, path))) outer.remove(path)
+        }
+    }
+}
+
+byte[] nestedMetadataBytes(byte[] bytes) {
+    new ZipInputStream(new ByteArrayInputStream(bytes)).withCloseable { input ->
+        for (def entry = input.nextEntry; entry != null; entry = input.nextEntry) {
+            if (entry.name == 'fabric.mod.json') return input.readAllBytes()
+        }
+        throw new GradleException('Missing Fabric metadata in shared library')
+    }
+}
+
+byte[] withFabricMetadata(byte[] bytes, byte[] metadata) {
+    def result = new ByteArrayOutputStream()
+    new ZipOutputStream(result).withCloseable { jar ->
+        new ZipInputStream(new ByteArrayInputStream(bytes)).withCloseable { input ->
+            for (def entry = input.nextEntry; entry != null; entry = input.nextEntry) {
+                if (!entry.directory && entry.name != 'fabric.mod.json') put(jar, entry.name, input.readAllBytes())
+            }
+        }
+        put(jar, 'fabric.mod.json', metadata)
+    }
+    result.toByteArray()
+}
+
+byte[] jsonBytes(Map json) {
+    JsonOutput.prettyPrint(JsonOutput.toJson(json)).getBytes('UTF-8')
+}
+
+void put(ZipOutputStream zip, String path, byte[] data) {
+    def entry = new ZipEntry(path)
+    entry.setTimeLocal(LocalDateTime.of(1980, 1, 1, 0, 0))
+    if (path.endsWith('.jar') || path.endsWith('.zip')) {
+        entry.method = ZipEntry.STORED
+        entry.size = data.length
+        entry.compressedSize = data.length
+        def crc = new CRC32()
+        crc.update(data)
+        entry.crc = crc.value
+    }
+    zip.putNextEntry(entry)
+    zip.write(data)
+    zip.closeEntry()
+}

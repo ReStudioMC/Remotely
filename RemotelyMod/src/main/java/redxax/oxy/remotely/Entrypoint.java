@@ -17,11 +17,17 @@ import net.fabricmc.api.DedicatedServerModInitializer;
 //$$ import net.minecraftforge.fml.common.event.FMLInitializationEvent;
 //#endif
 //#elseif NEOFORGE
+//$$ import net.neoforged.api.distmarker.Dist;
 //$$ import net.neoforged.bus.api.IEventBus;
 //$$ import net.neoforged.fml.common.Mod;
 //$$ import net.neoforged.fml.event.lifecycle.FMLCommonSetupEvent;
 //$$ import net.neoforged.fml.event.lifecycle.FMLClientSetupEvent;
 //$$ import net.neoforged.fml.event.lifecycle.FMLDedicatedServerSetupEvent;
+//#if MC >= 1.21.6
+//$$ import net.neoforged.neoforge.client.event.RegisterPictureInPictureRenderersEvent;
+//$$ import redxax.oxy.remotely.rematrix.mc.RemodelPictureRenderer;
+//$$ import redxax.oxy.remotely.rematrix.mc.RemodelRenderState;
+//#endif
 //#if MC >= 1.21.1
 //$$ import net.neoforged.neoforge.network.event.RegisterPayloadHandlersEvent;
 //$$ import redxax.oxy.remotely.resync.bridge.ReSyncVanillaBridgeManager;
@@ -47,8 +53,11 @@ public class Entrypoint
     //$$     setupForgeEvents(FMLJavaModLoadingContext.get().modEventBus);
     //$$ }
     //#elseif NEOFORGE
-    //$$ public Entrypoint(IEventBus modEventBus) {
+    //$$ public Entrypoint(IEventBus modEventBus, Dist dist) {
     //$$     setupForgeEvents(modEventBus);
+    //#if MC >= 1.21.6
+    //$$     if (dist == Dist.CLIENT) ClientModels.install(modEventBus);
+    //#endif
     //$$ }
     //#endif
 
@@ -119,6 +128,18 @@ public class Entrypoint
     //#if NEOFORGE && MC >= 1.21.1
     //$$     modEventBus.addListener(this::registerPayloadHandlers);
     //#endif
+    //$$ }
+    //#endif
+
+    //#if NEOFORGE && MC >= 1.21.6
+    //$$ private static final class ClientModels {
+    //$$     private static void install(IEventBus events) {
+    //$$         events.addListener(ClientModels::register);
+    //$$     }
+    //$$
+    //$$     private static void register(RegisterPictureInPictureRenderersEvent event) {
+    //$$         event.register(RemodelRenderState.class, RemodelPictureRenderer::new);
+    //$$     }
     //$$ }
     //#endif
 

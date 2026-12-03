@@ -100,6 +100,11 @@ class RemotelyModFabricDropPlugin : Plugin<Project> {
         project.afterEvaluate {
             configureFabricApi(project, dropFabric = true)
             configureFabricJar(project, dropFabric = true)
+            if (project.providers.gradleProperty("remotely.universalProof").orNull == "true") {
+                project.tasks.named("compileJava", JavaCompile::class.java).configure(action<JavaCompile> { task ->
+                    task.options.release.set(21)
+                })
+            }
         }
     }
 }
@@ -184,6 +189,7 @@ private fun Project.configureRepositories() {
 
 private fun Project.configureJava() {
     val javaVersion = if (isDropVersion()) 25 else 21
+    val bytecodeVersion = if (providers.gradleProperty("remotely.universalProof").orNull == "true") 21 else javaVersion
     val toolchains = extensions.getByType(JavaToolchainService::class.java)
     val launcher = toolchains.launcherFor {
         languageVersion.set(JavaLanguageVersion.of(javaVersion))
@@ -196,7 +202,7 @@ private fun Project.configureJava() {
         attributes.attribute(TargetJvmVersion.TARGET_JVM_VERSION_ATTRIBUTE, javaVersion)
     }
     tasks.withType(JavaCompile::class.java).configureEach(action<JavaCompile> { task ->
-        task.options.release.set(javaVersion)
+        task.options.release.set(bytecodeVersion)
         task.modularity.inferModulePath.set(false)
     })
     tasks.withType(JavaExec::class.java).configureEach(action<JavaExec> { task ->

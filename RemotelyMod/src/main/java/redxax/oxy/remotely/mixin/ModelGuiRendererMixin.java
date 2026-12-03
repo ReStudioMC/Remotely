@@ -30,12 +30,13 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import redxax.oxy.remotely.rematrix.mc.MinecraftModels;
 import redxax.oxy.remotely.rematrix.mc.RemodelPictureRenderer;
 import redxax.oxy.remotely.rematrix.mc.RemodelRenderState;
-import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 
 @Mixin(GuiRenderer.class)
 public abstract class ModelGuiRendererMixin {
+    //#if FABRIC || FORGE
     @Shadow @Final @Mutable private Map<Class<? extends PictureInPictureRenderState>, PictureInPictureRenderer<?>> pictureInPictureRenderers;
     @Inject(method = "<init>", at = @At("RETURN"))
     //#if MC >= 26.2
@@ -52,10 +53,11 @@ public abstract class ModelGuiRendererMixin {
     }
     @Unique
     private void remotely$registerModels(PictureInPictureRenderer<?> renderer) {
-        Map<Class<? extends PictureInPictureRenderState>, PictureInPictureRenderer<?>> renderers = new HashMap<>(pictureInPictureRenderers);
+        Map<Class<? extends PictureInPictureRenderState>, PictureInPictureRenderer<?>> renderers = new IdentityHashMap<>(pictureInPictureRenderers);
         renderers.put(RemodelRenderState.class, renderer);
-        pictureInPictureRenderers = Map.copyOf(renderers);
+        pictureInPictureRenderers = renderers;
     }
+    //#endif
     @Inject(method = "close", at = @At("HEAD"))
     private void remotely$closeModels(CallbackInfo callback) { MinecraftModels.close(); }
 }
