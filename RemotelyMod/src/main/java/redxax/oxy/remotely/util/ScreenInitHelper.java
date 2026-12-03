@@ -1,213 +1,296 @@
 package redxax.oxy.remotely.util;
 
-import restudio.rescreen.logging.LogSource;
-import restudio.rescreen.logging.LogTypes;
-import restudio.rescreen.logging.ReLog;
 import net.minecraft.client.gui.components.AbstractButton;
+import net.minecraft.client.gui.components.AbstractWidget;
 import net.minecraft.client.gui.components.Button;
-import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.gui.screens.PauseScreen;
+import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.gui.screens.TitleScreen;
 import net.minecraft.client.resources.language.I18n;
 import net.minecraft.network.chat.Component;
-import redxax.oxy.remotely.RemotelyClient;
+//#if MC >= 1.19.4
+import net.minecraft.network.chat.contents.TranslatableContents;
+//#endif
 import redxax.oxy.remotely.DesktopRemotelyPaths;
+import redxax.oxy.remotely.RemotelyClient;
 import redxax.oxy.remotely.adapters.ICustomWidgetHolder;
 import redxax.oxy.remotely.mixin.accessor.ScreenAccessor;
 import redxax.oxy.remotely.quickserver.QuickServerManager;
+import restudio.rescreen.ui.core.Widget;
 import restudio.rescreen.ui.widgets.AnimatedButton;
 import restudio.rescreen.ui.widgets.SquareButtonWidget;
 
 import java.lang.ref.WeakReference;
-import java.util.Collections;
+import java.util.ArrayList;
 import java.util.List;
-import java.util.Set;
 import java.util.WeakHashMap;
+import java.util.function.Consumer;
 
 import static redxax.oxy.remotely.config.Config.mainMenuStyle;
 
-public class ScreenInitHelper {
+public final class ScreenInitHelper {
+    private static final int MARGIN = 6;
+    private static final int CLEARANCE = 3;
+    private static final WeakHashMap<Screen, Menu> menus = new WeakHashMap<>();
 
-    private static final Set<Screen> initializedScreens = Collections.newSetFromMap(new WeakHashMap<>());
-    private static final WeakHashMap<Screen, List<WeakReference<AbstractButton>>> screenButtons = new WeakHashMap<>();
-
-    public static void init(Screen screen, AbstractButton anchorButton) {
-        init(screen, anchorButton, false);
-    }
+    private ScreenInitHelper() { }
 
     public static void resetMenu(Screen screen) {
-        initializedScreens.remove(screen);
-        List<WeakReference<AbstractButton>> buttons = screenButtons.remove(screen);
-        if (buttons == null) return;
-        for (WeakReference<AbstractButton> reference : buttons) {
-            AbstractButton button = reference.get();
-            if (button != null) ((ScreenAccessor) screen).remotely$removeWidget(button);
-        }
+        Menu menu = menus.remove(screen);
+        if (menu == null) return;
+        for (Control control : menu.layout.controls) control.detach(screen);
     }
 
     public static void ensureMenuButtons(Screen screen) {
-        boolean title = screen instanceof TitleScreen;
-        if ((!title && !(screen instanceof PauseScreen)) || initializedScreens.contains(screen)) return;
-
-        String optionsButtonText = I18n.get(title ? "menu.options" : "menu.returnToMenu");
-        String disconnectButtonText = I18n.get("menu.disconnect");
-        AbstractButton optionsButton = screen.children().stream()
-            .filter(child -> child instanceof AbstractButton)
-            .map(child -> (AbstractButton) child)
-            .filter(button -> button.getMessage().getString().equals(optionsButtonText) || !title && button.getMessage().getString().equals(disconnectButtonText))
-            .findFirst()
-            .orElse(null);
-
-        if (optionsButton == null) {
-            ReLog.logger(LogTypes.USER_INTERFACE).source(LogSource.application("Remotely Mod")).component(ScreenInitHelper.class).warn("Could not attach Remotely to this menu");
-            initializedScreens.add(screen);
-            return;
+        if (!(screen instanceof TitleScreen || screen instanceof PauseScreen)) return;
+        Menu menu = menus.get(screen);
+        if (menu == null || !menu.style.equals(mainMenuStyle)) {
+            resetMenu(screen);
+            menu = createMenu(screen, mainMenuStyle);
+            if (menu == null) return;
+            menus.put(screen, menu);
         }
-
-        init(screen, optionsButton, title);
-        if (!title) addQuickServerButton(screen, optionsButton);
-        initializedScreens.add(screen);
+        menu.layout.update(screen);
     }
 
-    public static void init(Screen screen, AbstractButton anchorButton, boolean isTitleScreen) {
-        if (anchorButton == null || !(screen instanceof ICustomWidgetHolder widgetHolder)) return;
+    static Layout statusLayout(AbstractButton button) {
+        return new Layout(List.of(new Control(button, null, 200, 20)), 0, 5, true);
+    }
 
-        //#if MC >= 1.19.4
-        int anchorX = anchorButton.getX();
-        int anchorY = anchorButton.getY();
-        int anchorHeight = anchorButton.getHeight();
-        //#else
-        //$$ int anchorX = anchorButton.x;
-        //$$ int anchorY = anchorButton.y;
-        //$$ int anchorHeight = anchorButton.getHeight();
-        //#endif
+    private static Menu createMenu(Screen screen, String style) {
+        if (!(screen instanceof ICustomWidgetHolder)) return null;
+        WeakReference<Screen> parent = new WeakReference<>(screen);
+        List<Control> controls = new ArrayList<>();
+        boolean minimal = "Minimal".equals(style);
+        boolean vanilla = "Vanilla".equals(style);
+        if (!minimal && !vanilla && !"Normal".equals(style)) return null;
 
-        switch (mainMenuStyle) {
-            case "Vanilla" -> {
-                int buttonX = anchorX;
-                int buttonY = getAnchoredY(screen, anchorY, anchorHeight, 5, 20, isTitleScreen);
-                int smallButtonWidth = 50;
-                int largeButtonWidth = 100;
-                int gap = 5;
-                int totalWidth = smallButtonWidth * 2 + largeButtonWidth + gap * 2;
-                int excessWidth = totalWidth - 200;
-                largeButtonWidth -= excessWidth;
+        controls.add(control(style, parent, "Servers", "manager.png", minimal ? 18 : 50, ScreenInitHelper::openServerManagerScreen));
+        Control terminal = control(style, parent, "Terminal", "terminal.png", minimal ? 18 : 50, ScreenInitHelper::openMultiTerminalScreen);
+        Control explorer = control(style, parent, "File Explorer", "explorer.png", minimal ? 18 : 90, ScreenInitHelper::openFileExplorerScreen);
+        controls.add(minimal ? terminal : explorer);
+        controls.add(minimal ? explorer : terminal);
+        if (screen instanceof PauseScreen && QuickServerManager.shouldShowGameButton()) {
+            String label = QuickServerManager.isInQuickServer() ? "Terminal" : "Quick Server";
+            controls.add(control(style, parent, label, "duplicate.png", minimal ? 18 : 100, QuickServerManager::activateGameButton));
+        }
+        return new Menu(style, new Layout(List.copyOf(controls), vanilla ? 0 : 1, minimal ? 4 : 5, false));
+    }
 
+    private static Control control(String style, WeakReference<Screen> parent, String label, String icon, int width, Consumer<Screen> action) {
+        Runnable click = () -> {
+            Screen screen = parent.get();
+            if (screen != null) action.accept(screen);
+        };
+        return switch (style) {
+            case "Minimal" -> new Control(null, new SquareButtonWidget.Builder().entranceAnimation(false).imagePath(icon).hint(label).onClick(click).build(), width, 18);
+            case "Normal" -> new Control(null, new AnimatedButton.Builder().entranceAnimation(false).label(label).onClick(click).size(width, 18).build(), width, 18);
+            default -> {
                 //#if MC >= 1.19.4
-                AbstractButton serverButton = Button.builder(Component.literal("Servers"), btn -> openServerManagerScreen(screen)).bounds(buttonX, buttonY, smallButtonWidth, 20).build();
-                ((ScreenAccessor) screen).remotely$addRenderableWidget(serverButton);
-                AbstractButton fileExplorerButton = Button.builder(Component.literal("File Explorer"), btn -> openFileExplorerScreen(screen)).bounds(buttonX + smallButtonWidth + gap, buttonY, largeButtonWidth, 20).build();
-                ((ScreenAccessor) screen).remotely$addRenderableWidget(fileExplorerButton);
-                AbstractButton terminalButton = Button.builder(Component.literal("Terminal"), btn -> openMultiTerminalScreen(screen)).bounds(buttonX + smallButtonWidth + largeButtonWidth + gap * 2, buttonY, smallButtonWidth, 20).build();
-                ((ScreenAccessor) screen).remotely$addRenderableWidget(terminalButton);
+                AbstractButton button = Button.builder(Component.literal(label), ignored -> click.run()).bounds(0, 0, width, 20).build();
                 //#else
-                //$$ AbstractButton serverButton = new Button(buttonX, buttonY, smallButtonWidth, 20, Component.literal("Servers"), btn -> openServerManagerScreen(screen));
-                //$$ ((ScreenAccessor) screen).remotely$addRenderableWidget(serverButton);
-                //$$ AbstractButton fileExplorerButton = new Button(buttonX + smallButtonWidth + gap, buttonY, largeButtonWidth, 20, Component.literal("File Explorer"), btn -> openFileExplorerScreen(screen));
-                //$$ ((ScreenAccessor) screen).remotely$addRenderableWidget(fileExplorerButton);
-                //$$ AbstractButton terminalButton = new Button(buttonX + smallButtonWidth + largeButtonWidth + gap * 2, buttonY, smallButtonWidth, 20, Component.literal("Terminal"), btn -> openMultiTerminalScreen(screen));
-                //$$ ((ScreenAccessor) screen).remotely$addRenderableWidget(terminalButton);
+                //$$ AbstractButton button = new Button(0, 0, width, 20, Component.literal(label), ignored -> click.run());
                 //#endif
-                screenButtons.put(screen, List.of(new WeakReference<>(serverButton), new WeakReference<>(fileExplorerButton), new WeakReference<>(terminalButton)));
+                yield new Control(button, null, width, 20);
             }
-            case "Minimal" -> {
-                int spacing = 4;
-                int buttonSize = 18;
-                int startX = anchorX + 1;
-                int buttonY = getAnchoredY(screen, anchorY, anchorHeight, 4, 18, isTitleScreen);
-
-                SquareButtonWidget serverBtn = new SquareButtonWidget.Builder().entranceAnimation(false).imagePath("manager.png").hint("Servers").onClick(() -> openServerManagerScreen(screen)).build();
-                serverBtn.setPosition(startX, buttonY);
-                widgetHolder.remotely$addWidget(serverBtn);
-
-                SquareButtonWidget terminalBtn = new SquareButtonWidget.Builder().entranceAnimation(false).imagePath("terminal.png").hint("Terminal").onClick(() -> openMultiTerminalScreen(screen)).build();
-                terminalBtn.setPosition(startX + (buttonSize + spacing), buttonY);
-                widgetHolder.remotely$addWidget(terminalBtn);
-
-                SquareButtonWidget explorerBtn = new SquareButtonWidget.Builder().entranceAnimation(false).imagePath("explorer.png").hint("File Explorer").onClick(() -> openFileExplorerScreen(screen)).build();
-                explorerBtn.setPosition(startX + 2 * (buttonSize + spacing), buttonY);
-                widgetHolder.remotely$addWidget(explorerBtn);
-            }
-            case "Normal" -> {
-                int buttonX = anchorX + 1;
-                int buttonY = getAnchoredY(screen, anchorY, anchorHeight, 4, 18, isTitleScreen);
-                int smallButtonWidth = 50;
-                int largeButtonWidth = 100;
-                int gap = 5;
-                int totalWidth = smallButtonWidth * 2 + largeButtonWidth + gap * 2;
-                int excessWidth = totalWidth - 200;
-                largeButtonWidth -= excessWidth;
-
-                AnimatedButton serverBtn = new AnimatedButton.Builder().entranceAnimation(false).label("Servers").onClick(() -> openServerManagerScreen(screen)).size(smallButtonWidth, 18).build();
-                serverBtn.setPosition(buttonX, buttonY);
-                widgetHolder.remotely$addWidget(serverBtn);
-
-                AnimatedButton explorerBtn = new AnimatedButton.Builder().entranceAnimation(false).label("File Explorer").onClick(() -> openFileExplorerScreen(screen)).size(largeButtonWidth, 18).build();
-                explorerBtn.setPosition(buttonX + smallButtonWidth + gap, buttonY);
-                widgetHolder.remotely$addWidget(explorerBtn);
-
-                AnimatedButton terminalBtn = new AnimatedButton.Builder().entranceAnimation(false).label("Terminal").onClick(() -> openMultiTerminalScreen(screen)).size(smallButtonWidth, 18).build();
-                terminalBtn.setPosition(buttonX + smallButtonWidth + largeButtonWidth + gap * 2, buttonY);
-                widgetHolder.remotely$addWidget(terminalBtn);
-            }
-        }
+        };
     }
 
-    public static void addQuickServerButton(Screen screen, AbstractButton anchorButton) {
-        if (anchorButton == null || !QuickServerManager.shouldShowGameButton()
-            || !(screen instanceof ICustomWidgetHolder widgetHolder)) return;
+    private record Menu(String style, Layout layout) { }
 
-        //#if MC >= 1.19.4
-        int anchorX = anchorButton.getX();
-        int anchorY = anchorButton.getY();
-        int anchorHeight = anchorButton.getHeight();
-        //#else
-        //$$ int anchorX = anchorButton.x;
-        //$$ int anchorY = anchorButton.y;
-        //$$ int anchorHeight = anchorButton.getHeight();
-        //#endif
+    private record Control(AbstractButton button, Widget widget, int width, int height) {
+        boolean attach(Screen screen) {
+            if (button != null) {
+                if (screen.children().contains(button)) return false;
+                ((ScreenAccessor) screen).remotely$addRenderableWidget(button);
+            } else {
+                ICustomWidgetHolder holder = (ICustomWidgetHolder) screen;
+                if (holder.remotely$getWidgets().contains(widget)) return false;
+                holder.remotely$addWidget(widget);
+            }
+            return true;
+        }
 
-        switch (mainMenuStyle) {
-            case "Minimal" -> {
-                int spacing = 4;
-                int buttonSize = 18;
-                int startX = anchorX + 1;
-                int buttonY = getAnchoredY(screen, anchorY, anchorHeight, 4, 18, false);
-                SquareButtonWidget quickButton = new SquareButtonWidget.Builder().entranceAnimation(false).imagePath("duplicate.png").hint(QuickServerManager.isInQuickServer() ? "Terminal" : "Quick Server").onClick(() -> QuickServerManager.activateGameButton(screen)).build();
-                quickButton.setPosition(startX + 3 * (buttonSize + spacing), buttonY);
-                widgetHolder.remotely$addWidget(quickButton);
-            }
-            case "Normal" -> {
-                int buttonY = getAnchoredY(screen, anchorY, anchorHeight, 4, 18, false);
-                AnimatedButton quickButton = new AnimatedButton.Builder().entranceAnimation(false).label(QuickServerManager.isInQuickServer() ? "Terminal" : "Quick Server").onClick(() -> QuickServerManager.activateGameButton(screen)).size(100, 18).build();
-                quickButton.setPosition(anchorX + 50, buttonY);
-                widgetHolder.remotely$addWidget(quickButton);
-            }
-            case "Vanilla" -> {
-                int buttonY = getAnchoredY(screen, anchorY, anchorHeight, 5, 20, false);
+        void detach(Screen screen) {
+            if (button != null) ((ScreenAccessor) screen).remotely$removeWidget(button);
+            else ((ICustomWidgetHolder) screen).remotely$getWidgets().remove(widget);
+        }
+
+        void place(Point position, int width) {
+            if (button != null) {
+                button.visible = position != null;
+                if (position == null) return;
                 //#if MC >= 1.19.4
-                AbstractButton quickButton = Button.builder(Component.literal(QuickServerManager.isInQuickServer() ? "Terminal" : "Quick Server"), btn -> QuickServerManager.activateGameButton(screen)).bounds(anchorX + 50, buttonY, 100, 20).build();
-                ((ScreenAccessor) screen).remotely$addRenderableWidget(quickButton);
+                button.setPosition(position.x, position.y);
                 //#else
-                //$$ AbstractButton quickButton = new Button(anchorX + 50, buttonY, 100, 20, Component.literal(QuickServerManager.isInQuickServer() ? "Terminal" : "Quick Server"), btn -> QuickServerManager.activateGameButton(screen));
-                //$$ ((ScreenAccessor) screen).remotely$addRenderableWidget(quickButton);
+                //$$ button.x = position.x;
+                //$$ button.y = position.y;
                 //#endif
+                button.setWidth(width);
+            } else {
+                widget.setVisible(position != null);
+                if (position != null) widget.setPosition(position.x, position.y);
             }
         }
     }
 
-    private static int getAnchoredY(Screen screen, int anchorY, int anchorHeight, int offset, int buttonHeight, boolean isTitleScreen) {
-        int buttonY = anchorY + anchorHeight + offset;
-        if (!isTitleScreen) return buttonY;
+    static final class Layout {
+        private final List<Control> controls;
+        private final int inset;
+        private final int gap;
+        private final boolean status;
+        private List<Box> occupied = List.of();
+        private int nativeCount;
+        private int screenWidth = -1;
+        private int screenHeight = -1;
 
-        int topMargin = 6;
-        int bottomY = screen.height - buttonHeight - topMargin;
-        if (buttonY <= bottomY) return Math.max(topMargin, buttonY);
+        private Layout(List<Control> controls, int inset, int gap, boolean status) {
+            this.controls = controls;
+            this.inset = inset;
+            this.gap = gap;
+            this.status = status;
+        }
 
-        int aboveY = anchorY - offset - buttonHeight;
-        if (aboveY >= topMargin) return aboveY;
+        void update(Screen screen) {
+            boolean attached = false;
+            for (Control control : controls) attached |= control.attach(screen);
+            if (!attached && screen.width == screenWidth && screen.height == screenHeight && matches(screen)) return;
+            screenWidth = screen.width;
+            screenHeight = screen.height;
 
-        return Math.max(topMargin, bottomY);
+            List<Box> nativeBounds = new ArrayList<>();
+            Box anchor = null;
+            Box fallback = null;
+            boolean title = screen instanceof TitleScreen;
+            for (Object child : screen.children()) {
+                if (!(child instanceof AbstractWidget widget) || !obstacle(widget)) continue;
+                Box bounds = Box.of(widget);
+                nativeBounds.add(bounds);
+                if (widget instanceof AbstractButton button && anchor == null && isAnchor(button, title)) anchor = bounds;
+                if (bounds.height >= 18 && bounds.width >= 48 && (fallback == null || bounds.y > fallback.y)) fallback = bounds;
+            }
+            nativeCount = nativeBounds.size();
+            if (title) nativeBounds.add(new Box(screen.width / 2 - 128, 30, 256, 51));
+            occupied = nativeBounds;
+            if (anchor == null) anchor = fallback;
+            if (anchor == null) {
+                for (Control control : controls) control.place(null, control.width);
+                return;
+            }
+
+            int count = controls.size();
+            int height = controls.get(0).height;
+            int[] widths = new int[count];
+            for (int i = 0; i < count; i++) widths[i] = status ? Math.min(controls.get(i).width, screenWidth - 2 * MARGIN) : controls.get(i).width;
+            for (int columns = count; columns > 0; columns--) {
+                int rowWidth = 0;
+                int width = 0;
+                for (int i = 0; i < count; i++) {
+                    if (i % columns == 0) rowWidth = widths[i];
+                    else rowWidth += gap + widths[i];
+                    width = Math.max(width, rowWidth);
+                }
+                int rows = (count + columns - 1) / columns;
+                Point origin = find(anchor, width, rows * (height + gap) - gap);
+                if (origin == null) continue;
+                int x = origin.x;
+                for (int i = 0; i < count; i++) {
+                    controls.get(i).place(new Point(x, origin.y + i / columns * (height + gap)), widths[i]);
+                    x = (i + 1) % columns == 0 ? origin.x : x + widths[i] + gap;
+                }
+                return;
+            }
+            for (Control control : controls) control.place(null, control.width);
+        }
+
+        private boolean obstacle(AbstractWidget widget) {
+            if (!widget.visible || widget.getWidth() <= 0 || widget.getHeight() <= 0) return false;
+            for (Control control : controls) if (control.button == widget) return false;
+            return true;
+        }
+
+        private boolean matches(Screen screen) {
+            int index = 0;
+            for (Object child : screen.children()) {
+                if (!(child instanceof AbstractWidget widget) || !obstacle(widget)) continue;
+                if (index >= nativeCount || !occupied.get(index++).matches(widget)) return false;
+            }
+            return index == nativeCount;
+        }
+
+        private Point find(Box anchor, int width, int height) {
+            int maxX = screenWidth - MARGIN - width;
+            int maxY = screenHeight - MARGIN - height;
+            if (width <= 0 || maxX < MARGIN || maxY < MARGIN) return null;
+            int alignedX = Math.max(MARGIN, Math.min(maxX, anchor.x + inset));
+            int below = anchor.bottom() + gap;
+            if (fits(alignedX, below, width, height)) return new Point(alignedX, below);
+
+            List<Integer> candidatesX = new ArrayList<>(List.of(alignedX, MARGIN, maxX));
+            List<Integer> candidatesY = new ArrayList<>(List.of(Math.max(MARGIN, Math.min(maxY, below)), MARGIN, maxY));
+            for (Box box : occupied) {
+                candidatesX.add(box.right() + CLEARANCE);
+                candidatesX.add(box.x - CLEARANCE - width);
+                candidatesY.add(box.bottom() + CLEARANCE);
+                candidatesY.add(box.y - CLEARANCE - height);
+            }
+            Point best = null;
+            int distance = Integer.MAX_VALUE;
+            for (int y : candidatesY) {
+                if (y < MARGIN || y > maxY) continue;
+                for (int x : candidatesX) {
+                    int score = Math.abs(x - alignedX) + Math.abs(y - below);
+                    if (score >= distance || !fits(x, y, width, height)) continue;
+                    best = new Point(x, y);
+                    distance = score;
+                }
+            }
+            return best;
+        }
+
+        private boolean fits(int x, int y, int width, int height) {
+            int right = x + width;
+            int bottom = y + height;
+            if (x < MARGIN || y < MARGIN || right > screenWidth - MARGIN || bottom > screenHeight - MARGIN) return false;
+            for (Box box : occupied) {
+                if (x < box.right() + CLEARANCE && right + CLEARANCE > box.x && y < box.bottom() + CLEARANCE && bottom + CLEARANCE > box.y) return false;
+            }
+            return true;
+        }
+    }
+
+    private static boolean isAnchor(AbstractButton button, boolean title) {
+        String primary = title ? "menu.options" : "menu.returnToMenu";
+        //#if MC >= 1.19.4
+        if (button.getMessage().getContents() instanceof TranslatableContents contents) {
+            return contents.getKey().equals(primary) || !title && contents.getKey().equals("menu.disconnect");
+        }
+        //#endif
+        String text = button.getMessage().getString();
+        return text.equals(I18n.get(primary)) || !title && text.equals(I18n.get("menu.disconnect"));
+    }
+
+    private record Point(int x, int y) { }
+
+    private record Box(int x, int y, int width, int height) {
+        static Box of(AbstractWidget widget) {
+            //#if MC >= 1.19.4
+            return new Box(widget.getX(), widget.getY(), widget.getWidth(), widget.getHeight());
+            //#else
+            //$$ return new Box(widget.x, widget.y, widget.getWidth(), widget.getHeight());
+            //#endif
+        }
+
+        boolean matches(AbstractWidget widget) {
+            //#if MC >= 1.19.4
+            return x == widget.getX() && y == widget.getY() && width == widget.getWidth() && height == widget.getHeight();
+            //#else
+            //$$ return x == widget.x && y == widget.y && width == widget.getWidth() && height == widget.getHeight();
+            //#endif
+        }
+
+        int right() { return x + width; }
+        int bottom() { return y + height; }
     }
 
     private static void openServerManagerScreen(Screen screen) {

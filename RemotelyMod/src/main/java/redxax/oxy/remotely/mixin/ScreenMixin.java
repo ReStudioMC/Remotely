@@ -16,7 +16,9 @@ import net.minecraft.client.gui.screens.dialog.DialogScreen;
 //#else
 import com.mojang.blaze3d.vertex.PoseStack;
 //#endif
+import net.minecraft.client.gui.screens.PauseScreen;
 import net.minecraft.client.gui.screens.Screen;
+import net.minecraft.client.gui.screens.TitleScreen;
 import net.minecraft.network.chat.Component;
 //#if MC >= 1.21.1
 import net.minecraft.network.chat.numbers.NumberFormat;
@@ -162,6 +164,20 @@ public abstract class ScreenMixin implements ICustomWidgetHolder {
     //#else
     //$$     method = "renderWithTooltip",
     //#endif
+        at = @At("HEAD")
+    )
+    private void remotely$placeMenu(CallbackInfo ci) {
+        InitializationManager.menuRendered((Screen) (Object) this);
+    }
+
+    @Inject(
+    //#if MC >= 26.1
+        method = "extractRenderStateWithTooltipAndSubtitles",
+    //#elseif MC >= 1.21.10
+    //$$     method = "renderWithTooltipAndSubtitles",
+    //#else
+    //$$     method = "renderWithTooltip",
+    //#endif
         at = @At("TAIL")
     )
     //#if MC >= 26.1
@@ -171,10 +187,7 @@ public abstract class ScreenMixin implements ICustomWidgetHolder {
     //#else
     //$$ private void render(PoseStack guiGraphics, int mouseX, int mouseY, float f, CallbackInfo ci) {
     //#endif
-        if (!InitializationManager.isReady()) {
-            InitializationManager.menuRendered((Screen) (Object) this);
-            return;
-        }
+        if (!InitializationManager.isReady()) return;
         Config.tickTime();
         CursorUtils.tick();
         globalCursorAnimatedColor = CursorUtils.blendColor();
@@ -183,6 +196,7 @@ public abstract class ScreenMixin implements ICustomWidgetHolder {
 
         boolean hasWidgets = !remotely$customWidgets.isEmpty();
         boolean renderCursor = Config.customMouse && !(((Object) this) instanceof RematrixScreen);
+        boolean nativeMenu = (Object) this instanceof TitleScreen || (Object) this instanceof PauseScreen;
 
         boolean renderPinned = !(((Object) this) instanceof RematrixScreen);
 
@@ -204,16 +218,16 @@ public abstract class ScreenMixin implements ICustomWidgetHolder {
             //#if MC >= 26.1
             var pose = guiGraphics.pose();
             pose.pushMatrix();
-            pose.identity();
+            if (!nativeMenu) pose.identity();
             //#endif
             //#if MC >= 1.21.6 && MC < 26.1
             //$$ var pose = guiGraphics.pose();
             //$$ pose.pushMatrix();
-            //$$ pose.identity();
+            //$$ if (!nativeMenu) pose.identity();
             //#endif
             //#if MC < 1.21.6 && MC < 26.1
             //$$ guiGraphics.pose().pushPose();
-            //$$ guiGraphics.pose().last().pose().identity();
+            //$$ if (!nativeMenu) guiGraphics.pose().last().pose().identity();
             //#endif
 
             //#if MC >= 26.1
@@ -244,14 +258,17 @@ public abstract class ScreenMixin implements ICustomWidgetHolder {
                     float mouseScale = mcScale / reScale;
                     //#if MC >= 26.1
                     pose.pushMatrix();
+                    if (nativeMenu) pose.identity();
                     pose.scale(renderScale, renderScale);
                     //#endif
                     //#if MC >= 1.21.6 && MC < 26.1
                     //$$ pose.pushMatrix();
+                    //$$ if (nativeMenu) pose.identity();
                     //$$ pose.scale(renderScale, renderScale);
                     //#endif
                     //#if MC < 1.21.6 && MC < 26.1
                     //$$ guiGraphics.pose().pushPose();
+                    //$$ if (nativeMenu) guiGraphics.pose().last().pose().identity();
                     //$$ guiGraphics.pose().scale(renderScale, renderScale, 1f);
                     //#endif
                     //#if MC >= 26.1

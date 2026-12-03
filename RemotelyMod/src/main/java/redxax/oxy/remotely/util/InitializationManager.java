@@ -9,7 +9,6 @@ import net.minecraft.client.gui.components.Tooltip;
 import net.minecraft.client.gui.screens.PauseScreen;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.gui.screens.TitleScreen;
-import net.minecraft.client.resources.language.I18n;
 import net.minecraft.network.chat.Component;
 import org.apache.logging.log4j.LogManager;
 import redxax.oxy.remotely.DesktopRemotelyComposition;
@@ -40,6 +39,7 @@ public final class InitializationManager {
     private static Screen openParent;
     private static Screen statusScreen;
     private static AbstractButton statusButton;
+    private static ScreenInitHelper.Layout statusLayout;
     private static boolean statusFailed;
 
     private InitializationManager() {
@@ -54,7 +54,12 @@ public final class InitializationManager {
     }
 
     public static void menuRendered(Screen screen) {
-        if (screen instanceof TitleScreen || screen instanceof PauseScreen) rendered();
+        if (stopping || !(screen instanceof TitleScreen || screen instanceof PauseScreen)) return;
+        if (isReady()) ScreenInitHelper.ensureMenuButtons(screen);
+        else {
+            rendered();
+            updateStatus(screen);
+        }
     }
 
     public static void gameRendered() {
@@ -117,16 +122,13 @@ public final class InitializationManager {
         }
         if (isReady()) {
             clearStatus();
-            ScreenInitHelper.ensureMenuButtons(screen);
             if (openRequested) {
                 Screen parent = openParent;
                 openRequested = false;
                 openParent = null;
                 if (screen == parent) startup.session().client().openServerManager(parent);
             }
-        } else {
-            updateStatus(screen);
-        }
+        } else if (screen != statusScreen) clearStatus();
         return isReady();
     }
 
@@ -201,38 +203,19 @@ public final class InitializationManager {
     }
 
     private static void updateStatus(Screen screen) {
-        if (!(screen instanceof TitleScreen) && !(screen instanceof PauseScreen)) {
-            clearStatus();
-            return;
-        }
         if (statusScreen != screen) {
             clearStatus();
             statusScreen = screen;
-            String options = I18n.get(screen instanceof TitleScreen ? "menu.options" : "menu.returnToMenu");
-            String disconnect = I18n.get("menu.disconnect");
-            AbstractButton anchor = screen.children().stream().filter(AbstractButton.class::isInstance).map(AbstractButton.class::cast)
-                    .filter(button -> button.getMessage().getString().equals(options) || screen instanceof PauseScreen && button.getMessage().getString().equals(disconnect))
-                    .findFirst().orElse(null);
-            if (anchor == null) return;
             //#if MC >= 1.19.4
-            int x = anchor.getX();
-            int y = anchor.getY();
+            statusButton = Button.builder(Component.literal("Starting Remotely"), button -> {}).bounds(0, 0, 200, 20).build();
             //#else
-            //$$ int x = anchor.x;
-            //$$ int y = anchor.y;
-            //#endif
-            int below = y + anchor.getHeight() + 5;
-            int buttonY = below + 20 <= screen.height - 6 ? below : Math.max(6, y - 25);
-            //#if MC >= 1.19.4
-            statusButton = Button.builder(Component.literal("Starting Remotely"), button -> {}).bounds(x, buttonY, 200, 20).build();
-            //#else
-            //$$ statusButton = new Button(x, buttonY, 200, 20, Component.literal("Starting Remotely"), button -> {});
+            //$$ statusButton = new Button(0, 0, 200, 20, Component.literal("Starting Remotely"), button -> {});
             //#endif
             statusButton.active = false;
             statusFailed = false;
-            ((ScreenAccessor) screen).remotely$addRenderableWidget(statusButton);
+            statusLayout = ScreenInitHelper.statusLayout(statusButton);
         }
-        if (statusButton == null) return;
+        statusLayout.update(screen);
         if (!statusFailed && startup.state() == State.FAILED) {
             statusFailed = true;
             statusButton.setMessage(Component.literal("Remotely Could Not Start"));
@@ -246,6 +229,7 @@ public final class InitializationManager {
         if (statusScreen != null && statusButton != null) ((ScreenAccessor) statusScreen).remotely$removeWidget(statusButton);
         statusScreen = null;
         statusButton = null;
+        statusLayout = null;
     }
 
     private static Screen currentScreen() {
