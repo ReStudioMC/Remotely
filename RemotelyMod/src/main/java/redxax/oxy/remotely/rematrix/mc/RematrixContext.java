@@ -24,9 +24,11 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Objects;
+import java.util.Queue;
 import java.util.Set;
 import java.util.UUID;
 import java.util.WeakHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import net.minecraft.client.Minecraft;
@@ -172,6 +174,7 @@ import restudio.rescreen.util.ResourceManager;
 
 public final class RematrixContext implements ReContext {
     private static final Map<BufferedImage, CachedTexture> TEXTURE_CACHE = Collections.synchronizedMap(new WeakHashMap<>());
+    private static final Queue<Runnable> RETIRED_TEXTURES = new ConcurrentLinkedQueue<>();
     private static final int STYLED_TEXT_CACHE_LIMIT = 4_096;
     private static final Map<StyledTextKey, FormattedCharSequence> STYLED_TEXT_CACHE = new LinkedHashMap<>(256, 0.75f, true);
     private static final Consumer<BufferedImage> IMAGE_RELEASE_LISTENER = RematrixContext::releaseTexture;
@@ -193,6 +196,7 @@ public final class RematrixContext implements ReContext {
     private static final Map<RoundedKey, int[]> ROUNDED_CACHE = new LinkedHashMap<>(64, 0.75f, true);
     private static final Map<GradientKey, int[]> GRADIENT_CACHE = new LinkedHashMap<>(64, 0.75f, true);
     private static int roundedValues;
+    private static long nextTextureId;
 
     static {
         ResourceManager.getInstance().addImageReleaseListener(IMAGE_RELEASE_LISTENER);
@@ -2641,7 +2645,7 @@ public final class RematrixContext implements ReContext {
     //$$ }
     //#endif
 
-    private record CachedTexture(ReTextureHandle handle, DynamicTexture texture, NativeImage image, long revision) {
+    private record CachedTexture(ReTextureHandle handle, DynamicTexture texture, NativeImage image, Runnable release, long revision) {
     }
 
     static void resourcesReloaded() {
@@ -2649,29 +2653,29 @@ public final class RematrixContext implements ReContext {
         NATIVE_ITEMS.clear(); NATIVE_ENTITIES.clear();
         entityCacheLevel = null;
         Throwable failure = MinecraftModels.release(null, PREVIEW_PARTICLES::close);
-        List<CachedTexture> released;
-        synchronized (TEXTURE_CACHE) { released = List.copyOf(TEXTURE_CACHE.values()); TEXTURE_CACHE.clear(); }
-        for (CachedTexture texture : released) failure = MinecraftModels.release(failure, () -> closeTexture(texture));
+        retireTextures();
         MinecraftModels.throwFailure(failure);
     }
 
-    private static void releaseTexture(BufferedImage image) {
-        CachedTexture cached;
+    private static void retireTextures() {
         synchronized (TEXTURE_CACHE) {
-            cached = TEXTURE_CACHE.remove(image);
-        }
-        if (cached != null) {
-            closeTexture(cached);
+            for (CachedTexture texture : TEXTURE_CACHE.values()) RETIRED_TEXTURES.add(texture.release());
+            TEXTURE_CACHE.clear();
         }
     }
 
-    private static void closeTexture(CachedTexture cached) {
-        Minecraft minecraft = Minecraft.getInstance();
-        if (minecraft.isSameThread()) {
-            cached.texture().close();
-        } else {
-            minecraft.execute(cached.texture()::close);
+    private static void releaseTexture(BufferedImage image) {
+        synchronized (TEXTURE_CACHE) {
+            CachedTexture cached = TEXTURE_CACHE.remove(image);
+            if (cached != null) RETIRED_TEXTURES.add(cached.release());
         }
+    }
+
+    static void endTextureFrame() {
+        Throwable failure = null;
+        Runnable release;
+        while ((release = RETIRED_TEXTURES.poll()) != null) failure = MinecraftModels.release(failure, release);
+        MinecraftModels.throwFailure(failure);
     }
 
     private final class McTextureCache implements ReTextureCache {
@@ -2688,7 +2692,7 @@ public final class RematrixContext implements ReContext {
                 if (again != null && again.image().getWidth() == image.getWidth() && again.image().getHeight() == image.getHeight()) {
                     writeNativeImage(image, again.image());
                     again.texture().upload();
-                    CachedTexture updated = new CachedTexture(again.handle(), again.texture(), again.image(), revision);
+                    CachedTexture updated = new CachedTexture(again.handle(), again.texture(), again.image(), again.release(), revision);
                     TEXTURE_CACHE.put(image, updated);
                     return updated.handle();
                 }
@@ -2703,20 +2707,20 @@ public final class RematrixContext implements ReContext {
                 //$$ DynamicTexture dynamicTexture = new DynamicTexture(nativeImage);
                 //#endif
                 TextureManager textureManager = Minecraft.getInstance().getTextureManager();
+                String path = "img_" + ++nextTextureId;
                 //#if MC >= 1.21.11 || MC >= 26.1
-                Identifier id = Identifier.fromNamespaceAndPath("rematrix", "img_" + System.identityHashCode(image));
-                textureManager.register(id, dynamicTexture);
+                Identifier id = Identifier.fromNamespaceAndPath("rematrix", path);
                 //#endif
                 //#if MC < 1.21.11 && MC >= 1.21.1
-                //$$ ResourceLocation id = ResourceLocation.fromNamespaceAndPath("rematrix", "img_" + System.identityHashCode(image));
-                //$$ textureManager.register(id, dynamicTexture);
+                //$$ ResourceLocation id = ResourceLocation.fromNamespaceAndPath("rematrix", path);
                 //#endif
                 //#if MC < 1.21.1
-                //$$ ResourceLocation id = new ResourceLocation("rematrix", "img_" + System.identityHashCode(image));
-                //$$ textureManager.register(id, dynamicTexture);
+                //$$ ResourceLocation id = new ResourceLocation("rematrix", path);
                 //#endif
+                textureManager.register(id, dynamicTexture);
                 ReTextureHandle handle = new ReTextureHandle(id, width, height);
-                TEXTURE_CACHE.put(image, new CachedTexture(handle, dynamicTexture, nativeImage, revision));
+                TEXTURE_CACHE.put(image, new CachedTexture(handle, dynamicTexture, nativeImage, () -> textureManager.release(id), revision));
+                if (again != null) RETIRED_TEXTURES.add(again.release());
                 return handle;
             }
         }
@@ -2746,12 +2750,7 @@ public final class RematrixContext implements ReContext {
 
         @Override
         public void clear() {
-            List<CachedTexture> cachedTextures;
-            synchronized (TEXTURE_CACHE) {
-                cachedTextures = new ArrayList<>(TEXTURE_CACHE.values());
-                TEXTURE_CACHE.clear();
-            }
-            cachedTextures.forEach(RematrixContext::closeTexture);
+            retireTextures();
         }
     }
 

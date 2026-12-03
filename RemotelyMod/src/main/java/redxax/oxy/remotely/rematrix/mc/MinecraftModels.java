@@ -380,6 +380,16 @@ public final class MinecraftModels {
         finally { submissions.remove(submission); }
     }
 
+    public static void endGuiFrame() {
+        //#if MC >= 1.21.6
+        Throwable failure = release(null, MinecraftModels::endFrame);
+        failure = release(failure, RematrixContext::endTextureFrame);
+        throwFailure(failure);
+        //#else
+        //$$ RematrixContext.endTextureFrame();
+        //#endif
+    }
+
     public static void endFrame() {
         Throwable failure = null;
         if (backend != null && (submitted || !submissions.isEmpty())) failure = release(failure, backend::endFrame);
@@ -426,6 +436,7 @@ public final class MinecraftModels {
         generation++; worldGeneration++;
         if (closing != null) failure = release(failure, closing::close);
         failure = release(failure, RematrixContext::resourcesReloaded);
+        failure = release(failure, RematrixContext::endTextureFrame);
         throwFailure(failure);
     }
 

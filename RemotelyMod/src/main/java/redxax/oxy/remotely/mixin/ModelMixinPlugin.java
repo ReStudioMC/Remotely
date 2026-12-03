@@ -17,9 +17,9 @@ public final class ModelMixinPlugin implements IMixinConfigPlugin {
         //#if MC >= 1.21.6
         return List.of("ModelGuiFrameMixin", "ModelGuiRendererMixin", "ModelGuiStateMixin", "accessor.ModelGuiAccessor");
         //#elseif MC < 1.21.5
-        //$$ return List.of("ModelGlStateMixin", "accessor.ModelEntityAccessor", "accessor.ModelLightAccessor");
+        //$$ return List.of("ModelGuiFrameMixin", "ModelGlStateMixin", "accessor.ModelEntityAccessor", "accessor.ModelLightAccessor");
         //#else
-        //$$ return List.of("accessor.ModelEntityAccessor");
+        //$$ return List.of("ModelGuiFrameMixin", "accessor.ModelEntityAccessor");
         //#endif
     }
     @Override public void preApply(String targetClassName, ClassNode targetClass, String mixinClassName, IMixinInfo info) { }
