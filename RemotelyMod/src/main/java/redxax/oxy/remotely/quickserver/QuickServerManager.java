@@ -9,6 +9,7 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.screens.ConnectScreen;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.gui.screens.TitleScreen;
+import net.minecraft.client.gui.screens.worldselection.SelectWorldScreen;
 import net.minecraft.client.multiplayer.ServerData;
 import net.minecraft.client.multiplayer.resolver.ServerAddress;
 import net.minecraft.client.server.IntegratedServer;
@@ -22,6 +23,7 @@ import redxax.oxy.remotely.servers.JvmReProxyConnectorCapability;
 import restudio.rebase.Rebase;
 import restudio.rebase.backend.FileSystemProvider;
 import restudio.rebase.backend.impl.LocalHostFileSystem;
+import restudio.rebase.controller.ControllerClients;
 import restudio.rebase.instance.Instance;
 import restudio.rebase.instance.InstanceFactory;
 import restudio.rebase.instance.InstanceManager;
@@ -30,6 +32,8 @@ import restudio.rebase.instance.InstanceState;
 import restudio.rebase.instance.loaders.ModLoader;
 import restudio.rebase.localcontrol.LocalServerControllerClient;
 import restudio.rebase.localcontrol.LocalServerControllerModels;
+import restudio.rebase.platform.jvm.JvmAsyncBridge;
+import restudio.rebase.process.ManagedProcessController;
 import restudio.rebase.resource.ResourceMetadata;
 import restudio.rebase.resource.provider.IResourceProvider;
 import restudio.rebase.resource.provider.OnlineResource;
@@ -48,6 +52,8 @@ import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -67,11 +73,10 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -111,18 +116,12 @@ public final class QuickServerManager {
     private static final Set<String> BASE_DEPENDENCY_MOD_IDS = Set.of("minecraft", "neoforge", "forge", "fabricloader", "fabric_loader", "quilt_loader", "quiltloader");
     private static final Set<String> activeQuickServers = ConcurrentHashMap.newKeySet();
     private static final Set<String> activeDisconnectStops = ConcurrentHashMap.newKeySet();
-    private static final Map<String, AtomicBoolean> activeTasks = new ConcurrentHashMap<>();
-    private static final AtomicBoolean ownerTransferInProgress = new AtomicBoolean(false);
+    private static final Map<String, WorldTask> activeTasks = new ConcurrentHashMap<>();
+    private static volatile WorldContext observedWorld;
     private static volatile String precreatedWorldId = "";
     private static volatile String activeQuickServerInstanceId = "";
     private static volatile String connectedQuickServerInstanceId = "";
-    private static volatile IntegratedServer pendingOwnerTransferServer;
-    private static volatile String pendingOwnerTransferAddress = "";
-    private static volatile long pendingOwnerTransferDeadlineMillis = 0L;
-    private static volatile String pendingOwnerConnectAddress = "";
-    private static volatile long pendingOwnerConnectAfterMillis = 0L;
-    private static final AtomicBoolean ownerConnectStarted = new AtomicBoolean(false);
-    private static volatile long quickServerJoinCleanupUntilMillis = 0L;
+    private static volatile OwnerTransfer ownerTransfer;
 
     private QuickServerManager() {
     }
@@ -143,15 +142,6 @@ public final class QuickServerManager {
             change(notification, "Quick Server Unavailable", "Open A Singleplayer World First", Notification.Type.WARN, null, false);
             return;
         }
-        Instance mapped = findMappedInstance(world);
-        if (mapped != null && isLocalServerRunning(mapped)) {
-            mapped.setState(InstanceState.RUNNING);
-            setActiveQuickServer(mapped);
-            registerTerminalTab(mapped);
-            stateConsumer.accept("Online");
-            connectOwnerToLocalServer(mapped);
-            return;
-        }
         runForWorld(world, stateConsumer, true);
     }
 
@@ -170,8 +160,6 @@ public final class QuickServerManager {
     public static void clientTick() {
         precreateForCurrentWorld();
         advanceOwnerTransfer();
-        advanceOwnerConnect();
-        clearJoinHandoffScreen();
         handleOwnerDisconnect();
     }
 
@@ -250,50 +238,67 @@ public final class QuickServerManager {
         return true;
     }
 
-    public static void runForWorld(WorldContext world, Consumer<String> stateConsumer, boolean startServer) {
-        AtomicBoolean running = activeTasks.computeIfAbsent(world.worldId(), id -> new AtomicBoolean(false));
-        Notification notification = new Notification.Builder().message("Quick Server").description(world.worldName()).type(Notification.Type.INFO).loading(true).autoSlideOut(false).build();
-        if (!running.compareAndSet(false, true)) {
-            if (recoverRunningQuickServer(world, stateConsumer, notification)) {
-                running.set(false);
-                return;
+    private static void runForWorld(WorldContext world, Consumer<String> stateConsumer, boolean startServer) {
+        WorldTask task = new WorldTask(startServer, new CompletableFuture<>());
+        WorldTask active = activeTasks.putIfAbsent(world.worldId(), task);
+        if (active != null) {
+            if (startServer && !active.startServer()) {
+                stateConsumer.accept("Starting");
+                active.finished().thenRun(() -> Minecraft.getInstance().execute(() -> {
+                    if (Minecraft.getInstance().getSingleplayerServer() == world.server()) {
+                        runForWorld(world, stateConsumer, true);
+                    } else {
+                        stateConsumer.accept("Unavailable");
+                    }
+                }));
             }
-            stateConsumer.accept("Starting");
-            change(notification, "Quick Server", "Already Working", Notification.Type.INFO, null, false);
             return;
         }
+        Notification notification = new Notification.Builder().message("Quick Server").description(world.worldName()).type(Notification.Type.INFO).loading(true).autoSlideOut(false).build();
         stateConsumer.accept(startServer ? "Starting" : "Syncing");
         CompletableFuture.runAsync(() -> {
+            OwnerTransfer transfer = null;
             try {
                 change(notification, startServer ? "Starting Quick Server" : "Preparing Quick Server", world.worldName(), Notification.Type.INFO, null, true);
-                Instance instance = getOrCreateInstance(world);
-                boolean alreadyRunning = isLocalServerRunning(instance);
-                boolean serverDirty = isServerDirty(instance);
-                if (!alreadyRunning && serverDirty) {
-                    change(notification, startServer ? "Recovering World" : "Recovery Pending", instance.getName(), Notification.Type.INFO, null, true);
-                    resolveDirtyWorldState(world, instance, notification, startServer);
-                    serverDirty = isServerDirty(instance);
+                Instance existing = findMappedInstance(world);
+                LocalServerControllerModels.StatusResponse status = existing == null ? null : LocalServerControllerClient.status(existing);
+                if (existing != null && !startServer && !currentStatus(existing, status)) {
+                    change(notification, "Quick Server Preparation Deferred", "Server Status Is Unavailable", Notification.Type.INFO, null, false);
+                    return;
                 }
-                if (!alreadyRunning) {
-                    if (serverDirty) {
-                        throw new IOException("Original World Recovery Is Still Pending");
-                    }
-                    change(notification, "Syncing World", world.worldName(), Notification.Type.INFO, null, true);
-                    syncWorldToServer(world, instance);
+                boolean alreadyStarted = existing != null && isServerActive(currentStatus(existing, status) ? status : readStatus(existing));
+                Instance instance = alreadyStarted ? existing : getOrCreateInstance(world, existing);
+                if (!alreadyStarted) {
+                    requireCurrentWorld(world);
                     syncMods(instance, notification);
                     syncSupportFiles(instance, notification);
                     ensureDynamicServerPort(instance, notification);
                     prepareServer(instance, notification);
                 }
                 if (startServer) {
-                    change(notification, "Starting Server", instance.getName(), Notification.Type.INFO, null, true);
-                    markServerDirty(instance);
-                    startLocalServer(instance, notification);
+                    if (alreadyStarted) awaitServerReady(instance, notification);
+                    else if (isServerActive(readStatus(instance))) throw new IOException("Quick Server Started While Preparing The World");
+                    boolean legacyDirty = !alreadyStarted && instance.getSettings().getProperty(SYNC_STATE_KEY) == null && serverWorldLooksNewer(instance);
+                    change(notification, "Closing Singleplayer World", world.worldName(), Notification.Type.INFO, null, true);
+                    transfer = new OwnerTransfer(world.server(), new QuickServerJoinScreen(), new CompletableFuture<>(), System.nanoTime() + TimeUnit.SECONDS.toNanos(60));
+                    closeWorld(transfer);
+                    if (!alreadyStarted) {
+                        if (isServerActive(readStatus(instance))) throw new IOException("Quick Server Started While Preparing The World");
+                        resolveDirtyWorldState(world, instance, notification, legacyDirty);
+                        change(notification, "Syncing World", world.worldName(), Notification.Type.INFO, null, true);
+                        QuickServerSyncManager.syncWorldToServer(instance, world.worldPath());
+                        change(notification, "Starting Server", instance.getName(), Notification.Type.INFO, null, true);
+                        markServerDirty(instance);
+                        startLocalServer(instance, notification);
+                    } else if (isServerDirty(instance) && sourceChangedAfterDirty(instance)) {
+                        backupSourceWorld(world, instance);
+                    }
                     setActiveQuickServer(instance);
                     registerTerminalTab(instance);
-                    stateConsumer.accept("Online");
-                    change(notification, "Joining Server", "127.0.0.1:" + instance.getPort(), Notification.Type.INFO, null, true);
-                    connectOwnerToLocalServer(instance);
+                    Minecraft.getInstance().execute(() -> stateConsumer.accept("Online"));
+                    String localAddress = "127.0.0.1:" + configuredPort(instance);
+                    change(notification, "Joining Server", localAddress, Notification.Type.INFO, null, true);
+                    joinTransferredWorld(transfer, localAddress);
                     if (ReProxyManager.isForwarded(JvmReProxyConnectorCapability.server(instance))) {
                         String address = quickServerAddress(instance);
                         copyAddress(address);
@@ -302,7 +307,6 @@ public final class QuickServerManager {
                         change(notification, "Quick Server Online", "Starting ReProxy", Notification.Type.INFO, null, false);
                         startReProxy(instance, () -> ScreenManager.getInstance().execute(() -> {
                             boolean forwarded = ReProxyManager.isForwarded(JvmReProxyConnectorCapability.server(instance));
-                            stateConsumer.accept("Online");
                             String address = quickServerAddress(instance);
                             if (forwarded) {
                                 copyAddress(address);
@@ -315,32 +319,17 @@ public final class QuickServerManager {
                         }));
                     }
                 } else {
-                    change(notification, "Quick Server Ready", world.worldName(), Notification.Type.SUCCESS, null, false);
+                    change(notification, "Quick Server Prepared", world.worldName(), Notification.Type.SUCCESS, null, false);
                 }
-                instance.save().join();
             } catch (Exception e) {
-                stateConsumer.accept("Unavailable");
+                if (transfer != null) cancelOwnerTransfer(transfer);
+                Minecraft.getInstance().execute(() -> stateConsumer.accept("Unavailable"));
                 change(notification, "Quick Server Failed", cleanMessage(e), Notification.Type.ERROR, null, false, e);
             } finally {
-                running.set(false);
+                activeTasks.remove(world.worldId(), task);
+                task.finished().complete(null);
             }
         });
-    }
-
-    private static boolean recoverRunningQuickServer(WorldContext world, Consumer<String> stateConsumer, Notification notification) {
-        Instance instance = findMappedInstance(world);
-        if (instance == null || !isQuickServer(instance) || !isLocalServerRunning(instance)) {
-            return false;
-        }
-        instance.setState(InstanceState.RUNNING);
-        setActiveQuickServer(instance);
-        registerTerminalTab(instance);
-        stateConsumer.accept("Online");
-        String address = quickServerAddress(instance);
-        copyAddress(address);
-        change(notification, "Quick Server Online", address, Notification.Type.SUCCESS, () -> copyAddress(address), false);
-        connectOwnerToLocalServer(instance);
-        return true;
     }
 
     private static void handleOwnerDisconnect() {
@@ -354,7 +343,7 @@ public final class QuickServerManager {
             return;
         }
         String instanceId = connectedQuickServerInstanceId;
-        if (instanceId.isBlank() || ownerTransferInProgress.get() || !pendingOwnerConnectAddress.isBlank()) {
+        if (instanceId.isBlank() || ownerTransfer != null) {
             return;
         }
         connectedQuickServerInstanceId = "";
@@ -379,12 +368,15 @@ public final class QuickServerManager {
         ScreenManager.getInstance().execute(() -> Notification.error("Quick Server Sync Failed", cleanMessage(failure), failure));
     }
 
-    public static WorldContext currentWorld() {
+    private static WorldContext currentWorld() {
         Minecraft minecraft = Minecraft.getInstance();
         IntegratedServer server = minecraft.getSingleplayerServer();
         if (server == null) {
+            observedWorld = null;
             return null;
         }
+        WorldContext observed = observedWorld;
+        if (observed != null && observed.server() == server) return observed;
         Path worldPath = resolveWorldPath(server);
         if (worldPath == null || !Files.isDirectory(worldPath)) {
             return null;
@@ -392,18 +384,26 @@ public final class QuickServerManager {
         worldPath = worldPath.toAbsolutePath().normalize();
         String worldName = worldPath.getFileName() != null ? worldPath.getFileName().toString() : "World";
         String worldId = stableWorldId(worldPath);
-        return new WorldContext(worldId, worldName, worldPath);
+        observed = new WorldContext(worldId, worldName, worldPath, server);
+        observedWorld = observed;
+        return observed;
     }
 
-    private static Instance getOrCreateInstance(WorldContext world) throws IOException {
-        Instance existing = findMappedInstance(world);
+    private static Instance getOrCreateInstance(WorldContext world, Instance existing) throws IOException {
+        requireCurrentWorld(world);
         if (existing != null) {
             applyRuntimeDefaults(existing, world);
             existing.save().join();
             writeWorldMetadata(world, existing);
             return existing;
         }
-        Path instancePath = QUICK_SERVERS_DIR.resolve(sanitizePathName(world.worldName()) + "-" + world.worldId()).normalize();
+        Path instancePath = quickServerPath(world);
+        if (Files.exists(instancePath, LinkOption.NOFOLLOW_LINKS)) {
+            if (!Files.isDirectory(instancePath, LinkOption.NOFOLLOW_LINKS)) throw new IOException("Quick Server Folder Is Unavailable");
+            try (var contents = Files.list(instancePath)) {
+                if (contents.findAny().isPresent()) throw new IOException("Could Not Recover The Existing Quick Server In " + instancePath);
+            }
+        }
         QuickServerSyncManager.await(LocalHostFileSystem.device().createDirectory(instancePath));
         Instance instance = new Instance(world.worldName() + " | Quick Server", resolveGameVersion(), instancePath.toString());
         instance.setServer(true);
@@ -424,32 +424,60 @@ public final class QuickServerManager {
     }
 
     private static Instance findMappedInstance(WorldContext world) {
-        try {
-            Properties metadata = readWorldMetadata(world.worldPath());
+        InstanceManager manager = InstanceManager.getInstance();
+        Properties metadata = readWorldMetadata(world.worldPath());
+        if (world.worldId().equals(metadata.getProperty("worldId"))) {
             String instanceId = metadata.getProperty("instanceId", "");
-            if (!instanceId.isBlank()) {
-                Instance byId = InstanceManager.getInstance().getInstanceById(instanceId);
-                if (byId != null) {
-                    return byId;
-                }
-            }
-            String instancePath = metadata.getProperty("instancePath", "");
-            if (!instancePath.isBlank()) {
-                Instance loaded = Instance.load(Path.of(instancePath));
-                if (loaded != null) {
-                    InstanceManager.getInstance().registerLocalInstance(loaded);
+            Instance byId = instanceId.isBlank() ? null : manager.getInstanceById(instanceId);
+            if (matchesWorld(byId, world)) return byId;
+        }
+        for (Instance instance : manager.getLocalInstances()) {
+            if (matchesWorld(instance, world)) return instance;
+        }
+        String instancePath = metadata.getProperty("instancePath", "");
+        if (world.worldId().equals(metadata.getProperty("worldId")) && !instancePath.isBlank()) {
+            Instance mapped = loadMappedInstance(instancePath, world, manager);
+            if (mapped != null) return mapped;
+        }
+        return loadMappedInstance(quickServerPath(world).toString(), world, manager);
+    }
+
+    private static Path quickServerPath(WorldContext world) {
+        return QUICK_SERVERS_DIR.resolve(sanitizePathName(world.worldName()) + "-" + world.worldId()).toAbsolutePath().normalize();
+    }
+
+    private static Instance loadMappedInstance(String instancePath, WorldContext world, InstanceManager manager) {
+        try {
+            Path path = Path.of(instancePath).toAbsolutePath().normalize();
+            if (QUICK_SERVERS_DIR.toAbsolutePath().normalize().equals(path.getParent())
+                    && Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS)
+                    && Files.isRegularFile(path.resolve("instance.properties"), LinkOption.NOFOLLOW_LINKS)) {
+                Instance loaded = Instance.load(path);
+                if (matchesWorld(loaded, world) && path.equals(Path.of(loaded.getPath()).toAbsolutePath().normalize())) {
+                    manager.registerLocalInstance(loaded);
                     return loaded;
-                }
-            }
-            for (Instance instance : InstanceManager.getInstance().getLocalInstances()) {
-                if ("true".equalsIgnoreCase(instance.getSettings().getProperty(QUICK_SERVER_ENABLED_KEY))
-                    && Objects.equals(world.worldId(), instance.getSettings().getProperty(SOURCE_WORLD_ID_KEY))) {
-                    return instance;
                 }
             }
         } catch (Exception ignored) {
         }
         return null;
+    }
+
+    private static boolean matchesWorld(Instance instance, WorldContext world) {
+        if (!isQuickServer(instance) || !instance.isServer() || !world.worldId().equals(instance.getSettings().getProperty(SOURCE_WORLD_ID_KEY))) return false;
+        if (instance.getBackendConfig() != null && !"LOCAL".equalsIgnoreCase(instance.getBackendConfig().type)) return false;
+        String source = instance.getSettings().getProperty(SOURCE_WORLD_PATH_KEY);
+        try {
+            return source != null && world.worldPath().equals(Path.of(source).toAbsolutePath().normalize());
+        } catch (InvalidPathException invalid) {
+            return false;
+        }
+    }
+
+    private static void requireCurrentWorld(WorldContext world) throws IOException {
+        if (Minecraft.getInstance().getSingleplayerServer() != world.server() || world.server().isShutdown()) {
+            throw new IOException("The Original Singleplayer World Is No Longer Open");
+        }
     }
 
     private static Instance resolveActiveQuickServer() {
@@ -723,25 +751,17 @@ public final class QuickServerManager {
         instance.getSettings().setProperty(key, value.toString());
     }
 
-    private static void syncWorldToServer(WorldContext world, Instance instance) throws IOException {
-        saveCurrentWorld();
-        QuickServerSyncManager.syncWorldToServer(instance, world.worldPath());
-    }
-
-    private static void syncServerWorldBack(Instance instance, Notification notification) throws IOException {
-        change(notification, "Syncing World Back", instance.getName(), Notification.Type.INFO, null, true);
-        QuickServerSyncManager.syncBack(instance);
-    }
-
-    private static void resolveDirtyWorldState(WorldContext world, Instance instance, Notification notification, boolean startServer) throws IOException {
-        if (!isServerDirty(instance)) {
-            return;
-        }
-        if (startServer && sourceChangedAfterDirty(instance)) {
+    private static void resolveDirtyWorldState(WorldContext world, Instance instance, Notification notification, boolean legacyDirty) throws IOException {
+        String state = instance.getSettings().getProperty(SYNC_STATE_KEY);
+        if (state == null && legacyDirty) {
             change(notification, "Backing Up World", world.worldName(), Notification.Type.INFO, null, true);
             backupSourceWorld(world, instance);
+            markServerDirty(instance);
+        } else if (!SYNC_STATE_SERVER_DIRTY.equalsIgnoreCase(state) && !SYNC_STATE_SYNCING_BACK.equalsIgnoreCase(state)) {
+            return;
         }
-        syncServerWorldBack(instance, notification);
+        change(notification, "Recovering World", instance.getName(), Notification.Type.INFO, null, true);
+        QuickServerSyncManager.syncBack(instance);
     }
 
     private static boolean isServerDirty(Instance instance) {
@@ -790,7 +810,6 @@ public final class QuickServerManager {
     }
 
     private static void backupSourceWorld(WorldContext world, Instance instance) throws IOException {
-        saveCurrentWorld();
         String stamp = Instant.now().toString().replace(':', '-').replace('.', '-');
         QuickServerSyncManager.syncToServer(world.worldPath(), instance, Path.of("source-backups", stamp));
     }
@@ -1433,38 +1452,51 @@ public final class QuickServerManager {
     }
 
     private static void startLocalServer(Instance instance, Notification notification) throws IOException {
-        LocalServerControllerModels.StatusResponse status = LocalServerControllerClient.status(instance);
-        if (status == null || !status.knownSession || status.pid <= 0 || !"RUNNING".equalsIgnoreCase(status.state)) {
-            instance.setState(InstanceState.STARTING);
-            LocalServerControllerClient.start(instance);
-            activeQuickServers.add(instance.getInstanceId());
-        }
-        long deadline = System.currentTimeMillis() + 120_000L;
-        boolean processStarted = false;
-        int readyPings = 0;
-        while (System.currentTimeMillis() < deadline) {
+        instance.setState(InstanceState.STARTING);
+        LocalServerControllerClient.start(instance);
+        activeQuickServers.add(instance.getInstanceId());
+        awaitServerReady(instance, notification);
+    }
+
+    private static LocalServerControllerModels.StatusResponse readStatus(Instance instance) throws IOException {
+        var status = LocalServerControllerClient.status(instance);
+        if (!currentStatus(instance, status)) {
+            var controller = ControllerClients.create(ManagedProcessController.controllerTransport());
+            JvmAsyncBridge.toFuture(controller.info()).join();
             status = LocalServerControllerClient.status(instance);
-            if (status != null && status.pid > 0 && "RUNNING".equalsIgnoreCase(status.state)) {
+        }
+        if (!currentStatus(instance, status)) throw new IOException("Quick Server Status Is Unavailable");
+        return status;
+    }
+
+    private static boolean currentStatus(Instance instance, LocalServerControllerModels.StatusResponse status) {
+        return status != null && status.ok && status.current(instance);
+    }
+
+    private static boolean isServerActive(LocalServerControllerModels.StatusResponse status) throws IOException {
+        String state = normalizeServerStateKey(status.state);
+        boolean desiredRunning = "RUNNING".equalsIgnoreCase(status.desiredState);
+        if (status.stopFailed || "STOPPING".equals(state) && !desiredRunning) throw new IOException("Quick Server Has Not Finished Stopping");
+        return desiredRunning || status.pid > 0 || "STARTING".equals(state) || "RUNNING".equals(state);
+    }
+
+    private static void awaitServerReady(Instance instance, Notification notification) throws IOException {
+        change(notification, "Waiting For Server", instance.getName(), Notification.Type.INFO, null, true);
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(120);
+        while (System.nanoTime() < deadline) {
+            var status = LocalServerControllerClient.status(instance);
+            if (currentStatus(instance, status) && status.knownSession && status.pid > 0 && "RUNNING".equalsIgnoreCase(status.state)) {
                 instance.setState(InstanceState.RUNNING);
-                if (!processStarted) {
-                    processStarted = true;
-                    change(notification, "Waiting Server", instance.getName(), Notification.Type.INFO, null, true);
-                }
-                if (isMinecraftServerReady(instance)) {
-                    readyPings++;
-                    if (readyPings >= 2) {
-                        return;
-                    }
-                } else {
-                    readyPings = 0;
-                }
-            } else if (status != null && status.knownSession && isTerminalServerState(status.state)) {
+                return;
+            }
+            if (currentStatus(instance, status) && status.knownSession && isTerminalServerState(status.state)
+                    && !"RUNNING".equalsIgnoreCase(status.desiredState)) {
                 instance.setState("CRASHED".equalsIgnoreCase(status.state) ? InstanceState.CRASHED : InstanceState.STOPPED);
-                throw new IOException("Server " + displayServerState(status.state));
+                throw new IOException(status.lastError == null || status.lastError.isBlank() ? "Server " + displayServerState(status.state) : status.lastError);
             }
             sleep(500);
         }
-        throw new IOException(processStarted ? "Server Is Still Starting" : "Server Did Not Start");
+        throw new IOException("Quick Server Did Not Become Ready");
     }
 
     private static boolean isTerminalServerState(String state) {
@@ -1580,37 +1612,6 @@ public final class QuickServerManager {
 
     private static Path resolveWorldPath(IntegratedServer server) {
         return server.getWorldPath(LevelResource.ROOT);
-    }
-
-    private static void saveCurrentWorld() throws IOException {
-        Minecraft minecraft = Minecraft.getInstance();
-        IntegratedServer server = minecraft.getSingleplayerServer();
-        if (server == null) {
-            return;
-        }
-        CountDownLatch latch = new CountDownLatch(1);
-        AtomicReference<Throwable> error = new AtomicReference<>();
-        Runnable saveTask = () -> {
-            try {
-                server.saveEverything(false, true, true);
-            } catch (Throwable throwable) {
-                error.set(throwable);
-            } finally {
-                latch.countDown();
-            }
-        };
-        server.execute(saveTask);
-        try {
-            if (!latch.await(30, TimeUnit.SECONDS)) {
-                throw new IOException("World Save Timed Out");
-            }
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new IOException("World Save Interrupted", e);
-        }
-        if (error.get() != null) {
-            throw new IOException("World Save Failed", error.get());
-        }
     }
 
     private static String resolveGameVersion() {
@@ -1973,169 +1974,119 @@ public final class QuickServerManager {
         ReProxyManager.startQuietly(JvmReProxyConnectorCapability.server(instance), onComplete);
     }
 
-    private static void connectOwnerToLocalServer(Instance instance) {
+    private static void closeWorld(OwnerTransfer transfer) throws IOException {
         Minecraft minecraft = Minecraft.getInstance();
-        IntegratedServer server = minecraft.getSingleplayerServer();
-        if (server == null || currentWorld() == null) {
-            return;
+        minecraft.execute(() -> {
+            if (ownerTransfer != null || minecraft.getSingleplayerServer() != transfer.server() || transfer.server().isShutdown()) {
+                transfer.closed().completeExceptionally(new IOException("The Original Singleplayer World Is No Longer Open"));
+                return;
+            }
+            ownerTransfer = transfer;
+            setHandoffScreen(transfer.screen());
+            CompletableFuture.runAsync(() -> transfer.server().halt(false)).exceptionally(failure -> {
+                transfer.closed().completeExceptionally(failure);
+                return null;
+            });
+        });
+        try {
+            transfer.closed().get(65, TimeUnit.SECONDS);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new IOException("Closing The Singleplayer World Was Interrupted", interrupted);
+        } catch (ExecutionException failed) {
+            if (failed.getCause() instanceof IOException error) throw error;
+            throw new IOException("Could Not Close The Singleplayer World", failed.getCause());
+        } catch (TimeoutException timedOut) {
+            throw new IOException("The Original Singleplayer World Did Not Close", timedOut);
         }
-        if (!ownerTransferInProgress.compareAndSet(false, true)) {
-            return;
-        }
-        String address = "127.0.0.1:" + instance.getPort();
-        quickServerJoinCleanupUntilMillis = System.currentTimeMillis() + 120_000L;
-        pendingOwnerTransferServer = server;
-        pendingOwnerTransferAddress = address;
-        pendingOwnerTransferDeadlineMillis = System.currentTimeMillis() + 60_000L;
-        minecraft.execute(() -> beginOwnerTransfer(server));
     }
 
-    private static void beginOwnerTransfer(IntegratedServer server) {
+    private static void advanceOwnerTransfer() {
+        OwnerTransfer transfer = ownerTransfer;
+        if (transfer == null || transfer.closed().isDone()) return;
         Minecraft minecraft = Minecraft.getInstance();
-        //#if MC >= 26.2
-        minecraft.gui.setOverlay(null);
-        minecraft.gui.setScreen(new QuickServerJoinScreen());
-        //#else
-        //$$ minecraft.setOverlay(null);
-        //$$ minecraft.setScreen(new QuickServerJoinScreen());
-        //#endif
-        CompletableFuture.runAsync(() -> {
-            try {
-                server.halt(false);
-            } catch (Exception e) {
-                ownerTransferInProgress.set(false);
-                pendingOwnerTransferServer = null;
-                pendingOwnerTransferAddress = "";
-                pendingOwnerTransferDeadlineMillis = 0L;
-                pendingOwnerConnectAddress = "";
-                pendingOwnerConnectAfterMillis = 0L;
-                ownerConnectStarted.set(false);
-                quickServerJoinCleanupUntilMillis = 0L;
-                ScreenManager.getInstance().execute(() -> new Notification.Builder().message("Quick Server Join Failed").description(cleanMessage(e)).cause(e).type(Notification.Type.WARN).build());
+        IntegratedServer current = minecraft.getSingleplayerServer();
+        if (current != transfer.server() && (current != null || minecraft.level != null)) {
+            transfer.closed().completeExceptionally(new IOException("The Original Singleplayer World Changed"));
+            return;
+        }
+        if (!transfer.server().isShutdown()) {
+            if (System.nanoTime() > transfer.deadline()) {
+                transfer.closed().completeExceptionally(new IOException("The Original Singleplayer World Did Not Close"));
+            }
+            return;
+        }
+        try {
+            if (current == transfer.server()) {
+                MinecraftAccessor accessor = (MinecraftAccessor) minecraft;
+                accessor.remotely$setSingleplayerServer(null);
+                accessor.remotely$setLocalServer(false);
+                //#if MC >= 1.21.1
+                minecraft.clearClientLevel(transfer.screen());
+                //#else
+                //$$ minecraft.clearLevel(transfer.screen());
+                //#endif
+            }
+            transfer.closed().complete(null);
+        } catch (RuntimeException failure) {
+            transfer.closed().completeExceptionally(failure);
+        }
+    }
+
+    private static void cancelOwnerTransfer(OwnerTransfer transfer) {
+        Minecraft minecraft = Minecraft.getInstance();
+        minecraft.execute(() -> {
+            if (ownerTransfer != transfer) return;
+            ownerTransfer = null;
+            if (isHandoffScreen(minecraft, transfer)) {
+                setHandoffScreen(minecraft.level == null ? new SelectWorldScreen(new TitleScreen()) : null);
             }
         });
     }
 
-    private static void advanceOwnerTransfer() {
-        IntegratedServer server = pendingOwnerTransferServer;
-        if (!ownerTransferInProgress.get() || server == null) {
-            return;
-        }
-        Minecraft minecraft = Minecraft.getInstance();
-        if (!server.isShutdown()) {
-            if (System.currentTimeMillis() > pendingOwnerTransferDeadlineMillis) {
-                ownerTransferInProgress.set(false);
-                pendingOwnerTransferServer = null;
-                pendingOwnerTransferAddress = "";
-                pendingOwnerTransferDeadlineMillis = 0L;
-                pendingOwnerConnectAddress = "";
-                pendingOwnerConnectAfterMillis = 0L;
-                ownerConnectStarted.set(false);
-                quickServerJoinCleanupUntilMillis = 0L;
-                ScreenManager.getInstance().execute(() -> new Notification("Quick Server Join Failed", "World Did Not Close", Notification.Type.WARN));
-            }
-            return;
-        }
-        String address = pendingOwnerTransferAddress;
-        pendingOwnerTransferServer = null;
-        pendingOwnerTransferAddress = "";
-        pendingOwnerTransferDeadlineMillis = 0L;
-        MinecraftAccessor accessor = (MinecraftAccessor) minecraft;
-        accessor.remotely$setSingleplayerServer(null);
-        accessor.remotely$setLocalServer(false);
-        pendingOwnerConnectAddress = address;
-        pendingOwnerConnectAfterMillis = System.currentTimeMillis() + 250L;
-        ownerConnectStarted.set(false);
-        //#if MC >= 1.21.1
-        minecraft.clearClientLevel(new QuickServerJoinScreen());
+    private static boolean isHandoffScreen(Minecraft minecraft, OwnerTransfer transfer) {
+        //#if MC >= 26.2
+        return minecraft.gui.screen() == transfer.screen();
         //#else
-        //$$ minecraft.clearLevel(new QuickServerJoinScreen());
+        //$$ return minecraft.screen == transfer.screen();
         //#endif
     }
 
-    private static void advanceOwnerConnect() {
-        String address = pendingOwnerConnectAddress;
-        if (address.isBlank()) {
-            return;
-        }
+    private static void setHandoffScreen(Screen screen) {
         Minecraft minecraft = Minecraft.getInstance();
-        if (minecraft.level != null || minecraft.getSingleplayerServer() != null || System.currentTimeMillis() < pendingOwnerConnectAfterMillis) {
-            return;
-        }
-        if (!ownerConnectStarted.compareAndSet(false, true)) {
-            return;
-        }
-        pendingOwnerConnectAddress = "";
-        pendingOwnerConnectAfterMillis = 0L;
-        connectFromJoinScreen(address);
-    }
-
-    private static void connectFromJoinScreen(String address) {
-        try {
-            Minecraft minecraft = Minecraft.getInstance();
-            ServerAddress serverAddress = ServerAddress.parseString(address);
-            //#if MC >= 1.21.1
-            ServerData serverData = new ServerData("Quick Server", address, ServerData.Type.OTHER);
-            //#else
-            //$$ ServerData serverData = new ServerData("Quick Server", address, false);
-            //#endif
-            quickServerJoinCleanupUntilMillis = System.currentTimeMillis() + 120_000L;
-            minecraft.prepareForMultiplayer();
-            //#if MC >= 26.2
-            minecraft.gui.setOverlay(null);
-            //#else
-            //$$ minecraft.setOverlay(null);
-            //#endif
-            //#if MC >= 1.21.1
-            ConnectScreen.startConnecting(new TitleScreen(), minecraft, serverAddress, serverData, false, null);
-            //#else
-            //$$ ConnectScreen.startConnecting(new TitleScreen(), minecraft, serverAddress, serverData, false);
-            //#endif
-        } catch (Exception e) {
-            ownerTransferInProgress.set(false);
-            pendingOwnerConnectAddress = "";
-            pendingOwnerConnectAfterMillis = 0L;
-            ownerConnectStarted.set(false);
-            quickServerJoinCleanupUntilMillis = 0L;
-            ScreenManager.getInstance().execute(() -> new Notification.Builder().message("Quick Server Join Failed").description(cleanMessage(e)).cause(e).type(Notification.Type.WARN).build());
-        }
-    }
-
-    private static void clearJoinHandoffScreen() {
-        Minecraft minecraft = Minecraft.getInstance();
-        if (pendingOwnerTransferServer != null || !pendingOwnerConnectAddress.isBlank()) {
-            return;
-        }
-        if (ownerTransferInProgress.get() && !ownerConnectStarted.get()) {
-            return;
-        }
-        if (!ownerTransferInProgress.get() && System.currentTimeMillis() > quickServerJoinCleanupUntilMillis) {
-            return;
-        }
-        if (System.currentTimeMillis() > quickServerJoinCleanupUntilMillis) {
-            ownerTransferInProgress.set(false);
-            pendingOwnerConnectAddress = "";
-            pendingOwnerConnectAfterMillis = 0L;
-            ownerConnectStarted.set(false);
-            quickServerJoinCleanupUntilMillis = 0L;
-            return;
-        }
-        if (minecraft.level == null || minecraft.gameMode == null) {
-            return;
-        }
         //#if MC >= 26.2
         minecraft.gui.setOverlay(null);
-        if (minecraft.gui.screen() != null) {
-            minecraft.gui.setScreen(null);
-        }
+        minecraft.gui.setScreen(screen);
         //#else
         //$$ minecraft.setOverlay(null);
-        //$$ if (minecraft.screen != null) {
-        //$$     minecraft.setScreen(null);
-        //$$ }
+        //$$ minecraft.setScreen(screen);
         //#endif
-        ownerTransferInProgress.set(false);
-        quickServerJoinCleanupUntilMillis = 0L;
+    }
+
+    private static void joinTransferredWorld(OwnerTransfer transfer, String address) {
+        Minecraft minecraft = Minecraft.getInstance();
+        minecraft.execute(() -> {
+            if (ownerTransfer != transfer) return;
+            ownerTransfer = null;
+            if (minecraft.level != null || minecraft.getSingleplayerServer() != null || !isHandoffScreen(minecraft, transfer)) return;
+            try {
+                ServerAddress serverAddress = ServerAddress.parseString(address);
+                //#if MC >= 1.21.1
+                ServerData serverData = new ServerData("Quick Server", address, ServerData.Type.OTHER);
+                //#else
+                //$$ ServerData serverData = new ServerData("Quick Server", address, false);
+                //#endif
+                minecraft.prepareForMultiplayer();
+                //#if MC >= 1.21.1
+                ConnectScreen.startConnecting(new SelectWorldScreen(new TitleScreen()), minecraft, serverAddress, serverData, false, null);
+                //#else
+                //$$ ConnectScreen.startConnecting(new SelectWorldScreen(new TitleScreen()), minecraft, serverAddress, serverData, false);
+                //#endif
+            } catch (Exception failure) {
+                setHandoffScreen(new SelectWorldScreen(new TitleScreen()));
+                ScreenManager.getInstance().execute(() -> new Notification.Builder().message("Quick Server Join Failed").description(cleanMessage(failure)).cause(failure).type(Notification.Type.WARN).build());
+            }
+        });
     }
 
     private static String quickServerAddress(Instance instance) {
@@ -2193,14 +2144,20 @@ public final class QuickServerManager {
 
     private static String cleanMessage(Throwable throwable) {
         Throwable current = throwable;
-        while (current.getCause() != null) {
+        while ((current instanceof CompletionException || current instanceof ExecutionException) && current.getCause() != null) {
             current = current.getCause();
         }
         String message = current.getMessage();
         return message == null || message.isBlank() ? current.getClass().getSimpleName() : message;
     }
 
-    public record WorldContext(String worldId, String worldName, Path worldPath) {
+    private record WorldContext(String worldId, String worldName, Path worldPath, IntegratedServer server) {
+    }
+
+    private record WorldTask(boolean startServer, CompletableFuture<Void> finished) {
+    }
+
+    private record OwnerTransfer(IntegratedServer server, QuickServerJoinScreen screen, CompletableFuture<Void> closed, long deadline) {
     }
 
     private record SourceRuntime(String versionId, ModLoader loader, String loaderVersion, Path instancePath, Path gameDir) {

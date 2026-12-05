@@ -14,6 +14,7 @@ import org.apache.logging.log4j.LogManager;
 import redxax.oxy.remotely.DesktopRemotelyComposition;
 import redxax.oxy.remotely.DesktopRemotelyPaths;
 import redxax.oxy.remotely.RemotelyApplication;
+import redxax.oxy.remotely.RemotelyEntry;
 import redxax.oxy.remotely.RemotelyInit;
 import redxax.oxy.remotely.RemotelySession;
 import redxax.oxy.remotely.host.MinecraftApplicationHost;
@@ -23,6 +24,7 @@ import redxax.oxy.remotely.quickserver.QuickServerManager;
 import redxax.oxy.remotely.servers.ReProxyManager;
 import restudio.rescreen.platform.Async;
 import restudio.rescreen.ui.MouseCursor;
+import restudio.rescreen.ui.core.ScreenManager;
 import restudio.rescreen.util.UiTasks;
 
 public final class InitializationManager {
@@ -100,6 +102,7 @@ public final class InitializationManager {
             try {
                 current.host().installRuntime();
                 RemotelyInit.installCommon();
+                ScreenManager.getInstance().setDiagnosticReports(RemotelyEntry.desktopDiagnosticReports());
                 current.session().install();
                 MouseCursor.reset(false);
                 startup = new Startup(State.READY, current.host(), current.session());
@@ -158,6 +161,7 @@ public final class InitializationManager {
 
     public static Async<Void> stop() {
         stopping = true;
+        ScreenManager.getInstance().setDiagnosticReports(null);
         openRequested = false;
         openParent = null;
         clearStatus();

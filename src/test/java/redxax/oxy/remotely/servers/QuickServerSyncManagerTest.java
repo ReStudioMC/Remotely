@@ -47,6 +47,17 @@ class QuickServerSyncManagerTest {
         Files.writeString(source.resolve("level.dat"), "new world metadata");
         Files.writeString(source.resolve("session.lock"), "source-lock");
         Files.writeString(target.resolve("session.lock"), "target-lock");
+        Path largeSource = sourceRegion.resolve("r.-1.0.mca");
+        Path largeTarget = targetRegion.resolve(largeSource.getFileName());
+        try (var from = new RandomAccessFile(largeSource.toFile(), "rw"); var to = new RandomAccessFile(largeTarget.toFile(), "rw")) {
+            long size = 17L * 1024 * 1024;
+            from.setLength(size);
+            to.setLength(size);
+            from.writeByte(7);
+            to.writeByte(3);
+        }
+        Files.setLastModifiedTime(largeSource, common);
+        Files.setLastModifiedTime(largeTarget, common);
 
         DigestCounter counter = new DigestCounter(MessageDigest.getInstance("SHA-256").getProvider());
         assertEquals(1, Security.insertProviderAt(counter, 1));
@@ -56,7 +67,10 @@ class QuickServerSyncManagerTest {
             Security.removeProvider(counter.getName());
         }
 
-        assertEquals(4, counter.hashes);
+        try (var copied = new RandomAccessFile(largeTarget.toFile(), "r")) {
+            assertEquals(7, copied.readUnsignedByte());
+        }
+        assertEquals(6, counter.hashes);
         assertEquals("data", Files.readString(targetRegion.resolve("changed.mca")));
         assertEquals(stableTargetTime, Files.getLastModifiedTime(stable));
         assertEquals("new world metadata", Files.readString(target.resolve("level.dat")));

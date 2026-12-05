@@ -13,6 +13,7 @@ import restudio.rebase.localcontrol.LocalServerControllerModels;
 import restudio.rebase.platform.jvm.JvmFileAccess;
 import restudio.rebase.platform.jvm.NativeFileAccess;
 import restudio.rebase.platform.jvm.NativeFileAttributes;
+import restudio.rebase.util.StagingLease;
 import restudio.rescreen.ui.core.ScreenManager;
 import restudio.rescreen.util.Notification;
 
@@ -31,6 +32,7 @@ import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.FileTime;
 import java.security.MessageDigest;
 import java.time.Instant;
+import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.HexFormat;
@@ -57,7 +59,6 @@ public final class QuickServerSyncManager {
     private static final Set<String> WORLD_SYNC_EXCLUDES = Set.of("session.lock", "remotely-quick-server.properties");
     private static final Set<String> activeSyncs = BrowserSafeState.set();
     private static final LinkedHashMap<Path, FileDigest> fileDigests = new LinkedHashMap<>(64, 0.75f, true);
-    private static final long SMALL_HASH_LIMIT = 16L * 1024L * 1024L;
     private static final long DISK_SPACE_MARGIN = 128L * 1024L * 1024L;
 
     private QuickServerSyncManager() {
@@ -178,11 +179,37 @@ public final class QuickServerSyncManager {
         if (!directory(worldFiles, target)) {
             throw new WorldDirectoryUnavailable("Original World Directory Is Unavailable");
         }
-        stamp = changeState(instance, stamp, SYNC_STATE_SYNCING_BACK, false);
-        SyncStamp admitted = stamp;
-        syncDirectoryIncremental(serverFiles, source, worldFiles, target, WORLD_SYNC_EXCLUDES, () -> requireCurrent(instance, admitted));
-        waitUntilStopped(instance, stamp);
-        changeState(instance, stamp, SYNC_STATE_CLEAN, true);
+        try (NativeFileAccess.NativeLease original = retain(worldFiles, target, () -> { });
+             StagingLease world = lockWorld(target)) {
+            requireCurrent(instance, stamp);
+            if (changedSince(target, stamp.dirtyAt())) {
+                String name = Instant.now().toString().replace(':', '-').replace('.', '-');
+                Path backup = Path.of(stamp.path()).resolve("source-backups").resolve(name);
+                syncDirectoryIncremental(worldFiles, target, serverFiles, backup, null, WORLD_SYNC_EXCLUDES, () -> {
+                    original.check();
+                    requireCurrent(instance, stamp);
+                });
+            }
+            SyncStamp admitted = SYNC_STATE_SYNCING_BACK.equalsIgnoreCase(stamp.state()) ? stamp
+                    : changeState(instance, stamp, SYNC_STATE_SYNCING_BACK, false);
+            syncDirectoryIncremental(serverFiles, source, worldFiles, target, null, WORLD_SYNC_EXCLUDES, () -> {
+                original.check();
+                requireCurrent(instance, admitted);
+            });
+            waitUntilStopped(instance, admitted);
+            changeState(instance, admitted, SYNC_STATE_CLEAN, true);
+        }
+    }
+
+    private static boolean changedSince(Path world, String timestamp) throws IOException {
+        if (timestamp == null || timestamp.isBlank()) return true;
+        Instant since;
+        try { since = Instant.parse(timestamp); }
+        catch (DateTimeParseException invalid) { return true; }
+        try (var files = Files.find(world, Integer.MAX_VALUE, (file, attrs) -> attrs.isRegularFile()
+                && !isExcluded(world.relativize(file), WORLD_SYNC_EXCLUDES) && attrs.lastModifiedTime().toInstant().isAfter(since))) {
+            return files.findAny().isPresent();
+        }
     }
 
     public static void syncWorldToServer(Instance instance, Path source) throws IOException {
@@ -192,7 +219,7 @@ public final class QuickServerSyncManager {
             if (SYNC_STATE_SERVER_DIRTY.equalsIgnoreCase(stamp.state()) || SYNC_STATE_SYNCING_BACK.equalsIgnoreCase(stamp.state())) {
                 throw new IOException("Original World Recovery Is Still Pending");
             }
-            syncDirectoryIncremental(files(source), source, files(instance), Path.of(stamp.path()).resolve("world"), WORLD_SYNC_EXCLUDES,
+            syncDirectoryIncremental(files(source), source, files(instance), Path.of(stamp.path()).resolve("world"), source, WORLD_SYNC_EXCLUDES,
                     () -> requireCurrent(instance, stamp));
             changeState(instance, stamp, SYNC_STATE_CLEAN, true);
         } finally {
@@ -283,7 +310,7 @@ public final class QuickServerSyncManager {
 
     public static void syncWorld(Path source, Path target) throws IOException {
         FileSystemProvider device = LocalHostFileSystem.device();
-        syncDirectoryIncremental(device, source, device, target, WORLD_SYNC_EXCLUDES, () -> { });
+        syncDirectoryIncremental(device, source, device, target, null, WORLD_SYNC_EXCLUDES, () -> { });
     }
 
     public static void syncToServer(Path source, Instance instance, Path directory) throws IOException {
@@ -292,21 +319,22 @@ public final class QuickServerSyncManager {
             if (directory.isAbsolute()) throw new IOException("Select A Folder Inside The Quick Server");
             Path target = Path.of(stamp.path());
             for (Path name : directory) target = JvmFileAccess.downloadChild(target, name.toString());
-            syncDirectoryIncremental(files(source), source, files(instance), target, WORLD_SYNC_EXCLUDES, () -> requireCurrent(instance, stamp));
+            syncDirectoryIncremental(files(source), source, files(instance), target, null, WORLD_SYNC_EXCLUDES, () -> requireCurrent(instance, stamp));
         } finally {
             activeSyncs.remove(stamp.id());
         }
     }
 
     private static void syncDirectoryIncremental(FileSystemProvider sourceFiles, Path source, FileSystemProvider targetFiles, Path target,
-                                                 Set<String> excludes, JvmFileAccess.Check current) throws IOException {
+                                                 Path originalWorld, Set<String> excludes, JvmFileAccess.Check current) throws IOException {
         current.run();
         Path fromRoot = source.toAbsolutePath().normalize();
         Path toRoot = target.toAbsolutePath().normalize();
         if (fromRoot.startsWith(toRoot) || toRoot.startsWith(fromRoot)) throw new IOException("World Sync Folders Overlap");
         if (!directory(targetFiles, target)) await(targetFiles.createDirectory(target));
         try (NativeFileAccess.NativeLease from = retain(sourceFiles, source, current);
-             NativeFileAccess.NativeLease to = retain(targetFiles, target, current)) {
+             NativeFileAccess.NativeLease to = retain(targetFiles, target, current);
+             StagingLease world = originalWorld == null ? null : lockWorld(originalWorld)) {
             JvmFileAccess.Check admitted = () -> { from.check(); to.check(); };
             SyncPlan plan = planSync(source, target, excludes, targetFiles instanceof ControllerTrashFileSystem files && files.serviceOwnsFiles());
             ensureDiskSpace(target, plan.bytes());
@@ -336,8 +364,16 @@ public final class QuickServerSyncManager {
             }
             for (var copy : copies.entrySet()) {
                 Path directory = copy.getKey();
-                publishBatch(sourceFiles, copy.getValue(), targetFiles, directory, admitted, batch -> checkCopies(batch, directory, stamps));
+                publishBatch(sourceFiles, copy.getValue(), targetFiles, directory, admitted, batch -> checkCopies(batch, source, directory, stamps));
             }
+        }
+    }
+
+    private static StagingLease lockWorld(Path world) throws IOException {
+        try {
+            return StagingLease.acquire(world.resolve("session.lock"));
+        } catch (IOException failure) {
+            throw new IOException("Could Not Lock The Original World. Close It And Try Again.", failure);
         }
     }
 
@@ -426,7 +462,7 @@ public final class QuickServerSyncManager {
         long sourceTime = from.modified().toMillis();
         long targetTime = to.modified().toMillis();
         if (Math.abs(sourceTime - targetTime) > 1000L) return !checkChangedTimestamps || !hash(source, from).equals(hash(target, to));
-        return from.size() <= SMALL_HASH_LIMIT && !hash(source, from).equals(hash(target, to));
+        return !hash(source, from).equals(hash(target, to));
     }
 
     private record FileDigest(FileIdentity stamp, String digest) { }
@@ -560,12 +596,14 @@ public final class QuickServerSyncManager {
         }
     }
 
-    private static void checkCopies(List<Path> inputs, Path directory, Map<Path, CopyStamp> stamps) throws IOException {
+    private static void checkCopies(List<Path> inputs, Path source, Path directory, Map<Path, CopyStamp> stamps) throws IOException {
         for (Path input : inputs) {
             CopyStamp stamp = stamps.get(input);
-            if (stamp != null && (!stamp.source().equals(fileIdentity(input))
-                    || !Objects.equals(stamp.destination(), fileIdentity(directory.resolve(input.getFileName()))))) {
-                throw new IOException("World Sync File Changed Before Copy: " + input.getFileName());
+            if (!stamp.source().equals(fileIdentity(input))) {
+                throw new IOException("World Sync Source Changed Before Copy: " + source.relativize(input));
+            }
+            if (!Objects.equals(stamp.destination(), fileIdentity(directory.resolve(input.getFileName())))) {
+                throw new IOException("World Sync Destination Changed Before Copy: " + source.relativize(input));
             }
         }
     }
@@ -645,7 +683,7 @@ public final class QuickServerSyncManager {
             return "Unknown Error";
         }
         Throwable cause = throwable;
-        while (cause.getCause() != null) {
+        while (cause instanceof CompletionException && cause.getCause() != null) {
             cause = cause.getCause();
         }
         String message = cause.getMessage();
