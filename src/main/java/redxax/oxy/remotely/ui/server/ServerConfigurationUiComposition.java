@@ -157,19 +157,21 @@ public final class ServerConfigurationUiComposition {
                 }
                 result.addAll(poolVersions);
                 if (state.poolPreview() == null) result.addAll(poolSettings.get());
-            } else if (!linkedModpack) {
+            } else if (!linkedModpack && platform.managesLauncher()) {
                 if (state.restudioBackend() || state.restudioCreation()) version.bindToRemoteVariables(remoteVariables);
                 result.addAll(version.getSettings());
             }
             result.addAll(storageSettings);
             if (state.editMode()) {
-                result.addAll(unavailableModpack.isEmpty() ? modpack.getSettings() : unavailableModpack);
+                if (platform.managesLauncher()) result.addAll(unavailableModpack.isEmpty() ? modpack.getSettings() : unavailableModpack);
                 if (contentSync != null) result.addAll(contentSync.getSettings());
             }
             return result;
         });
-        settings.put("Features", new ServerFeatureSettingsController(platform.featureSettingsProvider(),
-                !state.restudioCreation() && !state.resourcePoolCreation())::getSettings);
+        if (platform.managesLauncher()) {
+            settings.put("Features", new ServerFeatureSettingsController(platform.featureSettingsProvider(),
+                    !state.restudioCreation() && !state.resourcePoolCreation())::getSettings);
+        }
         if ((state.editMode() && state.restudioBackend()) || state.resourcePoolCreation()) {
             settings.put("Software Settings", new ServerStartupSettingsController(ServerStartupSettingsProvider.map(remoteVariables,
                     linkedModpack ? Set.of("AUTOMATIC_UPDATING") : Set.of()))::getSettings);
@@ -180,7 +182,7 @@ public final class ServerConfigurationUiComposition {
         }
         ServerJvmSettingsController java = new ServerJvmSettingsController(platform.jvmSettingsProvider());
         if (state.restudioBackend() || state.restudioCreation()) java.bindToRemoteVariables(remoteVariables);
-        if (!state.resourcePoolCreation()) settings.put("Java", java::getSettings);
+        if (!state.resourcePoolCreation() && platform.managesLauncher()) settings.put("Java", java::getSettings);
         if (state.editMode()) {
             ServerBackupSettingsController backup = new ServerBackupSettingsController(screen, platform.backupProvider());
             if (screen instanceof ServerConfigurationScreen configuration) backup.settingsOwner(configuration::settingsOwner);
@@ -190,7 +192,7 @@ public final class ServerConfigurationUiComposition {
             settings.put("Schedules", schedules::getSettings);
             cleanup.add(schedules::cleanup);
         }
-        if (state.editMode()) {
+        if (state.editMode() && platform.managesLauncher()) {
             ServerNetworkSettingsController network = new ServerNetworkSettingsController(screen, platform.portProvider());
             settings.put("Network", network::getSettings);
             cleanup.add(network::cleanup);

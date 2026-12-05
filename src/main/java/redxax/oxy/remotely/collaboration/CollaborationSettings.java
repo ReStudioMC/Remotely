@@ -36,7 +36,9 @@ import restudio.rebase.backend.CapabilityIds;
 import restudio.rebase.backend.feature.AsyncServerScheduleFeature;
 import restudio.rebase.backend.feature.ServerSettingsFeature;
 import restudio.rebase.backend.feature.RewindFeature;
+import restudio.rebase.content.ContentResourceUi;
 import restudio.rebase.settings.ControllerSettingsModels;
+import restudio.rebase.settings.MinecraftPropertySettings;
 import restudio.rebase.controller.ControllerOperation;
 import restudio.rebase.controller.ControllerRequest;
 import restudio.rebase.restudio.api.models.ServerModels;
@@ -48,12 +50,12 @@ import restudio.rebase.settings.controllers.VersionSettingsTarget;
 import restudio.rebase.settings.controllers.SettingsActionCapability;
 import restudio.rebase.schedule.ServerScheduleModels;
 import restudio.rebase.resource.marketplace.ResourceMarketplaceProviderAdapter;
+import restudio.rebase.ui.screens.resources.ResourceContainerCapabilities;
 import restudio.rescreen.logging.LogTypes;
 import restudio.rescreen.logging.ReLog;
 import restudio.rescreen.platform.Async;
 import restudio.rescreen.ui.core.Screen;
 import restudio.rescreen.ui.core.ScreenManager;
-import restudio.rescreen.ui.widgets.MountableButtonWidget;
 import restudio.rescreen.util.Notification;
 import restudio.rescreen.util.NotificationDetails;
 
@@ -84,10 +86,11 @@ public final class CollaborationSettings implements ServerScreenHost {
     private final JsonObject snapshot;
     private JsonObject expected;
     private String expectedRevision;
-    private final Map<String, CollaborationFileSystem.Document> fileVersions = new LinkedHashMap<>();
+    private BackupSettingsProvider directBackups;
 
-    private CollaborationSettings(RemotelyClient client, ServerScreenHost delegate, CollaborationGuestTarget guest, JsonObject snapshot) {
-        this(client, delegate, guest, guest.view(), guest.files(), null, (action, arguments) -> guest.request(action, "/", arguments),
+    private CollaborationSettings(RemotelyClient client, ServerScreenHost delegate, CollaborationGuestTarget guest, JsonObject snapshot,
+                                  MinecraftGuestSettings minecraft) {
+        this(client, delegate, guest, guest.view(), guest.files(), minecraft, (action, arguments) -> guest.request(action, "/", arguments),
                 () -> guest.active() && delegate.collaborationGuest(guest.view()) == guest && guest.capabilities().action("settings.read").available(), snapshot);
     }
 
@@ -99,11 +102,11 @@ public final class CollaborationSettings implements ServerScreenHost {
         this.guest = guest;
         this.server = server;
         this.files = files;
-        this.documents = documents == null ? sharedDocuments() : documents;
+        this.documents = documents == null ? sharedDocuments(guest) : documents;
         this.request = request;
         this.current = current;
         this.snapshot = snapshot.deepCopy();
-        original = new RemoteServerConfigurationTarget(server);
+        original = guest == null ? new RemoteServerConfigurationTarget(server) : guest.configuration().copy(null);
         expected = snapshot.getAsJsonObject("values").deepCopy();
         expectedRevision = snapshot.has("revision") ? snapshot.get("revision").getAsString() : "";
         CollaborationSettingsData.apply(original, expected);
@@ -112,7 +115,15 @@ public final class CollaborationSettings implements ServerScreenHost {
     public static void openController(Screen parent, RemotelyClient client, ServerScreenHost host, ServerModels.ClientServerView server,
                                       RemoteFileSystemProvider files, ServerSettingsDocumentStore documents,
                                       BiFunction<String, JsonObject, Async<JsonObject>> request, BooleanSupplier current, String tab, String setting) {
-        request.apply("settings.read", new JsonObject()).whenComplete((snapshot, failure) -> host.application().execute(() -> {
+        request.apply("settings.read", new JsonObject()).thenCompose(snapshot -> {
+            if (!current.getAsBoolean()) return Async.failed(new Async.Cancellation());
+            ContentResourceUi resources = host.sshResources(server);
+            return supportsPackInventory(resources) ? resources.provider().load(false).thenApply(items -> {
+                if (!current.getAsBoolean()) throw new Async.Cancellation();
+                RemoteServerConfigurationTarget.projectModpack(server, items);
+                return snapshot;
+            }) : Async.completed(snapshot);
+        }).whenComplete((snapshot, failure) -> host.application().execute(() -> {
             if (!ScreenManager.getInstance().isScreenActive(parent) || !current.getAsBoolean()) return;
             if (failure != null) {
                 Notification.error("Controller Settings Could Not Open", NotificationDetails.describe(failure), failure);
@@ -127,6 +138,10 @@ public final class CollaborationSettings implements ServerScreenHost {
         }));
     }
 
+    private static boolean supportsPackInventory(ContentResourceUi resources) {
+        return resources != null && resources.provider().capability(ResourceContainerCapabilities.NESTED).available();
+    }
+
     public static void open(Screen parent, RemotelyClient client, ServerScreenHost host, CollaborationGuestTarget guest) {
         open(parent, client, host, guest, null, null);
     }
@@ -136,13 +151,13 @@ public final class CollaborationSettings implements ServerScreenHost {
         prepare(parent, client, host, guest, tab, setting, current).whenComplete((screen, failure) -> host.application().execute(() -> {
             if (!current.getAsBoolean()) return;
             Throwable problem = failure;
-            if (problem == null && (!guest.active() || host.collaborationGuest(guest.view()) != guest || !guest.capabilities().action("settings.read").available())) {
-                problem = new IllegalStateException("The Shared Session Changed");
+            if (problem == null && (!guest.active() || host.collaborationGuest(guest.view()) != guest || guest.configurationAccess() == ServerSettingsFeature.Access.NONE)) {
+                problem = new IllegalStateException("The Shared Session Changed. Reopen Server Settings");
             }
             if (problem != null) {
                 ReLog.logger(LogTypes.CONFIGURATION).component(CollaborationSettings.class).operation("Open Shared Configuration")
                         .with("server", guest.id()).error("Shared Configuration Could Not Open", problem);
-                Notification.error("Server Configuration Failed", "The Shared Session Changed. Reopen Server Settings", problem);
+                Notification.error("Server Configuration Failed", NotificationDetails.describe(problem), problem);
                 return;
             }
             host.application().setScreen(screen);
@@ -153,27 +168,45 @@ public final class CollaborationSettings implements ServerScreenHost {
                                                             String tab, String setting, BooleanSupplier current) {
         Async<ServerConfigurationScreen> result = Async.pending();
         BooleanSupplier admitted = () -> !result.isDone() && current.getAsBoolean() && guest.active() && host.collaborationGuest(guest.view()) == guest
-                && guest.capabilities().action("settings.read").available();
+                && guest.configurationAccess() != ServerSettingsFeature.Access.NONE;
         if (!admitted.getAsBoolean()) return Async.failed(new IllegalStateException("Server Configuration Is Unavailable In This Session"));
+        if (guest.configurationAccess() == ServerSettingsFeature.Access.PROVIDER) {
+            guest.request(MinecraftPropertySettings.READ, "/", new JsonObject()).whenComplete((snapshot, failure) -> host.application().execute(() -> {
+                if (!admitted.getAsBoolean()) { result.cancel(); return; }
+                if (failure != null) { result.fail(failure); return; }
+                try {
+                    MinecraftGuestSettings settings = new MinecraftGuestSettings(host, guest, snapshot);
+                    String category = tab == null || tab.isBlank() || tab.equals("Minecraft") ? "Software Settings" : tab;
+                    result.complete(ServerConfigurationScreen.shared(parent, settings.original(), client, settings, category).focusSetting(setting));
+                } catch (RuntimeException error) { result.fail(error); }
+            }));
+            return result;
+        }
         (guest.controllerAvailable() ? guest.controller().ready().thenApply(ignored -> (Void) null) : Async.<Void>completed(null))
                 .thenCompose(ignored -> admitted.getAsBoolean() ? guest.request("settings.read", "/", new JsonObject())
                         : Async.failed(new IllegalStateException("The Shared Session Changed"))).thenCompose(snapshot -> {
                     if (!admitted.getAsBoolean()) return Async.failed(new IllegalStateException("The Shared Session Changed"));
-                    if (host.resourceSearchMarketplace(guest.view()) instanceof ResourceMarketplaceProviderAdapter marketplace) {
+                    if (!guest.pluginController() && host.resourceSearchMarketplace(guest.view()) instanceof ResourceMarketplaceProviderAdapter marketplace) {
                         return guest.refreshPackMetadata(marketplace).thenApply(ignored -> snapshot);
                     }
                     return Async.completed(snapshot);
-                }).whenComplete((snapshot, failure) -> host.application().execute(() -> {
+                }).thenCompose(snapshot -> {
+                    if (!guest.capabilities().action(MinecraftPropertySettings.READ).available()) return Async.completed(new SettingsLoad(snapshot, null));
+                    return guest.request(MinecraftPropertySettings.READ, "/", new JsonObject()).thenApply(properties -> new SettingsLoad(snapshot, properties));
+                }).whenComplete((loaded, failure) -> host.application().execute(() -> {
                     if (result.isDone()) return;
                     try {
                         if (!admitted.getAsBoolean()) { result.cancel(); return; }
                         if (failure != null) { result.fail(failure); return; }
-                        CollaborationSettings settings = new CollaborationSettings(client, host, guest, snapshot);
+                        MinecraftGuestSettings minecraft = loaded.properties() == null ? null : new MinecraftGuestSettings(host, guest, loaded.properties());
+                        CollaborationSettings settings = new CollaborationSettings(client, host, guest, loaded.settings(), minecraft);
                         result.complete(ServerConfigurationScreen.shared(parent, settings.original, client, settings, tab).focusSetting(setting));
                     } catch (RuntimeException error) { result.fail(error); }
                 }));
         return result;
     }
+
+    private record SettingsLoad(JsonObject settings, JsonObject properties) { }
 
     @Override public ApplicationHost application() { return delegate.application(); }
     @Override public CollaborationComposition collaboration() { return delegate.collaboration(); }
@@ -181,6 +214,7 @@ public final class CollaborationSettings implements ServerScreenHost {
     @Override public RewindFeature rewindFeature(Object target) { return guest == null ? delegate.rewindFeature(server) : guest.rewindFeature(); }
     @Override public String authenticationSession() { return delegate.authenticationSession(); }
     @Override public AccountIdentity accountIdentity() { return delegate.accountIdentity(); }
+    @Override public String hostedNetworkAccount() { return delegate.hostedNetworkAccount(); }
     @Override public boolean authenticated() { return delegate.authenticated() && (guest == null ? current.getAsBoolean() : guest.active()); }
     @Override public String collaborationResourceId(Object target) { return guest == null ? "" : guest.id(); }
     @Override public Object collaborationRouteTarget(Object target) { return server; }
@@ -193,20 +227,24 @@ public final class CollaborationSettings implements ServerScreenHost {
 
     @Override public Async<Void> loadInstanceProperties(Object value, boolean remote) {
         RemoteServerConfigurationTarget target = (RemoteServerConfigurationTarget) value;
-        return files.exists(RemotePath.of("/server.properties")).thenCompose(exists -> {
-            if (!exists) { target.replaceProperties(Map.of()); return Async.completed(null); }
-            return files.read(RemotePath.of("/server.properties")).thenAccept(content -> {
-                Properties properties = new Properties();
-                try { properties.load(new StringReader(content)); }
-                catch (Exception failure) { throw new IllegalArgumentException("Server Properties Are Invalid", failure); }
-                target.replaceProperties(properties.entrySet().stream().collect(Collectors.toMap(entryValue -> entryValue.getKey().toString(), entryValue -> entryValue.getValue().toString())));
-
-            });
+        RemotePath path = RemotePath.of("/server.properties");
+        Async<String> propertiesText = documents instanceof MinecraftGuestSettings
+                ? documents.read(ServerSettingsDocumentDataController.SERVER_PROPERTIES_PATH).thenApply(ServerSettingsDocumentStore.Document::content)
+                : files.exists(path).thenCompose(exists -> exists ? files.read(path) : Async.completed(""));
+        return propertiesText.thenAccept(content -> {
+            Properties properties = new Properties();
+            try { properties.load(new StringReader(content)); }
+            catch (Exception failure) { throw new IllegalArgumentException("Server Properties Are Invalid", failure); }
+            target.replaceProperties(properties.entrySet().stream().collect(Collectors.toMap(entry -> entry.getKey().toString(), entry -> entry.getValue().toString())));
         });
     }
 
-    private ServerSettingsDocumentStore sharedDocuments() {
+    static ServerSettingsDocumentStore sharedDocuments(CollaborationGuestTarget guest) {
+        Map<String, CollaborationFileSystem.Document> fileVersions = new LinkedHashMap<>();
         return new ServerSettingsDocumentStore() {
+            public boolean editable(String file) {
+                return guest.files().operationCapability(CapabilityIds.WRITE, List.of(), path(file)).available();
+            }
             public Async<Document> read(String path) {
                 RemotePath target = path(path);
                 return guest.files().readDocument(target).thenApply(document -> {
@@ -237,7 +275,8 @@ public final class CollaborationSettings implements ServerScreenHost {
         String id = token == null ? serverId : token.serverId();
         var catalogs = client.getComposition().serverSettingsCatalogService();
         var view = catalogs == null ? null : catalogs.open(id, token == null ? 0 : token.generation(), target.version());
-        return new ServerSettingsDocumentDataController(target, packs, documents, PortableYaml::parse,
+        ServerSettingsSnapshot visible = documents instanceof MinecraftGuestSettings minecraft ? minecraft.visible(packs) : packs;
+        return new ServerSettingsDocumentDataController(target, visible, documents, PortableYaml::parse,
                 view, ScreenManager.getInstance()::execute);
     }
 
@@ -256,6 +295,8 @@ public final class CollaborationSettings implements ServerScreenHost {
         arguments.add("values", values);
         arguments.addProperty("repair", repair && (reinstall || CollaborationSettingsData.launchChanged(expected, values)));
         arguments.addProperty("reinstall", reinstall);
+        if (this.documents instanceof MinecraftGuestSettings
+                && expected.equals(values) && !arguments.get("repair").getAsBoolean() && !reinstall) return documents.save(target);
         return request.apply("settings.save", arguments).thenCompose(result -> {
             expected = result.getAsJsonObject("values").deepCopy();
             if (result.has("revision")) expectedRevision = result.get("revision").getAsString();
@@ -266,7 +307,9 @@ public final class CollaborationSettings implements ServerScreenHost {
             }
             CollaborationSettingsData.apply(original, expected);
             rebase(target, draft, expected);
-            return documents.save(target);
+            return documents.save(target).thenRun(() -> {
+                if (directBackups != null && directBackups.available()) directBackups.load();
+            });
         });
     }
 
@@ -408,22 +451,28 @@ public final class CollaborationSettings implements ServerScreenHost {
             public Object originalTarget() { return original; }
             public String name() { return target.name(); }
             public boolean linkedModpack() { return target.linkedModpack(); }
+            public boolean managesLauncher() { return guest == null || !guest.pluginController(); }
             public VersionSettingsTarget versionTarget() { return target; }
             public VersionSettingsCatalog versionCatalog() { return new CollaborationVersionCatalog(arguments -> request.apply("settings.read", arguments)); }
             public ModpackSettingsTarget modpackTarget() { return target; }
             public ModpackSettingsTarget managedModpackTarget() { return original; }
             public ModpackSettingsProvider modpackProvider() {
-                if (!modpackCapability().available() || !(delegate.resourceSearchMarketplace(guest.view()) instanceof ResourceMarketplaceProviderAdapter marketplace)) return null;
-                var resources = guest.resources(marketplace);
-                return resources.modpacks(resources::unlockPack);
+                ContentResourceUi resources = modpackResources();
+                return resources == null ? null : resources.modpacks(resources::unlockPack);
             }
             public SettingsActionCapability modpackCapability() {
-                if (guest == null) return SettingsActionCapability.unavailable("settings.modpack", "Controller Modpack Management Is Unavailable");
-                CapabilityDescriptor capability = guest.capabilities().action("content.inventory");
-                if (!guest.controllerAvailable() || !capability.available()) return SettingsActionCapability.unavailable("settings.modpack", capability.detail());
-                return delegate.resourceSearchMarketplace(guest.view()) instanceof ResourceMarketplaceProviderAdapter
-                        ? SettingsActionCapability.supported("settings.modpack")
-                        : SettingsActionCapability.unavailable("settings.modpack", "A Resource Marketplace Is Required To Manage Modpacks");
+                if (modpackResources() != null) return SettingsActionCapability.supported("settings.modpack");
+                return SettingsActionCapability.unavailable("settings.modpack", guest == null ? "Controller Modpack Management Is Unavailable"
+                        : guest.capabilities().action("content.inventory").available() ? "A Resource Marketplace Is Required To Manage Modpacks"
+                        : guest.capabilities().action("content.inventory").detail());
+            }
+            private ContentResourceUi modpackResources() {
+                if (guest == null) {
+                    ContentResourceUi resources = delegate.sshResources(server);
+                    return supportsPackInventory(resources) ? resources : null;
+                }
+                return guest.controllerAvailable() && guest.capabilities().action("content.inventory").available()
+                        && delegate.resourceSearchMarketplace(guest.view()) instanceof ResourceMarketplaceProviderAdapter marketplace ? guest.resources(marketplace) : null;
             }
             public DiscordRpcSettingsController.InstanceSettings discordSettings() {
                 return new DiscordRpcSettingsController.InstanceSettings() {
@@ -436,14 +485,18 @@ public final class CollaborationSettings implements ServerScreenHost {
             public ServerFeatureSettingsProvider featureSettingsProvider() { return features; }
             public ServerGeneralSettingsProvider generalSettingsProvider() { return general; }
             public ServerPlanSettingsProvider planSettingsProvider() { return null; }
-            public AsyncServerScheduleFeature scheduleProvider() { return guest == null ? null : schedules(); }
+            public AsyncServerScheduleFeature scheduleProvider() { return guest == null ? delegate.sshSchedules(server) : schedules(); }
             public BackupSettingsProvider backupProvider() {
-                return guest == null ? BackupSettingsProvider.unavailable(false, true, "Controller Backup Management Is Unavailable")
-                        : new CollaborationBackups(guest, target, snapshot);
+                if (guest != null) return new CollaborationBackups(guest, target, snapshot);
+                directBackups = delegate.sshBackups(server, target);
+                return directBackups;
             }
             public PortManagementSettingsProvider portProvider() { return PortManagementSettingsProvider.unavailable("The Host Does Not Expose Port Allocation Management To Shared Sessions. Edit The Server Port In Server Properties"); }
             public SubuserSettingsProvider subuserProvider() { return guest == null ? null : new CollaborationSubusers(); }
             public ServerCollaborationSettingsProvider collaborationSettingsProvider() {
+                if (guest == null) return delegate.collaborationSettings(server);
+                CollaborationComposition collaboration = client.collaboration();
+                if (guest.pluginController() && collaboration != null) return collaboration.pluginOwnerSettings(guest, current);
                 return ServerCollaborationSettingsProvider.unavailable("The Owner Manages Host Sharing And Runtime Approvals. Manage Server Access With Friends And Teams Below");
             }
             public PlayerActionsFileProvider playerActionsFileProvider() {
@@ -453,7 +506,7 @@ public final class CollaborationSettings implements ServerScreenHost {
                     public Async<String> read() {
                         return documents.read("Remotely/player-actions.json").thenApply(ServerSettingsDocumentStore.Document::content)
                                 .whenComplete((content, failure) -> {
-                                    if (failure != null) application().execute(() -> new Notification.Builder().message("Player Actions Could Not Load")
+                                    if (failure != null && current.getAsBoolean() && available()) application().execute(() -> new Notification.Builder().message("Player Actions Could Not Load")
                                             .description(NotificationDetails.describe(failure)).cause(failure).type(Notification.Type.ERROR).build());
                                 });
                     }
@@ -463,7 +516,7 @@ public final class CollaborationSettings implements ServerScreenHost {
                     }
                 };
             }
-            public ServerLiveSettingsProvider liveSettingsProvider() { return guest == null ? null : new ReSyncServerLiveSettingsProvider(client.getFlowManager(), guest::reSyncServerId,
+            public ServerLiveSettingsProvider liveSettingsProvider() { return guest == null ? delegate.controllerLiveSettings(server) : new ReSyncServerLiveSettingsProvider(client.getFlowManager(), guest::reSyncServerId,
                     owner -> Objects.equals(owner, guest.reSyncConnection(client.getFlowManager()))) {
                 @Override public void connect() {
                     if (connected()) { super.connect(); return; }
@@ -475,14 +528,8 @@ public final class CollaborationSettings implements ServerScreenHost {
         };
         ConfigurationUi ui = ServerConfigurationUiComposition.create(owner, state, data, variables, extra, reload, allow, "", platform);
         if (guest == null) return ui;
+        if (!guest.controllerAvailable() || !guest.capabilities().action("proxy.status").available()) return ui;
         Map<String, Supplier<List<Setting>>> settings = new LinkedHashMap<>(ui.settings());
-        if (!guest.controllerAvailable() || !guest.capabilities().action("proxy.status").available()) {
-            List<Setting> unavailable = List.of(new Setting.Builder("ReProxy").addRow("", new MountableButtonWidget.Builder("ReProxy Unavailable")
-                    .description(guest.capabilities().action("proxy.status").detail()).build()).build());
-            settings.put("ReProxy", () -> unavailable);
-            return new ConfigurationUi(settings, ui.cleanup(), ui.title(), ui.planName(), ui.subdomain(),
-                    ui.customPlan(), ui.localLocation(), ui.poolResources(), ui.startupLoaded(), ui.reProxyAddress());
-        }
         ControllerProxySettings proxy = guest.proxySettings();
         settings.put("ReProxy", proxy::settings);
         return new ConfigurationUi(settings, () -> { proxy.pause(); ui.cleanup().run(); }, ui.title(), ui.planName(), ui.subdomain(),
@@ -490,6 +537,10 @@ public final class CollaborationSettings implements ServerScreenHost {
     }
 
     private CapabilityDescriptor playerActionsCapability() {
+        if (guest != null && guest.pluginController()) {
+            CapabilityDescriptor custom = guest.capabilities().action("players.custom-actions");
+            if (!custom.available()) return custom;
+        }
         RemotePath path = RemotePath.of("/Remotely/player-actions.json");
         CapabilityDescriptor read = files.operationCapability(guest == null ? CapabilityIds.FILES : CapabilityIds.DOWNLOAD, List.of(path), null);
         return read.available() ? files.operationCapability(CapabilityIds.WRITE, List.of(path), null) : read;
@@ -526,7 +577,9 @@ public final class CollaborationSettings implements ServerScreenHost {
                 ? snapshot.get("subuserReason").getAsString() : guest.capabilities().action("subuser.list").detail(); }
         public Async<List<ServerModels.Subuser>> getSubusers() { return call("subuser.list", () -> guest.settings().subusers()).thenApply(value -> value.values().stream().map(CollaborationSettings::subuser).toList()); }
         public Async<ServerModels.SystemPermissions> getSystemPermissions() {
-            if (snapshot.has("subuserKind") && "SHARED".equals(snapshot.get("subuserKind").getAsString())) return Async.completed(SubuserSettingsProvider.sharedPermissions());
+            if (guest.pluginController() || snapshot.has("subuserKind") && "SHARED".equals(snapshot.get("subuserKind").getAsString())) {
+                return Async.completed(SubuserSettingsProvider.sharedPermissions());
+            }
             return call("subuser.permissions", () -> guest.settings().permissions()).thenApply(value -> {
                 ServerModels.SystemPermissions result = new ServerModels.SystemPermissions();
                 Map<String, ServerModels.PermissionCategory> categories = new LinkedHashMap<>();

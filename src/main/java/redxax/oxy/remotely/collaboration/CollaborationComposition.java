@@ -2,6 +2,8 @@ package redxax.oxy.remotely.collaboration;
 
 import restudio.rebase.collaboration.ServerCollaborationRuntime;
 import restudio.rebase.collaboration.ServerCollaborationOwner;
+import restudio.rebase.collaboration.ControllerCollaborationOwner;
+import restudio.rebase.collaboration.LoadingCollaborationOwner;
 import restudio.rebase.collaboration.ServerCollaborationModels;
 import restudio.rebase.collaboration.ServerCollaborationClient;
 import restudio.rebase.collaboration.CollaborationGuestAccess;
@@ -12,9 +14,11 @@ import restudio.rebase.collaboration.CollaborationRecovery;
 import restudio.rebase.collaboration.CollaborationGuestSessions;
 import restudio.rebase.collaboration.CollaborationControllerTransport;
 import restudio.rebase.controller.ControllerOperation;
+import restudio.rebase.controller.ControllerAssociation;
 
 import redxax.oxy.remotely.RemotelyClient;
 import redxax.oxy.remotely.data.flow.ReSyncFlowClient;
+import redxax.oxy.remotely.util.AsyncTools;
 import restudio.rebase.collaboration.ServerCollaborationModels.Server;
 import restudio.rebase.collaboration.ServerCollaborationModels.Participant;
 import restudio.rebase.collaboration.ServerCollaborationModels.RespondRequest;
@@ -22,10 +26,12 @@ import restudio.rebase.collaboration.ServerCollaborationModels.Session;
 import restudio.rebase.collaboration.ServerCollaborationRuntime.Snapshot;
 import redxax.oxy.remotely.host.ApplicationHost;
 import restudio.rebase.ui.screens.collaboration.CollaborationScreen;
+import restudio.rebase.restudio.community.CommunityRequestFailure;
 import restudio.rebase.restudio.community.ReStudioCommunityProviders;
 import restudio.rebase.restudio.community.ReStudioCommunityProvider;
 import restudio.rebase.restudio.community.ReStudioCommunityProvider.AccountSnapshot;
 import redxax.oxy.remotely.ui.server.ServerDetailsScreen;
+import redxax.oxy.remotely.ui.server.PlayerManagementScreen;
 import redxax.oxy.remotely.ui.server.ServerScreenHost;
 import redxax.oxy.remotely.ui.server.ServerDetailsTarget;
 import redxax.oxy.remotely.ui.server.RemoteServerConfigurationTarget;
@@ -33,10 +39,16 @@ import redxax.oxy.remotely.ui.server.ServerTerminalPlatform;
 import redxax.oxy.remotely.ui.settings.controllers.ServerCollaborationSettingsController;
 import redxax.oxy.remotely.ui.settings.controllers.ServerCollaborationSettingsProvider;
 import restudio.rebase.backend.RemotePath;
+import restudio.rebase.capability.WorldMapCapabilities;
 import restudio.rebase.restudio.api.models.ServerModels.ClientServerView;
 import restudio.rebase.ui.screens.explorer.FileExplorerScreen;
+import restudio.rebase.ui.worldmap.CapabilityTerrain;
+import restudio.rebase.ui.worldmap.WorldMapSource;
+import restudio.rebase.worldmap.DimensionDescriptor;
 import restudio.rescreen.platform.Clock;
+import restudio.rescreen.platform.KeyValueStore;
 import restudio.rescreen.platform.Async;
+import restudio.rescreen.platform.Presentation;
 import restudio.rescreen.platform.TaskScheduler;
 import restudio.rescreen.platform.websocket.WebSocketTransport;
 import restudio.rescreen.ui.core.Screen;
@@ -45,7 +57,9 @@ import restudio.rescreen.ui.core.WidgetCleanup;
 import restudio.rescreen.ui.rescreen.ReScreen;
 import restudio.rescreen.ui.settings.Setting;
 import restudio.rescreen.ui.widgets.ContextMenuWidget;
+import restudio.rescreen.ui.widgets.MountableButtonWidget;
 import restudio.rescreen.ui.widgets.PopupWidget;
+import restudio.rescreen.ui.widgets.TextInputWidget;
 import restudio.rescreen.util.Notification;
 import restudio.rescreen.util.Identifier;
 import restudio.rescreen.logging.LogTypes;
@@ -61,19 +75,28 @@ import java.util.LinkedHashMap;
 import java.util.Set;
 import java.util.WeakHashMap;
 import java.util.HashSet;
+import java.util.function.BiConsumer;
+import java.util.function.BiFunction;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.Objects;
 import java.util.function.Supplier;
 
 public final class CollaborationComposition implements AutoCloseable {
     private static final long REJOIN_DELAY_MS = 3_000;
     private static final long REJOIN_MAX_DELAY_MS = 60_000;
+    private static final long FOREGROUND_DIRECTORY_MS = 30_000;
+    private static final long HIDDEN_DIRECTORY_MS = 300_000;
+    private static final Duration FOREGROUND_PRESENCE = Duration.ofSeconds(15);
+    private static final Duration HIDDEN_PRESENCE = Duration.ofSeconds(25);
     private static final int REJOIN_ATTEMPTS = 8;
     private static final ServerTerminalPlatform.Access SIGN_IN = new ServerTerminalPlatform.Access("Sign In To Connect", Identifier.icon("ReCollab.png"), "", null);
     private static final ServerTerminalPlatform.Access UNAVAILABLE = new ServerTerminalPlatform.Access("Server Access Is Unavailable", Identifier.icon("ReCollab.png"), "", null);
     private volatile ServerCollaborationRuntime runtime;
     private volatile boolean ready;
     private final WebSocketTransport transport;
+    private boolean directConnections = true;
     private final Clock clock;
     private final Supplier<Async<CollaborationRecovery>> recoveryFactory;
     private final List<Runnable> readyActions = new ArrayList<>();
@@ -85,6 +108,8 @@ public final class CollaborationComposition implements AutoCloseable {
     private final TaskScheduler scheduler;
     private Presence presence;
     private TaskScheduler.ScheduledTask presencePoll;
+    private long lastDirectoryRefresh;
+    private final Runnable presentationListener = this::onPresentationChanged;
     private final Set<String> receiptNotices = new HashSet<>();
     private final Set<String> receiptReads = new HashSet<>();
     private ServerCollaborationOwner localOwner;
@@ -96,7 +121,7 @@ public final class CollaborationComposition implements AutoCloseable {
     private record ReSyncTarget(Object target, int generation, String authority) { }
     private final Map<String, CursorAttempt> cursorAttempts = new LinkedHashMap<>();
     private record CursorAttempt(String session, long retryAt) { }
-    private final CollaborationGuests guests = new CollaborationGuests(this::appearanceChanged);
+    private final CollaborationGuests guests;
     private final Supplier<String> accountAuthority;
     private final Supplier<String> accountSubject;
     private final List<Runnable> cleanup = new ArrayList<>();
@@ -110,11 +135,13 @@ public final class CollaborationComposition implements AutoCloseable {
     private final Set<String> notices = new HashSet<>();
     private Consumer<Snapshot> listener;
     private JoinPrompt joinPrompt;
+    private PluginPairing pluginPairing;
     private Async<List<Server>> directoryLoading;
+    private boolean directoryRefreshPending;
     private final Map<String, Async<Participant>> joining = new LinkedHashMap<>();
     private final Map<String, String> joinFailures = new LinkedHashMap<>();
     private final Map<String, Rejoin> rejoins = new LinkedHashMap<>();
-    private Map<String, Server> directory = Map.of();
+    private volatile Map<String, Server> directory = Map.of();
     private Map<String, String> ownedResources = Map.of();
     private Map<String, ServerTerminalPlatform.Access> connections = Map.of();
     private Map<String, CollaborationService> cursorServices = Map.of();
@@ -125,7 +152,7 @@ public final class CollaborationComposition implements AutoCloseable {
     public CollaborationComposition(ServerCollaborationClient client, WebSocketTransport transport, Clock clock,
                                     TaskScheduler scheduler, Supplier<String> accountAuthority, Supplier<String> accountSubject,
                                     CollaborationRecovery recovery) {
-        this(client, transport, clock, scheduler, accountAuthority, accountSubject, () -> Async.completed(Objects.requireNonNull(recovery)), false);
+        this(client, transport, clock, scheduler, accountAuthority, accountSubject, () -> Async.completed(Objects.requireNonNull(recovery)), null, false);
         runtime = new ServerCollaborationRuntime(client, transport, clock, scheduler, accountAuthority, accountSubject, guests, () -> null, Objects.requireNonNull(recovery), server -> !reactor(server));
         localOwner = ServerCollaborationOwner.local(runtime);
         ready = true;
@@ -135,12 +162,20 @@ public final class CollaborationComposition implements AutoCloseable {
     public CollaborationComposition(ServerCollaborationClient client, WebSocketTransport transport, Clock clock,
                                     TaskScheduler scheduler, Supplier<String> accountAuthority, Supplier<String> accountSubject,
                                     Supplier<Async<CollaborationRecovery>> recoveryFactory) {
-        this(client, transport, clock, scheduler, accountAuthority, accountSubject, recoveryFactory, true);
+        this(client, transport, clock, scheduler, accountAuthority, accountSubject, recoveryFactory, null, true);
+    }
+
+    public CollaborationComposition(ServerCollaborationClient client, WebSocketTransport transport, Clock clock,
+                                    TaskScheduler scheduler, Supplier<String> accountAuthority, Supplier<String> accountSubject,
+                                    Supplier<Async<CollaborationRecovery>> recoveryFactory, CollaborationFileSystem.DeviceDownloads deviceDownloads) {
+        this(client, transport, clock, scheduler, accountAuthority, accountSubject, recoveryFactory, deviceDownloads, true);
     }
 
     private CollaborationComposition(ServerCollaborationClient client, WebSocketTransport transport, Clock clock,
                                      TaskScheduler scheduler, Supplier<String> accountAuthority, Supplier<String> accountSubject,
-                                     Supplier<Async<CollaborationRecovery>> recoveryFactory, boolean opening) {
+                                     Supplier<Async<CollaborationRecovery>> recoveryFactory, CollaborationFileSystem.DeviceDownloads deviceDownloads,
+                                     boolean opening) {
+        guests = new CollaborationGuests(this::appearanceChanged, deviceDownloads);
         this.accountAuthority = Objects.requireNonNull(accountAuthority);
         this.accountSubject = Objects.requireNonNull(accountSubject);
         this.client = Objects.requireNonNull(client);
@@ -149,6 +184,7 @@ public final class CollaborationComposition implements AutoCloseable {
         this.clock = Objects.requireNonNull(clock);
         this.recoveryFactory = Objects.requireNonNull(recoveryFactory);
         authority = currentAuthority();
+        ScreenManager.getInstance().addPresentationListener(presentationListener);
         if (opening) retryRecovery();
     }
 
@@ -193,6 +229,7 @@ public final class CollaborationComposition implements AutoCloseable {
                     if (failure != null) throw new IllegalStateException("Collaboration Recovery Storage Is Unavailable", failure);
                     if (runtime == null) {
                         runtime = new ServerCollaborationRuntime(client, transport, clock, scheduler, accountAuthority, accountSubject, guests, () -> null, Objects.requireNonNull(store), server -> !reactor(server));
+                        runtime.setDirectConnections(directConnections);
                         localOwner = ServerCollaborationOwner.local(runtime);
                     }
                     for (Consumer<ServerCollaborationRuntime> action : List.copyOf(preparingActions)) {
@@ -238,15 +275,30 @@ public final class CollaborationComposition implements AutoCloseable {
         });
     }
 
+    private synchronized void onPresentationChanged() {
+        if (!closed && ready && Presentation.active() && !currentAuthority().isBlank()) {
+            long now = clock.millis();
+            if (lastDirectoryRefresh == 0 || now - lastDirectoryRefresh >= FOREGROUND_DIRECTORY_MS) {
+                lastDirectoryRefresh = now;
+                refreshDirectory();
+            }
+        }
+    }
+
     private synchronized void keepPresence() {
         if (closed || !ready) return;
         String account = currentAuthority();
         if (!account.equals(authority)) { accountChanged(); return; }
         if (account.isBlank()) {
-            presencePoll = scheduler.schedule(this::keepPresence, Duration.ofSeconds(15));
+            presencePoll = scheduler.schedule(this::keepPresence, Presentation.active() ? FOREGROUND_PRESENCE : HIDDEN_PRESENCE);
             return;
         }
-        refreshDirectory();
+        long now = clock.millis();
+        long directoryInterval = Presentation.active() ? FOREGROUND_DIRECTORY_MS : HIDDEN_DIRECTORY_MS;
+        if (lastDirectoryRefresh == 0 || now - lastDirectoryRefresh >= directoryInterval) {
+            lastDirectoryRefresh = now;
+            refreshDirectory();
+        }
         if (presence == null) presence = new Presence(account);
         Presence lease = presence;
         if (lease.work != null && !lease.work.isDone()) return;
@@ -266,12 +318,12 @@ public final class CollaborationComposition implements AutoCloseable {
                 }
                 if (failure == null) {
                     lease.opened = true;
-                    presencePoll = scheduler.schedule(this::keepPresence, Duration.ofSeconds(15));
+                    presencePoll = scheduler.schedule(this::keepPresence, Presentation.active() ? FOREGROUND_PRESENCE : HIDDEN_PRESENCE);
                 } else {
                     presence = null;
                     retirePresence(lease).whenComplete((nothing, cleanup) -> {
                         synchronized (CollaborationComposition.this) {
-                            if (!closed && presence == null) presencePoll = scheduler.schedule(this::keepPresence, Duration.ofSeconds(15));
+                            if (!closed && presence == null) presencePoll = scheduler.schedule(this::keepPresence, Presentation.active() ? FOREGROUND_PRESENCE : HIDDEN_PRESENCE);
                         }
                     });
                 }
@@ -316,21 +368,83 @@ public final class CollaborationComposition implements AutoCloseable {
         refreshConnections(runtime.snapshot());
         work.whenComplete((values, failure) -> {
             synchronized (CollaborationComposition.this) {
-                if (directoryLoading == work) directoryLoading = null;
+                if (directoryLoading != work) return;
+                directoryLoading = null;
                 if (closed || !expected.equals(currentAuthority())) return;
                 refreshConnections(runtime.snapshot());
                 RemotelyClient client = attachedClient;
                 if (failure == null && client != null) client.getHost().execute(() -> {
                     if (expected.equals(currentAuthority())) notifyOwner(client, runtime.snapshot());
                 });
+                if (directoryRefreshPending) {
+                    directoryRefreshPending = false;
+                    refreshDirectory();
+                }
             }
         });
     }
 
     public ServerCollaborationRuntime runtime() { return ready ? runtime : null; }
+
+    public synchronized void setDirectConnections(boolean enabled) {
+        if (closed || directConnections == enabled) return;
+        directConnections = enabled;
+        if (runtime != null) runtime.setDirectConnections(enabled);
+    }
     public TaskScheduler scheduler() { return scheduler; }
     public Supplier<String> accountAuthority() { return accountAuthority; }
     public Supplier<String> accountSubject() { return accountSubject; }
+
+    public synchronized ServerCollaborationSettingsProvider sshOwner(ControllerAssociation association, ClientServerView target,
+                                                                      BooleanSupplier selected, Supplier<KeyValueStore> store) {
+        return sshOwner(association, target, selected, store, null, null, "");
+    }
+
+    public synchronized ServerCollaborationSettingsProvider sshOwner(ControllerAssociation association, ClientServerView target,
+                                                                      BooleanSupplier selected, Supplier<KeyValueStore> store,
+                                                                      BiFunction<ServerCollaborationClient, BooleanSupplier, Async<Server>> restoreLinked,
+                                                                      BiFunction<ServerCollaborationClient, BooleanSupplier, Async<Server>> setup, String approval) {
+        if (closed || !selected.getAsBoolean() || association.source() != ControllerAssociation.Source.SSH
+                || association.kind() != ControllerAssociation.ResourceKind.SERVER) {
+            return ServerCollaborationSettingsProvider.unavailable("The SSH Server Connection Changed");
+        }
+        String account = currentAuthority();
+        if (!account.equals(authority)) accountChanged();
+        String subject = accountSubject.get();
+        if (account.isBlank() || subject == null || subject.isBlank()) return ServerCollaborationSettingsProvider.unavailable("Sign In To Share This Server");
+        boolean linked = association.state() == ControllerAssociation.State.LINKED;
+        if (!linked && setup == null) {
+            return ServerCollaborationSettingsProvider.unavailable("Prepare Sharing For This SSH Server In Remotely Desktop");
+        }
+        if (linked && !subject.equals(association.ownerId())) return ServerCollaborationSettingsProvider.unavailable("Sign In As This Server Owner");
+        String source = association.sourceId();
+        BooleanSupplier active = () -> !closed && account.equals(currentAuthority()) && subject.equals(accountSubject.get()) && selected.getAsBoolean();
+        ServerCollaborationOwner previous = remoteOwners.get(source);
+        if (owners.get(source) == target && previous instanceof LoadingCollaborationOwner loading && loading.current()) {
+            return new ServerCollaborationSettingsProvider(loading, source, "", null, null, loading::current, approval);
+        }
+        if (previous != null) {
+            if (previous instanceof LoadingCollaborationOwner loading && loading.current()) {
+                return ServerCollaborationSettingsProvider.unavailable("This Server Is Already Open In Another Connection");
+            }
+            retireOwner(source, previous);
+        }
+        Function<Server, ServerCollaborationOwner> admit = server -> {
+            if (!active.getAsBoolean()) throw new Async.Cancellation();
+            if (linked && !association.resourceId().equals(server.id()) || !source.equals(server.sourceId()) || !subject.equals(server.ownerId())
+                    || !association.source().name().equals(server.kind())) {
+                throw new SecurityException("The Registered Server Does Not Match This SSH Server");
+            }
+            return new ControllerCollaborationOwner(client, server, scheduler, clock, active, store.get());
+        };
+        Supplier<Async<ServerCollaborationOwner>> restore = () -> (restoreLinked == null
+                ? client.server(association.resourceId()) : restoreLinked.apply(client, active)).thenApply(admit);
+        Supplier<Async<ServerCollaborationOwner>> prepare = setup == null ? restore : () -> setup.apply(client, active).thenApply(admit);
+        LoadingCollaborationOwner control = linked ? new LoadingCollaborationOwner(restore, prepare, null, scheduler, active)
+                : new LoadingCollaborationOwner(prepare, active);
+        owner(source, target, control);
+        return new ServerCollaborationSettingsProvider(control, source, "", null, null, control::current, approval);
+    }
 
     public synchronized void accountChanged() {
         if (!ready) { authority = currentAuthority(); return; }
@@ -343,6 +457,8 @@ public final class CollaborationComposition implements AutoCloseable {
         authority = current;
         if (directoryLoading != null) directoryLoading.cancel();
         directoryLoading = null;
+        directoryRefreshPending = false;
+        lastDirectoryRefresh = 0;
         joining.values().forEach(Async::cancel);
         joining.clear();
         joinFailures.clear();
@@ -362,6 +478,7 @@ public final class CollaborationComposition implements AutoCloseable {
         resources.clear();
         notices.clear();
         closeJoinPrompt();
+        closePluginPairing();
         runtime.accountChanged();
     }
 
@@ -377,6 +494,10 @@ public final class CollaborationComposition implements AutoCloseable {
 
     public synchronized void owner(String sourceId, Object target, ServerCollaborationOwner control) {
         owner(sourceId, target);
+        registerRemoteOwner(sourceId, control);
+    }
+
+    private void registerRemoteOwner(String sourceId, ServerCollaborationOwner control) {
         ServerCollaborationOwner previous = remoteOwners.get(sourceId);
         if (previous != null && previous != control) throw new IllegalStateException("Retire The Previous Owner Projection First");
         if (previous == control) return;
@@ -387,6 +508,34 @@ public final class CollaborationComposition implements AutoCloseable {
         };
         ownerListeners.put(sourceId, listener);
         control.addListener(listener);
+    }
+
+    private void reconcilePluginOwners(List<Server> servers) {
+        String account = authority;
+        String subject = accountSubject.get();
+        Map<String, Server> plugins = new LinkedHashMap<>();
+        if (!account.isBlank()) for (Server server : servers) {
+            if (server.plugin() && server.ownerId().equals(subject)) plugins.put(server.sourceId(), server);
+        }
+        for (String source : List.copyOf(remoteOwners.keySet())) {
+            if (!(owners.get(source) instanceof Server previous) || !previous.plugin()) continue;
+            Server current = plugins.get(source);
+            if (current != null && previous.id().equals(current.id()) && previous.ownerId().equals(current.ownerId())) continue;
+            owners.remove(source);
+            retireOwner(source, remoteOwners.get(source));
+        }
+        for (Server server : plugins.values()) {
+            String source = server.sourceId();
+            if (remoteOwners.containsKey(source)) continue;
+            BooleanSupplier current = () -> !closed && account.equals(currentAuthority()) && subject.equals(accountSubject.get());
+            Supplier<Async<ServerCollaborationOwner>> open = () -> AsyncTools.supply(scheduler, () -> {
+                if (!current.getAsBoolean()) throw new Async.Cancellation();
+                var store = ScreenManager.getInstance().getHostActionHandler().persistentStore("controller.owner.plugin." + subject + "." + server.id());
+                return new ControllerCollaborationOwner(client, server, scheduler, clock, current, store);
+            });
+            owners.put(source, server);
+            registerRemoteOwner(source, new LoadingCollaborationOwner(open, open, null, scheduler, current));
+        }
     }
 
     public synchronized void retireOwner(String sourceId, ServerCollaborationOwner expected) {
@@ -405,7 +554,9 @@ public final class CollaborationComposition implements AutoCloseable {
         Map<String, ServerCollaborationRuntime.Approval> approvals = new LinkedHashMap<>();
         Map<String, ServerCollaborationRuntime.Allowance> allowances = new LinkedHashMap<>();
         local.bindings().forEach(value -> bindings.put(value.sourceId(), value)); local.servers().forEach(value -> servers.put(value.id(), value));
-        local.sessions().forEach(value -> sessions.put(value.id(), value)); local.approvals().forEach(value -> approvals.put(value.id(), value)); local.allowances().forEach(value -> allowances.put(value.id(), value));
+        local.sessions().forEach(value -> sessions.put(value.id(), value));
+        local.approvals().forEach(value -> approvals.put(value.sessionId() + ":" + value.id(), value));
+        local.allowances().forEach(value -> allowances.put(value.sessionId() + ":" + value.id(), value));
         Set<String> remoteServers = new HashSet<>();
         remoteOwners.values().forEach(owner -> owner.snapshot().bindings().stream().filter(value -> value.server() != null).forEach(value -> remoteServers.add(value.server().id())));
         Set<String> replacedSessions = new HashSet<>();
@@ -415,8 +566,12 @@ public final class CollaborationComposition implements AutoCloseable {
         allowances.values().removeIf(value -> replacedSessions.contains(value.sessionId()));
         for (ServerCollaborationOwner owner : remoteOwners.values()) {
             Snapshot view = owner.snapshot();
-            view.bindings().forEach(value -> bindings.put(value.sourceId(), value)); view.servers().forEach(value -> servers.put(value.id(), value));
-            view.sessions().forEach(value -> sessions.put(value.id(), value)); view.approvals().forEach(value -> approvals.put(value.id(), value)); view.allowances().forEach(value -> allowances.put(value.id(), value));
+            view.bindings().forEach(value -> bindings.put(value.sourceId(), value));
+            view.servers().forEach(value -> servers.merge(value.id(), value, (listed, hosted) ->
+                    Long.parseLong(hosted.revision()) >= Long.parseLong(listed.revision()) ? hosted : listed));
+            view.sessions().forEach(value -> sessions.put(value.id(), value));
+            view.approvals().forEach(value -> approvals.put(value.sessionId() + ":" + value.id(), value));
+            view.allowances().forEach(value -> allowances.put(value.sessionId() + ":" + value.id(), value));
         }
         return new Snapshot(List.copyOf(bindings.values()), List.copyOf(servers.values()), List.copyOf(sessions.values()), List.copyOf(approvals.values()), List.copyOf(allowances.values()), local.error());
     }
@@ -445,7 +600,7 @@ public final class CollaborationComposition implements AutoCloseable {
         }
         if (!ready) { showRecoveryFailure(); return; }
         onClose(CollaborationScreen.installServers(ReStudioCommunityProviders.current(), runtime, scheduler, accountAuthority, this::hostControls, this::nativeServer,
-                (screen, server) -> { if (!closed) open(screen, server, client); }, this::serverPanel));
+                (screen, server) -> { if (!closed) open(screen, server, client); }, this::serverPanel, screen -> openPluginPairing(screen, () -> {})));
         listener = value -> {
             String expected = runtime.snapshotAuthority();
             client.getHost().execute(() -> { if (expected.equals(currentAuthority())) notifyOwner(client, value); });
@@ -494,12 +649,13 @@ public final class CollaborationComposition implements AutoCloseable {
         if (!closed && selected != null) selected.presentationChanged();
     }
 
-    private synchronized void notifyOwner(RemotelyClient client, Snapshot snapshot) {
+    private synchronized void notifyOwner(RemotelyClient client, Snapshot runtimeSnapshot) {
         if (closed || !authority.equals(currentAuthority())) return;
-        snapshot = ownerSnapshot(snapshot);
+        reconcilePluginOwners(runtimeSnapshot.servers());
+        Snapshot snapshot = ownerSnapshot(runtimeSnapshot);
         List<Server> shared = snapshot.servers().stream().filter(server -> !reactor(server)).toList();
         guests.discover(accountSubject.get(), shared);
-        guests.loadAppearances(accountSubject.get(), shared, client.getHost().serverScreenHost(client)::collaborationHostedLocally,
+        guests.loadAppearances(accountSubject.get(), shared, server -> !server.plugin() && client.getHost().serverScreenHost(client).collaborationHostedLocally(server),
                 runtime::appearance);
         Map<String, Server> listed = new LinkedHashMap<>();
         snapshot.servers().forEach(server -> listed.put(server.id(), server));
@@ -516,7 +672,7 @@ public final class CollaborationComposition implements AutoCloseable {
             if (!connected.isEmpty()) participants.put(server.id(), connected);
         }
         if (!cursorParticipants.equals(participants)) cursorParticipants = Map.copyOf(participants);
-        refreshConnections(snapshot);
+        refreshConnections(runtimeSnapshot);
         FrameSchedule.request();
         Map<String, Owner> targets = new LinkedHashMap<>();
         resources.clear();
@@ -554,7 +710,7 @@ public final class CollaborationComposition implements AutoCloseable {
         for (ServerCollaborationRuntime.Approval approval : snapshot.approvals()) {
             Owner target = targets.get(approval.serverId());
             if (target == null) continue;
-            String key = "approval:" + approval.id();
+            String key = "approval:" + approval.sessionId() + ":" + approval.id();
             pending.add(key);
             if (notices.contains(key)) continue;
             new Notification.Builder().message("Collaboration Approval")
@@ -651,6 +807,10 @@ public final class CollaborationComposition implements AutoCloseable {
     private synchronized void openOwner(RemotelyClient client, String account, String notice, Object target) {
         if (closed || !account.equals(currentAuthority()) || !notices.contains(notice)) return;
         Screen screen = ScreenManager.getInstance().getCurrentScreen();
+        if (target instanceof Server server && server.plugin()) {
+            CollaborationScreen.openServer(screen, server.id(), ReStudioCommunityProviders.current());
+            return;
+        }
         ServerScreenHost host = client.getHost().serverScreenHost(client);
         ClientServerView server = host.serverView(target);
         if (server == null) host.openServerConfiguration(screen, target);
@@ -705,7 +865,7 @@ public final class CollaborationComposition implements AutoCloseable {
         if (closed || !ready || !authority.equals(currentAuthority())) return List.of();
         return guests.views().stream().filter(view -> {
             Server server = directory.get(view.identifier);
-            return server != null && !reactor(server) && (attachedClient == null || !attachedClient.getHost().serverScreenHost(attachedClient).collaborationHostedLocally(server));
+            return server != null && !reactor(server) && (server.plugin() || attachedClient == null || !attachedClient.getHost().serverScreenHost(attachedClient).collaborationHostedLocally(server));
         }).toList();
     }
 
@@ -879,7 +1039,7 @@ public final class CollaborationComposition implements AutoCloseable {
     }
 
     private Object ownedTarget(Server server) {
-        if (attachedClient == null || !server.ownerId().equals(accountSubject.get())) return null;
+        if (server.plugin() || attachedClient == null || !server.ownerId().equals(accountSubject.get())) return null;
         ServerScreenHost host = attachedClient.getHost().serverScreenHost(attachedClient);
         Object target = host.collaborationTarget(server);
         if (target == null) {
@@ -919,12 +1079,203 @@ public final class CollaborationComposition implements AutoCloseable {
         if (!closed) CollaborationScreen.openTab(parent, "SERVERS", ReStudioCommunityProviders.current());
     }
 
+    public boolean pluginServer(ClientServerView view) {
+        Server server = view == null ? null : directory.get(view.identifier);
+        return server != null && server.plugin();
+    }
+
+    public void openWorldMap(Screen parent, ClientServerView server) {
+        CollaborationGuestTarget target = guest(server);
+        openWorldMap(parent, attachedClient, target, () -> guest(server) == target);
+    }
+
+    public static void openWorldMap(Screen parent, RemotelyClient client, CollaborationGuestTarget target, BooleanSupplier selected) {
+        if (client == null || target == null || !target.active()) {
+            new Notification("World Map Unavailable", "Open The Server And Connect First", Notification.Type.WARN);
+            return;
+        }
+        var catalog = target.capabilities().action(WorldMapCapabilities.CATALOG_ID);
+        var terrain = target.capabilities().action(WorldMapCapabilities.SURFACE_BATCH_ID);
+        if (!catalog.available() || !terrain.available()) {
+            new Notification("World Map Unavailable", catalog.available() ? terrain.detail() : catalog.detail(), Notification.Type.WARN);
+            return;
+        }
+        if (!target.worldMapAvailable()) {
+            new Notification("World Map Unavailable", "World Map Requires Scoped RemotelyLink Access", Notification.Type.WARN);
+            return;
+        }
+        target.worlds().whenComplete((worlds, failure) -> client.getHost().execute(() -> {
+            if (!currentWorldMap(parent, selected, target)) return;
+            if (failure != null) {
+                Notification.error("World Map Unavailable", failure);
+                return;
+            }
+            List<WorldChoice> choices = worlds.catalog().worlds().stream().flatMap(world -> world.dimensions().stream()
+                    .map(dimension -> new WorldChoice(world.name(), dimension))).toList();
+            if (choices.isEmpty()) {
+                new Notification("World Map Unavailable", "The Server Has No World Maps Available", Notification.Type.WARN);
+                return;
+            }
+            if (choices.size() == 1) {
+                showWorldMap(client, parent, target, worlds, choices.getFirst().dimension());
+                return;
+            }
+            PopupWidget popup = new PopupWidget.Builder("Worlds").build();
+            PopupWidget.Builder builder = new PopupWidget.Builder(popup).width(340).setResizable(false).setAntiOutOfBound(true)
+                    .virtualizeRows(true).padding(5).rowGap(4);
+            for (WorldChoice choice : choices) {
+                DimensionDescriptor dimension = choice.dimension();
+                builder.addRow("", new MountableButtonWidget.Builder(choice.name()).description(dimension.dimensionKey()).iconPath("map.png")
+                        .onClick(() -> {
+                            popup.hide();
+                            if (currentWorldMap(parent, selected, target)) showWorldMap(client, parent, target, worlds, dimension);
+                        }).build());
+            }
+            builder.build();
+            popup.setOwnerScreen(parent);
+            popup.setVisible(false);
+            popup.fitContentHeight(Math.max(120, ScreenManager.getInstance().getDesktopWorkArea().height() - 20));
+            popup.centerOnOwner();
+            popup.show();
+        }));
+    }
+
+    private static boolean currentWorldMap(Screen parent, BooleanSupplier selected, CollaborationGuestTarget target) {
+        return selected.getAsBoolean() && target.active() && (parent == null || ScreenManager.getInstance().isScreenActive(parent));
+    }
+
+    private static void showWorldMap(RemotelyClient client, Screen parent, CollaborationGuestTarget target, CollaborationGuestTarget.Worlds worlds,
+                              DimensionDescriptor dimension) {
+        client.getHost().setScreen(PlayerManagementScreen.worldMap(parent, target.view(), dimension.dimensionKey(), client.getFlowManager(), target.reSyncServerId(),
+                (server, name, live) -> new WorldMapSource(server, live, () -> 0, new CapabilityTerrain(worlds.transport(), dimension.dimensionId()))));
+    }
+
+    private record WorldChoice(String name, DimensionDescriptor dimension) {}
+
+    public synchronized void openPluginPairing(Screen owner, Runnable paired) {
+        if (closed || attachedClient == null || owner == null) return;
+        if (!ready) {
+            showRecoveryFailure();
+            return;
+        }
+        ReStudioCommunityProvider provider = ReStudioCommunityProviders.current();
+        String account = currentAuthority();
+        if (!provider.isAuthenticated()) {
+            attachedClient.getHost().serverScreenHost(attachedClient).signIn(owner, () -> openPluginPairing(owner, paired));
+            return;
+        }
+        if (account.isBlank()) {
+            new Notification("Pairing Unavailable", "Reconnect Your ReStudio Account And Try Again", Notification.Type.WARN);
+            return;
+        }
+        if (!account.equals(authority)) accountChanged();
+        closePluginPairing();
+        PluginPairing form = new PluginPairing(account, provider, paired);
+        pluginPairing = form;
+        form.code.onEnter = () -> submitPluginPairing(form);
+        form.code.setCollaborationEnabled(false);
+        new PopupWidget.Builder(form.popup).width(Math.min(400, Math.max(260, owner.width - 30)))
+                .setMinSize(260, 0).setAntiOutOfBound(true).setResizable(false).padding(5).rowGap(4)
+                .addRow("", form.status).addRow("Pairing Code", form.code)
+                .addTitleAction("Pair", () -> submitPluginPairing(form), PopupWidget.TitleActionRole.PRIMARY)
+                .onClose(() -> { if (pluginPairing == form) closePluginPairing(); }).build();
+        form.popup.setOwnerScreen(owner);
+        form.popup.setVisible(false);
+        form.popup.centerOnOwner();
+        form.popup.show();
+        form.popup.setFocusedWidget(form.code);
+    }
+
+    private synchronized void submitPluginPairing(PluginPairing form) {
+        if (pluginPairing != form || form.submitting || !form.current() || !form.popup.isVisible()) return;
+        form.submitting = true;
+        form.code.setActive(false);
+        form.status.setName("Pairing RemotelyLink");
+        form.status.setDescription("");
+        Async<String> claim;
+        try { claim = form.provider.claimPluginController(form.code.getText()); }
+        catch (RuntimeException failure) { claim = Async.failed(failure); }
+        claim.whenComplete((name, failure) -> ScreenManager.getInstance().execute(() -> {
+            synchronized (CollaborationComposition.this) {
+                if (!form.current()) return;
+                boolean showing = pluginPairing == form && form.popup.isVisible();
+                if (failure != null) {
+                    if (showing) {
+                        form.submitting = false;
+                        form.code.setActive(true);
+                        form.status.setName("Pairing Failed");
+                        form.status.setDescription(pluginPairingError(failure));
+                    }
+                    return;
+                }
+                if (directoryLoading == null) refreshDirectory();
+                else directoryRefreshPending = true;
+                if (showing) {
+                    closePluginPairing();
+                    form.paired.run();
+                }
+                new Notification("RemotelyLink Paired", name + " Was Added To ReCollab", Notification.Type.SUCCESS);
+            }
+        }));
+    }
+
+    private static String pluginPairingError(Throwable failure) {
+        if (failure instanceof IllegalArgumentException) return "Enter The Eight-Character Code From The Minecraft Server Terminal";
+        if (failure instanceof CommunityRequestFailure request) return switch (request.status()) {
+            case 400 -> "Check The Code In The Minecraft Server Terminal";
+            case 401, 403 -> "Sign In With Your Own ReStudio Account To Pair";
+            case 404 -> "Get A Fresh Pairing Code From The Minecraft Server Terminal";
+            case 429 -> "Too Many Attempts. Wait And Try Again";
+            default -> "Could Not Confirm Pairing. Try Again";
+        };
+        return "Could Not Confirm Pairing. Try Again";
+    }
+
+    private synchronized void closePluginPairing() {
+        PluginPairing form = pluginPairing;
+        pluginPairing = null;
+        if (form != null) ScreenManager.getInstance().execute(() -> {
+            form.code.setText("");
+            form.popup.hide();
+        });
+    }
+
+    private final class PluginPairing {
+        private final String account;
+        private final ReStudioCommunityProvider provider;
+        private final Runnable paired;
+        private final TextInputWidget code = new TextInputWidget.Builder().placeholder("XXXX-XXXX").maxLength(16).size(240, 20).build();
+        private final PopupWidget popup = new PopupWidget(0, 0, 400, 300, "Pair RemotelyLink") {
+            @Override public void detachFromOverlay() {
+                super.detachFromOverlay();
+                code.setText("");
+                synchronized (CollaborationComposition.this) {
+                    if (pluginPairing == PluginPairing.this) pluginPairing = null;
+                }
+            }
+        };
+        private final MountableButtonWidget status = new MountableButtonWidget.Builder("Minecraft Server Terminal")
+                .description("Run remotely pair In The Minecraft Server Terminal").build();
+        private boolean submitting;
+
+        private PluginPairing(String account, ReStudioCommunityProvider provider, Runnable paired) {
+            this.account = account;
+            this.provider = provider;
+            this.paired = paired;
+        }
+
+        private boolean current() {
+            return !closed && account.equals(currentAuthority()) && provider == ReStudioCommunityProviders.current() && provider.isAuthenticated();
+        }
+    }
+
     private CollaborationScreen.ServerPanel serverPanel(Screen screen, Server server) {
         if (reactor(server)) return new CollaborationScreen.ServerPanel() {
             @Override public List<Setting> settings() { return List.of(); }
             @Override public boolean current() { return !closed; }
             @Override public void close() { }
         };
+        if (server.plugin()) return pluginServerPanel(screen, server);
         RemotelyClient client;
         Object target;
         synchronized (this) {
@@ -945,16 +1296,51 @@ public final class CollaborationComposition implements AutoCloseable {
                 : available && local ? new ServerCollaborationSettingsProvider(control, server.sourceId(), "", connected.reviewRecovery())
                 : ServerCollaborationSettingsProvider.unavailable(connected.reason().isBlank()
                 ? "Access Can Be Shared Here. Open This Server On Its Host To Connect Sharing Controls" : connected.reason());
+        return settingsPanel(screen, provider, () -> {
+            synchronized (CollaborationComposition.this) {
+                return !closed && ownerControl(server.sourceId()) == control && serverControlAvailable(control, server) == available;
+            }
+        }, () -> {});
+    }
+
+    private CollaborationScreen.ServerPanel pluginServerPanel(Screen screen, Server server) {
+        ServerCollaborationSettingsProvider provider = pluginOwnerSettings(server, () -> true);
+        return settingsPanel(screen, provider, provider::active, () -> {});
+    }
+
+    ServerCollaborationSettingsProvider pluginOwnerSettings(CollaborationGuestTarget guest, BooleanSupplier selected) {
+        return pluginOwnerSettings(guest.directoryServer(), selected);
+    }
+
+    private synchronized ServerCollaborationSettingsProvider pluginOwnerSettings(Server server, BooleanSupplier selected) {
+        String account = currentAuthority();
+        if (closed || !server.plugin() || account.isBlank() || !account.equals(authority) || !server.ownerId().equals(accountSubject.get())) {
+            return ServerCollaborationSettingsProvider.unavailable("The Owner Manages Host Sharing And Runtime Approvals. Manage Server Access With Friends And Teams Below");
+        }
+        String source = server.sourceId();
+        ServerCollaborationOwner owner = remoteOwners.get(source);
+        if (!(owners.get(source) instanceof Server registered) || !server.id().equals(registered.id()) || owner == null) {
+            return ServerCollaborationSettingsProvider.unavailable("RemotelyLink Is Unavailable");
+        }
+        BooleanSupplier current = () -> {
+            Server listed = directory.get(server.id());
+            return selected.getAsBoolean() && !closed && account.equals(currentAuthority()) && server.ownerId().equals(accountSubject.get())
+                    && listed != null && listed.plugin() && server.ownerId().equals(listed.ownerId()) && server.sourceId().equals(listed.sourceId());
+        };
+        return new ServerCollaborationSettingsProvider(owner, source, "", null, null, current, "");
+    }
+
+    private CollaborationScreen.ServerPanel settingsPanel(Screen screen, ServerCollaborationSettingsProvider provider,
+                                                           BooleanSupplier current, Runnable release) {
         ServerCollaborationSettingsController controller = new ServerCollaborationSettingsController(() -> screen, provider,
                 () -> { if (screen instanceof ReScreen owner) owner.requestLayoutUpdate(); });
         return new CollaborationScreen.ServerPanel() {
             @Override public List<Setting> settings() { return controller.getSettings(); }
-            @Override public boolean current() {
-                synchronized (CollaborationComposition.this) {
-                    return !closed && ownerControl(server.sourceId()) == control && serverControlAvailable(control, server) == available;
-                }
+            @Override public boolean current() { return current.getAsBoolean(); }
+            @Override public void close() {
+                try { controller.cleanup(); }
+                finally { release.run(); }
             }
-            @Override public void close() { controller.cleanup(); }
         };
     }
 
@@ -1042,7 +1428,16 @@ public final class CollaborationComposition implements AutoCloseable {
 
     public void openFiles(Screen parent, Object value, ApplicationHost host) {
         CollaborationGuestTarget target = guest(value);
-        if (target == null) {
+        openFiles(parent, target, host, () -> guest(value) == target);
+    }
+
+    public static void openFiles(Screen parent, CollaborationGuestTarget target, ApplicationHost host, BooleanSupplier selected) {
+        openFiles(parent, target, host, selected, (screen, root) -> {});
+    }
+
+    public static void openFiles(Screen parent, CollaborationGuestTarget target, ApplicationHost host, BooleanSupplier selected,
+                                 BiConsumer<FileExplorerScreen, RemotePath> prepare) {
+        if (target == null || !target.active() || !selected.getAsBoolean()) {
             unavailable();
             return;
         }
@@ -1052,22 +1447,25 @@ public final class CollaborationComposition implements AutoCloseable {
             return;
         }
         if (roots.size() == 1) {
-            openFolder(parent, target, roots.getFirst(), host);
+            openFolder(parent, target, roots.getFirst(), host, selected, prepare);
             return;
         }
         ContextMenuWidget.Builder menu = new ContextMenuWidget.Builder(parent);
         for (RemotePath root : roots) menu.addIconItem(root.asString(), "explorer.png",
-                () -> openFolder(parent, target, root, host), "Open Shared Folder");
+                () -> openFolder(parent, target, root, host, selected, prepare), "Open Shared Folder");
         if (parent instanceof ReScreen screen) screen.showContextMenu(parent.width / 2, parent.height / 2, menu);
         else new Notification("Choose A Shared Folder", "Open Files From The Server Screen", Notification.Type.WARN);
     }
 
-    private void openFolder(Screen parent, CollaborationGuestTarget target, RemotePath root, ApplicationHost host) {
-        if (guest(target) == null) {
+    private static void openFolder(Screen parent, CollaborationGuestTarget target, RemotePath root, ApplicationHost host, BooleanSupplier selected,
+                                   BiConsumer<FileExplorerScreen, RemotePath> prepare) {
+        if (!selected.getAsBoolean() || !target.active()) {
             unavailable();
             return;
         }
-        host.setScreen(new FileExplorerScreen(parent, target.view(), root, root, false, target.files()));
+        FileExplorerScreen screen = new FileExplorerScreen(parent, target.view(), root, root, false, target.files());
+        prepare.accept(screen, root);
+        host.setScreen(screen);
     }
 
     private static void unavailable() {
@@ -1079,6 +1477,7 @@ public final class CollaborationComposition implements AutoCloseable {
         synchronized (this) {
             closed = true;
             closeJoinPrompt();
+            closePluginPairing();
             if (released) return Async.completed(null);
             if (closeRunning) return closeAttempt;
             attempt = Async.pending();
@@ -1112,6 +1511,7 @@ public final class CollaborationComposition implements AutoCloseable {
     }
 
     private void release() {
+        ScreenManager.getInstance().removePresentationListener(presentationListener);
         if (listener != null) {
             runtime.removeListener(listener);
             listener = null;

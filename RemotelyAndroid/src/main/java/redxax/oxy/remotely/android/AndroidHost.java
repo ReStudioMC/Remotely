@@ -14,35 +14,51 @@ import redxax.oxy.remotely.collaboration.CollaborationSettings;
 import redxax.oxy.remotely.config.RemotelyConfigStore;
 import redxax.oxy.remotely.config.RemotelyRecentItem;
 import redxax.oxy.remotely.data.flow.FlowManager;
+import redxax.oxy.remotely.data.flow.FlowManagerUiAdapter;
 import redxax.oxy.remotely.data.flow.ReSyncNotificationLevel;
 import redxax.oxy.remotely.host.ApplicationHost;
 import redxax.oxy.remotely.hosted.ApiFiles;
+import redxax.oxy.remotely.hosted.HostedResources;
 import redxax.oxy.remotely.hosted.ReactorTerminal;
 import redxax.oxy.remotely.session.TerminalObservation;
 import redxax.oxy.remotely.session.TerminalSessionManager.TargetStamp;
 import redxax.oxy.remotely.session.TerminalSessionManager.TerminalPartition;
 import redxax.oxy.remotely.settings.server.ServerSettingsSnapshot;
+import redxax.oxy.remotely.ssh.SshHostCreation;
+import redxax.oxy.remotely.ssh.SshHostConsole;
+import redxax.oxy.remotely.ssh.SshHostWorldMap;
 import redxax.oxy.remotely.ui.settings.data.ServerSettingsDataController;
 import redxax.oxy.remotely.ui.server.ServerConfigurationScreen;
 import redxax.oxy.remotely.ui.server.ServerConfigurationTarget;
+import redxax.oxy.remotely.ui.server.ServerCreationFlow;
 import redxax.oxy.remotely.ui.server.RemoteServerConfigurationTarget;
+import restudio.rebase.settings.controllers.BackupSettingsProvider;
 import redxax.oxy.remotely.ui.server.ResourceContainerAdapter;
 import redxax.oxy.remotely.ui.server.CanonicalResourceContainerAdapter;
+import redxax.oxy.remotely.ui.settings.controllers.ServerLiveSettingsProvider;
+import redxax.oxy.remotely.ui.settings.controllers.ServerCollaborationSettingsProvider;
+import redxax.oxy.remotely.ui.settings.controllers.UnavailableServerLiveSettingsProvider;
 import redxax.oxy.remotely.ui.widgets.InstanceResourceWidget;
 import redxax.oxy.remotely.ui.server.NetworkOverviewProvider;
 import redxax.oxy.remotely.ui.server.NetworkOverviewScreen;
 import redxax.oxy.remotely.ui.server.NewTerminalTargetProvider;
 import redxax.oxy.remotely.ui.server.ResourcePoolScreen;
 import redxax.oxy.remotely.ui.server.ServerDetailsScreen;
+import redxax.oxy.remotely.ui.server.ServerManagerScreen;
 import redxax.oxy.remotely.ui.server.ServerScreenHost;
 import redxax.oxy.remotely.ui.server.ServerTerminal;
 import redxax.oxy.remotely.ui.server.ServerUiCapabilityProvider;
 import restudio.rebase.backend.RemoteFileSystemProvider;
 import restudio.rebase.backend.RemotePath;
+import restudio.rebase.health.ServerHealth;
 import restudio.rebase.backend.TerminalSessionProvider;
+import restudio.rebase.backend.feature.AsyncServerScheduleFeature;
 import restudio.rebase.backend.feature.ServerSettingsFeature;
 import restudio.rebase.collaboration.CollaborationAccess.Grant;
 import restudio.rebase.collaboration.CollaborationService;
+import restudio.rebase.collaboration.ServerCollaborationModels.Server;
+import restudio.rebase.content.ContentModels;
+import restudio.rebase.content.ContentResourceUi;
 import restudio.rebase.platform.jvm.JvmAsyncBridge;
 import restudio.rebase.resource.ResourcePoolClient;
 import restudio.rebase.resource.marketplace.ResourceBrowserContext;
@@ -62,6 +78,7 @@ import restudio.rebase.ui.screens.notification.InboxScreen;
 import restudio.rebase.ui.widgets.TerminalWidget;
 import restudio.rescreen.game.MinecraftGameAssets;
 import restudio.rescreen.platform.Async;
+import restudio.rescreen.platform.Presentation;
 import restudio.rescreen.platform.TaskScheduler;
 import restudio.rescreen.platform.android.AndroidReScreenView;
 import restudio.rescreen.platform.android.AndroidImages;
@@ -69,6 +86,7 @@ import restudio.rescreen.platform.http.HttpTransport;
 import restudio.rescreen.platform.websocket.WebSocketTransport;
 import restudio.rescreen.render.TextRenderer;
 import restudio.rescreen.ui.core.Screen;
+import restudio.rescreen.ui.core.ScreenManager;
 import restudio.rescreen.ui.rescreen.ReScreen;
 import restudio.rescreen.ui.widgets.ItemSelectorWidget;
 import restudio.rescreen.util.Identifier;
@@ -88,11 +106,15 @@ import java.util.concurrent.CompletableFuture;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.function.Consumer;
+import java.util.function.BiConsumer;
 import java.util.function.Supplier;
 
 public final class AndroidHost implements ApplicationHost, ServerScreenHost, AutoCloseable {
     private final AndroidReScreenView view;
     private final HttpTransport http;
+    private final AndroidSshHosts sshHosts;
+    private final WebSocketTransport sockets;
+    private final Supplier<Async<byte[]>> sshKeyPicker;
     private final TaskScheduler scheduler;
     private final RemotelyConfigStore config;
     private final Function<String, Async<String>> catalog;
@@ -120,14 +142,21 @@ public final class AndroidHost implements ApplicationHost, ServerScreenHost, Aut
     }
     private record TerminalOwner(TerminalSource source, long association) { }
     private final NewTerminalTargetProvider terminalTargets = new NewTerminalTargetProvider() {
-        @Override public boolean supports(Object target) { return target instanceof ServerModels.ClientServerView || target instanceof CollaborationGuestTarget; }
+        @Override public boolean supports(Object target) {
+            if (target instanceof Shell shell) return sshHosts.savedHost(shell.hostId());
+            return target instanceof ServerModels.ClientServerView || target instanceof CollaborationGuestTarget;
+        }
         @Override public Async<Object> newTarget(List<Object> openTargets) {
             return restudioServers().thenApply(servers -> servers.stream().filter(server -> openTargets.stream()
                     .noneMatch(open -> identity(open).id().equals(identity(server).id()))).findFirst().map(server -> (Object) server).orElse(null));
         }
         @Override public Async<Object> resolve(Object target) {
             if (!supports(target)) return Async.completed(null);
+            if (target instanceof Shell) return Async.completed(target);
             if (CollaborationComposition.isGuest(target)) return Async.completed(collaborationGuest(target));
+            if (target instanceof ServerModels.ClientServerView server && AndroidSshHosts.server(server)) {
+                return Async.completed(sshHosts.workspace(server) == null ? null : server);
+            }
             String id = identity(target).id();
             return restudioServers().thenApply(servers -> servers.stream().filter(server -> identity(server).id().equals(id))
                     .findFirst().map(server -> (Object) server).orElse(null));
@@ -157,16 +186,20 @@ public final class AndroidHost implements ApplicationHost, ServerScreenHost, Aut
     private boolean disposed;
     private Stamp observedAuthority;
     private ItemSelectorWidget fileSelector;
+    private final FlowManagerUiAdapter flowUi = FlowManagerUiAdapter.generic(this::worldMap);
 
     private record Stamp(String subject, UUID session, String endpoint) { }
     private record Inventory(Stamp stamp, long generation, RestudioInventory value) { }
     private record Read(Stamp stamp, long generation, Async<List<ServerModels.ClientServerView>> result) { }
 
     public AndroidHost(AndroidReScreenView view, HttpTransport http, WebSocketTransport sockets,
-                       TaskScheduler scheduler, RemotelyConfigStore config, Function<String, Async<String>> catalog, AndroidHostedResources resources) {
+                       TaskScheduler scheduler, RemotelyConfigStore config, Function<String, Async<String>> catalog, AndroidHostedResources resources, AndroidSshHosts sshHosts,
+                       Supplier<Async<byte[]>> sshKeyPicker) {
         this.view = Objects.requireNonNull(view);
         this.http = Objects.requireNonNull(http);
-        Objects.requireNonNull(sockets);
+        this.sshHosts = Objects.requireNonNull(sshHosts);
+        this.sshKeyPicker = Objects.requireNonNull(sshKeyPicker);
+        this.sockets = Objects.requireNonNull(sockets);
         this.scheduler = Objects.requireNonNull(scheduler);
         this.config = Objects.requireNonNull(config);
         pendingNetworks = new HostedNetworkPendingStore(config);
@@ -175,10 +208,13 @@ public final class AndroidHost implements ApplicationHost, ServerScreenHost, Aut
         studio = ReStudio.getInstance();
         observedAuthority = stamp();
         studio.addListener(authListener);
-        fallback = scheduler.scheduleAtFixedRate(() -> execute(() -> {
-            if (!authenticated() || instanceListeners.isEmpty() && networkListeners.isEmpty() && runtimeListeners.isEmpty()) return;
-            if (!inventoryFailures.isEmpty() || networksFailed || live == null || !live.connected()) invalidateInventory();
-        }), Duration.ofSeconds(30), Duration.ofSeconds(30));
+        fallback = scheduler.scheduleAtFixedRate(() -> {
+            if (!Presentation.active()) return;
+            execute(() -> {
+                if (!authenticated() || instanceListeners.isEmpty() && networkListeners.isEmpty() && runtimeListeners.isEmpty()) return;
+                if (!inventoryFailures.isEmpty() || networksFailed || live == null || !live.connected()) invalidateInventory();
+            });
+        }, Duration.ofSeconds(30), Duration.ofSeconds(30));
     }
 
     public void attach(RemotelyClient client) {
@@ -273,8 +309,26 @@ public final class AndroidHost implements ApplicationHost, ServerScreenHost, Aut
 
     @Override public ApplicationHost application() { return this; }
     @Override public ServerScreenHost serverScreenHost(RemotelyClient client) { attach(client); return this; }
+    @Override public FlowManagerUiAdapter flowManagerUiAdapter() { return flowUi; }
     @Override public ServerManagerMode serverManagerMode() { return ServerManagerMode.REACTOR_ONLY; }
     @Override public CollaborationComposition collaboration() { return client == null ? null : client.collaboration(); }
+
+    @Override public ServerCollaborationSettingsProvider collaborationSettings(Object target) {
+        var composition = collaboration();
+        if (closed || composition == null) return ServerCollaborationSettingsProvider.unavailable();
+        var workspace = target instanceof Server registered ? sshHosts.collaborationWorkspace(registered)
+                : target instanceof ServerModels.ClientServerView server ? sshHosts.workspace(server) : null;
+        if (workspace == null) return ServerCollaborationSettingsProvider.unavailable("Connect To This SSH Server To Manage Sharing");
+        return workspace.collaborationSettings(composition);
+    }
+
+    @Override public Object collaborationTarget(Server registered) {
+        var composition = collaboration();
+        if (closed || composition == null || registered == null || !registered.ownerId().equals(composition.accountSubject().get())) return null;
+        var workspace = sshHosts.collaborationWorkspace(registered);
+        return workspace == null ? null : workspace.serverView();
+    }
+
     void notice(AndroidSessionNotice observer) { notice = observer; }
     void noticeAccount(Supplier<String> account) { noticeAccount = Objects.requireNonNull(account); }
     Object noticeAuthority() { return stamp(); }
@@ -505,6 +559,10 @@ public final class AndroidHost implements ApplicationHost, ServerScreenHost, Aut
 
     @Override
     public ServerUiCapabilityProvider capabilities(ServerModels.ClientServerView server) {
+        if (AndroidSshHosts.server(server)) {
+            var workspace = sshHosts.workspace(server);
+            return workspace == null ? ServerUiCapabilityProvider.unavailable() : workspace;
+        }
         CollaborationGuestTarget guest = collaborationGuest(server);
         return guest != null ? guest.capabilities() : client.getComposition().serverUiCapabilityProvider();
     }
@@ -515,7 +573,12 @@ public final class AndroidHost implements ApplicationHost, ServerScreenHost, Aut
         if (guest != null) return guest.controllerAvailable() ? guest.resources(resources.resourceMarketplace()).provider() : null;
         if (CollaborationComposition.isGuest(target)) return null;
         ServerModels.ClientServerView server = serverView(target);
-        return server == null ? null : resources.resourceProvider(server);
+        if (server == null) return null;
+        if (AndroidSshHosts.server(server)) {
+            ContentResourceUi ui = sshResources(server);
+            return ui == null ? null : ui.provider();
+        }
+        return resources.resourceProvider(server);
     }
 
     @Override public ResourceMarketplaceProvider resourceSearchMarketplace(Object target) { return resources.resourceMarketplace(); }
@@ -526,7 +589,23 @@ public final class AndroidHost implements ApplicationHost, ServerScreenHost, Aut
         if (guest != null) return guest.controllerAvailable() ? guest.resources(resources.resourceMarketplace()) : null;
         if (CollaborationComposition.isGuest(target)) return null;
         ServerModels.ClientServerView server = serverView(target);
-        return server == null ? null : resources.resourceContext(server);
+        if (server == null) return null;
+        return AndroidSshHosts.server(server) ? sshResources(server) : resources.resourceContext(server);
+    }
+
+    @Override public ContentResourceUi sshResources(ServerModels.ClientServerView server) {
+        var target = sshHosts.workspace(server);
+        return target == null ? null : target.resources(resources.resourceMarketplace(), config);
+    }
+
+    @Override public AsyncServerScheduleFeature sshSchedules(ServerModels.ClientServerView server) {
+        var target = sshHosts.workspace(server);
+        return target == null ? null : target.schedules();
+    }
+
+    @Override public BackupSettingsProvider sshBackups(ServerModels.ClientServerView server, RemoteServerConfigurationTarget draft) {
+        var workspace = sshHosts.workspace(server);
+        return workspace == null ? ServerScreenHost.super.sshBackups(server, draft) : workspace.backups(draft);
     }
 
     @Override
@@ -543,6 +622,8 @@ public final class AndroidHost implements ApplicationHost, ServerScreenHost, Aut
         setScreen(new ServerDetailsScreen(parent, client, instance));
     }
 
+    @Override public void openGlobalTerminal(Screen current) { client.openMultiTerminal(current); }
+
     @Override
     public boolean mergeServerScreen(Screen current, ServerModels.ClientServerView server, boolean development) {
         if (server == null) return false;
@@ -554,8 +635,18 @@ public final class AndroidHost implements ApplicationHost, ServerScreenHost, Aut
     @Override
     public Async<TerminalObservation.Admission> terminalAdmission(Object target) {
         try {
+            if (target instanceof NewTerminalTargetProvider.Shell shell) {
+                if (closed) return Async.failed(new Async.Cancellation());
+                return sshHosts.connect(shell.hostId()).thenApply(connection -> {
+                    BooleanSupplier current = () -> !closed && connection.current(shell.hostId());
+                    TerminalPartition partition = TerminalPartition.selected("ssh-shell", List.of(shell.hostId(), connection.terminalIdentity()));
+                    return admitTerminal(List.of("ssh-shell", shell.hostId(), shell.id()), partition, current, current, null);
+                });
+            }
             Stamp captured = stamp();
             if (!current(captured)) return Async.failed(new SecurityException("Sign In To Open The Terminal"));
+            ServerModels.ClientServerView server = serverView(target);
+            if (AndroidSshHosts.server(server)) return sshTerminalAdmission(server, captured);
             CollaborationGuestTarget guest = collaborationGuest(target);
             if (guest != null) {
                 try {
@@ -571,7 +662,6 @@ public final class AndroidHost implements ApplicationHost, ServerScreenHost, Aut
                 }
             }
             if (CollaborationComposition.isGuest(target)) return Async.completed(TerminalObservation.Admission.unavailable("Shared Terminal Is Unavailable"));
-            ServerModels.ClientServerView server = serverView(target);
             if (server == null || identity(server).id().isBlank()) return Async.failed(new IllegalStateException("The Server Target Is Unavailable"));
             return restudioServers().thenCompose(servers -> {
                 TerminalOwner source = terminalSource(server);
@@ -607,6 +697,24 @@ public final class AndroidHost implements ApplicationHost, ServerScreenHost, Aut
         } catch (RuntimeException failure) { return Async.failed(failure); }
     }
 
+    private Async<TerminalObservation.Admission> sshTerminalAdmission(ServerModels.ClientServerView server, Stamp captured) {
+        AndroidSshHosts.Workspace workspace = sshHosts.workspace(server);
+        if (workspace == null) return Async.completed(TerminalObservation.Admission.unavailable("The Controller Server Is Unavailable"));
+        return workspace.refresh(server).thenApply(inventory -> {
+            if (!current(captured) || !workspace.current()) throw new Async.Cancellation();
+            if (!inventory.action("console.terminal").supported()) {
+                return TerminalObservation.Admission.unavailable("The Controller Does Not Offer A Console Stream");
+            }
+            TerminalPartition partition = SshHostConsole.partition(captured.session().toString(), server.identifier, workspace.binding());
+            BooleanSupplier selected = () -> current(captured) && sshHosts.workspace(server) != null;
+            BooleanSupplier available = () -> {
+                AndroidSshHosts.Workspace active = sshHosts.workspace(server);
+                return current(captured) && active != null && active.availability(server, "console.terminal").available();
+            };
+            return admitTerminal(List.of("direct-controller", server.identifier), partition, selected, available, workspace);
+        });
+    }
+
     private synchronized TerminalObservation.Admission admitTerminal(List<String> key, TerminalPartition partition, BooleanSupplier selection,
                                                                      BooleanSupplier available, ServerUiCapabilityProvider provider) {
         if (!available.getAsBoolean()) throw new SecurityException("The Terminal Target Changed");
@@ -622,13 +730,15 @@ public final class AndroidHost implements ApplicationHost, ServerScreenHost, Aut
         };
         Function<Runnable, AutoCloseable> observe = changed -> {
             Runnable observed = () -> execute(changed);
-            provider.addCapabilityListener(observed);
+            if (provider != null) provider.addCapabilityListener(observed);
             addAuthStateListener(observed);
             addInstanceChangeListener(observed);
+            addRuntimeChangeListener(observed);
             return () -> {
-                provider.removeCapabilityListener(observed);
+                if (provider != null) provider.removeCapabilityListener(observed);
                 removeAuthStateListener(observed);
                 removeInstanceChangeListener(observed);
+                removeRuntimeChangeListener(observed);
             };
         };
         TerminalObservation.Admission admitted = new TerminalObservation.Admission(stamp, selected,
@@ -659,6 +769,11 @@ public final class AndroidHost implements ApplicationHost, ServerScreenHost, Aut
     public TerminalSessionProvider terminalProvider(RemotelyServerApi api, ServerModels.ClientServerView server) {
         if (CollaborationComposition.isGuest(server)) return ServerScreenHost.super.terminalProvider(api, server);
         Stamp captured = stamp();
+        if (AndroidSshHosts.server(server)) return size -> {
+            AndroidSshHosts.Workspace workspace = sshHosts.workspace(server);
+            if (workspace == null || !current(captured)) throw new IllegalStateException("The Selected SSH Server Changed");
+            return workspace.terminal(() -> current(captured)).open(size);
+        };
         String serverId = identity(server).id();
         TerminalOwner source = terminalSource(server);
         return size -> {
@@ -673,11 +788,24 @@ public final class AndroidHost implements ApplicationHost, ServerScreenHost, Aut
     }
 
     @Override
+    public TerminalSessionProvider shellTerminalProvider(NewTerminalTargetProvider.Shell shell) {
+        AndroidSshHosts.Connected connection = sshHosts.shellConnection(shell.hostId());
+        if (connection == null) throw new IllegalStateException("The SSH Host Is Disconnected");
+        return size -> connection.openShell(shell.hostId(), size);
+    }
+
+    @Override
     public void configureTerminalInput(RemotelyServerApi api, ServerModels.ClientServerView server, TerminalWidget terminal) {
         if (!(terminal instanceof ServerTerminal serverTerminal)) return;
         Stamp captured = stamp();
+        boolean ssh = AndroidSshHosts.server(server);
+        if (ssh && !capabilities(server).availability(server, "console.command").available()) {
+            terminal.disableFakeInput();
+            return;
+        }
         terminal.enableFakeInput("> ", command -> {
             if (!current(captured) || !serverTerminal.current()) return;
+            if (ssh && !capabilities(server).availability(server, "console.command").available()) return;
             sendServerCommand(api, server, command).whenComplete((ignored, failure) -> {
                 if (failure != null && current(captured)) notify("Command Failed", NotificationDetails.describe(failure), ReSyncNotificationLevel.ERROR, failure);
             });
@@ -702,6 +830,10 @@ public final class AndroidHost implements ApplicationHost, ServerScreenHost, Aut
     }
 
     private RemoteFileSystemProvider files(ServerModels.ClientServerView server) {
+        if (AndroidSshHosts.server(server)) {
+            var workspace = sshHosts.workspace(server);
+            return workspace == null ? unavailableFiles : workspace.files();
+        }
         String id = identity(server).id();
         Stamp captured = stamp();
         TerminalOwner source = terminalSource(server);
@@ -764,6 +896,17 @@ public final class AndroidHost implements ApplicationHost, ServerScreenHost, Aut
         FlowManager flows = client.getFlowManager();
         ServerModels.ClientServerView server = serverView instanceof ServerModels.ClientServerView value ? value : serverView(instance);
         if (flows == null || server == null) { unavailable(Action.RESYNC_STUDIO); return; }
+        if (AndroidSshHosts.server(server)) {
+            var workspace = sshHosts.workspace(server);
+            if (workspace == null) { unavailable(Action.RESYNC_STUDIO); return; }
+            BooleanSupplier active = () -> !(parent instanceof Screen owner) || ScreenManager.getInstance().isScreenActive(owner);
+            workspace.reSync(flows, sockets).studio(active).whenComplete((ignored, failure) -> execute(() -> {
+                if (active.getAsBoolean() && failure != null && !(failure instanceof Async.Cancellation)) {
+                    notify("ReSync Connection Failed", NotificationDetails.describe(failure), ReSyncNotificationLevel.ERROR, failure);
+                }
+            }));
+            return;
+        }
         CollaborationGuestTarget guest = collaborationGuest(server);
         if (guest != null) {
             CollaborationReSyncTransport.open(guest, flows, scheduler)
@@ -774,6 +917,13 @@ public final class AndroidHost implements ApplicationHost, ServerScreenHost, Aut
     }
 
     @Override public void openReSyncStudio(Screen current, ServerModels.ClientServerView server) { openReSyncStudio(current, server, server, client); }
+
+    @Override public ServerLiveSettingsProvider controllerLiveSettings(ServerModels.ClientServerView server) {
+        var workspace = sshHosts.workspace(server);
+        FlowManager flows = client == null ? null : client.getFlowManager();
+        return workspace != null && flows != null ? workspace.reSync(flows, sockets).settings()
+                : new UnavailableServerLiveSettingsProvider("Connect To The SSH Host To Use ReSync");
+    }
 
     @Override public void openSettings(Screen current) { openSettings(current, null, null); }
     @Override public void openSettings(Screen current, String tab) { openSettings(current, tab, null); }
@@ -806,6 +956,14 @@ public final class AndroidHost implements ApplicationHost, ServerScreenHost, Aut
                 notify("Server Settings Unavailable", failure == null ? access.reason() : NotificationDetails.describe(failure), ReSyncNotificationLevel.WARN, failure);
                 return;
             }
+            if (AndroidSshHosts.server(server)) {
+                var workspace = sshHosts.workspace(server);
+                if (workspace == null) return;
+                var files = workspace.files();
+                CollaborationSettings.openController(current, client, this, server, files, files.documents(),
+                        workspace::settingsRequest, () -> current(captured) && workspace.selected(), tab, setting);
+                return;
+            }
             setScreen(new ServerConfigurationScreen(current, server, null, client, tab, disk).focusSetting(setting));
         }));
     }
@@ -816,8 +974,14 @@ public final class AndroidHost implements ApplicationHost, ServerScreenHost, Aut
         ServerModels.ClientServerView server = target instanceof RemoteServerConfigurationTarget remote ? remote.view() : serverView(target);
         return server != null && capabilities(server).availability(server, "settings.read").available() ? ServerSettingsFeature.Access.FILES : ServerSettingsFeature.Access.NONE;
     }
-    @Override public ServerConfigurationTarget configurationTarget(Object target) { return serverSettings.target(target); }
+    @Override public ServerConfigurationTarget configurationTarget(Object target) {
+        return serverSettings.target(target);
+    }
     @Override public ServerConfigurationTarget createConfigurationTarget() { return serverSettings.create(); }
+    @Override public void configureTargetDefaults(ServerConfigurationTarget target) { target.property("server-port", "25565"); }
+    @Override public void configureRemoteTarget(ServerConfigurationTarget target, HostView host, ServerConfigurationTarget source) {
+        if (sshHost(host)) target.backend(AndroidSshHosts.SERVER_TYPE, Map.of());
+    }
     @Override public ServerConfigurationTarget copyConfigurationTarget(Object target, String name) { return serverSettings.copy(target, name); }
     @Override public ConfigurationState createConfigurationState(Object original, Object remote, Object preset, boolean creation, String plan) {
         return serverSettings.state(original, remote, preset, creation, plan);
@@ -843,16 +1007,109 @@ public final class AndroidHost implements ApplicationHost, ServerScreenHost, Aut
             Notification notification, ServerSettingsDataController data) { return serverSettings.save(draft, name, reinstall, data); }
     @Override public Async<Void> writeInstanceFile(Object target, String path, String content) { return serverSettings.write(target, path, content); }
 
+    @Override
+    public void createServer(Screen current, HostView remoteHost) {
+        ActionAvailability access = managerAction(Action.CREATE_SERVER, remoteHost);
+        if (!access.available()) {
+            notify("Server Creation Unavailable", access.reason(), ReSyncNotificationLevel.WARN);
+            return;
+        }
+        setScreen(new ServerConfigurationScreen(current, null, remoteHost, client));
+    }
+
+    @Override
+    public Async<Object> createRemoteInstance(Object value, HostView host, Map<String, String> files, Consumer<InstallationProgress> progress) {
+        Stamp captured = stamp();
+        ActionAvailability access = managerAction(Action.CREATE_SERVER, host);
+        if (!access.available()) return Async.failed(new SecurityException(access.reason()));
+        if (!(value instanceof RemoteServerConfigurationTarget target) || !AndroidSshHosts.SERVER_TYPE.equals(target.backendType())) {
+            return Async.failed(new IllegalStateException("The Selected Controller Is Unavailable"));
+        }
+        if (!serverSettings.currentDraft(target)) return Async.failed(new Async.Cancellation());
+        return sshHosts.create(host.id(), SshHostCreation.CREATE, "server-create", ServerCreationFlow.serverInput(target, files),
+                ContentModels.ServerCreation.class, progress == null ? null : receipt -> {
+                    if (current(captured)) progress.accept(new InstallationProgress(receipt.detail(), receipt.progress()));
+                }).thenApply(created -> {
+                    if (!current(captured)) throw new Async.Cancellation();
+                    execute(() -> {
+                        if (current(captured)) notifyHostInventoryChanged();
+                    });
+                    return created;
+                });
+    }
+
+    @Override
+    public void openModpackBrowser(Screen current, HostView remoteHost, boolean reStudioContext) {
+        Object target = remoteHost != null ? remoteHost : reStudioContext ? "RESTUDIO_MARKER" : null;
+        ActionAvailability access = managerAction(Action.MODPACK_SERVER, target);
+        if (!access.available()) {
+            notify("Modpack Browser Unavailable", access.reason(), ReSyncNotificationLevel.WARN);
+            return;
+        }
+        Stamp captured = stamp();
+        ServerCreationFlow.openModpacks(current, remoteHost, client, resources.resourceMarketplace(), resources, config, this::setScreen,
+                remoteHost == null ? null : selection -> execute(() -> installSshModpack(current, remoteHost, captured, selection)));
+    }
+
+    private void installSshModpack(Screen parent, HostView host, Stamp captured, HostedResources.ModpackSelection selection) {
+        if (!current(captured)) return;
+        ActionAvailability access = managerAction(Action.MODPACK_SERVER, host);
+        if (!access.available()) {
+            notify("Modpack Installation Unavailable", access.reason(), ReSyncNotificationLevel.WARN);
+            return;
+        }
+        var input = ServerCreationFlow.packInput(selection);
+        setScreen(parent);
+        ServerCreationFlow.runDirectSetup(parent, client, "Installing Modpack", selection.name(), () -> current(captured), this::notifyHostInventoryChanged,
+                progress -> sshHosts.create(host.id(), SshHostCreation.INSTALL_PACK, "install-pack", input, ContentModels.PackInstall.class, progress));
+    }
+
+    private void notifyHostInventoryChanged() { List.copyOf(runtimeListeners).forEach(Runnable::run); }
+
+    @Override public Async<ServerHealth> serverHealth(ServerModels.ClientServerView server) {
+        if (!AndroidSshHosts.server(server)) return ServerScreenHost.super.serverHealth(server);
+        var workspace = sshHosts.workspace(server);
+        return workspace == null ? Async.failed(new Async.Cancellation()) : workspace.health();
+    }
+
+    @Override public ServerUiCapabilityProvider.Availability healthRepairAvailability(ServerModels.ClientServerView server, String repair) {
+        if (!AndroidSshHosts.server(server)) return ServerScreenHost.super.healthRepairAvailability(server, repair);
+        var workspace = sshHosts.workspace(server);
+        return authenticated() && workspace != null && workspace.supportsRepair(repair) ? ServerUiCapabilityProvider.Availability.supported()
+                : ServerUiCapabilityProvider.Availability.missing("The SSH Controller Does Not Offer This Repair");
+    }
+
+    @Override public Async<Void> repairServer(ServerModels.ClientServerView server, String repair) {
+        if (!AndroidSshHosts.server(server)) return ServerScreenHost.super.repairServer(server, repair);
+        var workspace = sshHosts.workspace(server);
+        Stamp captured = stamp();
+        return workspace == null || !current(captured) ? Async.failed(new Async.Cancellation()) : workspace.repair(repair, () -> current(captured));
+    }
+
+    @Override public Async<ServerModels.ServerStatus> serverStatus(RemotelyServerApi api, ServerModels.ClientServerView server) {
+        if (!AndroidSshHosts.server(server)) return ServerScreenHost.super.serverStatus(api, server);
+        var workspace = sshHosts.workspace(server);
+        return workspace == null ? Async.failed(new Async.Cancellation()) : workspace.status(server);
+    }
+
+    @Override public Async<ServerMetrics> metrics(RemotelyServerApi api, Object target) {
+        var server = serverView(target);
+        if (!AndroidSshHosts.server(server)) return ServerScreenHost.super.metrics(api, target);
+        var workspace = sshHosts.workspace(server);
+        return workspace == null ? Async.failed(new Async.Cancellation()) : workspace.metrics();
+    }
+
     @Override public Async<Void> setServerPower(RemotelyServerApi api, ServerModels.ClientServerView server, String signal) {
-        if (CollaborationComposition.isGuest(server)) return capabilities(server).setPower(server, signal);
+        if (AndroidSshHosts.server(server) || CollaborationComposition.isGuest(server)) return capabilities(server).setPower(server, signal);
         return serverOperation(server, "kill".equalsIgnoreCase(signal) ? "server.kill" : "server.lifecycle", () -> api.setServerPower(identity(server).id(), signal));
     }
     @Override public Async<Void> sendServerCommand(RemotelyServerApi api, ServerModels.ClientServerView server, String command) {
-        if (CollaborationComposition.isGuest(server)) return capabilities(server).sendCommand(server, command);
+        if (AndroidSshHosts.server(server) || CollaborationComposition.isGuest(server)) return capabilities(server).sendCommand(server, command);
         return serverOperation(server, "console.command", () -> api.sendServerCommand(identity(server).id(), command));
     }
 
     @Override public Async<Void> serverAction(ServerModels.ClientServerView server, String action) {
+        if (AndroidSshHosts.server(server)) return Async.failed(new UnsupportedOperationException("This SSH Server Operation Is Unavailable On Android"));
         if (server == null || identity(server).id().isBlank()) return Async.failed(new IllegalArgumentException("Server Identifier Is Unavailable"));
         String normalized = action == null ? "" : action.trim().toLowerCase(Locale.ROOT);
         String id = identity(server).id();
@@ -912,19 +1169,53 @@ public final class AndroidHost implements ApplicationHost, ServerScreenHost, Aut
     }
 
     @Override public ActionAvailability serverActionAvailability(ServerModels.ClientServerView server, Action action) {
-        if (!authenticated() || server == null || identity(server).id().isBlank()) return ActionAvailability.disabled("Sign In To Manage The Server");
+        boolean ssh = AndroidSshHosts.server(server);
+        if (!ssh && (!authenticated() || server == null || identity(server).id().isBlank())) return ActionAvailability.disabled("Sign In To Manage The Server");
         String capability = switch (action) {
             case DUPLICATE_SERVER -> "server.duplicate";
             case DELETE_SERVER -> "server.delete";
             case FILE_EXPLORER -> "files.list";
             case SERVER_CONFIGURATION -> "settings.read";
+            case WORLD -> ssh ? SshHostWorldMap.READ : null;
+            case RESYNC_STUDIO -> ssh ? "files.list" : null;
             case RESYNC_PROVISION -> "resync.provision";
             case RESYNC_UPDATE -> "resync.update";
             default -> null;
         };
         if (capability == null) return ServerScreenHost.super.serverActionAvailability(server, action);
         ServerUiCapabilityProvider.Availability access = capabilities(server).availability(server, capability);
-        return access.available() ? ActionAvailability.enabled() : ActionAvailability.disabled(access.reason());
+        return access.available() || ssh && access.retryable() ? ActionAvailability.enabled() : ActionAvailability.disabled(access.reason());
+    }
+
+    private SshHostWorldMap worldMap(Object target) {
+        var server = serverView(target);
+        var workspace = AndroidSshHosts.server(server) ? sshHosts.workspace(server) : null;
+        return workspace == null ? null : workspace.worldMap();
+    }
+
+    @Override public void openWorld(Screen parent, ServerModels.ClientServerView server) {
+        if (openCollaborationWorld(parent, server)) return;
+        FlowManager flows = client == null ? null : client.getFlowManager();
+        if (flows == null || !AndroidSshHosts.server(server)) {
+            unavailable(Action.WORLD);
+            return;
+        }
+        var workspace = sshHosts.workspace(server);
+        if (workspace == null) {
+            unavailable(Action.WORLD);
+            return;
+        }
+        workspace.refresh(server).whenComplete((unused, failure) -> execute(() -> {
+            if (closed || parent != null && !ScreenManager.getInstance().isScreenActive(parent) || sshHosts.workspace(server) != workspace) return;
+            if (failure instanceof Async.Cancellation) return;
+            var available = workspace.availability(server, SshHostWorldMap.READ);
+            if (failure != null || !available.available()) {
+                String detail = failure == null ? available.reason() : NotificationDetails.describe(failure);
+                notify("World Map Unavailable", detail, ReSyncNotificationLevel.WARN, failure);
+                return;
+            }
+            flowUi.openWorldMap(flows, this, server.identifier, server, "world", parent);
+        }));
     }
 
     @Override public String authenticationSession() { return authenticated() ? stamp().toString() : ""; }
@@ -994,22 +1285,89 @@ public final class AndroidHost implements ApplicationHost, ServerScreenHost, Aut
         setScreen(new NetworkOverviewScreen(current, NetworkOverviewProvider.forClient(client), networkId));
     }
 
+    @Override public void openRemoteHost(Screen current) {
+        if (current instanceof ServerManagerScreen manager) manager.openRemoteHostEditor();
+        else ServerScreenHost.super.openRemoteHost(current);
+    }
+
+    @Override public boolean controllerSshHostSetup() { return true; }
+
+    @Override public Async<List<HostView>> remoteHosts() { return sshHosts.hosts(); }
+
+    @Override public Async<List<ServerModels.ClientServerView>> hostServers(HostView host) { return sshHosts.servers(host.id()); }
+
+    @Override public List<ServerModels.ClientServerView> connectedSshTerminalServers() { return sshHosts.terminalServers(); }
+
+    @Override public Async<byte[]> selectSshHostKey() { return sshKeyPicker.get(); }
+
+    @Override public Async<HostView> setupSshHost(RemoteHostDraft draft, byte[] key, boolean approveDefaultRoot,
+                                                  BiConsumer<String, Runnable> confirm, Consumer<String> status) {
+        return sshHosts.setup(draft, key, approveDefaultRoot, confirm, status);
+    }
+
+    @Override public void forgetSshHostFingerprint(String address, int port) { sshHosts.forget(address, port); }
+
+    @Override public Async<Void> hostAction(HostView host, String action) {
+        return switch (action) {
+            case "delete" -> sshHosts.remove(host.id());
+            case "test", "connect" -> sshHosts.connect(host.id()).thenApply(ignored -> null);
+            default -> ServerScreenHost.super.hostAction(host, action);
+        };
+    }
+
+    @Override public ActionAvailability sshControllerUpdateAvailability(HostView host) {
+        return sshHost(host) ? ActionAvailability.enabled() : ActionAvailability.disabled("Choose A Saved SSH Host");
+    }
+
+    @Override public boolean sshControllerUpdateAvailable(HostView host) {
+        return sshHosts.controllerUpdateAvailable(host.id());
+    }
+
+    @Override public Async<Void> updateSshController(HostView host, Consumer<String> progress) {
+        return sshHosts.updateController(host.id(), progress);
+    }
+
+    @Override public String sshConnectionRoute(HostView host) { return sshHosts.connected(host.id()) ? "SSH Tunnel" : "Disconnected"; }
+
+    @Override public boolean sshControllerConnected(HostView host) { return sshHosts.connected(host.id()); }
+
+    @Override public Supplier<Async<Void>> sshServerStorageApproval(HostView host) {
+        if (!authenticated() || !sshHost(host) || !sshHosts.connected(host.id()) || sshHosts.allowsHostAction(host.id(), SshHostCreation.CREATE)) return null;
+        Stamp captured = stamp();
+        return () -> current(captured) ? sshHosts.approveServerStorage(host.id()) : Async.failed(new Async.Cancellation());
+    }
+    @Override public String sshHostRemovalPrompt(HostView host) { return "Remove " + host.name() + " From This Device?"; }
+    @Override public String sshHostRemovalDetail() { return "Remove The Saved SSH Connection And Credentials"; }
+
     @Override
     public boolean supports(Action action) {
         if (action == null) return true;
         return switch (action) {
-            case NETWORK_CREATE, NETWORK_RECOVER, NETWORK_LIFECYCLE, NETWORK_MEMBERSHIP, DUPLICATE_SERVER, DELETE_SERVER, FILE_EXPLORER, REACTOR_PLANS, INBOX, REPORTS, RESOURCES, SIGN_IN, SIGN_OUT, NETWORK_SETTINGS, HOST_SETTINGS, SERVER_CONFIGURATION -> true;
-            case RESYNC_STUDIO, RESYNC_PROVISION, RESYNC_UPDATE -> client != null && client.getFlowManager() != null;
+            case CREATE_SERVER, MODPACK_SERVER, REMOTE_HOST, NETWORK_CREATE, NETWORK_RECOVER, NETWORK_LIFECYCLE, NETWORK_MEMBERSHIP, DUPLICATE_SERVER, DELETE_SERVER, GLOBAL_TERMINAL, FILE_EXPLORER, REACTOR_PLANS, INBOX, REPORTS, RESOURCES, SIGN_IN, SIGN_OUT, NETWORK_SETTINGS, HOST_SETTINGS, SERVER_CONFIGURATION -> true;
+            case RESYNC_STUDIO, RESYNC_PROVISION, RESYNC_UPDATE, WORLD -> client != null && client.getFlowManager() != null;
             default -> false;
         };
     }
 
     @Override
     public ActionAvailability managerAction(Action action, Object target) {
+        if (action == Action.CREATE_SERVER || action == Action.MODPACK_SERVER) {
+            if (client == null) return ActionAvailability.disabled("Server Setup Is Unavailable");
+            if (target instanceof HostView host && sshHost(host)) {
+                if (!authenticated()) return ServerCreationFlow.reactorAction(action, target, false);
+                if (!sshHosts.connected(host.id())) return ActionAvailability.disabled("Connect To The SSH Host");
+                String operation = action == Action.CREATE_SERVER ? SshHostCreation.CREATE : SshHostCreation.INSTALL_PACK;
+                return sshHosts.allowsHostAction(host.id(), operation) ? ActionAvailability.enabled()
+                        : ActionAvailability.disabled("The Controller Does Not Offer This Action In Approved Storage");
+            }
+            return ServerCreationFlow.reactorAction(action, target, authenticated());
+        }
         if (!supports(action)) return ActionAvailability.disabled("This Action Is Unavailable On Android");
-        if (action != Action.SIGN_IN && action != Action.REACTOR_PLANS && action != Action.HOST_SETTINGS && !authenticated()) return ActionAvailability.disabled("Sign In To ReStudio");
+        if (action != Action.SIGN_IN && action != Action.REACTOR_PLANS && action != Action.HOST_SETTINGS && action != Action.REMOTE_HOST && !authenticated()) return ActionAvailability.disabled("Sign In To ReStudio");
         return ActionAvailability.enabled();
     }
+
+    private static boolean sshHost(HostView host) { return host != null && "SSH".equalsIgnoreCase(host.type()) && !host.panel(); }
 
     private void closeTerminals() {
         List<ReactorTerminal> values;
@@ -1030,6 +1388,7 @@ public final class AndroidHost implements ApplicationHost, ServerScreenHost, Aut
     public void close() {
         if (disposed) return;
         closed = true;
+        sshHosts.close();
         AndroidSessionNotice observer = notice;
         notice = null;
         if (observer != null) observer.close();

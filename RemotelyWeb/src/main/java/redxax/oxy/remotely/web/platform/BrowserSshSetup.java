@@ -1,5 +1,7 @@
 package redxax.oxy.remotely.web.platform;
 
+import redxax.oxy.remotely.ssh.SshSetup;
+import redxax.oxy.remotely.ssh.SshSetup.Output;
 import org.teavm.jso.JSBody;
 import org.teavm.jso.JSFunctor;
 import org.teavm.jso.JSObject;
@@ -11,7 +13,7 @@ import java.util.Arrays;
 import java.util.UUID;
 import java.util.function.Consumer;
 
-final class BrowserSshSetup implements AutoCloseable {
+final class BrowserSshSetup implements SshSetup.Session {
     private static final int CHUNK_BYTES = 32 * 1024;
     private static final int MAX_UPLOAD_BYTES = 256 * 1024 * 1024;
     private final Async<Void> ready = Async.pending();
@@ -66,11 +68,11 @@ final class BrowserSshSetup implements AutoCloseable {
                 && ("/ws/remotely-web/ssh-setup/" + attemptId).equals(endpoint.getRawPath());
     }
 
-    Async<Void> authenticated() {
+    @Override public Async<Void> authenticated() {
         return ready;
     }
 
-    boolean confirm(String value) {
+    @Override public boolean confirm(String value) {
         if (worker == null || offer == null || !offer.equals(value)) return false;
         offer = null;
         if (confirm(worker, value)) return true;
@@ -78,11 +80,7 @@ final class BrowserSshSetup implements AutoCloseable {
         return false;
     }
 
-    Async<Output> execute(String command, long timeoutMillis) {
-        return execute(command, timeoutMillis, new byte[0]);
-    }
-
-    Async<Output> execute(String command, long timeoutMillis, byte[] secretInput) {
+    @Override public Async<Output> execute(String command, long timeoutMillis, byte[] secretInput) {
         try {
             return executeWithInput(command, timeoutMillis, secretInput);
         } finally {
@@ -103,9 +101,9 @@ final class BrowserSshSetup implements AutoCloseable {
         return result;
     }
 
-    Async<Void> upload(String remotePath, byte[] verifiedBytes, boolean createExclusive) {
+    @Override public Async<Void> upload(String remotePath, byte[] verifiedBytes) {
         if (!idle()) return Async.failed(new IllegalStateException("SSH Setup Is Unavailable"));
-        if (!createExclusive || remotePath == null || remotePath.isBlank() || remotePath.length() > 4096
+        if (remotePath == null || remotePath.isBlank() || remotePath.length() > 4096
                 || verifiedBytes == null || verifiedBytes.length == 0 || verifiedBytes.length > MAX_UPLOAD_BYTES) {
             return Async.failed(new IllegalArgumentException("SSH Setup Upload Is Invalid"));
         }
@@ -172,7 +170,7 @@ final class BrowserSshSetup implements AutoCloseable {
         reject(new IllegalStateException(message));
     }
 
-    void reject(RuntimeException failure) {
+    @Override public void reject(RuntimeException failure) {
         if (worker != null) {
             stop(worker);
             worker = null;
@@ -192,8 +190,6 @@ final class BrowserSshSetup implements AutoCloseable {
     public void close() {
         fail("SSH Setup Closed");
     }
-
-    record Output(int exit, String stdout, String stderr) { }
 
     @JSFunctor
     interface Message extends JSObject {

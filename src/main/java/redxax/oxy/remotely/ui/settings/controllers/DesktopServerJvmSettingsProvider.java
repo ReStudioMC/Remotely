@@ -36,6 +36,8 @@ public final class DesktopServerJvmSettingsProvider implements ServerJvmSettings
 
     @Override public List<RuntimeOption> runtimes() { return javaManager.getRuntimes().stream().map(this::option).toList(); }
 
+    @Override public void observeLocalRuntimes(Runnable listener) { javaManager.observeRuntimes(listener); }
+
     @Override
     public List<RuntimeOption> remoteRuntimes() {
         return remoteHost() == null ? List.of() : javaManager.getRemoteRuntimes(remoteHost()).stream().map(this::option).toList();

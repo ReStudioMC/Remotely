@@ -1,5 +1,6 @@
 package redxax.oxy.remotely.collaboration;
 
+import restudio.rebase.collaboration.CapabilityCollaborationExecution;
 import restudio.rebase.collaboration.CollaborationWire;
 import restudio.rebase.backend.feature.ControllerUiAccess;
 import restudio.rebase.controller.ControllerBinding;
@@ -18,6 +19,7 @@ import restudio.rebase.backend.CapabilityDescriptor;
 import restudio.rebase.backend.CapabilityIds;
 import restudio.rebase.backend.FileSpace;
 import restudio.rebase.backend.RemoteFileSystemProvider;
+import restudio.rebase.backend.RemoteFileTransfer;
 import restudio.rebase.backend.RemotePath;
 import restudio.rebase.backend.TransferSink;
 import restudio.rebase.backend.TransferSource;
@@ -48,17 +50,36 @@ public final class CollaborationFileSystem implements RemoteFileSystemProvider, 
     private final FileSpace space;
     private final List<RemotePath> roots;
     private final RemoteFileSystemProvider scopeView;
+    private final DeviceDownloads deviceDownloads;
     private final int chunkBytes;
-    private final Map<String, CapabilityDescriptor> capabilities;
+    private Map<String, CapabilityDescriptor> capabilities;
+    private Map<String, CapabilityDescriptor> capabilitySource;
     private final Set<Async<?>> transfers = new LinkedHashSet<>();
     private volatile boolean closed;
     private ControllerTrashView trash;
 
+    @FunctionalInterface
+    public interface DeviceDownloads {
+        Async<DeviceDownloadResult> download(CollaborationFileSystem files, List<RemotePath> sources,
+                                             BiConsumer<Long, Long> progress, BooleanSupplier cancelled);
+    }
+
     public CollaborationFileSystem(CollaborationGuestTarget target) {
+        this(target, null);
+    }
+
+    CollaborationFileSystem(CollaborationGuestTarget target, DeviceDownloads deviceDownloads) {
         this.target = Objects.requireNonNull(target);
+        this.deviceDownloads = deviceDownloads;
         roots = target.authorization().scopes().stream().filter(scope -> scope.actions().contains("file.list")).map(scope -> RemotePath.of(scope.root())).distinct().toList();
         space = new FileSpace("COLLABORATION", target.accountId(), target.id(), target.authorization().participantId(), target.sessionId() + "/" + target.authorization().generation() + "/" + target.authorization().revision());
         chunkBytes = Math.max(1, Math.min(24 * 1024, (target.maxMessageBytes() - 768) / 4 * 3));
+        scopeView = new Scopes();
+    }
+
+    @Override public synchronized Map<String, CapabilityDescriptor> capabilities() {
+        var source = target.capabilities().actions();
+        if (capabilitySource == source) return capabilities;
         Map<String, CapabilityDescriptor> result = new LinkedHashMap<>();
         result.put(CapabilityIds.FILES, descriptor(CapabilityIds.FILES, "file.list"));
         result.put(CapabilityIds.WRITE, descriptor(CapabilityIds.WRITE, "file.write"));
@@ -71,12 +92,13 @@ public final class CollaborationFileSystem implements RemoteFileSystemProvider, 
         result.put(CapabilityIds.UPLOAD, descriptor(CapabilityIds.UPLOAD, "file.create"));
         result.put(CapabilityIds.DOWNLOAD, descriptor(CapabilityIds.DOWNLOAD, "file.read"));
         result.put(CapabilityIds.TRANSFER, descriptor(CapabilityIds.TRANSFER, "file.read"));
-        result.put(CapabilityIds.TRASH, descriptor(CapabilityIds.TRASH, "content.trashList", "content.trashRemove", "content.trashRestore", "content.trashPurge"));
+        result.put(CapabilityIds.TRASH, descriptor(CapabilityIds.TRASH, "content.trashList"));
         for (String id : List.of(CapabilityIds.COMPRESS, CapabilityIds.DECOMPRESS, CapabilityIds.TRASH_OPEN, CapabilityIds.CLIPBOARD, CapabilityIds.EXTERNAL_OPEN)) {
             result.put(id, CapabilityDescriptor.unavailable(id, "This File Action Is Unavailable In Collaboration"));
         }
         capabilities = Map.copyOf(result);
-        scopeView = new Scopes();
+        capabilitySource = source;
+        return capabilities;
     }
 
     private CapabilityDescriptor descriptor(String id, String... actions) {
@@ -90,8 +112,8 @@ public final class CollaborationFileSystem implements RemoteFileSystemProvider, 
     private synchronized ControllerTrashView trashView() {
         if (closed) throw new IllegalStateException("Shared Files Have Closed");
         if (trash == null) trash = new ControllerTrashView(new ControllerUiAccess() {
-            @Override public ControllerTransport transport() { return target.controllerTransport(); }
-            @Override public ControllerClient client() { return ControllerClients.create(target.controllerTransport()); }
+            @Override public ControllerTransport transport() { return target.contentTransport(); }
+            @Override public ControllerClient client() { return ControllerClients.create(target.contentTransport()); }
             @Override public ControllerOperations operations() { return target.operations(); }
             @Override public ControllerBinding binding() { return target.controller().binding(); }
             @Override public ControllerOwner owner(String feature) { target.controller().revision(feature); return ControllerOwner.SERVICE; }
@@ -101,17 +123,40 @@ public final class CollaborationFileSystem implements RemoteFileSystemProvider, 
         }, ContentService.FEATURE, RemotePath.root(), null);
         return trash;
     }
-    @Override public Async<List<TrashEntry>> trash() { return target.controller().ready().thenCompose(ignored -> trashView().trash()); }
-    @Override public Async<Void> deleteToTrash(List<RemotePath> paths) { return target.controller().ready().thenCompose(ignored -> trashView().remove(paths)); }
-    @Override public Async<Void> restoreTrash(List<String> ids) { return target.controller().ready().thenCompose(ignored -> trashView().restoreTrash(ids)); }
-    @Override public Async<Void> purgeTrash(List<String> ids) { return target.controller().ready().thenCompose(ignored -> trashView().purgeTrash(ids)); }
+    @Override public Async<List<TrashEntry>> trash() { return trash("content.trashList", ControllerTrashView::trash); }
+    @Override public Async<Void> deleteToTrash(List<RemotePath> paths) { return trash("content.trashRemove", view -> view.remove(paths)); }
+    @Override public Async<Void> restoreTrash(List<String> ids) { return trash("content.trashRestore", view -> view.restoreTrash(ids)); }
+    @Override public Async<Void> purgeTrash(List<String> ids) { return trash("content.trashPurge", view -> view.purgeTrash(ids)); }
 
-    @Override public Map<String, CapabilityDescriptor> capabilities() { return capabilities; }
+    private <T> Async<T> trash(String action, Function<ControllerTrashView, Async<T>> task) {
+        var capability = target.capabilities().action(action);
+        if (!capability.available()) return Async.failed(new SecurityException(capability.detail()));
+        return target.controller().ready().thenCompose(ignored -> task.apply(trashView()));
+    }
+
     @Override public CapabilityDescriptor capability(String id) {
         if (id == null || id.isBlank()) return CapabilityDescriptor.unavailable("unknown", "File Action Is Missing");
         if (!target.active()) return CapabilityDescriptor.unavailable(id, "Collaboration Session Has Ended");
-        CapabilityDescriptor value = capabilities.get(id);
+        CapabilityDescriptor value = capabilities().get(id);
         return value == null ? CapabilityDescriptor.unavailable(id, "This File Action Is Unavailable In Collaboration") : value;
+    }
+    @Override public DeviceDownloadCapability deviceDownloadCapability(List<RemotePath> sources) {
+        CapabilityDescriptor availability = deviceDownloads == null
+                ? CapabilityDescriptor.unavailable(CapabilityIds.DOWNLOAD, "This Connection Has No Device Download Destination")
+                : sources == null || sources.isEmpty() || sources.stream().anyMatch(path -> path == null || path.isRoot())
+                        ? CapabilityDescriptor.unavailable(CapabilityIds.DOWNLOAD, "Select Files To Download")
+                        : operationCapability(CapabilityIds.DOWNLOAD, sources, null);
+        return new DeviceDownloadCapability(availability, DeviceDownloadFeedback.APPLICATION);
+    }
+
+    @Override public Async<DeviceDownloadResult> downloadToDevice(List<RemotePath> sources, BiConsumer<Long, Long> progress,
+                                                                  BooleanSupplier cancelled) {
+        try {
+            List<RemotePath> selected = bounded(sources);
+            CapabilityDescriptor capability = deviceDownloadCapability(selected).availability();
+            if (!capability.available()) return Async.failed(new UnsupportedOperationException(capability.detail()));
+            return deviceDownloads.download(this, selected, progress, cancelled);
+        } catch (RuntimeException failure) { return Async.failed(failure); }
     }
     @Override public FileSpace fileSpace() { return space; }
     public List<RemotePath> roots() { return roots; }
@@ -132,6 +177,7 @@ public final class CollaborationFileSystem implements RemoteFileSystemProvider, 
         operation = operation == null || operation.isBlank() ? CapabilityIds.FILES : operation;
         CapabilityDescriptor value = capability(operation);
         if (!value.available()) return value;
+        if (CapabilityIds.TRASH.equals(operation)) return descriptor(operation, "content.trashRemove");
         String action = switch (operation) {
             case CapabilityIds.DELETE -> "file.delete";
             case CapabilityIds.MOVE, CapabilityIds.RENAME -> "file.move";
@@ -141,7 +187,7 @@ public final class CollaborationFileSystem implements RemoteFileSystemProvider, 
             default -> "file.list";
         };
         if (sources != null) for (RemotePath source : sources) if (!within(action, path(source))) return CapabilityDescriptor.unavailable(operation, "File Is Outside Your Shared Scope");
-        if (destination != null && !within(List.of(CapabilityIds.MOVE, CapabilityIds.RENAME, CapabilityIds.WRITE).contains(operation) ? action : "file.create", path(destination))) return CapabilityDescriptor.unavailable(operation, "Destination Is Outside Your Shared Scope");
+        if (destination != null && !within(List.of(CapabilityIds.FILES, CapabilityIds.MOVE, CapabilityIds.RENAME, CapabilityIds.WRITE).contains(operation) ? action : "file.create", path(destination))) return CapabilityDescriptor.unavailable(operation, "Destination Is Outside Your Shared Scope");
         return value;
     }
 
@@ -158,10 +204,9 @@ public final class CollaborationFileSystem implements RemoteFileSystemProvider, 
         if (pages >= MAX_PAGES || !cursors.add(cursor)) return Async.failed(new IllegalStateException("Shared Folder Listing Exceeded Its Limit"));
         JsonObject arguments = new JsonObject();
         arguments.addProperty("cursor", cursor);
-        arguments.addProperty("limit", 64);
         return target.request("file.list", directory, arguments).thenCompose(value -> {
             JsonArray values = value.getAsJsonArray("entries");
-            if (values == null || values.size() > 64 || entries.size() + values.size() > MAX_ENTRIES) throw new IllegalArgumentException("Shared Folder Listing Is Too Large");
+            if (values == null || values.size() > CapabilityCollaborationExecution.MAX_FILE_PAGE_SIZE || entries.size() + values.size() > MAX_ENTRIES) throw new IllegalArgumentException("Shared Folder Listing Is Too Large");
             for (JsonElement element : values) {
                 JsonObject entry = element.getAsJsonObject();
                 String entryPath = CollaborationWire.normalizePath(text(entry, "path"));
@@ -219,39 +264,39 @@ public final class CollaborationFileSystem implements RemoteFileSystemProvider, 
     public record Document(boolean exists, String text, String identity) { }
 
     public Async<Document> readDocument(RemotePath source) {
-        String semantic = path(source);
-        return exists(source).thenCompose(exists -> {
-            if (!exists) return Async.completed(new Document(false, "", ""));
-            ByteArrayOutputStream bytes = new ByteArrayOutputStream();
-            String[] identity = { "" };
-            long[] offset = { 0 };
-            return track(() -> Async.repeat(() -> {
-                JsonObject arguments = new JsonObject();
-                arguments.addProperty("offset", Long.toString(offset[0]));
-                arguments.addProperty("maxBytes", Math.min(chunkBytes, MAX_TEXT_BYTES + 1 - bytes.size()));
-                arguments.addProperty("versioned", true);
-                arguments.addProperty("expectedIdentity", identity[0]);
-                return target.request("file.read", semantic, arguments).thenApply(value -> {
-                    String current = text(value, "identity");
-                    if (current.isEmpty() || !identity[0].isEmpty() && !identity[0].equals(current) || !Long.toString(offset[0]).equals(text(value, "offset"))) {
-                        throw new IllegalStateException("Configuration File Changed While Reading");
-                    }
-                    identity[0] = current;
-                    byte[] part = Base64.getDecoder().decode(text(value, "content"));
-                    if (part.length > chunkBytes || (long) bytes.size() + part.length > MAX_TEXT_BYTES) throw new IllegalArgumentException("Configuration File Is Too Large");
-                    bytes.write(part, 0, part.length);
-                    offset[0] += part.length;
-                    boolean last = value.get("finalChunk").getAsBoolean();
-                    if (part.length == 0 && !last) throw new IllegalArgumentException("Configuration Read Did Not Advance");
-                    return last;
-                });
-            }, () -> {
-                byte[] content = bytes.toByteArray();
-                String text = new String(content, StandardCharsets.UTF_8);
-                if (!Arrays.equals(content, text.getBytes(StandardCharsets.UTF_8))) throw new IllegalArgumentException("Configuration Is Not Valid UTF8");
-                return new Document(true, text, identity[0]);
-            }));
-        });
+        return exists(source).thenCompose(exists -> exists ? readVersioned(path(source)) : Async.completed(new Document(false, "", "")));
+    }
+
+    private Async<Document> readVersioned(String semantic) {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        String[] identity = { "" };
+        long[] offset = { 0 };
+        return track(() -> Async.repeat(() -> {
+            JsonObject arguments = new JsonObject();
+            arguments.addProperty("offset", Long.toString(offset[0]));
+            arguments.addProperty("maxBytes", Math.min(chunkBytes, MAX_TEXT_BYTES + 1 - bytes.size()));
+            arguments.addProperty("versioned", true);
+            arguments.addProperty("expectedIdentity", identity[0]);
+            return target.request("file.read", semantic, arguments).thenApply(value -> {
+                String current = text(value, "identity");
+                if (current.isEmpty() || !identity[0].isEmpty() && !identity[0].equals(current) || !Long.toString(offset[0]).equals(text(value, "offset"))) {
+                    throw new IllegalStateException("Configuration File Changed While Reading");
+                }
+                identity[0] = current;
+                byte[] part = Base64.getDecoder().decode(text(value, "content"));
+                if (part.length > chunkBytes || (long) bytes.size() + part.length > MAX_TEXT_BYTES) throw new IllegalArgumentException("Configuration File Is Too Large");
+                bytes.write(part, 0, part.length);
+                offset[0] += part.length;
+                boolean last = value.get("finalChunk").getAsBoolean();
+                if (part.length == 0 && !last) throw new IllegalArgumentException("Configuration Read Did Not Advance");
+                return last;
+            });
+        }, () -> {
+            byte[] content = bytes.toByteArray();
+            String text = new String(content, StandardCharsets.UTF_8);
+            if (!Arrays.equals(content, text.getBytes(StandardCharsets.UTF_8))) throw new IllegalArgumentException("Configuration Is Not Valid UTF8");
+            return new Document(true, text, identity[0]);
+        }));
     }
 
     public Async<Void> writeDocument(RemotePath path, Document expected, String content) {
@@ -259,6 +304,47 @@ public final class CollaborationFileSystem implements RemoteFileSystemProvider, 
         if (!content.equals(new String(bytes, StandardCharsets.UTF_8))) return Async.failed(new IllegalArgumentException("Configuration Is Not Valid UTF8"));
         if (bytes.length > MAX_TEXT_BYTES) return Async.failed(new IllegalArgumentException("Configuration File Is Too Large"));
         return track(() -> writeBytes(expected.exists() ? "file.write" : "file.create", path(path), bytes, 0, 0, true, expected.identity()));
+    }
+
+    Async<Void> replaceBinary(RemotePath file, byte[] bytes) {
+        String path = path(file);
+        return exists(file).thenCompose(exists -> {
+            if (!exists) return track(() -> writeBytes("file.create", path, bytes, 0, 0, true));
+            JsonObject arguments = new JsonObject();
+            arguments.addProperty("maxBytes", 1);
+            arguments.addProperty("versioned", true);
+            return target.request("file.read", path, arguments).thenCompose(value -> {
+                String identity = text(value, "identity");
+                if (identity.isEmpty()) return Async.failed(new IllegalStateException("File Identity Is Unavailable"));
+                return track(() -> writeBytes("file.write", path, bytes, 0, 0, true, identity));
+            });
+        });
+    }
+
+    @Override public Async<TextFile> readEditorFile(RemotePath path) {
+        if (!target.requiresVersionedSaves()) return RemoteFileSystemProvider.super.readEditorFile(path);
+        return readVersioned(path(path)).thenApply(file -> new TextFile(file.text(), file.identity()));
+    }
+
+    @Override public Async<String> writeEditorFile(RemotePath path, String version, String content) {
+        if (!target.requiresVersionedSaves()) return RemoteFileSystemProvider.super.writeEditorFile(path, version, content);
+        try {
+            String semantic = path(path);
+            String action = version.isEmpty() ? "file.create" : "file.write";
+            if (content.length() > chunkBytes) throw new IllegalArgumentException("File Exceeds The Atomic Save Limit");
+            byte[] bytes = content.getBytes(StandardCharsets.UTF_8);
+            if (bytes.length > chunkBytes || !content.equals(new String(bytes, StandardCharsets.UTF_8))) throw new IllegalArgumentException("File Exceeds The UTF8 Save Limit");
+            JsonObject arguments = new JsonObject();
+            arguments.addProperty("expectedIdentity", version);
+            arguments.addProperty("versioned", true);
+            arguments.addProperty("finalChunk", true);
+            arguments.addProperty("content", Base64.getEncoder().encodeToString(bytes));
+            return target.request(action, semantic, arguments).thenApply(value -> {
+                String identity = text(value, "identity");
+                if (identity.isEmpty() || !Integer.toString(bytes.length).equals(text(value, "offset"))) throw new IllegalStateException("File Save Could Not Be Confirmed");
+                return identity;
+            });
+        } catch (RuntimeException failure) { return Async.failed(failure); }
     }
 
     @Override public Async<Void> write(RemotePath path, String content) {
@@ -275,14 +361,20 @@ public final class CollaborationFileSystem implements RemoteFileSystemProvider, 
     }
 
     private Async<Void> writeBytes(String action, String path, byte[] bytes, int start, long initialOffset, boolean last, String expectedIdentity) {
+        return writeBytes(action, path, bytes, start, initialOffset, last, expectedIdentity, () -> { });
+    }
+
+    private Async<Void> writeBytes(String action, String path, byte[] bytes, int start, long initialOffset, boolean last,
+                                   String expectedIdentity, Runnable current) {
         int[] index = { start };
         long[] offset = { initialOffset };
         return Async.repeat(() -> {
+            current.run();
             JsonObject arguments = new JsonObject();
             arguments.addProperty("offset", Long.toString(offset[0]));
             if (offset[0] == 0 && !expectedIdentity.isEmpty()) arguments.addProperty("expectedIdentity", expectedIdentity);
             arguments.addProperty("content", "");
-            arguments.addProperty("finalChunk", last);
+            arguments.addProperty("finalChunk", false);
             int budget = target.argumentBytes(action, path, arguments);
             int limit = Math.min(chunkBytes, budget / 4 * 3);
             if (limit < 1) return Async.failed(new IllegalArgumentException("Shared File Path Exceeds The Message Limit"));
@@ -304,25 +396,40 @@ public final class CollaborationFileSystem implements RemoteFileSystemProvider, 
         return upload(sources, destination, (done, total) -> { });
     }
     @Override public Async<Void> upload(List<TransferSource> sources, RemotePath destination, BiConsumer<Long, Long> progress) {
+        return uploadTask(sources, destination, progress, () -> { }).observe();
+    }
+
+    @Override public TransferTask uploadTask(List<TransferSource> sources, RemotePath destination) {
+        return uploadTask(sources, destination, null, () -> { });
+    }
+
+    @Override public TransferTask uploadTask(List<TransferSource> sources, RemotePath destination, BiConsumer<Long, Long> progress, Runnable current) {
+        Async<Void> operation;
         try {
             List<TransferSource> selected = bounded(sources);
-            return track(() -> sequence(selected, source -> {
+            operation = track(() -> sequence(selected, source -> {
+                current.run();
                 if (source.size() < -1 || source.size() > MAX_TRANSFER_BYTES) throw new IllegalArgumentException("Shared File Transfer Exceeds Its Size Limit");
                 String name = source.name();
                 if (name.isBlank() || name.contains("/") || name.contains("\\") || name.equals(".") || name.equals("..")) throw new IllegalArgumentException("Shared File Name Is Invalid");
                 String path = path(destination.resolve(RemotePath.of(name)));
-                return uploadChunk(source, path, 0, progress);
+                return uploadChunk(source, path, progress, current);
             }));
-        } catch (Throwable failure) { return Async.failed(failure); }
+            operation.whenComplete((ignored, failure) -> selected.forEach(source -> {
+                if (failure == null) source.close();
+                else source.abort();
+            }));
+        } catch (RuntimeException failure) { operation = Async.failed(failure); }
+        return new TransferTask(operation, operation::cancel);
     }
 
-    private Async<Void> uploadChunk(TransferSource source, String path, long start, BiConsumer<Long, Long> progress) {
-        long[] offset = { start };
+    private Async<Void> uploadChunk(TransferSource source, String path, BiConsumer<Long, Long> progress, Runnable current) {
+        long[] offset = { 0 };
         return Async.repeat(() -> source.next().thenCompose(chunk -> {
             long next = Math.addExact(offset[0], chunk.size());
             if (next > MAX_TRANSFER_BYTES || source.size() >= 0 && (next > source.size() || chunk.last() && next != source.size()) || chunk.size() == 0 && !chunk.last()) throw new IllegalArgumentException("Shared Transfer Source Is Invalid");
             if (!target.active()) return Async.failed(new IllegalStateException("Collaboration Session Has Ended"));
-            return writeBytes("file.create", path, chunk.bytes(), 0, offset[0], chunk.last()).thenApply(ignored -> {
+            return writeBytes("file.create", path, chunk.bytes(), 0, offset[0], chunk.last(), "", current).thenApply(ignored -> {
                 offset[0] = next;
                 if (progress != null) progress.accept(next, source.size());
                 return chunk.last();
@@ -339,30 +446,44 @@ public final class CollaborationFileSystem implements RemoteFileSystemProvider, 
     @Override public Async<Void> download(List<RemotePath> sources, TransferSink destination, BiConsumer<Long, Long> progress, BooleanSupplier cancelled) {
         try {
             if (sources.size() != 1) throw new IllegalArgumentException("Download One Shared File At A Time");
-            return track(() -> {
-                Async<Void> operation = downloadChunk(path(sources.getFirst()), destination, 0, progress, cancelled).thenCompose(ignored -> destination.close());
-                operation.onCancel(destination::close);
-                operation.whenComplete((ignored, failure) -> { if (failure != null) destination.close(); });
-                return operation;
-            });
+            RemotePath source = sources.getFirst();
+            CapabilityDescriptor capability = operationCapability(CapabilityIds.DOWNLOAD, sources, null);
+            if (!capability.available()) return Async.failed(new SecurityException(capability.detail()));
+            return track(() -> RemoteFileTransfer.stream(fileSource(source, progress), destination, () -> {
+                if (!target.active() || cancelled != null && cancelled.getAsBoolean()) throw new Async.Cancellation();
+            }).observe());
         } catch (Throwable failure) { return Async.failed(failure); }
     }
 
-    private Async<Void> downloadChunk(String path, TransferSink sink, long start, BiConsumer<Long, Long> progress, BooleanSupplier cancelled) {
-        long[] offset = { start };
-        return Async.repeat(() -> {
-            if (cancelled.getAsBoolean()) return Async.failed(new Async.Cancellation());
-            return readChunk(path, offset[0], readLimit(path)).thenCompose(chunk -> {
-                if (cancelled.getAsBoolean() || !target.active()) return Async.failed(new Async.Cancellation());
-                long next = Math.addExact(offset[0], chunk.size());
-                if (next > MAX_TRANSFER_BYTES) throw new IllegalArgumentException("Shared File Transfer Exceeds Its Size Limit");
-                return sink.write(chunk).thenApply(ignored -> {
-                    offset[0] = next;
-                    if (progress != null) progress.accept(next, -1L);
-                    return chunk.last();
+    @Override public TransferTask downloadTask(List<RemotePath> sources, TransferSink destination) {
+        Async<Void> operation = download(sources, destination);
+        return new TransferTask(operation, operation::cancel);
+    }
+
+    private TransferSource fileSource(RemotePath source, BiConsumer<Long, Long> progress) {
+        String path = path(source);
+        int limit = readLimit(path);
+        return new TransferSource() {
+            private long offset;
+            private volatile Async<Chunk> pending;
+            @Override public String name() { return source.fileName(); }
+            @Override public long size() { return -1; }
+            @Override public Async<Chunk> next() {
+                Async<Chunk> request = readChunk(path, offset, limit).thenApply(chunk -> {
+                    offset = Math.addExact(offset, chunk.size());
+                    if (offset > MAX_TRANSFER_BYTES) throw new IllegalArgumentException("Shared File Transfer Exceeds Its Size Limit");
+                    if (progress != null) progress.accept(offset, -1L);
+                    return chunk;
                 });
-            });
-        }, () -> null);
+                pending = request;
+                return request;
+            }
+            @Override public Async<Void> abort() {
+                Async<Chunk> request = pending;
+                if (request != null) request.cancel();
+                return Async.completed(null);
+            }
+        };
     }
 
     private int readLimit(String path) {
@@ -392,13 +513,7 @@ public final class CollaborationFileSystem implements RemoteFileSystemProvider, 
         return ls(source.parent()).thenCompose(entries -> {
             FileEntry entry = entries.stream().filter(value -> value.path().equals(source)).findFirst().orElseThrow(() -> new IllegalStateException("Shared File Is Unavailable"));
             if (entry.isDirectory()) return createDirectory(destination).thenCompose(ignored -> ls(source)).thenCompose(children -> sequence(children, child -> copyEntry(child.path(), destination.resolve(RemotePath.of(child.path().fileName())), depth + 1, remaining)));
-            TransferSource transfer = new TransferSource() {
-                private long offset;
-                @Override public String name() { return destination.fileName(); }
-                @Override public long size() { return -1; }
-                @Override public Async<Chunk> next() { return readChunk(path(source), offset, readLimit(path(source))).thenApply(chunk -> { offset += chunk.size(); return chunk; }); }
-            };
-            return uploadChunk(transfer, path(destination), 0, (done, total) -> { });
+            return uploadChunk(fileSource(source, null), path(destination), null, () -> { });
         });
     }
 
@@ -432,7 +547,10 @@ public final class CollaborationFileSystem implements RemoteFileSystemProvider, 
     @Override public Async<Boolean> exists(RemotePath path) {
         try {
             if (path.isRoot()) return ls(path).thenApply(ignored -> true);
-            return ls(path.parent()).thenApply(entries -> entries.stream().anyMatch(entry -> entry.path().equals(path)));
+            RemotePath parent = path.parent();
+            return ls(parent).thenApply(entries -> entries.stream().anyMatch(entry -> entry.path().equals(path)))
+                    .exceptionallyCompose(failure -> parent.isRoot() || !within("file.list", parent.asString()) ? Async.failed(failure)
+                            : exists(parent).thenCompose(present -> present ? Async.failed(failure) : Async.completed(false)));
         } catch (Throwable failure) { return Async.failed(failure); }
     }
     @Override public Async<Void> setExecutable(RemotePath path) { return Async.failed(new UnsupportedOperationException("Changing File Execution Is Unavailable In Collaboration")); }
@@ -440,7 +558,7 @@ public final class CollaborationFileSystem implements RemoteFileSystemProvider, 
         private final Map<RemotePath, RemotePath> targets;
         private final List<FileEntry> entries;
         private final FileSpace identity;
-        private final Map<String, CapabilityDescriptor> available;
+        private Map<String, CapabilityDescriptor> available;
         private final Map<String, CapabilityDescriptor> ended;
 
         private Scopes() {
@@ -455,9 +573,10 @@ public final class CollaborationFileSystem implements RemoteFileSystemProvider, 
             targets = Map.copyOf(accepted);
             entries = List.copyOf(rows);
             identity = new FileSpace("COLLABORATION_SCOPES", space.authority(), space.resource(), space.principal(), space.root());
+            var source = CollaborationFileSystem.this.capabilities();
             Map<String, CapabilityDescriptor> actions = new LinkedHashMap<>();
-            for (String id : capabilities.keySet()) actions.put(id, CapabilityDescriptor.unavailable(id, "Open A Shared Folder First"));
-            CapabilityDescriptor files = capabilities.get(CapabilityIds.FILES);
+            for (String id : source.keySet()) actions.put(id, CapabilityDescriptor.unavailable(id, "Open A Shared Folder First"));
+            CapabilityDescriptor files = source.get(CapabilityIds.FILES);
             actions.put(CapabilityIds.FILES, entries.isEmpty() ? CapabilityDescriptor.unavailable(CapabilityIds.FILES, "No Shared Folders Are Available") : files);
             available = Map.copyOf(actions);
             Map<String, CapabilityDescriptor> expired = new LinkedHashMap<>();
@@ -465,7 +584,18 @@ public final class CollaborationFileSystem implements RemoteFileSystemProvider, 
             ended = Map.copyOf(expired);
         }
 
-        @Override public Map<String, CapabilityDescriptor> capabilities() { return !closed && target.active() ? available : ended; }
+        @Override public synchronized Map<String, CapabilityDescriptor> capabilities() {
+            if (closed || !target.active()) return ended;
+            if (!entries.isEmpty()) {
+                CapabilityDescriptor files = CollaborationFileSystem.this.capability(CapabilityIds.FILES);
+                if (!files.equals(available.get(CapabilityIds.FILES))) {
+                    Map<String, CapabilityDescriptor> current = new LinkedHashMap<>(available);
+                    current.put(CapabilityIds.FILES, files);
+                    available = Map.copyOf(current);
+                }
+            }
+            return available;
+        }
         @Override public FileSpace fileSpace() { return identity; }
         @Override public String getMetadata(String key) {
             return switch (key) {

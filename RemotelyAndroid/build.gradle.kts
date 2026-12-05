@@ -12,6 +12,9 @@ apply(from = project(":rescreen").file("gradle/shared-sources.gradle.kts"))
 
 val androidAssets = tasks.register<Sync>("prepareAndroidAssets") {
     from(projectDir.resolve("../src/main/resources"))
+    from(project(":rebase").projectDir.parentFile.resolve("src/main/resources")) {
+        include("controller/install/unix.sh")
+    }
     exclude("agent/linux-amd64/remotely-agent")
     into(layout.buildDirectory.dir("generated/shared/assets"))
 }
@@ -24,7 +27,7 @@ android {
     buildFeatures.buildConfig = true
 
     defaultConfig {
-        buildConfigField("boolean", "RECOLLAB_DIRECT", providers.gradleProperty("restudio.android.recollabDirect").map { (it == "true").toString() }.orElse("false").get())
+        buildConfigField("boolean", "SSH_CONTROLLER_DEV_RELEASES", providers.gradleProperty("restudio.android.sshControllerDev").map { (it == "true").toString() }.orElse("false").get())
         applicationId = "redxax.oxy.remotely.android"
         minSdk = 34
         targetSdk = 36
@@ -59,6 +62,8 @@ android {
 
 dependencies {
     implementation(project(":rebase"))
+    implementation("com.hierynomus:sshj:0.40.0")
+    implementation("org.bouncycastle:bcprov-jdk18on:1.80.2")
     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.5")
     implementation("io.github.canary-prism:querz-nbt:6.2.1")
     implementation("org.apache.commons:commons-compress:1.28.0")

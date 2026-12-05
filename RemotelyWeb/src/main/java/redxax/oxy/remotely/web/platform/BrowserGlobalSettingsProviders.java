@@ -147,7 +147,7 @@ final class BrowserGlobalSettingsProviders {
             public void removeOptionsPreset(OptionsPreset preset) { }
             public void saveOptionsPresets() { }
             public List<PresetInstance> instances() { return List.of(); }
-            public Async<List<String>> importResources(PresetInstance instance) { return Async.failed(new UnsupportedOperationException(reason)); }
+            public Async<ResourceList> importResources(PresetInstance instance, String name) { return Async.failed(new UnsupportedOperationException(reason)); }
             public Async<String> importOptions(PresetInstance instance) { return Async.failed(new UnsupportedOperationException(reason)); }
             public void browseResources(Screen parent, Consumer<List<ResourceCollectionEntry>> selected) { }
             public void editResourceList(Screen parent, ResourceList list, Runnable closed) { }

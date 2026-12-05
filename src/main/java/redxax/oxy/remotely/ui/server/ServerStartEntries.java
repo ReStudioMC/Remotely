@@ -98,27 +98,32 @@ final class ServerStartEntries {
         return List.copyOf(entries);
     }
 
-    static List<StartEntry> server(String key, String name, String backend, ServerSettingsFeature.Access access, boolean enabled, boolean proxy,
+    static List<StartEntry> server(String key, String name, String backend, ServerSettingsFeature.Access access, boolean enabled, boolean proxy, boolean pluginController,
                                    List<String> tokens, ServerSettingsSnapshot settings, BiConsumer<String, String> open) {
         List<StartEntry> entries = new ArrayList<>();
         if (!enabled) return List.of();
         entries.add(new StartEntry(key + ":settings", name + " Settings", "Server Settings", StartEntry.Category.SETTINGS,
                 Identifier.icon("edit.png"), () -> open.accept(null, null), List.of(name, "configuration", "options")));
         if (access == ServerSettingsFeature.Access.PROVIDER) {
-            entries.add(section(open, key, name, new Section("Panel", "startup resources memory cpu disk name environment limits")));
+            if (!pluginController) entries.add(section(open, key, name, new Section("Panel", "startup resources memory cpu disk name environment limits")));
             entries.add(section(open, key, name, new Section("Storage Breakdown", "storage disk usage space folder size")));
             return List.copyOf(entries);
         }
-        for (Section section : SERVER) entries.add(section(open, key, name, section));
+        for (Section section : SERVER) {
+            if (pluginController && (section.tab().equals("Features") || section.tab().equals("Java"))) continue;
+            entries.add(section(open, key, name, section));
+        }
         if ("RESTUDIO".equalsIgnoreCase(backend)) {
             entries.add(section(open, key, name, new Section("Software Settings", "startup environment update install executable")));
             entries.add(section(open, key, name, new Section("Network", "ports addresses domain subdomain allocations")));
-            entries.add(section(open, key, name, new Section("ReCollab", "sharing team users access permissions collaboration subusers")));
         }
+        if (pluginController || "RESTUDIO".equalsIgnoreCase(backend)) entries.add(section(open, key, name, new Section("ReCollab", "sharing team users access permissions collaboration subusers")));
         if (proxy) entries.add(section(open, key, name, new Section("ReProxy", "domain ports addresses tunnel forwarding")));
         SERVER_OPTIONS.forEach((tab, labels) -> {
+            if (pluginController && (tab.equals("Features") || tab.equals("Java"))) return;
             for (String label : labels) {
                 boolean local = "LOCAL".equalsIgnoreCase(backend);
+                if (!proxy && label.equals("Auto Start ReProxy")) continue;
                 if (tab.equals("Java") && ((label.contains("Remote") && local) || (label.equals("Java Runtime") && !local))) continue;
                 entries.add(new StartEntry(key + ":option:" + tab + ":" + label, label, name + " / " + tab, StartEntry.Category.SETTINGS,
                         Identifier.icon("edit.png"), () -> open.accept(tab, label), List.of(tab, label)));

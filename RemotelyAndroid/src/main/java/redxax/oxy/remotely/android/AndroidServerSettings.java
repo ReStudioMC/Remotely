@@ -96,6 +96,10 @@ final class AndroidServerSettings {
 
     ServerConfigurationTarget create() { return newTarget(null); }
 
+    boolean currentDraft(RemoteServerConfigurationTarget value) {
+        return value instanceof Target target && target.id().isBlank() && target.current.getAsBoolean();
+    }
+
     private Target newTarget(ServerModels.ClientServerView server) {
         Target target = new Target(server, captureCurrent.get(), host.accountIdentity().subjectId(), studio.getBaseUrl());
         target.setSetting("playerdata.refresh.intervalMs", config.get(target.preference + "playerdata.refresh.intervalMs", "1000"));
@@ -150,7 +154,7 @@ final class AndroidServerSettings {
 
     ServerSettingsDataController controller(Object value, ServerSettingsSnapshot snapshot, boolean fresh) {
         Target target = require(value);
-        HostedSettingsDocuments documents = fresh ? HostedSettingsDocuments.fresh() : documents(target);
+        HostedSettingsDocuments documents = fresh || target.id().isBlank() ? HostedSettingsDocuments.fresh() : documents(target);
         var catalogs = client.getComposition().serverSettingsCatalogService();
         var token = client.getFlowManager() == null ? null : client.getFlowManager().currentServerConnectionToken(target.id());
         var view = catalogs == null ? null : catalogs.open(target.id(), token == null ? 0L : token.generation(), target.minecraftVersion());
@@ -186,7 +190,7 @@ final class AndroidServerSettings {
             public void set(String key, String value) { target.setSetting(key, value); }
             public void remove(String key) { target.setSetting(key, ""); }
         };
-        HostedSettingsDocuments documents = documents(target);
+        HostedSettingsDocuments documents = target.id().isBlank() ? HostedSettingsDocuments.fresh() : documents(target);
         ServerLiveSettingsProvider live = new ServerLiveSettingsAuthority(
                 new ReSyncServerLiveSettingsProvider(client.getFlowManager(), target::id, ignored -> target.current.getAsBoolean()),
                 new UnavailableServerLiveSettingsProvider("MSMP Requires A Direct Authenticated Management Connection"));

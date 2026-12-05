@@ -150,6 +150,7 @@ public class RemotelyClient {
             composition.markStartup("remotely.client.theme.ready");
             composition.markStartup("remotely.client.collaboration.begin");
             collaboration = composition.createCollaboration(this);
+            if (collaboration != null && config != null) collaboration.setDirectConnections(config.getCollaborationDirectConnections());
             composition.markStartup("remotely.client.collaboration.ready");
             composition.markStartup("remotely.client.network.begin");
             networkManager = composition.createNetworkManager();

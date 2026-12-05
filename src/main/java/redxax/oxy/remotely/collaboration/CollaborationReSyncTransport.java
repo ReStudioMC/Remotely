@@ -9,6 +9,7 @@ import redxax.oxy.remotely.data.flow.ReSyncProtocolContract;
 import restudio.rebase.collaboration.CollaborationWire;
 import restudio.rebase.collaboration.ServerCollaborationRuntime.Failure;
 import restudio.rescreen.platform.Async;
+import restudio.rescreen.platform.Presentation;
 import restudio.rescreen.platform.TaskScheduler;
 import restudio.rescreen.ui.core.ScreenManager;
 import restudio.rescreen.util.Notification;
@@ -67,6 +68,8 @@ public final class CollaborationReSyncTransport implements ReSyncFrameTransport 
     private final ArrayDeque<Batch> batches = new ArrayDeque<>();
     private Async<JsonObject> sendingRequest;
     private Async<JsonObject> polling;
+    private TaskScheduler.ScheduledTask pollTask;
+    private Runnable presentationWake;
 
     CollaborationReSyncTransport(BiFunction<String, JsonObject, Async<JsonObject>> requests, BooleanSupplier active, int maxMessageBytes, TaskScheduler scheduler, String connection, int negotiatedChunkBytes, int negotiatedReplyBytes, boolean frameBatch) {
         this(requests, active, maxMessageBytes, scheduler, connection, negotiatedChunkBytes, negotiatedReplyBytes, frameBatch, false, false, negotiatedChunkBytes, 1);
@@ -102,6 +105,8 @@ public final class CollaborationReSyncTransport implements ReSyncFrameTransport 
     }
 
     public static Async<Void> ensure(CollaborationGuestTarget target, FlowManager flows, TaskScheduler scheduler) {
+        var capability = target.capabilities().action("resync.open");
+        if (!capability.available()) return Async.failed(new IllegalStateException(capability.detail()));
         return target.openReSync(() -> {
             CollaborationReSyncTransport current = target.reSyncTransport();
             Async<Void> connection = current != null && current.isOpen() && target.reSyncConnection(flows) != null
@@ -317,6 +322,7 @@ public final class CollaborationReSyncTransport implements ReSyncFrameTransport 
                 completed.forEach(value -> value.tracker.sentFrame());
                 available.run();
                 scheduleDrain();
+                wakePoll();
             } catch (Throwable problem) { fail(problem); }
         });
     }
@@ -372,6 +378,7 @@ public final class CollaborationReSyncTransport implements ReSyncFrameTransport 
                 pending.tracker.sentFrame();
                 available.run();
                 scheduleDrain();
+                wakePoll();
             } catch (Throwable problem) { fail(problem); }
         });
     }
@@ -382,16 +389,60 @@ public final class CollaborationReSyncTransport implements ReSyncFrameTransport 
         } else fail(failure);
     }
 
+    private void wakePoll() {
+        Runnable wake;
+        TaskScheduler.ScheduledTask scheduled;
+        synchronized (this) {
+            if (!isOpen() || pollActive || !pollScheduled) return;
+            scheduled = pollTask;
+            pollTask = null;
+            pollScheduled = false;
+            wake = presentationWake;
+            presentationWake = null;
+        }
+        if (scheduled != null) scheduled.cancel();
+        if (wake != null) ScreenManager.getInstance().removePresentationListener(wake);
+        poll();
+    }
+
     private void schedulePoll(Duration delay) {
+        Runnable wake = null;
         synchronized (this) {
             if (!isOpen() || pollActive || pollScheduled) return;
             pollScheduled = true;
+            if (!delay.isZero() && delay.toMillis() >= 1_000L && !Presentation.active()) {
+                wake = () -> { if (Presentation.active()) wakePoll(); };
+                presentationWake = wake;
+            }
+        }
+        if (wake != null) {
+            ScreenManager.getInstance().addPresentationListener(wake);
+            if (Presentation.active()) {
+                wakePoll();
+                return;
+            }
         }
         try {
-            scheduler.schedule(() -> {
-                synchronized (this) { pollScheduled = false; }
+            boolean[] ran = {false};
+            TaskScheduler.ScheduledTask scheduled = scheduler.schedule(() -> {
+                Runnable previous;
+                synchronized (this) {
+                    ran[0] = true;
+                    if (!pollScheduled) return;
+                    pollScheduled = false;
+                    pollTask = null;
+                    previous = presentationWake;
+                    presentationWake = null;
+                }
+                if (previous != null) ScreenManager.getInstance().removePresentationListener(previous);
                 poll();
             }, delay);
+            boolean keep;
+            synchronized (this) {
+                keep = !ran[0] && pollScheduled && isOpen();
+                if (keep) pollTask = scheduled;
+            }
+            if (!keep) scheduled.cancel();
         } catch (Throwable failure) { fail(failure); }
     }
 
@@ -470,7 +521,7 @@ public final class CollaborationReSyncTransport implements ReSyncFrameTransport 
                     pollActive = false;
                 }
                 publishFrames();
-                schedulePoll(content ? Duration.ZERO : Duration.ofMillis(10));
+                schedulePoll(content ? Duration.ZERO : Presentation.active() ? Duration.ofMillis(10) : Duration.ofSeconds(5));
             } catch (Throwable problem) { fail(problem); }
         });
     }
@@ -545,6 +596,8 @@ public final class CollaborationReSyncTransport implements ReSyncFrameTransport 
         Consumer<String> reasonHandler;
         Pending[] pending;
         Async<JsonObject> poll;
+        TaskScheduler.ScheduledTask scheduledPoll;
+        Runnable wake;
         List<Async<JsonObject>> pendingRequests = new ArrayList<>();
         synchronized (this) {
             if (state == State.CLOSED || state == State.FAILED) return;
@@ -560,6 +613,11 @@ public final class CollaborationReSyncTransport implements ReSyncFrameTransport 
             retainedBytes = 0;
             publishing = false;
             pollActive = false;
+            pollScheduled = false;
+            scheduledPoll = pollTask;
+            pollTask = null;
+            wake = presentationWake;
+            presentationWake = null;
             for (Batch batch : batches) if (batch.request != null) pendingRequests.add(batch.request);
             batches.clear();
             if (sendingRequest != null) pendingRequests.add(sendingRequest);
@@ -567,6 +625,8 @@ public final class CollaborationReSyncTransport implements ReSyncFrameTransport 
             poll = polling;
             polling = null;
         }
+        if (scheduledPoll != null) scheduledPoll.cancel();
+        if (wake != null) ScreenManager.getInstance().removePresentationListener(wake);
         if (poll != null) poll.cancel();
         pendingRequests.forEach(Async::cancel);
         try { reasonHandler.accept(description); }

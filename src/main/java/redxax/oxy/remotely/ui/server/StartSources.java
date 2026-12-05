@@ -8,6 +8,7 @@ import restudio.rebase.backend.DeveloperCapabilityProvider;
 import restudio.rebase.backend.DeveloperCapabilityProviders;
 import restudio.rebase.backend.FileExplorerProviders;
 import restudio.rebase.backend.FileIndex;
+import restudio.rebase.backend.RemoteFileSystemProvider;
 import restudio.rebase.backend.RemotePath;
 import restudio.rebase.backend.feature.ServerSettingsFeature;
 import restudio.rebase.developer.search.BackupStartSearch;
@@ -154,7 +155,7 @@ public final class StartSources implements AutoCloseable {
 
     private record ServerStamp(String key, ServerScreenHost.ServerIdentity identity, String serverId, Identifier icon,
                                Reference target, Reference owner, Map<String, String> credentials, String version, String loader,
-                               ServerSettingsFeature.Access access, boolean configuration, boolean proxy, List<String> tokens) {}
+                               ServerSettingsFeature.Access access, boolean configuration, boolean proxy, boolean pluginController, List<String> tokens) {}
     private record CatalogStamp(String context, ServerSettingsSnapshot settings, List<ServerScreenHost.Action> actions, List<String> tabs, List<ServerStamp> servers) {}
     private record ServerRows(ServerStamp stamp, ServerSettingsSnapshot settings, List<StartEntry> entries) {}
     private record BuildServer(ServerStamp stamp, StartEntry.Selection selection) {}
@@ -558,11 +559,12 @@ public final class StartSources implements AutoCloseable {
         for (Map.Entry<String, ServerModels.ClientServerView> entry : servers.entrySet()) {
             ServerModels.ClientServerView server = entry.getValue();
             Object target = host.iconTarget(server);
+            var guest = host.collaborationGuest(target);
             stamps.add(new ServerStamp(entry.getKey(), host.identity(server), host.detailsTarget(server).id(), startServerIcon(server),
                     new Reference(target), new Reference(host.fileSourceOwner(target)), Map.copyOf(host.configurationTarget(target).backendCredentials()),
                     server.version, server.loader, host.configurationAccess(target),
                     host.serverActionAvailability(server, ServerScreenHost.Action.SERVER_CONFIGURATION).available(), host.supportsReProxy(target),
-                    List.copyOf(host.settingsSoftwareTokens(target))));
+                    guest != null && guest.pluginController(), List.copyOf(host.settingsSoftwareTokens(target))));
         }
         List<ServerScreenHost.Action> actions = List.of(ServerScreenHost.Action.HOST_SETTINGS, ServerScreenHost.Action.FILE_EXPLORER,
                 ServerScreenHost.Action.GLOBAL_TERMINAL, ServerScreenHost.Action.CREATE_SERVER, ServerScreenHost.Action.REMOTE_HOST).stream().filter(host::supports).toList();
@@ -634,7 +636,7 @@ public final class StartSources implements AutoCloseable {
             ServerRows rows = retained.get(key);
             if (rows == null || !rows.stamp().equals(server) || !rows.settings().equals(stamp.settings())) {
                 List<StartEntry> settings = ServerStartEntries.server("server:" + key, name, server.identity().backendType(), server.access(),
-                        server.configuration(), server.proxy(), server.tokens(), stamp.settings(),
+                        server.configuration(), server.proxy(), server.pluginController(), server.tokens(), stamp.settings(),
                         (tab, label) -> openStartServerSettings(key, tab, label, lifetime)).stream()
                         .map(entry -> entry.withScope(key, name).withBadge(server.icon())).toList();
                 rows = new ServerRows(server, stamp.settings(), settings);
@@ -929,7 +931,8 @@ public final class StartSources implements AutoCloseable {
             if (!currentStartSearch() || !currentParent(parent) || generation != startNavigationGeneration || startBindings.get(scope) != binding
                     || !authority.equals(startAuthority) || !currentStartSource(current, binding)) return;
             if (failure != null) {
-                Notification.error("Log Open Failed", rootMessage(failure), failure);
+                String detail = failure instanceof RemoteFileSystemProvider.MissingFile ? failure.getMessage() : rootMessage(failure);
+                Notification.error("Log Open Failed", detail, failure);
                 return;
             }
             Object context = host.iconTarget(current);

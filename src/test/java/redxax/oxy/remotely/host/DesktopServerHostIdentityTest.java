@@ -1,17 +1,23 @@
 package redxax.oxy.remotely.host;
 
 import org.junit.jupiter.api.Test;
+import redxax.oxy.remotely.ui.server.ServerScreenHost;
 import restudio.rebase.backend.BackendConfig;
 import restudio.rebase.instance.Instance;
+import restudio.rebase.instance.InstanceManager;
 import restudio.rebase.instance.InstanceOperation;
 import restudio.rebase.restudio.api.models.ServerModels;
-import redxax.oxy.remotely.ui.server.ServerScreenHost;
 
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Properties;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class DesktopServerHostIdentityTest {
@@ -31,6 +37,31 @@ class DesktopServerHostIdentityTest {
         server.environment.put("remotely.desktopHostId", "host-b");
 
         assertFalse(DesktopServerHost.matchesDesktopIdentity(server, instance));
+    }
+
+    @Test
+    void sshFoldersWithTheSameIdCannotShareACardOrResolveAnAction() {
+        Instance original = new Instance("Original", "1.21.8", "/servers/original");
+        original.setBackendConfig(new BackendConfig("SSH", new LinkedHashMap<>(Map.of("hostId", "host-a"))));
+        Properties copied = new Properties();
+        copied.setProperty("name", "Copy");
+        copied.setProperty("version", original.getVersionId());
+        copied.setProperty("path", "/servers/copy");
+        copied.setProperty("instanceId", original.getInstanceId());
+        Instance copy = Instance.load(copied);
+        copy.setBackendConfig(new BackendConfig("SSH", new LinkedHashMap<>(Map.of("hostId", "host-a"))));
+        Instance unrelated = new Instance("Unrelated", "1.21.8", "/servers/unrelated");
+        var inventory = InstanceManager.instancesById(List.of(original, unrelated, copy));
+        List<Instance> conflicts = new ArrayList<>();
+        ServerModels.ClientServerView view = new ServerModels.ClientServerView();
+        view.identifier = original.getInstanceId();
+        view.environment = Map.of("remotely.desktopHostId", "host-a", "remotely.desktopSshPath", "/servers/original");
+
+        assertEquals(List.of(unrelated), DesktopServerHost.unambiguousSshServers(inventory, conflicts::addAll));
+        assertEquals(List.of("/servers/original", "/servers/copy"), conflicts.stream().map(Instance::getPath).toList());
+        assertNull(DesktopServerHost.unambiguousSshServer(view, inventory.get(view.identifier)));
+        assertNull(DesktopServerHost.unambiguousSshServer(view, List.of(copy)));
+        assertSame(original, DesktopServerHost.unambiguousSshServer(view, List.of(original)));
     }
 
     @Test

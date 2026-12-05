@@ -639,8 +639,8 @@ public class ServerConfigurationScreen extends ReScreen {
         if (isEditMode && screenHost().configurationAccess(originalInstance.raw()) == ServerSettingsFeature.Access.PROVIDER) {
             if (provider == null) throw new IllegalStateException("Server Settings Provider Is Unavailable");
             providerSettings = new ProviderSettingsController(provider,
-                    () -> { if (!screenClosed && settingsScreen != null) settingsScreen.refreshTab("Panel"); });
-            configurationUi = new ServerScreenHost.ConfigurationUi(Map.of("Panel", providerSettings::settings), providerSettings::close,
+                    () -> { if (!screenClosed && settingsScreen != null) settingsScreen.refreshTab(provider.settingsTab()); });
+            configurationUi = new ServerScreenHost.ConfigurationUi(Map.of(provider.settingsTab(), providerSettings::settings), providerSettings::close,
                     "Server Configuration", () -> "", () -> "", () -> null, () -> "");
         } else {
             configurationUi = screenHost().createConfigurationUi(this, state, settingsController, remoteVariables, extraFiles,
@@ -648,8 +648,11 @@ public class ServerConfigurationScreen extends ReScreen {
         }
         Map<String, Supplier<List<Setting>>> settingsByTab = new LinkedHashMap<>(configurationUi.settings());
         if (isEditMode) settingsByTab.put(STORAGE_TAB, this::storageSettings);
-        if (isEditMode && screenHost().rewindFeature(originalInstance.raw()).capability().available()) {
-            settingsByTab.put("Rewind", this::rewindSettings);
+        if (isEditMode) {
+            var guest = screenHost().collaborationGuest(originalInstance.raw());
+            if (screenHost().rewindFeature(originalInstance.raw()).capability().available() || guest != null && guest.pluginController()) {
+                settingsByTab.put("Rewind", this::rewindSettings);
+            }
         }
         List<Runnable> cleanupActions = new ArrayList<>();
         cleanupActions.add(() -> screenClosed = true);
@@ -763,12 +766,14 @@ public class ServerConfigurationScreen extends ReScreen {
     }
 
     private List<Setting> rewindSettings() {
-        if (screenClosed || !screenHost().rewindFeature(originalInstance.raw()).capability().available()) return List.of();
+        if (screenClosed) return List.of();
         if (rewindSettings == null) {
+            boolean available = screenHost().rewindFeature(originalInstance.raw()).capability().available();
             MountableButtonWidget open = new MountableButtonWidget.Builder("Open Rewind")
                     .iconPath("Rewind.png")
-                    .description("Saved File History And Restore")
+                    .description(available ? "Saved File History And Restore" : "Rewind Requires A Controller That Can Save History And Recover Restores")
                     .onClick(this::openRewind).build();
+            open.setActive(available);
             rewindSettings = List.of(new Setting.Builder("Rewind").addRow("", open).build());
         }
         return rewindSettings;
@@ -792,7 +797,7 @@ public class ServerConfigurationScreen extends ReScreen {
             RemotePath root = files.root();
             String unavailable = null;
             String sourceId = null;
-            var capability = provider.operationCapability(CapabilityIds.FILES, List.of(), root);
+            var capability = provider.operationCapability(CapabilityIds.FILES, List.of(root), null);
             if (!capability.available()) {
                 unavailable = capability.detail() == null || capability.detail().isBlank()
                         ? "Server Files Are Unavailable" : capability.detail();
@@ -1440,7 +1445,8 @@ public class ServerConfigurationScreen extends ReScreen {
         if (editInFlight) return;
         if (providerSettings != null) {
             editInFlight = true;
-            settingsController.save(originalInstance.raw())
+            providerSettings.save().thenCompose(ignored -> settingsController.changedFileContents().isEmpty()
+                    ? Async.<Void>completed(null) : settingsController.save(originalInstance.raw()))
                     .whenComplete((ignored, failure) -> ScreenManager.getInstance().execute(() -> {
                         editInFlight = false;
                         if (screenClosed) return;

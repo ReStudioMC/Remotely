@@ -27,6 +27,7 @@ import java.awt.Graphics2D;
 import java.awt.RenderingHints;
 import java.awt.image.BufferedImage;
 import java.io.File;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -419,13 +420,13 @@ public final class DesktopServerIconProvider implements ServerIconProvider, Auto
             showErrorNotification("Icon Unavailable", "Server Icons Are Unavailable");
             return Async.failed(new IllegalStateException("Server Icons Are Unavailable"));
         }
-        ResourceManager resources = ResourceManager.getInstance();
-        BufferedImage icon = resources.resolveImageNow(iconId);
-        if (icon == null || icon == resources.getMissingTexture()) {
+        BufferedImage replacement;
+        try {
+            replacement = renderIcon(iconId);
+        } catch (IllegalArgumentException failure) {
             showErrorNotification("Icon Could Not Load", "Choose Another Icon And Try Again");
-            return Async.failed(new IllegalArgumentException("Failed To Resolve Icon"));
+            return Async.failed(failure);
         }
-        BufferedImage replacement = centerCrop(icon);
         IconSource source = iconSource(instance);
         Async<Void> result = Async.pending();
         JvmAsyncBridge.fromFuture(JvmFileAccess.<Void>work(() -> {
@@ -524,7 +525,20 @@ public final class DesktopServerIconProvider implements ServerIconProvider, Auto
         return cacheDir == null ? null : new File(cacheDir.toFile(), key + ".png");
     }
 
-    private static BufferedImage centerCrop(BufferedImage source) {
+    public static byte[] encodeIcon(Identifier id) {
+        ByteArrayOutputStream output = new ByteArrayOutputStream();
+        try {
+            if (!ImageIO.write(renderIcon(id), "png", output)) throw new IOException("Could Not Encode Server Icon");
+            return output.toByteArray();
+        } catch (IOException failure) {
+            throw new IllegalStateException("Could Not Encode Server Icon", failure);
+        }
+    }
+
+    private static BufferedImage renderIcon(Identifier id) {
+        ResourceManager resources = ResourceManager.getInstance();
+        BufferedImage source = resources.resolveImageNow(id);
+        if (source == null || source == resources.getMissingTexture()) throw new IllegalArgumentException("Failed To Resolve Icon");
         int sourceWidth = source.getWidth();
         int sourceHeight = source.getHeight();
         int size = Math.min(sourceWidth, sourceHeight);

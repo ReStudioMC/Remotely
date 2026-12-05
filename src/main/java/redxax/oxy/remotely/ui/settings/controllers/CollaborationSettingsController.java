@@ -30,6 +30,12 @@ public final class CollaborationSettingsController {
 
     private List<Setting> createSettings() {
         Setting.Builder builder = new Setting.Builder("ReCollab");
+        builder.addOption(ConfigOption.<Boolean>builder("Direct Connections")
+            .description("Connect directly when possible. Peers may see your IP address. Turn this off to use the relay.")
+            .bind(config::getCollaborationDirectConnections, config::setCollaborationDirectConnections)
+            .defaultValue(config.defaults().getCollaborationDirectConnections())
+            .dependsOn(() -> provider.available(CollaborationSettingsProvider.DIRECT_CONNECTIONS))
+            .build());
         builder.addOption(ConfigOption.<Boolean>builder("Custom Color")
             .description("Use your chosen color for cursors, activity, and messages. Turn this off to use your avatar color.")
             .bind(config::getCollaborationColorOverrideEnabled, config::setCollaborationColorOverrideEnabled)

@@ -19,6 +19,7 @@ import restudio.rebase.ui.screens.resources.ResourceContainerItem;
 import restudio.rebase.ui.screens.resources.ResourceContainerProvider;
 import restudio.rebase.resource.marketplace.ResourceMarketplaceProvider;
 import restudio.rebase.resource.marketplace.ResourceBrowserContext;
+import restudio.rebase.content.ContentResourceUi;
 import restudio.rebase.ui.screens.resources.ResourceForwarding;
 
 import redxax.oxy.remotely.host.ApplicationHost;
@@ -26,6 +27,7 @@ import redxax.oxy.remotely.collaboration.CollaborationComposition;
 import redxax.oxy.remotely.collaboration.CollaborationGuestTarget;
 import redxax.oxy.remotely.ui.settings.controllers.ControllerProxySettings;
 import redxax.oxy.remotely.ui.settings.controllers.ServerCollaborationSettingsProvider;
+import redxax.oxy.remotely.ui.settings.controllers.ServerLiveSettingsProvider;
 import redxax.oxy.remotely.network.NetworkAdoptionReport;
 import redxax.oxy.remotely.network.NetworkCreationMember;
 import redxax.oxy.remotely.network.HostedNetworkPendingStore;
@@ -45,6 +47,8 @@ import restudio.rescreen.platform.Async;
 import restudio.rescreen.platform.http.HttpTransport;
 import restudio.rebase.api.unified.internal.StandardOutputStateParser;
 import restudio.rebase.backend.TerminalSessionProvider;
+import restudio.rebase.backend.feature.AsyncServerScheduleFeature;
+import restudio.rebase.settings.controllers.BackupSettingsProvider;
 import restudio.rebase.backend.feature.ServerSettingsFeature;
 import restudio.rebase.backend.RemoteFileSystemProvider;
 import restudio.rebase.backend.RemotePath;
@@ -213,7 +217,17 @@ public interface ServerScreenHost {
     }
 
     default Async<List<ResourceContainerItem>> serverResources(Object target) {
+        ContentResourceUi ui = sshResources(serverView(target));
+        if (ui != null) return ui.provider().load(false);
         return Async.completed(List.of());
+    }
+
+    default ContentResourceUi sshResources(ServerModels.ClientServerView server) { return null; }
+
+    default AsyncServerScheduleFeature sshSchedules(ServerModels.ClientServerView server) { return null; }
+
+    default BackupSettingsProvider sshBackups(ServerModels.ClientServerView server, RemoteServerConfigurationTarget draft) {
+        return BackupSettingsProvider.unavailable(false, true, "Controller Backups Are Unavailable");
     }
 
     default ResourceContainerProvider resourceSearchProvider(Object target) { return null; }
@@ -1190,8 +1204,14 @@ public interface ServerScreenHost {
         return null;
     }
 
+    default boolean sshControllerConnected(HostView host) { return directHostDiagnostics(host) != null; }
+
     default Async<List<ServerModels.ClientServerView>> hostServers(HostView host) {
         return Async.completed(List.of());
+    }
+
+    default List<ServerModels.ClientServerView> connectedSshTerminalServers() {
+        return List.of();
     }
 
     default Async<List<NetworkView>> networks() {
@@ -1247,6 +1267,26 @@ public interface ServerScreenHost {
     }
 
     default boolean browserSshHostSetup() { return false; }
+
+    default boolean controllerSshHostSetup() { return browserSshHostSetup(); }
+
+    default ActionAvailability sshControllerUpdateAvailability(HostView host) {
+        return controllerSshHostSetup() ? ActionAvailability.disabled("Update This Controller From A Device With Saved SSH Credentials") : ActionAvailability.enabled();
+    }
+
+    default boolean sshControllerUpdateAvailable(HostView host) { return false; }
+
+    default Async<Void> updateSshController(HostView host, Consumer<String> progress) {
+        return hostAction(host, "update-controller");
+    }
+
+    default Supplier<Async<Void>> sshServerStorageApproval(HostView host) { return null; }
+
+    default String sshConnectionRoute(HostView host) { return directHostDiagnostics(host) == null ? "Disconnected" : "Direct WebSocket"; }
+
+    default String sshHostRemovalPrompt(HostView host) { return "Remove " + host.name() + " From Remotely Web?"; }
+
+    default String sshHostRemovalDetail() { return "Revoke Web Access To This Controller"; }
 
     default Async<byte[]> selectSshHostKey() {
         return Async.failed(new UnsupportedOperationException("SSH Key Upload Is Unavailable"));
@@ -1670,6 +1710,10 @@ public interface ServerScreenHost {
     }
 
     default void signIn(Screen current) {
+        signIn(current, null);
+    }
+
+    default void signIn(Screen current, Runnable onSuccess) {
         unavailable(Action.SIGN_IN);
     }
 
@@ -2001,6 +2045,8 @@ public interface ServerScreenHost {
     }
 
     default Async<Void> renameInstance(Object instance, String name) {
+        CollaborationGuestTarget guest = collaborationGuest(instance);
+        if (guest != null) return guest.rename(name);
         return Async.failed(new UnsupportedOperationException("Instance Rename Is Unavailable"));
     }
 
@@ -2084,6 +2130,8 @@ public interface ServerScreenHost {
         unavailable(Action.RESYNC_STUDIO);
     }
 
+    default ServerLiveSettingsProvider controllerLiveSettings(ServerModels.ClientServerView server) { return null; }
+
     default void openNetworkSettings(Screen current, String networkId) {
         unavailable(Action.NETWORK_SETTINGS);
     }
@@ -2113,7 +2161,20 @@ public interface ServerScreenHost {
     }
 
     default void openWorld(Screen current, ServerModels.ClientServerView server) {
-        unavailable(Action.WORLD);
+        if (!openCollaborationWorld(current, server)) unavailable(Action.WORLD);
+    }
+
+    default boolean collaborationWorldMapAvailable(Object server) {
+        CollaborationGuestTarget target = collaborationGuest(server);
+        return target != null && target.worldMapAvailable();
+    }
+
+    default boolean openCollaborationWorld(Screen current, ServerModels.ClientServerView server) {
+        if (!CollaborationComposition.isGuest(server)) return false;
+        CollaborationComposition composition = collaboration();
+        if (composition == null || !composition.pluginServer(server)) return false;
+        composition.openWorldMap(current, server);
+        return true;
     }
 
     default void duplicateServer(Screen current, ServerModels.ClientServerView server) {

@@ -1,9 +1,11 @@
 package redxax.oxy.remotely.collaboration;
 
 import restudio.rebase.collaboration.CollaborationWire;
+import restudio.rebase.settings.MinecraftPropertySettings;
 
 import com.google.gson.JsonObject;
 import restudio.rebase.collaboration.CollaborationControllerRoutes;
+import restudio.rebase.collaboration.CollaborationControllerSession;
 import restudio.rebase.backend.player.PlayerCommand;
 import restudio.rebase.backend.player.PlayerCustomActions;
 import restudio.rebase.backend.player.PlayerActionResult;
@@ -34,6 +36,7 @@ import restudio.rebase.backend.player.PlayerWire;
 import restudio.rebase.restudio.api.models.ServerModels;
 import restudio.rescreen.platform.Async;
 import restudio.rescreen.platform.Presentation;
+import restudio.rescreen.platform.TaskScheduler;
 
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -47,7 +50,7 @@ import restudio.rebase.backend.ServerExecutionRequests;
 
 public final class CollaborationGuestCapabilities implements ServerUiCapabilityProvider {
     private static final Set<String> CONTROLLER_ACTIONS = CollaborationControllerRoutes.all().stream().flatMap(route -> route.actions().stream()).collect(Collectors.toUnmodifiableSet());
-    private static final List<String> ACTIONS = Stream.concat(List.of("file.list", "file.read", "file.write", "file.create", "file.delete", "file.move", "terminal.view", "terminal.sendCommand", "server.start", "server.stop", "server.restart", "server.kill", "server.state", "players.list", "settings.read", "settings.save", "backup.list", "backup.create", "backup.delete", "backup.restore", "backup.extend", "backup.download", "resync.open", "resync.send", "resync.poll", "resync.close", "controller.workspace", "controller.receipt", "backup.policy", "backup.cleanup").stream(), CollaborationControllerRoutes.all().stream().flatMap(route -> route.actions().stream())).distinct().toList();
+    private static final List<String> ACTIONS = Stream.concat(List.of("file.list", "file.read", "file.write", "file.create", "file.delete", "file.move", "terminal.view", "terminal.sendCommand", "server.start", "server.stop", "server.restart", "server.kill", "server.state", "players.list", MinecraftPropertySettings.READ, MinecraftPropertySettings.SAVE, "settings.read", "settings.save", "backup.list", "backup.create", "backup.delete", "backup.restore", "backup.extend", "backup.download", "resync.open", "resync.send", "resync.poll", "resync.close", "controller.workspace", "controller.receipt", "backup.policy", "backup.cleanup").stream(), CollaborationControllerRoutes.all().stream().flatMap(route -> route.actions().stream())).distinct().toList();
     private static final long STATUS_RESIDENT_MS = 2_000;
     private static final long STATUS_HIDDEN_MS = 5_000;
     private static final long STATUS_STUCK_MS = 15_000;
@@ -66,11 +69,11 @@ public final class CollaborationGuestCapabilities implements ServerUiCapabilityP
         install(hostActions);
         developer = new DeveloperCapabilityProvider() {
             @Override public RemoteFileSystemProvider logicalFilesystem() { return target.files(); }
+            @Override public TaskScheduler scheduler() { return TaskSchedulers.current(); }
             @Override public Async<TerminalSession> openTerminal(TerminalSize size, Consumer<String> outputConsumer) {
                 try {
-                    Objects.requireNonNull(outputConsumer);
                     TerminalSession session = target.terminal().open(size);
-                    session.transport().onOutput(outputConsumer);
+                    if (outputConsumer != null) session.transport().onOutput(outputConsumer);
                     return Async.completed(session);
                 } catch (Throwable failure) {
                     return Async.failed(failure);
@@ -113,6 +116,14 @@ public final class CollaborationGuestCapabilities implements ServerUiCapabilityP
                 admitted.put(action, CapabilityDescriptor.unavailable(action, "Your Shared Session Does Not Include This Action"));
             } else {
                 admitted.put(action, CapabilityDescriptor.supported(action));
+            }
+        }
+        if (admitted.get("resync.open").available()) {
+            for (String action : List.of("resync.send", "resync.poll", "resync.close")) {
+                CapabilityDescriptor capability = admitted.get(action);
+                if (capability.available()) continue;
+                admitted.put("resync.open", CapabilityDescriptor.unavailable("resync.open", capability.detail()));
+                break;
             }
         }
         actions = Map.copyOf(admitted);
@@ -190,7 +201,7 @@ public final class CollaborationGuestCapabilities implements ServerUiCapabilityP
             case CONSOLE -> "terminal.sendCommand";
             case TERMINAL -> "terminal.view";
             case PLAYERS -> "players.list";
-            case RESOURCES -> "server.state";
+            case RESOURCES -> "resources.read";
             case RESYNC -> "resync.open";
             case LOCAL_LIFECYCLE -> "server.lifecycle";
             default -> "unsupported";
@@ -202,7 +213,11 @@ public final class CollaborationGuestCapabilities implements ServerUiCapabilityP
 
     public Availability availability(Object server, String action) {
         if (!owns(server)) return Availability.missing("Shared Server Is Unavailable");
+        if ("resources.read".equals(action) && !target.executionRouteAvailable("resources")) return Availability.missing("This Session Does Not Provide Server Metrics");
+        if ("health.read".equals(action) && !target.executionRouteAvailable("health")) return Availability.missing("This Session Does Not Provide Server Health");
         String semantic = switch (action) {
+            case "settings.read" -> action(MinecraftPropertySettings.READ).available() ? MinecraftPropertySettings.READ : action;
+            case "settings.save" -> action(MinecraftPropertySettings.SAVE).available() ? MinecraftPropertySettings.SAVE : action;
             case "resync.connect" -> "resync.open";
             case "resources.read", "health.read" -> "server.state";
             case "files.list" -> "file.list";
@@ -264,8 +279,14 @@ public final class CollaborationGuestCapabilities implements ServerUiCapabilityP
 
     @Override public Async<PlayerSnapshot> playerSnapshot(Object server) {
         if (!owns(server)) return unavailable();
-        if (target.controllerAvailable()) return target.controller().ready().thenCompose(ignored -> target.players().snapshot(UUID.randomUUID().toString()));
-        return playerPage("", null, new JsonArray(), new LinkedHashSet<>());
+        Async<PlayerSnapshot> read = target.controllerAvailable() ? target.controller().ready().thenCompose(workspace ->
+                CollaborationControllerSession.supports(workspace, "players") ? target.players().snapshot(UUID.randomUUID().toString())
+                        : playerPage("", null, new JsonArray(), new LinkedHashSet<>())) : playerPage("", null, new JsonArray(), new LinkedHashSet<>());
+        return read.thenApply(snapshot -> {
+            if (snapshot.actions().isEmpty() || action("players.action").available()) return snapshot;
+            return new PlayerSnapshot(snapshot.owner(), snapshot.epoch(), snapshot.generation(), snapshot.revision(), snapshot.capturedAt(),
+                    snapshot.freshUntil(), snapshot.availability(), snapshot.complete(), snapshot.players(), snapshot.coverage(), Set.of(), snapshot.targetPolicy());
+        });
     }
 
     @Override public PlayerRosterObservation observePlayerRoster(Object server, Runnable changed, Consumer<Throwable> failure) {
@@ -273,9 +294,12 @@ public final class CollaborationGuestCapabilities implements ServerUiCapabilityP
     }
 
     @Override public Async<ServerModels.ServerStats> stats(ServerModels.ClientServerView server) {
-        if (!owns(server)) return unavailable();
-        return target.controller().ready().thenCompose(ignored -> target.controllerTransport()
-                .read("server-execution", "resources", new JsonObject(), ServerExecutionRequests.Resources.class)).thenApply(value -> {
+        if (!owns(server) || !target.controllerAvailable() || !action("server.state").available()) {
+            return Async.failed(new UnsupportedOperationException("Server Metrics Are Unavailable"));
+        }
+        return target.readyExecutionCatalogue().thenCompose(ignored -> target.executionRouteAvailable("resources")
+                ? target.controllerTransport().read("server-execution", "resources", new JsonObject(), ServerExecutionRequests.Resources.class)
+                : Async.<ServerExecutionRequests.Resources>failed(new UnsupportedOperationException("Server Metrics Are Unavailable"))).thenApply(value -> {
             ServerModels.ServerResources resources = new ServerModels.ServerResources();
             resources.memoryBytes = Long.parseLong(value.memoryBytes());
             resources.cpuAbsolute = value.cpuPercent();
@@ -292,10 +316,16 @@ public final class CollaborationGuestCapabilities implements ServerUiCapabilityP
         });
     }
 
-    @Override public boolean residentPlayers(Object server) { return owns(server) && target.controllerAvailable(); }
+    @Override public boolean residentPlayers(Object server) {
+        return owns(server) && target.controllerAvailable() && action("players.policies").available();
+    }
     @Override public boolean playerIpPoliciesAvailable(Object server) { return owns(server) && action("players.ip-policies").available(); }
     @Override public Async<PlayerPolicies.Snapshot> playerPolicies(Object server, PlayerPolicies.Query query) {
-        if (!owns(server) || !action("players.policies").available()) return unavailable();
+        if (!owns(server) || !action("players.policies").available()) {
+            PlayerSnapshot.Stamp stamp = query.expected();
+            if (stamp == null) stamp = PlayerSnapshot.unavailable(target.id(), "").stamp();
+            return Async.completed(PlayerPolicies.Snapshot.unavailable(stamp, "Player Policies Are Unavailable"));
+        }
         return target.controller().ready().thenCompose(ignored -> target.players().policies(UUID.randomUUID().toString(), query));
     }
     @Override public Async<PlayerPolicies.IpSnapshot> playerIpPolicies(Object server, PlayerPolicies.Query query) {
@@ -305,11 +335,11 @@ public final class CollaborationGuestCapabilities implements ServerUiCapabilityP
 
     @Override public Availability playerFilesAvailability(Object server) { return owns(server) ? availability(server, "players.file-action") : Availability.missing("Shared Server Is Unavailable"); }
     @Override public Async<PlayerCustomActions.Catalog> playerCustomActions(Object server) {
-        if (!owns(server) || !action("players.custom-actions").available()) return unavailable();
+        if (!owns(server) || !action("players.custom-actions").available()) return ServerUiCapabilityProvider.super.playerCustomActions(server);
         return target.controller().ready().thenCompose(ignored -> target.players().customActions(UUID.randomUUID().toString()));
     }
     @Override public Async<PlayerActionResult> playerCustomCommand(Object server, PlayerCustomActions.Execute request) {
-        if (!owns(server) || !action("players.custom-action").available()) return unavailable();
+        if (!owns(server) || !action("players.custom-action").available()) return ServerUiCapabilityProvider.super.playerCustomCommand(server, request);
         return target.controller().ready().thenCompose(ignored -> target.players().customAction(request));
     }
     @Override public Async<PlayerActionResult> playerStoppedCommand(Object server, PlayerCommand command) {
@@ -320,24 +350,30 @@ public final class CollaborationGuestCapabilities implements ServerUiCapabilityP
     }
 
     @Override public Async<PlayerRead.Result> playerRead(Object server, PlayerRead.Request request) {
-        if (!owns(server) || !action("players.read").available()) return unavailable();
+        if (!owns(server) || !action("players.read").available()) return Async.completed(PlayerRead.Result.unavailable(request, PlayerRead.Reason.DATA_UNAVAILABLE));
         return target.controller().ready().thenCompose(ignored -> target.players().read(UUID.randomUUID().toString(), request));
     }
 
     @Override public Async<PlayerHistory> playerHistory(Object server, PlayerHistory.Query query) {
-        if (!owns(server) || !action("players.history").available()) return unavailable();
+        if (!owns(server) || !action("players.history").available()) return ServerUiCapabilityProvider.super.playerHistory(server, query);
         return target.controller().ready().thenCompose(ignored -> target.players().history(UUID.randomUUID().toString(), query));
     }
 
     @Override public Async<PlayerDetails.Result> playerDetails(Object server, PlayerDetails.Request request) {
         String semantic = request.mode() == PlayerDetails.Mode.LIVE ? "players.details-live" : "players.details-saved";
-        if (!owns(server) || !action(semantic).available()) return unavailable();
+        if (!owns(server) || !action(semantic).available()) {
+            PlayerSnapshot.Stamp stamp = request.expected();
+            if (stamp == null) stamp = PlayerSnapshot.unavailable(target.id(), "").stamp();
+            return Async.completed(PlayerDetails.Result.unavailable(request, stamp, PlayerRead.Reason.DATA_UNAVAILABLE));
+        }
         return target.controller().ready().thenCompose(ignored -> target.players().details(UUID.randomUUID().toString(), request));
     }
 
     @Override public Async<PlayerActionResult> playerCommand(Object server, PlayerCommand command) {
-        if (!owns(server)) return unavailable();
-        return target.controller().ready().thenCompose(ignored -> target.state() == ServerScreenHost.ServerState.STOPPED
+        boolean stopped = target.state() == ServerScreenHost.ServerState.STOPPED;
+        String semantic = stopped ? "players.file-action" : "players.action";
+        if (!owns(server) || !action(semantic).available()) return Async.completed(PlayerActionResult.unavailable(command.operationId(), action(semantic).detail()));
+        return target.controller().ready().thenCompose(ignored -> stopped
                 ? target.players().fileAction(command) : target.players().action(command));
     }
 

@@ -338,7 +338,7 @@ final class AndroidSettings {
             public void removeOptionsPreset(OptionsPreset preset) { throw unavailable(LOCAL); }
             public void saveOptionsPresets() { throw unavailable(LOCAL); }
             public List<PresetInstance> instances() { return List.of(); }
-            public Async<List<String>> importResources(PresetInstance instance) { return Async.failed(unavailable(LOCAL)); }
+            public Async<ResourceList> importResources(PresetInstance instance, String name) { return Async.failed(unavailable(LOCAL)); }
             public Async<String> importOptions(PresetInstance instance) { return Async.failed(unavailable(LOCAL)); }
             public void browseResources(Screen parent, Consumer<List<ResourceCollectionEntry>> selected) { throw unavailable(LOCAL); }
             public void editResourceList(Screen parent, ResourceList list, Runnable closed) { throw unavailable(LOCAL); }

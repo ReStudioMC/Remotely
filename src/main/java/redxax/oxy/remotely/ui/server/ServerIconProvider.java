@@ -15,6 +15,7 @@ import java.util.function.Consumer;
 import java.util.stream.IntStream;
 
 public interface ServerIconProvider {
+    String CONTROLLER_ICON = "controller.icon";
     int ORIGINAL_TINT = -1;
     List<Integer> ICON_TINTS = List.of(0xFFFFFF, 0xFF6F61, 0x6FCF97, 0x6CC4F1, 0xFFC800, 0x9B51E0, 0xDF3E23, 0xd6f264, 0x7FFBFF);
 
@@ -90,9 +91,13 @@ public interface ServerIconProvider {
     }
 
     static Identifier sharedIcon(Object server) {
-        if (!(server instanceof ServerModels.ClientServerView view) || !"COLLABORATION".equals(view.backendType) || view.environment == null
+        if (!(server instanceof ServerModels.ClientServerView view) || view.environment == null
                 || view.identifier == null || view.identifier.isBlank()) return null;
-        String source = view.environment.get("collaboration.icon");
+        String source = switch (view.backendType == null ? "" : view.backendType) {
+            case "COLLABORATION" -> view.environment.get("collaboration.icon");
+            case "SSH_CONTROLLER", "DIRECT_CONTROLLER" -> view.environment.get(CONTROLLER_ICON);
+            default -> null;
+        };
         if (source == null || source.isBlank() || !source.startsWith("data:image/png;base64,") || source.length() > 350000) return null;
         return SharedIcons.resolve(view.identifier, source);
     }

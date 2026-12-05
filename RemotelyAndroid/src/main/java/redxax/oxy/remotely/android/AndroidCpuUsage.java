@@ -179,6 +179,8 @@ final class AndroidCpuUsage {
                 if (name.startsWith("ReScreen Http")) yield "ReScreen Http";
                 if (name.startsWith("ForkJoinPool")) yield "Async Worker";
                 if (name.startsWith("Rebase-Platform")) yield "Rebase Scheduler";
+                if (name.startsWith("Remotely SSH")) yield "Remotely SSH";
+                if (name.equals("keep-alive")) yield "SSH KeepAlive";
                 yield "Other";
             }
         };

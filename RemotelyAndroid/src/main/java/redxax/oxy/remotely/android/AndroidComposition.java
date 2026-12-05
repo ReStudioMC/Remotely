@@ -90,7 +90,9 @@ public final class AndroidComposition {
         NativeCollaborationAccount account = new NativeCollaborationAccount();
         hosted = new AndroidHostedAccess(application.drain(), account, studio);
         AndroidHostedResources api = new AndroidHostedResources(studio, account, hosted, application::execute);
-        host = new AndroidHost(view, application.http(), application.sockets(), application.scheduler(), config, hosted::catalog, api);
+        AndroidSshHosts ssh = new AndroidSshHosts(application, application.drain(), view.hostActions().persistentStore("ssh-hosts"),
+                studio::getEnvironment, application.scheduler(), view::execute);
+        host = new AndroidHost(view, application.http(), application.sockets(), application.scheduler(), config, hosted::catalog, api, ssh, () -> application.pickSshKey(view));
         host.noticeAccount(account);
         api.bindResources(host, config, application.scheduler(), application.http());
         ReSyncFrameTransportFactory transports = endpoint -> new ReSyncWebSocketFrameTransport(endpoint, application.sockets());

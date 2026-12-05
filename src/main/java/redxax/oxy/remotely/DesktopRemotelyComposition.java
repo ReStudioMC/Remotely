@@ -4,6 +4,7 @@ import redxax.oxy.remotely.agent.runtime.DesktopAgentRuntime;
 import redxax.oxy.remotely.agent.ui.DesktopAgentEmbeds;
 import redxax.oxy.remotely.config.RemotelyConfigManager;
 import redxax.oxy.remotely.collaboration.CollaborationComposition;
+import redxax.oxy.remotely.collaboration.DesktopCollaborationDownloads;
 import redxax.oxy.remotely.collaboration.DesktopCollaborationRecovery;
 import redxax.oxy.remotely.collaboration.NativeCollaborationAccount;
 import restudio.rebase.collaboration.CollaborationRecovery;
@@ -78,8 +79,8 @@ public final class DesktopRemotelyComposition {
     private DesktopRemotelyComposition() {
     }
 
-    public static synchronized Runnable controllerUpdateCheck() {
-        return installed == null ? null : installed.controllerUpdates::checkNow;
+    public static synchronized DesktopControllerUpdates controllerUpdates() {
+        return installed == null ? null : installed.controllerUpdates;
     }
 
     public static RemotelyComposition.Builder create(ApplicationHost host) {
@@ -172,7 +173,7 @@ public final class DesktopRemotelyComposition {
                     Async<CollaborationRecovery> recovery = attached.thenApplyAsync(ignored -> openCollaborationRecovery(account, desktop));
                     opening.set(recovery);
                     return recovery;
-                });
+                }, DesktopCollaborationDownloads::download);
         result.onPreparing(ignored -> desktop.requireCollaborationStartup());
         result.onClose(() -> {
             Async<CollaborationRecovery> recovery = opening.getAndSet(null);
@@ -355,8 +356,12 @@ public final class DesktopRemotelyComposition {
             if (closed) return;
             long reconciling = Profiler.start();
             StartupTiming.mark("remotely.network-bindings.begin");
-            try { network.reconcileInstanceBindings(instances.getAllInstances()); }
-            finally {
+            try {
+                network.reconcileInstanceBindings(instances.getAllInstances()).stream()
+                        .filter(issue -> issue.code().equals("binding.identity.ambiguous"))
+                        .forEach(issue -> ReLog.logger(LogTypes.NETWORK).component(DesktopRemotelyComposition.class)
+                                .with("instanceId", issue.subject()).warn(issue.message()));
+            } finally {
                 Profiler.end("remotely.network-bindings", reconciling);
                 StartupTiming.mark("remotely.network-bindings.settled");
             }

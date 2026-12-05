@@ -1,5 +1,7 @@
 package redxax.oxy.remotely.web.platform;
 
+import redxax.oxy.remotely.ssh.SshHostFiles;
+
 import redxax.oxy.remotely.web.platform.BrowserTransferBridge.PreparedUpload;
 import restudio.rebase.backend.RemotePath;
 import restudio.rebase.backend.TransferSink;
@@ -33,7 +35,7 @@ import java.util.List;
 import java.util.function.BiConsumer;
 import java.util.function.BooleanSupplier;
 
-final class BrowserDirectTransfers {
+final class BrowserDirectTransfers implements SshHostFiles.Transfers {
     private final BrowserRemoteHosts.Workspace workspace;
     private final HostActionHandler actions;
     private final TaskScheduler scheduler;
@@ -44,12 +46,12 @@ final class BrowserDirectTransfers {
         this.scheduler = scheduler;
     }
 
-    Async<Void> upload(List<TransferSource> sources, RemotePath directory, BiConsumer<Long, Long> progress, Runnable current) {
+    @Override public Async<Void> upload(List<TransferSource> sources, RemotePath directory, BiConsumer<Long, Long> progress, Runnable current) {
         if (!workspace.allows("files.upload")) return Async.failed(new IllegalStateException("Controller File Upload Is Unavailable"));
         return Async.supply(() -> new BrowserUploadArchive(sources)).thenCompose(archive -> {
             Async<Void> operation = BrowserTransferBridge.prepareUpload(archive).thenCompose(input -> {
                 current.run();
-                String destination = BrowserDirectFiles.name(directory);
+                String destination = SshHostFiles.name(directory);
                 return select(List.of(destination)).thenCompose(selection -> {
                     if (!selection.selected().directory() || !selection.selected().exists()) {
                         return Async.failed(new IllegalArgumentException("Choose A Controller Folder For The Upload"));
@@ -108,9 +110,9 @@ final class BrowserDirectTransfers {
         return stream.write(Arrays.copyOfRange(bytes, offset, next)).thenCompose(ignored -> uploadChunk(stream, bytes, next));
     }
 
-    Async<Void> downloadToDevice(List<RemotePath> sources, BiConsumer<Long, Long> progress, BooleanSupplier cancelled) {
+    @Override public Async<Void> downloadToDevice(List<RemotePath> sources, BiConsumer<Long, Long> progress, BooleanSupplier cancelled) {
         if (!workspace.allows("files.download")) return Async.failed(new IllegalStateException("Controller File Download Is Unavailable"));
-        return Async.supply(() -> sources.stream().map(BrowserDirectFiles::name).toList()).thenCompose(paths -> {
+        return Async.supply(() -> sources.stream().map(SshHostFiles::name).toList()).thenCompose(paths -> {
             if (paths.isEmpty() || paths.contains("")) return Async.failed(new IllegalArgumentException("Select Controller Files To Download"));
             return select(paths).thenCompose(selection -> begin(Purpose.CONTENT_FILE_DOWNLOAD, new Download(selection.selection(), paths),
                     Download.class, cancelled)).thenCompose(transfer -> download(transfer, progress, cancelled));

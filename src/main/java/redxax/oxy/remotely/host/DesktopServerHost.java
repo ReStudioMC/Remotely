@@ -140,6 +140,7 @@ import redxax.oxy.remotely.ui.server.NetworkOverviewProvider;
 import redxax.oxy.remotely.ui.server.DesktopNetworkOverviewProvider;
 import redxax.oxy.remotely.ui.server.ServerIconManager;
 import redxax.oxy.remotely.ui.server.ServerIconProvider;
+import redxax.oxy.remotely.ui.server.DesktopServerIconProvider;
 import redxax.oxy.remotely.ui.server.ServerUiCapabilityProvider;
 import redxax.oxy.remotely.ui.server.DesktopServerUiCapabilities;
 import redxax.oxy.remotely.ui.server.DesktopServerDevelopmentProvider;
@@ -214,10 +215,12 @@ import restudio.rebase.util.Executors;
 import restudio.rebase.util.ssh.SSHManager;
 import restudio.rebase.util.ssh.SshControllerConnection;
 import restudio.rebase.util.ssh.SshControllerInstaller.ControllerAbsent;
+import restudio.rebase.util.ssh.SshControllerInstaller.DesktopManaged;
 import restudio.rebase.util.ssh.SshControllerInstaller.UpdatePaused;
 import restudio.rebase.util.ssh.SshOriginalAdmission.StorageRefused;
 import restudio.rebase.controller.jvm.DesktopSshController;
 import restudio.rebase.controller.jvm.DesktopSshController.ControllerBuilds;
+import restudio.rebase.controller.jvm.DesktopSshController.ProfileRecoveryRequiresUpdate;
 import restudio.rebase.controller.jvm.DesktopSshController.ProfileRequired;
 import restudio.rebase.controller.ControllerScope;
 import restudio.rebase.backup.ControllerBackupManager;
@@ -334,6 +337,7 @@ public final class DesktopServerHost implements ServerScreenHost {
     @Override
     public HttpTransport weatherTransport() { return weatherTransport; }
     private static final String DESKTOP_HOST_ID = "remotely.desktopHostId";
+    private static final String DESKTOP_SSH_PATH = "remotely.desktopSshPath";
     private static final String HOSTED_NETWORK_PREFIX = "hosted:";
     private static final String SSH_UPDATE_DETAIL = "Running Servers Stay Online When The Host Supports Live Updates. Otherwise The Update Waits.";
     private final RemotelyClient client;
@@ -581,7 +585,7 @@ public final class DesktopServerHost implements ServerScreenHost {
 
     public void detachUi() {
         closed = true;
-        sshControllers.values().forEach(status -> status.notice.dismiss());
+        sshControllers.values().forEach(SshControllerStatus::dismiss);
         sshControllers.clear();
         jvmSettingsEdits.values().forEach(edit -> edit.settings().close());
         jvmSettingsEdits.clear();
@@ -1196,31 +1200,35 @@ public final class DesktopServerHost implements ServerScreenHost {
             @Override public Async<String> request(String method, String path, String body) { return ReStudioCommunityProviders.current().collaborationRequest(method, path, body); }
             @Override public Async<String> requestDrain(String path, String body, String proof) { return ReStudioCommunityProviders.current().collaborationDrainRequest(path, body, proof); }
         });
-        Instant expires = Instant.ofEpochMilli(System.currentTimeMillis() + Duration.ofDays(ControllerApproval.APPROVAL_DAYS).toMillis());
         String grant = UUID.randomUUID().toString();
-        var consent = new ControllerApproval.Consent("Allow Regen Background Reads", "Let Regen read this server after Remotely closes.", selected.getName(),
-                "Server Status And Online Players", expires, ControllerApproval.accountService(environment));
-        return JvmAsyncBridge.fromFuture(controllerApprovalConsent(consent, false).thenCompose(approved -> {
-            if (!approved) return CompletableFuture.failedFuture(new Async.Cancellation());
+        return studio.getApi().async().controllerApprovalDeadline(() -> {
             current.get();
-            return JvmAsyncBridge.toFuture(cloud.register(new Registration(server, "HOSTED", selected.getName()))).thenCompose(registered -> {
+            return true;
+        }).thenCompose(expires -> {
+            var consent = new ControllerApproval.Consent("Allow Regen Background Reads", "Let Regen read this server after Remotely closes.", selected.getName(),
+                    "Server Status And Online Players", expires, ControllerApproval.accountService(environment));
+            return JvmAsyncBridge.fromFuture(controllerApprovalConsent(consent, false).thenCompose(approved -> {
+                if (!approved) return CompletableFuture.failedFuture(new Async.Cancellation());
                 current.get();
-                if (!server.equals(registered.id()) || !server.equals(registered.sourceId()) || !account.equals(registered.ownerId()) || !"HOSTED".equals(registered.kind())) {
-                    throw new SecurityException("The Owned Reactor Server Changed");
-                }
-                return device.status().thenCompose(status -> {
+                return JvmAsyncBridge.toFuture(cloud.register(new Registration(server, "HOSTED", selected.getName()))).thenCompose(registered -> {
                     current.get();
-                    if (status.kind() != ControllerDeviceAccess.StatusKind.READY) {
-                        return pairing.pairRegen(projection, device, current, account, server, grant, expires, ignored -> CompletableFuture.completedFuture(true)).thenAccept(snapshot -> {
-                            current.get();
-                            if (snapshot.grants().stream().noneMatch(valueGrant -> grant.equals(valueGrant.id()) && server.equals(valueGrant.resourceId())
-                                    && "REGEN_BACKGROUND".equals(valueGrant.scope()))) throw new SecurityException("The Approved Regen Grant Is Missing");
-                        });
+                    if (!server.equals(registered.id()) || !server.equals(registered.sourceId()) || !account.equals(registered.ownerId()) || !"HOSTED".equals(registered.kind())) {
+                        throw new SecurityException("The Owned Reactor Server Changed");
                     }
-                    return pairing.grantRegen(device, account, server, grant, expires, ignored -> CompletableFuture.completedFuture(true)).thenAccept(ignored -> current.get());
+                    return device.status().thenCompose(status -> {
+                        current.get();
+                        if (status.kind() != ControllerDeviceAccess.StatusKind.READY) {
+                            return pairing.pairRegen(projection, device, current, account, server, grant, expires, ignored -> CompletableFuture.completedFuture(true)).thenAccept(snapshot -> {
+                                current.get();
+                                if (snapshot.grants().stream().noneMatch(valueGrant -> grant.equals(valueGrant.id()) && server.equals(valueGrant.resourceId())
+                                        && "REGEN_BACKGROUND".equals(valueGrant.scope()))) throw new SecurityException("The Approved Regen Grant Is Missing");
+                            });
+                        }
+                        return pairing.grantRegen(device, account, server, grant, expires, ignored -> CompletableFuture.completedFuture(true)).thenAccept(ignored -> current.get());
+                    });
                 });
-            });
-        }));
+            }));
+        });
     }
 
     private static boolean deviceReady(ControllerProjection projection, ControllerBinding binding) {
@@ -1258,36 +1266,37 @@ public final class DesktopServerHost implements ServerScreenHost {
             if (from.deviceId().equals(to.deviceId()) || !from.ownerId().equals(to.ownerId()) || !authority.userId().equals(from.ownerId().toString())) {
                 throw new SecurityException("The Paired Controller Owner Changed");
             }
-            String grant = UUID.randomUUID().toString();
-            Instant expires = Instant.ofEpochMilli(System.currentTimeMillis() + Duration.ofDays(ControllerApproval.APPROVAL_DAYS).toMillis());
-            JsonObject body = new JsonObject();
-            body.addProperty("grantId", grant);
-            body.addProperty("reader", from.deviceId().toString());
-            body.addProperty("readerRevision", from.revision());
-            body.addProperty("peer", to.deviceId().toString());
-            body.addProperty("peerRevision", to.revision());
-            body.addProperty("resourceId", peerBinding.association().resourceId());
-            body.addProperty("sourceId", peerBinding.association().sourceId());
-            body.addProperty("serviceId", peerBinding.scope().serviceId());
-            body.addProperty("workspaceId", peerBinding.scope().workspaceId());
-            body.addProperty("expiresAt", expires.toString());
-            var consent = new ControllerApproval.Consent("Allow Regen Background Reads", "Let this controller read the paired SSH server after Remotely closes.",
-                    selected.getName(), "Server Status And Online Players", expires, ControllerApproval.accountService(environment));
-            return controllerApprovalConsent(consent, false).thenCompose(approved -> {
-                if (!approved || !current.getAsBoolean()) return CompletableFuture.<Void>failedFuture(new Async.Cancellation());
-                return JvmAsyncBridge.toFuture(studio.getApi().async().communityRequest("POST", "/controller-device/regen-ssh/approve", body.toString(), current))
-                        .thenCompose(reply -> {
-                            if (!current.getAsBoolean() || !grant.equals(JsonParser.parseString(reply).getAsJsonObject().get("grantId").getAsString())) {
-                                throw new SecurityException("The Approved SSH Grant Changed");
-                            }
-                            var approval = new ControllerDeviceAccess.SshGrantAdmission(UUID.fromString(grant), from, to, peerBinding.scope().serviceId(),
-                                    peerBinding.scope().workspaceId(), peerBinding.association().sourceId(), peerBinding.association().resourceId(), expires.toString(), environment.name());
-                            return reader.admitSsh(approval).thenAccept(snapshot -> {
-                                if (!current.getAsBoolean() || snapshot.grants().stream().noneMatch(scope -> grant.equals(scope.id()) && "REGEN_SSH".equals(scope.scope()))) {
-                                    throw new SecurityException("The Local Controller Did Not Retain The Approved SSH Grant");
+            return JvmAsyncBridge.toFuture(studio.getApi().async().controllerApprovalDeadline(current)).thenCompose(expires -> {
+                String grant = UUID.randomUUID().toString();
+                JsonObject body = new JsonObject();
+                body.addProperty("grantId", grant);
+                body.addProperty("reader", from.deviceId().toString());
+                body.addProperty("readerRevision", from.revision());
+                body.addProperty("peer", to.deviceId().toString());
+                body.addProperty("peerRevision", to.revision());
+                body.addProperty("resourceId", peerBinding.association().resourceId());
+                body.addProperty("sourceId", peerBinding.association().sourceId());
+                body.addProperty("serviceId", peerBinding.scope().serviceId());
+                body.addProperty("workspaceId", peerBinding.scope().workspaceId());
+                body.addProperty("expiresAt", expires.toString());
+                var consent = new ControllerApproval.Consent("Allow Regen Background Reads", "Let this controller read the paired SSH server after Remotely closes.",
+                        selected.getName(), "Server Status And Online Players", expires, ControllerApproval.accountService(environment));
+                return controllerApprovalConsent(consent, false).thenCompose(approved -> {
+                    if (!approved || !current.getAsBoolean()) return CompletableFuture.<Void>failedFuture(new Async.Cancellation());
+                    return JvmAsyncBridge.toFuture(studio.getApi().async().communityRequest("POST", "/controller-device/regen-ssh/approve", body.toString(), current))
+                            .thenCompose(reply -> {
+                                if (!current.getAsBoolean() || !grant.equals(JsonParser.parseString(reply).getAsJsonObject().get("grantId").getAsString())) {
+                                    throw new SecurityException("The Approved SSH Grant Changed");
                                 }
+                                var approval = new ControllerDeviceAccess.SshGrantAdmission(UUID.fromString(grant), from, to, peerBinding.scope().serviceId(),
+                                        peerBinding.scope().workspaceId(), peerBinding.association().sourceId(), peerBinding.association().resourceId(), expires.toString(), environment.name());
+                                return reader.admitSsh(approval).thenAccept(snapshot -> {
+                                    if (!current.getAsBoolean() || snapshot.grants().stream().noneMatch(scope -> grant.equals(scope.id()) && "REGEN_SSH".equals(scope.scope()))) {
+                                        throw new SecurityException("The Local Controller Did Not Retain The Approved SSH Grant");
+                                    }
+                                });
                             });
-                        });
+                });
             });
         }).thenCompose(value -> value));
     }
@@ -1775,8 +1784,9 @@ public final class DesktopServerHost implements ServerScreenHost {
         if (guest(value) != null) return ServerScreenHost.super.managedReProxy(value);
         Instance instance = instance(value);
         if (instance == null && value instanceof ServerModels.ClientServerView server) instance = resolve(server);
-        if (instance == null || instance.getBackend() == null) return false;
-        ControllerUiAccess access = instance.getBackend().getFeature(ControllerUiAccess.class).orElse(null);
+        ServerBackend backend = instance == null ? null : instance.getBackend();
+        if (backend == null) return false;
+        ControllerUiAccess access = backend.getFeature(ControllerUiAccess.class).orElse(null);
         if (access == null) return false;
         try { return access.owner("proxy") != ControllerOwner.CLIENT; }
         catch (IllegalStateException absent) { return false; }
@@ -2461,6 +2471,7 @@ public final class DesktopServerHost implements ServerScreenHost {
 
     @Override
     public Async<Void> renameInstance(Object value, String name) {
+        if (CollaborationComposition.isGuest(value)) return ServerScreenHost.super.renameInstance(value, name);
         return renameInstance(instance(value), name);
     }
 
@@ -2688,9 +2699,10 @@ public final class DesktopServerHost implements ServerScreenHost {
     @Override
     public ServerSettingsFeature.Access configurationAccess(Object value) {
         CollaborationGuestTarget guest = guest(value);
-        if (guest != null) return guest.capabilities().action("settings.read").available() ? ServerSettingsFeature.Access.FILES : ServerSettingsFeature.Access.NONE;
+        if (guest != null) return guest.configurationAccess();
         Instance instance = instance(value);
-        return instance == null || instance.getBackend() == null ? ServerSettingsFeature.Access.NONE : instance.getBackend().configurationAccess();
+        ServerBackend backend = instance == null ? null : instance.getBackend();
+        return backend == null ? ServerSettingsFeature.Access.NONE : backend.configurationAccess();
     }
 
     @Override
@@ -3825,12 +3837,39 @@ public final class DesktopServerHost implements ServerScreenHost {
         }
         try {
             InstanceManager instances = Rebase.get().getInstanceManager();
-            return Async.completed(instances.getRemoteInstances(remoteHost).stream().filter(Objects::nonNull)
+            List<Instance> inventory = "SSH".equalsIgnoreCase(remoteHost.getType())
+                    ? unambiguousSshServers(instances.getRemoteInstancesById(remoteHost), conflicts -> showSshIdentityConflicts(remoteHost, conflicts))
+                    : instances.getRemoteInstances(remoteHost);
+            return Async.completed(inventory.stream().filter(Objects::nonNull)
                     .filter(instance -> !instance.isHidden())
                     .map(this::desktopServerView).toList());
         } catch (RuntimeException exception) {
             return Async.completed(List.of());
         }
+    }
+
+    static List<Instance> unambiguousSshServers(Map<String, List<Instance>> inventory, Consumer<List<Instance>> onConflict) {
+        List<Instance> excluded = new ArrayList<>();
+        List<Instance> admitted = new ArrayList<>();
+        inventory.forEach((id, matches) -> {
+            if (id != null && !id.isBlank() && matches.size() == 1) admitted.add(matches.getFirst());
+            else excluded.addAll(matches);
+        });
+        onConflict.accept(excluded);
+        return admitted;
+    }
+
+    private void showSshIdentityConflicts(RemoteHost host, List<Instance> conflicts) {
+        List<Notification.Item> folders = conflicts.stream().map(instance -> {
+            String id = Objects.toString(instance.getInstanceId(), "");
+            String problem = id.isBlank() ? "Missing Server ID" : "Shared Server ID · " + id;
+            return new Notification.Item(instance.getName(), problem, Objects.toString(instance.getPath(), ""), 0, Notification.Type.WARN, null);
+        }).toList();
+        application().execute(() -> {
+            if (closed) return;
+            SshControllerStatus status = folders.isEmpty() ? sshControllers.get(host.hostId) : sshControllerStatus(host);
+            if (status != null && status.host == host && status.current()) status.showIdentityConflicts(folders);
+        });
     }
 
     @Override
@@ -4720,6 +4759,13 @@ public final class DesktopServerHost implements ServerScreenHost {
 
     @Override
     public Async<Void> customizeIcon(ServerModels.ClientServerView server, ServerScreenHost.HostView host, Identifier icon, Runnable onComplete) {
+        if (CollaborationComposition.isGuest(server)) {
+            CollaborationGuestTarget target = guest(server);
+            if (target == null) return Async.failed(new IllegalStateException("Connect To The Server To Change Its Icon"));
+            return Async.supplyAsync(() -> DesktopServerIconProvider.encodeIcon(icon)).thenCompose(target::customizeIcon).thenRun(() -> {
+                if (onComplete != null && target.active()) application().execute(onComplete);
+            });
+        }
         Instance instance = resolve(server);
         if (instance == null || icon == null) {
             return Async.failed(new IllegalArgumentException("Server Icon Is Unavailable"));
@@ -4740,9 +4786,15 @@ public final class DesktopServerHost implements ServerScreenHost {
             return;
         }
         List<Integer> tints = iconManager.loadIconTints();
+        boolean shared = CollaborationComposition.isGuest(server);
         IconCustomizerWidget popup = new IconCustomizerWidget("Icon Customizer", images, tints,
-                application().getGameAssets(), new JvmMinecraftAssetsSettingsProvider(config()), icon ->
-                customizeIcon(server, host, icon, onComplete));
+                application().getGameAssets(), new JvmMinecraftAssetsSettingsProvider(config()), icon -> {
+            Async<Void> change = customizeIcon(server, host, icon, onComplete);
+            if (shared) change.whenComplete((ignored, failure) -> {
+                if (failure != null) application().execute(() -> application().notify("Server Icon Could Not Save",
+                        NotificationDetails.describe(failure), ReSyncNotificationLevel.WARN, failure));
+            });
+        });
         current.addDrawableChild(popup);
         popup.show();
     }
@@ -4793,7 +4845,7 @@ public final class DesktopServerHost implements ServerScreenHost {
 
     private void forgetSshControllerStatus(String id) {
         SshControllerStatus old = sshControllers.remove(id);
-        if (old != null) old.notice.dismiss();
+        if (old != null) old.dismiss();
     }
 
     private SshControllerStatus sshControllerStatus(RemoteHost host) {
@@ -4839,6 +4891,8 @@ public final class DesktopServerHost implements ServerScreenHost {
         private ControllerBuilds offered;
         private String detail;
         private volatile Object attempt;
+        private List<Notification.Item> identityConflicts = List.of();
+        private Notification identityWarning;
 
         private SshControllerStatus(RemoteHost host) {
             this.host = host;
@@ -4848,6 +4902,26 @@ public final class DesktopServerHost implements ServerScreenHost {
         private boolean current() {
             return !closed && sshControllers.get(host.hostId) == this && "SSH".equalsIgnoreCase(host.getType())
                     && findHostById(Rebase.get().getInstanceManager(), host.hostId) == host;
+        }
+
+        private void showIdentityConflicts(List<Notification.Item> folders) {
+            if (identityConflicts.equals(folders)) return;
+            identityConflicts = folders;
+            if (folders.isEmpty()) {
+                if (identityWarning != null) identityWarning.dismiss();
+                identityWarning = null;
+            } else if (identityWarning == null || !identityWarning.isVisible()) {
+                identityWarning = new Notification.Builder().message("SSH Server Identity Conflict · " + host.name)
+                        .description("Check The Listed Folders For Copied Or Missing Server Metadata, Then Refresh The Host")
+                        .type(Notification.Type.WARN).items(folders).autoSlideOut(false).build();
+            } else {
+                identityWarning.update().items(folders);
+            }
+        }
+
+        private void dismiss() {
+            notice.dismiss();
+            showIdentityConflicts(List.of());
         }
 
         private Async<Void> connect(boolean showImmediately) {
@@ -4874,9 +4948,17 @@ public final class DesktopServerHost implements ServerScreenHost {
                         pending.cancel();
                     } else if (failure != null) {
                         if (canShowConnection()) {
-                            presentation = SshNotice.CONNECTION;
-                            notice.show("SSH Controller Connection Failed", NotificationDetails.describe(failure),
-                                    Notification.Type.ERROR, false, null, failure, null);
+                            if (failure instanceof DesktopManaged) {
+                                showDesktopManagedUpdate();
+                            } else if (failure instanceof ProfileRecoveryRequiresUpdate) {
+                                presentation = SshNotice.UPDATE;
+                                notice.show("SSH Controller Update Required", "Update The SSH Controller To Reconnect To Its Existing Servers. " + SSH_UPDATE_DETAIL,
+                                        Notification.Type.WARN, false, "Update", null, () -> start(null));
+                            } else {
+                                presentation = SshNotice.CONNECTION;
+                                notice.show("SSH Controller Connection Failed", NotificationDetails.describe(failure),
+                                        Notification.Type.ERROR, false, null, failure, null);
+                            }
                         }
                         pending.fail(failure);
                     } else {
@@ -4902,10 +4984,24 @@ public final class DesktopServerHost implements ServerScreenHost {
         }
 
         private void offerUpdate() {
-            if (attempt != null || notice.visible() && presentation == SshNotice.UPDATE) return;
+            if (attempt != null) return;
+            if (Rebase.get() instanceof RemotelyManager manager) {
+                DesktopSshController bound = manager.boundSshController(host.hostId);
+                if (bound != null && bound.desktopManaged()) {
+                    showDesktopManagedUpdate();
+                    return;
+                }
+            }
+            if (notice.visible() && presentation == SshNotice.UPDATE) return;
             presentation = SshNotice.UPDATE;
             notice.show("Update SSH Controller", SSH_UPDATE_DETAIL,
                     Notification.Type.WARN, false, "Update", null, () -> start(null));
+        }
+
+        private void showDesktopManagedUpdate() {
+            presentation = SshNotice.CONNECTION;
+            notice.show("Controller Update Managed On Host", "Open Remotely On " + host.name + ", Press F5, Then Choose Update.",
+                    Notification.Type.WARN, false);
         }
 
         private void observe(SshUpdateCheck check) {
@@ -4914,7 +5010,8 @@ public final class DesktopServerHost implements ServerScreenHost {
             if (attempt != null) return;
             if (!builds.updateAvailable()) {
                 offered = null;
-                if (presentation == SshNotice.OFFER) notice.dismiss();
+                if (notice.visible() && presentation == SshNotice.UPDATE && builds.desktopManaged()) showDesktopManagedUpdate();
+                else if (presentation == SshNotice.OFFER) notice.dismiss();
                 return;
             }
             if (builds.equals(offered)) return;
@@ -4960,7 +5057,8 @@ public final class DesktopServerHost implements ServerScreenHost {
                 } else {
                     Throwable cause = failure;
                     while (cause instanceof CompletionException && cause.getCause() != null) cause = cause.getCause();
-                    notice.paused(NotificationDetails.describe(cause), cause instanceof UpdatePaused ? null : failure, () -> start(null));
+                    if (cause instanceof DesktopManaged) showDesktopManagedUpdate();
+                    else notice.paused(NotificationDetails.describe(cause), cause instanceof UpdatePaused ? null : failure, () -> start(null));
                 }
             }));
         }
@@ -5242,7 +5340,9 @@ public final class DesktopServerHost implements ServerScreenHost {
     private Async<Void> pairWebHost(ReStudio studio, ReStudioEnvironment environment, SshControllerConnection peer,
                                     BooleanSupplier current, boolean approveRoot) {
         if (!current.getAsBoolean()) return Async.failed(new SecurityException("The Saved SSH Host Or Signed In Account Changed"));
-        return peer.directSetupProof(environment).thenCompose(proof -> {
+        return peer.directPairing(environment, () -> {
+            if (!current.getAsBoolean()) throw new IOException("The Saved SSH Host Or Signed In Account Changed");
+        }).thenCompose(pairing -> pairing.setupProof().thenCompose(proof -> {
             if (!current.getAsBoolean()) throw new SecurityException("The Saved SSH Host Or Signed In Account Changed");
             String device = webPairingId(proof, "deviceId");
             String key = webPairingText(proof, "publicKey");
@@ -5250,12 +5350,19 @@ public final class DesktopServerHost implements ServerScreenHost {
             JsonObject request = new JsonObject();
             request.addProperty("deviceId", device);
             request.addProperty("publicKey", key);
+            if (!pairing.address().isEmpty()) request.addProperty("address", pairing.address());
             return studio.getApi().async().communityRequest("POST", "/controller-device/direct/pair", request.toString(), current)
-                    .thenCompose(reply -> configureWebHost(reply, device, environment, peer, current, approveRoot));
+                    .thenCompose(reply -> configureWebHost(reply, device, pairing, current, approveRoot));
+        }).exceptionallyCompose(failure -> {
+            if (failure instanceof Async.Cancellation) return Async.failed(failure);
+            return Async.failed(new IllegalStateException(webPairingFailure(failure, pairing.requiresUpdateForManagedSetup())));
+        })).exceptionallyCompose(failure -> {
+            if (failure instanceof IllegalStateException || failure instanceof Async.Cancellation) return Async.failed(failure);
+            return Async.failed(new IllegalStateException(webPairingFailure(failure, false)));
         });
     }
 
-    private Async<Void> configureWebHost(String reply, String device, ReStudioEnvironment environment, SshControllerConnection peer,
+    private Async<Void> configureWebHost(String reply, String device, SshControllerConnection.DirectPairing pairing,
                                          BooleanSupplier current, boolean approveRoot) {
         if (!current.getAsBoolean()) return Async.failed(new SecurityException("The Saved SSH Host Or Signed In Account Changed"));
         String attempt;
@@ -5272,12 +5379,11 @@ public final class DesktopServerHost implements ServerScreenHost {
             return Async.failed(new IllegalStateException("ReStudio Returned An Invalid Pairing Approval"));
         }
         if (expires <= System.currentTimeMillis()) return Async.failed(new IllegalStateException("Pairing Approval Expired. Try Again"));
-        return peer.configureDirect(environment, attempt, ticket, approveRoot, () -> {
+        return pairing.configure(attempt, ticket, approveRoot, () -> {
             if (!current.getAsBoolean()) throw new IOException("The Saved SSH Host Or Signed In Account Changed");
             if (expires <= System.currentTimeMillis()) throw new IOException("Pairing Approval Expired. Try Again");
-        }).handle((registration, failure) -> {
+        }).thenApply(registration -> {
             if (!current.getAsBoolean()) throw new SecurityException("The Saved SSH Host Or Signed In Account Changed");
-            if (failure != null) throw new IllegalStateException(webPairingFailure(failure));
             if (!device.equals(webPairingId(registration, "deviceId"))) throw new SecurityException("The Controller Returned A Different Device Identity");
             return null;
         });
@@ -5296,10 +5402,20 @@ public final class DesktopServerHost implements ServerScreenHost {
         throw new IllegalStateException("The Pairing Device Or Attempt Identity Is Invalid");
     }
 
-    private static String webPairingFailure(Throwable failure) {
+    private static String webPairingFailure(Throwable failure, boolean legacy) {
         for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
-            String detail = Objects.toString(cause.getMessage(), "");
-            if (detail.startsWith("Direct Controller Configuration Or TLS Files Are Missing")) return "Configure The Controller's Trusted TLS Endpoint Before Pairing";
+            String detail = cause instanceof SSHManager.CommandFailed command ? command.detail() : Objects.toString(cause.getMessage(), "");
+            if (detail.startsWith("Direct Controller Configuration Or TLS Files Are Missing")) {
+                return legacy ? "Update The SSH Controller Before Pairing" : "Managed Certificate Setup Requires An IPv4 Connection Or Configured TLS";
+            }
+            if (detail.contains("Managed Controller Certificates Are Unavailable")) return "Managed Controller Certificates Are Unavailable In This ReStudio Environment";
+            if (detail.startsWith("Controller Owner Changed Before Direct Configuration")) return "The SSH Controller Changed Before Pairing. Reconnect And Try Again";
+            if (detail.startsWith("The Resident Controller Bootstrap Changed")) return "Update The SSH Controller Before Pairing";
+            if (detail.startsWith("The Saved SSH Host Or Signed In Account Changed") || detail.startsWith("The SSH Controller Changed Before Pairing")
+                    || detail.startsWith("The Controller Pairing Capability Could Not Be Confirmed") || detail.startsWith("The Controller Setup Proof Is Invalid")
+                    || detail.startsWith("ReStudio Returned An Invalid Pairing Approval") || detail.startsWith("The Controller Returned A Different Device Identity")
+                    || detail.startsWith("Controller Certificate Setup Is Already Running Or Requires Recovery") || detail.startsWith("Controller Certificate DNS Challenge Did Not Propagate")
+                    || detail.startsWith("Managed Controller Certificate Configuration Requires Recovery") || detail.startsWith("Managed Controller Certificate Endpoint Changed")) return detail;
             if (detail.startsWith("Direct Controller Configuration Is Invalid") || detail.startsWith("Direct Controller TLS")
                     || detail.startsWith("Direct Controller Certificate")) return "The Controller's Trusted TLS Configuration Is Invalid";
             if (detail.startsWith("Direct Controller Environment Changed")) return "The Controller's TLS Endpoint Is Configured For A Different ReStudio Environment";
@@ -5350,8 +5466,9 @@ public final class DesktopServerHost implements ServerScreenHost {
     public Async<Void> setServerPower(RemotelyServerApi api, ServerModels.ClientServerView server, String signal) {
         if (CollaborationComposition.isGuest(server)) return capabilities(server).setPower(server, signal);
         Instance instance = resolve(server);
-        return instance == null ? ServerScreenHost.super.setServerPower(api, server, signal)
-                : DesktopServerUiCapabilities.desktop().setPower(instance, signal);
+        if (instance != null) return DesktopServerUiCapabilities.desktop().setPower(instance, signal);
+        if (isSshView(server)) return Async.failed(new IllegalStateException("The Saved SSH Server Is Unavailable"));
+        return ServerScreenHost.super.setServerPower(api, server, signal);
     }
 
     @Override
@@ -6328,6 +6445,7 @@ public final class DesktopServerHost implements ServerScreenHost {
         if (CollaborationComposition.isGuest(server)) return capabilities(server).status(server);
         Instance instance = resolve(server);
         if (instance == null) {
+            if (isSshView(server)) return Async.failed(new IllegalStateException("The Saved SSH Server Is Unavailable"));
             return ServerScreenHost.super.serverStatus(api, server);
         }
         String backendType = instance.getBackendConfig() == null ? "LOCAL" : instance.getBackendConfig().type;
@@ -6372,6 +6490,7 @@ public final class DesktopServerHost implements ServerScreenHost {
         if (CollaborationComposition.isGuest(server)) return capabilities(server).sendCommand(server, command);
         Instance instance = resolve(server);
         if (instance == null || instance.getBackend() == null || instance.getBackend().getExecution() == null) {
+            if (isSshView(server)) return Async.failed(new IllegalStateException("The Saved SSH Server Is Unavailable"));
             return ServerScreenHost.super.sendServerCommand(api, server, command);
         }
         return capabilities(server).sendCommand(server, command);
@@ -6646,6 +6765,7 @@ public final class DesktopServerHost implements ServerScreenHost {
 
     @Override
     public void openWorld(Screen current, ServerModels.ClientServerView server) {
+        if (openCollaborationWorld(current, server)) return;
         if (isReStudioTarget(server) || server != null && "REACTOR".equalsIgnoreCase(server.backendType)) {
             String id = serverId(server);
             Instance bridge = id == null || id.isBlank() ? null : restudioBridgeInstances.get(id);
@@ -6965,7 +7085,7 @@ public final class DesktopServerHost implements ServerScreenHost {
         if (instance == null) return;
         DesktopRelaunchedInstanceDiscovery.DiscoveredInstance details = syncService.findRelaunchedInstanceDetails(instance.id()).orElse(null);
         ResourceManager images = ResourceManager.getInstance();
-        BufferedImage icon = instance.customIcon() ? images.acquireImage(instance.icon()) : null;
+        BufferedImage icon = remoteHost == null && instance.customIcon() ? images.acquireImage(instance.icon()) : null;
         ServerContentSyncProvider.LinkConfig link = selection.link();
         if (remoteHost == null) localTabSelected();
 
@@ -6973,7 +7093,7 @@ public final class DesktopServerHost implements ServerScreenHost {
         ServerConfigurationScreen screen = new ServerConfigurationScreen(owner, remoteHost, client, null, initializer, null)
                 .withPostCreationTask("Syncing From " + link.sourceName(), (created, progress) -> {
                     if (!(created instanceof Instance server)) return Async.completed("");
-                    Async<Void> iconSaved = icon != null && icon != images.getMissingTexture()
+                    Async<Void> iconSaved = icon != null && icon != images.getMissingTexture() && LifecycleManager.isLocal(server)
                             ? saveRelaunchedIcon(server, remoteHost, icon, progress) : Async.completed(null);
                     return iconSaved.thenCompose(ignored -> syncService.linkAndSyncNewServer(server, link, progress))
                             .thenApply(outcome -> outcome == null ? "" : outcome.message());
@@ -7100,8 +7220,11 @@ public final class DesktopServerHost implements ServerScreenHost {
     }
 
     @Override
-    public void signIn(Screen current) {
-        application().setScreen(new ReStudioLoginScreen(current, () -> application().setScreen(current)));
+    public void signIn(Screen current, Runnable onSuccess) {
+        application().setScreen(new ReStudioLoginScreen(current, () -> {
+            application().setScreen(current);
+            if (onSuccess != null) onSuccess.run();
+        }));
     }
 
     @Override
@@ -7527,6 +7650,10 @@ public final class DesktopServerHost implements ServerScreenHost {
         return config != null && "SSH".equalsIgnoreCase(config.type);
     }
 
+    private static boolean isSshView(ServerModels.ClientServerView server) {
+        return server != null && "SSH".equalsIgnoreCase(server.backendType);
+    }
+
     private static ServerScreenHost.HostView toHostView(RemoteHost host) {
         return new ServerScreenHost.HostView(host.hostId, host.name, host.getType(), host.getIp(), host.getPort(),
                 host.isPanelHost() || host.getExistingSshManager() != null && host.getExistingSshManager().isConnected(), host.isPanelHost(),
@@ -7588,15 +7715,20 @@ public final class DesktopServerHost implements ServerScreenHost {
             return null;
         }
         String identifier = restudioIdentifier(server);
-        Instance transientInstance = restudioBridgeInstances.get(identifier);
-        if (transientInstance != null) return transientInstance;
+        String hostId = desktopHostId(server);
+        if (hostId.isBlank()) {
+            if (isSshView(server)) return null;
+            Instance transientInstance = restudioBridgeInstances.get(identifier);
+            if (transientInstance != null) return transientInstance;
+        }
         try {
             InstanceManager instances = Rebase.get().getInstanceManager();
-            String hostId = desktopHostId(server);
             if (!hostId.isBlank()) {
                 RemoteHost host = findHostById(instances, hostId);
                 if (host == null) return null;
-                return instances.getRemoteInstancesById(host, identifier).stream()
+                List<Instance> matches = instances.getRemoteInstancesById(host, identifier);
+                if ("SSH".equalsIgnoreCase(host.getType())) return unambiguousSshServer(server, matches);
+                return matches.stream()
                         .filter(candidate -> matchesDesktopIdentity(server, candidate))
                         .findFirst().orElse(null);
             }
@@ -7613,6 +7745,12 @@ public final class DesktopServerHost implements ServerScreenHost {
         return null;
     }
 
+    static Instance unambiguousSshServer(ServerModels.ClientServerView server, List<Instance> matches) {
+        if (restudioIdentifier(server).isBlank() || matches.size() != 1) return null;
+        Instance match = matches.getFirst();
+        return matchesDesktopIdentity(server, match) ? match : null;
+    }
+
     private ServerModels.ClientServerView desktopServerView(Instance instance) {
         return toServerView(instance);
     }
@@ -7620,7 +7758,9 @@ public final class DesktopServerHost implements ServerScreenHost {
     static boolean matchesDesktopIdentity(ServerModels.ClientServerView server, Instance instance) {
         if (server == null || instance == null || !Objects.equals(restudioIdentifier(server), instance.getInstanceId())) return false;
         String hostId = desktopHostId(server);
-        return hostId.isBlank() || Objects.equals(hostId, desktopHostId(instance));
+        if (!hostId.isBlank() && !Objects.equals(hostId, desktopHostId(instance))) return false;
+        String path = server.environment == null ? null : server.environment.get(DESKTOP_SSH_PATH);
+        return path == null || Objects.equals(path, instance.getPath());
     }
 
     static String desktopHostId(ServerModels.ClientServerView server) {
@@ -7790,6 +7930,7 @@ public final class DesktopServerHost implements ServerScreenHost {
         result.environment.put("state", instance.getState() == null ? "offline" : instance.getState().name().toLowerCase(Locale.ROOT));
         String hostId = desktopHostId(instance);
         if (!hostId.isBlank()) result.environment.put(DESKTOP_HOST_ID, hostId);
+        if (isSshInstance(instance) && instance.getPath() != null) result.environment.put(DESKTOP_SSH_PATH, instance.getPath());
         return result;
     }
 }

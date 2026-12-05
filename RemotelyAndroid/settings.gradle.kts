@@ -29,3 +29,4 @@ fun androidProject(name: String, property: String, fallback: String) {
 }
 androidProject("rescreen", "restudio.rescreenAndroid", "../../ReScreen/android")
 androidProject("rebase", "restudio.rebaseAndroid", "../../Rebase/android")
+includeBuild(file(providers.gradleProperty("restudio.rertcDir").getOrElse("../../ReRTC")).resolve("android"))

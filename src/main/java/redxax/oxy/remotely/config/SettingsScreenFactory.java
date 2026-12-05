@@ -1,5 +1,6 @@
 package redxax.oxy.remotely.config;
 
+import redxax.oxy.remotely.RemotelyClient;
 import redxax.oxy.remotely.discord.DiscordRpcSettingsController;
 import redxax.oxy.remotely.ui.settings.controllers.CollaborationSettingsController;
 import redxax.oxy.remotely.ui.settings.controllers.PackContentSettingsController;
@@ -122,6 +123,11 @@ public final class SettingsScreenFactory {
             if (providers.applyStorageBeforeSave()) storage.apply();
             runtime.beforeSave();
             config.save();
+            RemotelyClient client = RemotelyClient.INSTANCE;
+            if (client != null && client.getComposition().configManager() == config) {
+                var activeCollaboration = client.collaboration();
+                if (activeCollaboration != null) activeCollaboration.setDirectConnections(config.getCollaborationDirectConnections());
+            }
             config.apply();
             runtime.afterApply();
         }, cleanup, "Membership".equals(initialTab) ? "Account" : initialTab) {

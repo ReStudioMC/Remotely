@@ -82,7 +82,7 @@ public final class DesktopSettingsScreenFactory {
                     var screens = ScreenManager.getInstance();
                     if (selected != display || !javaSelected(screen) || javaLoading != null) return;
                     var manager = Rebase.get();
-                    var request = manager instanceof RemotelyManager remotely ? remotely.readyJavaRuntimes() : manager.getJavaManager().refreshRuntimes();
+                    var request = manager instanceof RemotelyManager remotely ? remotely.readyJavaRuntimes() : manager.getJavaManager().loadRuntimeInventory();
                     javaLoading = request;
                     if (javaFailed) {
                         javaFailed = false;
@@ -94,7 +94,7 @@ public final class DesktopSettingsScreenFactory {
                         javaFailed = failure != null;
                         screen.refreshTab("Java");
                         if (failure != null && javaSelected(screen) && screens.isScreenActive(screen)) {
-                            Notification.error("Java Runtime Scan Failed", failure);
+                            Notification.error("Could Not Load Java Runtimes", failure);
                         }
                     }));
                 });
@@ -157,7 +157,7 @@ public final class DesktopSettingsScreenFactory {
                 new JvmBackupSettingsProvider(parent, null),
                 new JvmPresetSettingsProvider(),
                 new JvmResourceSettingsProvider(),
-                new JvmReStudioAccountSettingsProvider(DesktopRemotelyComposition.controllerUpdateCheck()),
+                new JvmReStudioAccountSettingsProvider(DesktopRemotelyComposition.controllerUpdates()),
                 new CollaborationSettingsProvider() {},
                 new JvmLogSettingsProvider(),
                 null,

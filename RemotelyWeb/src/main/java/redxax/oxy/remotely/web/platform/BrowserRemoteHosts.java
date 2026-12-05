@@ -1,23 +1,44 @@
 package redxax.oxy.remotely.web.platform;
 
+import redxax.oxy.remotely.collaboration.CollaborationComposition;
+import redxax.oxy.remotely.ui.settings.controllers.ServerCollaborationSettingsProvider;
+import restudio.rebase.collaboration.ServerCollaborationModels.Server;
+import redxax.oxy.remotely.ssh.SshHostFiles;
+import redxax.oxy.remotely.ssh.SshHostBackups;
+import redxax.oxy.remotely.ui.server.RemoteServerConfigurationTarget;
+import restudio.rebase.settings.controllers.BackupSettingsProvider;
+import redxax.oxy.remotely.ssh.SshHostSettings;
+import redxax.oxy.remotely.ssh.SshHostSchedules;
+import redxax.oxy.remotely.ui.server.ServerScreenHost.ServerMetrics;
+
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
+import redxax.oxy.remotely.ssh.SshHostCreation;
+import redxax.oxy.remotely.ssh.SshHostConsole;
+import redxax.oxy.remotely.ssh.SshHostJava;
+import redxax.oxy.remotely.ssh.SshHostRepairs;
+import redxax.oxy.remotely.ssh.SshHostResources;
+import redxax.oxy.remotely.ssh.SshHostSetup;
+import redxax.oxy.remotely.ssh.SshHostServers;
+import redxax.oxy.remotely.ssh.SshHostWorldMap;
+import redxax.oxy.remotely.ssh.SshSetup;
 import redxax.oxy.remotely.RemotelyServerApi.CapabilityAvailability;
 import redxax.oxy.remotely.RemotelyServerApi.ServerCapabilities;
 import redxax.oxy.remotely.ui.server.ServerScreenHost.HostView;
 import redxax.oxy.remotely.ui.server.ServerScreenHost.RemoteHostDraft;
-import redxax.oxy.remotely.ui.server.ServerScreenHost.SshHostKeyChanged;
 import redxax.oxy.remotely.ui.server.ServerUiCapabilityProvider;
-import restudio.rebase.backend.ExecutionStatus;
 import restudio.rebase.backend.RemoteFileSystemProvider;
 import restudio.rebase.backend.ServerExecutionRequests;
+import restudio.rebase.backend.TerminalSessionProvider;
+import restudio.rebase.backend.feature.AsyncServerScheduleFeature;
 import restudio.rebase.backend.feature.ExecutionControl;
 import restudio.rebase.backup.BackupTransferModels.Control;
 import restudio.rebase.backup.BackupTransferModels.ReadBatch;
-import restudio.rebase.capability.WorldMapCapabilities;
 import restudio.rebase.collaboration.CollaborationControllerCodecs;
 import restudio.rebase.collaboration.DirectControllerLink;
 import restudio.rebase.collaboration.DirectControllerWire;
+import restudio.rebase.config.RebaseConfigStore;
+import restudio.rebase.content.ContentResourceUi;
 import restudio.rebase.content.ContentService;
 import restudio.rebase.content.ContentModels;
 import restudio.rebase.controller.ControllerBinding;
@@ -25,14 +46,10 @@ import restudio.rebase.controller.ControllerCall;
 import restudio.rebase.controller.ControllerCatalogue;
 import restudio.rebase.controller.ControllerClient;
 import restudio.rebase.controller.ControllerClients;
-import restudio.rebase.controller.ControllerCodec;
 import restudio.rebase.controller.ControllerCodecs;
 import restudio.rebase.controller.ControllerInvocationResult;
 import restudio.rebase.controller.ControllerInvoke;
 import restudio.rebase.controller.ControllerOperation;
-import restudio.rebase.controller.ControllerOperations;
-import restudio.rebase.controller.ControllerRejected;
-import restudio.rebase.controller.ControllerReady;
 import restudio.rebase.controller.ControllerRequest;
 import restudio.rebase.controller.ControllerScope;
 import restudio.rebase.controller.ControllerTransport;
@@ -40,18 +57,10 @@ import restudio.rebase.controller.ControllerWireCodecs;
 import restudio.rebase.controller.ControllerWorkspace;
 import restudio.rebase.controller.ControllerWorkspaceKind;
 import restudio.rebase.health.ServerHealth;
+import restudio.rebase.java.ControllerJava;
+import restudio.rebase.resource.marketplace.ResourceMarketplaceProviderAdapter;
 import restudio.rebase.restudio.api.models.ServerModels.ClientServerView;
 import restudio.rebase.restudio.api.models.ServerModels.ServerStatus;
-import restudio.rebase.settings.ControllerSettingsModels;
-import restudio.rebase.settings.ControllerSettingsWire;
-import restudio.rebase.worldmap.ControllerWorldMapSource;
-import restudio.rebase.worldmap.WorldMapCodecs;
-import restudio.rebase.worldmap.WorldMapModels.CatalogRequest;
-import restudio.rebase.worldmap.WorldMapModels.CatalogResponse;
-import restudio.rebase.worldmap.WorldMapModels.SectionRangeRequest;
-import restudio.rebase.worldmap.WorldMapModels.SectionRangeResponse;
-import restudio.rebase.worldmap.WorldMapModels.SurfaceBatchRequest;
-import restudio.rebase.worldmap.WorldMapModels.SurfaceBatchResponse;
 import restudio.rescreen.link.LinkNegotiation;
 import restudio.rescreen.link.LinkLane;
 import restudio.rescreen.platform.Async;
@@ -63,6 +72,7 @@ import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -71,22 +81,23 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 final class BrowserRemoteHosts implements AutoCloseable {
     static final String HOST_TYPE = "CONTROLLER";
     static final String SERVER_TYPE = "DIRECT_CONTROLLER";
-    static final String CREATE = "direct-server-create";
-    static final String INSTALL_PACK = "direct-install-pack";
+    static final String CREATE = SshHostCreation.CREATE;
+    static final String INSTALL_PACK = SshHostCreation.INSTALL_PACK;
     static final String IMPORT = "direct-import-server";
-    static final String WORLD_MAP = WorldMapCapabilities.GRANT_READ;
+    static final String WORLD_MAP = SshHostWorldMap.READ;
     private static final String IMPORT_CANDIDATES = "direct-import-candidates";
     private static final ControllerCodecs CODECS = CollaborationControllerCodecs.create();
     private final BrowserRemotelyServerApi api;
     private final TaskScheduler scheduler;
     private final KeyValueStore labels;
-    private final KeyValueStore fingerprints;
+    private final SshHostSetup onboarding;
     private final HostActionHandler actions;
     private final String authority = BrowserLaunchSession.authorityKey();
     private final Map<String, Host> hosts = new LinkedHashMap<>();
@@ -102,7 +113,7 @@ final class BrowserRemoteHosts implements AutoCloseable {
         this.scheduler = scheduler;
         this.labels = labels;
         this.actions = actions;
-        fingerprints = labels.namespace("fingerprints");
+        onboarding = new SshHostSetup(this::openSsh, BrowserSshAssets::download, labels.namespace("fingerprints"), this::active, Runnable::run);
     }
 
     static boolean authorized(String authority) {
@@ -123,8 +134,7 @@ final class BrowserRemoteHosts implements AutoCloseable {
             Map<String, Host> current = new LinkedHashMap<>();
             for (JsonElement item : BrowserJson.array(body)) {
                 JsonObject value = item.getAsJsonObject();
-                Host host = new Host(uuid(BrowserJson.string(value, "deviceId")), endpoint(BrowserJson.string(value, "endpoint")),
-                        positive(BrowserJson.string(value, "endpointRevision")));
+                Host host = host(value);
                 if (current.putIfAbsent(host.id, host) != null) throw invalid();
             }
             for (String id : List.copyOf(hosts.keySet())) {
@@ -133,7 +143,7 @@ final class BrowserRemoteHosts implements AutoCloseable {
                     if (former != null) former.link.close();
                     Async<Connected> attempt = pending.remove(id);
                     if (attempt != null) attempt.cancel();
-                    workspaces.values().removeIf(workspace -> id.equals(workspace.host.id));
+                    replaceWorkspaces(id, Map.of());
                 }
             }
             hosts.clear();
@@ -166,69 +176,39 @@ final class BrowserRemoteHosts implements AutoCloseable {
 
     void forgetSshHostFingerprint(String address, int port) {
         if (!active()) throw new SecurityException("The Browser Session Has Ended");
-        fingerprints.remove(sshHostKey(address, port));
+        onboarding.forget(address, port);
     }
 
-    private static String sshHostKey(String address, int port) {
-        String host = address.strip().toLowerCase(Locale.ROOT);
-        if (host.endsWith(".")) host = host.substring(0, host.length() - 1);
-        return host + ":" + port;
+    private Async<SshSetup.Connection> openSsh(SshSetup.Target host, SshSetup.Credentials credentials, Consumer<String> fingerprint) {
+        URI origin = URI.create(BrowserLaunchSession.backendOrigin());
+        JsonObject target = new JsonObject();
+        target.addProperty("host", host.address());
+        target.addProperty("port", host.port());
+        return api.sshHostRequest("POST", "/setup", target, authority).thenApply(body -> {
+            JsonObject value = BrowserJson.object(body);
+            UUID attempt = UUID.fromString(uuid(BrowserJson.string(value, "attemptId")));
+            if (!active() || BrowserJson.longValue(value, "expiresAt", 0L) <= System.currentTimeMillis()) throw invalid();
+            return new SshSetup.Connection(attempt, BrowserSshSetup.open(origin, attempt, BrowserJson.string(value, "endpoint"),
+                    BrowserJson.string(value, "ticket"), host.user(), credentials.password(), credentials.key(), credentials.passphrase(), fingerprint));
+        });
     }
 
     Async<HostView> setup(RemoteHostDraft draft, byte[] key, boolean approveDefaultRoot, BiConsumer<String, Runnable> confirm, Consumer<String> status) {
-        boolean keyMode = "KEY".equals(draft.authMode());
-        byte[] password = keyMode ? new byte[0] : draft.password().getBytes(StandardCharsets.UTF_8);
-        byte[] passphrase = keyMode ? draft.keyPassphrase().getBytes(StandardCharsets.UTF_8) : new byte[0];
-        if (!active() || setup != null || draft.port() <= 0 || draft.port() > 65535 || draft.user().isBlank()
-                || draft.address().isBlank() || draft.name().isBlank() || keyMode && key.length == 0 || !keyMode && password.length == 0) {
-            erase(password, key, passphrase);
-            return Async.failed(new IllegalArgumentException("Enter The SSH Host, User, And Credentials"));
+        if (setup != null) {
+            Arrays.fill(key, (byte) 0);
+            return Async.failed(new IllegalStateException("SSH Host Setup Is Already Running"));
         }
-        JsonObject target = new JsonObject();
-        target.addProperty("host", draft.address());
-        target.addProperty("port", draft.port());
         URI origin = URI.create(BrowserLaunchSession.backendOrigin());
-        String environment = environment(origin);
-        String user = draft.user();
-        String label = draft.name();
-        String hostKey = sshHostKey(draft.address(), draft.port());
-        BrowserSshSetup[] worker = new BrowserSshSetup[1];
-        Async<HostView> result = api.sshHostRequest("POST", "/setup", target, authority).thenCompose(body -> {
-            JsonObject value = BrowserJson.object(body);
-            UUID attempt = UUID.fromString(uuid(BrowserJson.string(value, "attemptId")));
-            if (BrowserJson.longValue(value, "expiresAt", 0L) <= System.currentTimeMillis()) throw invalid();
-            BrowserSshSetup ssh = BrowserSshSetup.open(origin, attempt, BrowserJson.string(value, "endpoint"), BrowserJson.string(value, "ticket"),
-                    user, password, key, passphrase, fingerprint -> {
-                        BrowserSshSetup current = worker[0];
-                        if (current == null || !active()) return;
-                        String known = fingerprints.read(hostKey);
-                        if (known != null) {
-                            if (known.equals(fingerprint)) current.confirm(fingerprint);
-                            else current.reject(new SshHostKeyChanged());
-                            return;
-                        }
-                        confirm.accept(fingerprint, () -> {
-                            if (!active() || worker[0] != current) return;
-                            if (current.confirm(fingerprint)) fingerprints.write(hostKey, fingerprint);
-                        });
-                    });
-            worker[0] = ssh;
-            BrowserSshControllerInstaller installer = new BrowserSshControllerInstaller(ssh, attempt, environment);
-            return ssh.authenticated().thenCompose(ignored -> {
-                status.accept("Checking The Host Controller");
-                return installer.install();
-            }).thenCompose(installed -> {
-                status.accept("Enrolling The Host Controller");
-                return installer.setupProof().thenCompose(proof -> issueEnrollment(attempt, proof)
-                        .thenCompose(ticket -> installer.configureDirect(ticket, approveDefaultRoot)));
-            }).thenCompose(direct -> {
-                ssh.close();
+        Async<HostView> result = onboarding.run(draft, key, true, environment(origin), confirm, status, (controller, retain) -> {
+            status.accept("Enrolling The Host Controller");
+            return controller.enroll(approveDefaultRoot, this::issueEnrollment).thenCompose(direct -> {
+                controller.session().close();
                 status.accept("Connecting To The Host Controller");
                 Host host = new Host(uuid(direct.deviceId()), endpoint(direct.endpoint()), positive(direct.endpointRevision()));
                 if (!active()) return Async.failed(new Async.Cancellation());
                 if (inventory != null) inventory.cancel();
                 hosts.put(host.id, host);
-                labels.write(host.id, label);
+                labels.write(host.id, draft.name());
                 return connect(host).thenApply(connection -> {
                     if (!active()) throw new Async.Cancellation();
                     return view(host);
@@ -237,14 +217,12 @@ final class BrowserRemoteHosts implements AutoCloseable {
         });
         setup = result;
         result.whenComplete((host, failure) -> {
-            erase(password, key, passphrase);
-            if (worker[0] != null) worker[0].close();
             if (setup == result) setup = null;
         });
         return result;
     }
 
-    private Async<String> issueEnrollment(UUID attempt, BrowserSshControllerInstaller.SetupProof proof) {
+    private Async<String> issueEnrollment(UUID attempt, SshHostSetup.Proof proof) {
         JsonObject identity = new JsonObject();
         identity.addProperty("deviceId", uuid(proof.deviceId()));
         identity.addProperty("publicKey", proof.publicKey());
@@ -254,10 +232,6 @@ final class BrowserRemoteHosts implements AutoCloseable {
             if (ticket.isBlank() || BrowserJson.longValue(current, "expiresAt", 0L) <= System.currentTimeMillis()) throw invalid();
             return ticket;
         });
-    }
-
-    private static void erase(byte[]... credentials) {
-        for (byte[] secret : credentials) Arrays.fill(secret, (byte) 0);
     }
 
     Async<Void> connect(String hostId) {
@@ -276,7 +250,7 @@ final class BrowserRemoteHosts implements AutoCloseable {
             if (attempted != null) attempted.cancel();
             Connected connected = connections.remove(host.id);
             if (connected != null) connected.link.close();
-            workspaces.values().removeIf(workspace -> host.equals(workspace.host));
+            replaceWorkspaces(host.id, Map.of());
             labels.remove(host.id);
         });
     }
@@ -291,10 +265,22 @@ final class BrowserRemoteHosts implements AutoCloseable {
         }
         Async<Connected> waiting = pending.get(host.id);
         if (waiting != null) return observe(waiting);
+        Async<Connected> result = open(host).thenApply(connected -> {
+            connections.put(host.id, connected);
+            return connected;
+        });
+        pending.put(host.id, result);
+        result.whenComplete((connection, failure) -> {
+            if (pending.get(host.id) == result) pending.remove(host.id);
+        });
+        return observe(result);
+    }
+
+    private Async<Connected> open(Host host) {
         JsonObject body = new JsonObject();
         body.addProperty("endpointRevision", host.revision);
         long started = System.nanoTime();
-        Async<Connected> result = api.sshHostRequest("POST", "/" + host.id + "/admit", body, authority).thenCompose(payload -> {
+        return api.sshHostRequest("POST", "/" + host.id + "/admit", body, authority).thenCompose(payload -> {
             Duration accountAdmission = Duration.ofNanos(System.nanoTime() - started);
             JsonObject value = BrowserJson.object(payload);
             URI endpoint = endpoint(BrowserJson.string(value, "endpoint"));
@@ -312,19 +298,12 @@ final class BrowserRemoteHosts implements AutoCloseable {
                         ControllerClient client = ControllerClients.create(new Transport(link, serviceId), scheduler, link::available);
                         Async<Connected> admitted = client.workspaces().thenApply(rows -> {
                             if (!active()) throw new Async.Cancellation();
-                            Connected connected = new Connected(host, serviceId, serviceEpoch, link, client, rows);
-                            connections.put(host.id, connected);
-                            return connected;
+                            return new Connected(host, serviceId, serviceEpoch, link, client, rows);
                         });
                         admitted.whenComplete((connected, failure) -> { if (failure != null) link.close(); });
                         return admitted;
                     });
         });
-        pending.put(host.id, result);
-        result.whenComplete((connection, failure) -> {
-            if (pending.get(host.id) == result) pending.remove(host.id);
-        });
-        return observe(result);
     }
 
     private Async<Connected> connectCurrent(Host host) {
@@ -341,24 +320,28 @@ final class BrowserRemoteHosts implements AutoCloseable {
         if (host == null) return Async.failed(invalid());
         return connectCurrent(host).thenCompose(connected -> connected.workspaces().thenCompose(rows -> {
             if (!active() || connections.get(hostId) != connected) return Async.failed(invalid());
-            List<ClientServerView> items = new ArrayList<>();
             Map<String, Workspace> seen = new LinkedHashMap<>();
-            List<Async<ControllerCatalogue>> profiles = new ArrayList<>();
             for (ControllerWorkspace workspace : rows) {
                 if (workspace.removing() || !"remotely".equals(workspace.product())) continue;
                 if (!connected.serviceId.equals(workspace.scope().serviceId()) || !connected.serviceEpoch.equals(workspace.scope().epoch())) throw invalid();
                 String id = hostId + "/" + workspace.scope().workspaceId();
                 Workspace previous = workspaces.get(id);
-                Workspace target = previous == null || !previous.data.equals(workspace)
-                        ? new Workspace(connected.host, workspace, server(connected.host, id, workspace)) : previous;
+                boolean same = previous != null && previous.binding().sameOwner(workspace.binding());
+                ClientServerView view = same ? previous.view
+                        : SshHostServers.view(hostId, connected.host.endpoint.getHost(), SERVER_TYPE, workspace);
+                Workspace target = previous != null && previous.host.equals(connected.host) && previous.data.equals(workspace)
+                        ? previous : new Workspace(connected.host, workspace, view, same ? previous.resources : new SshHostResources.Slot());
                 if (seen.putIfAbsent(id, target) != null) throw invalid();
-                if (workspace.kind() == ControllerWorkspaceKind.INSTANCE) items.add(target.view);
-                else if (workspace.kind() == ControllerWorkspaceKind.PROFILE) profiles.add(catalogue(connected, workspace.binding()));
             }
             connected.catalogues.keySet().removeIf(binding -> seen.values().stream().noneMatch(workspace -> workspace.data.binding().equals(binding)));
-            workspaces.values().removeIf(workspace -> hostId.equals(workspace.host.id));
-            workspaces.putAll(seen);
-            return Async.allOf(profiles.toArray(Async<?>[]::new)).handle((ignored, failure) -> List.copyOf(items));
+            replaceWorkspaces(hostId, seen);
+            var ready = seen.values().stream().map(workspace -> workspace.data.kind() == ControllerWorkspaceKind.PROFILE
+                    ? catalogue(connected, workspace.binding()).handle((ignored, failure) -> null)
+                    : workspace.loadAppearance()).toArray(Async<?>[]::new);
+            return Async.allOf(ready).thenApply(ignored -> {
+                if (!active() || connections.get(hostId) != connected) throw new Async.Cancellation();
+                return seen.values().stream().filter(workspace -> SshHostServers.visible(workspace.data)).map(workspace -> workspace.view).toList();
+            });
         }));
     }
 
@@ -393,57 +376,48 @@ final class BrowserRemoteHosts implements AutoCloseable {
     <Q> Async<ClientServerView> create(String hostId, String operation, String kind, Q input, Class<Q> type, Consumer<ControllerOperation> progress) {
         Workspace owner = profile(hostId, operation);
         if (owner == null) return Async.failed(new SecurityException("The Controller Has No Approved Server Storage"));
-        ControllerRequest request = owner.newRequest();
-        String feature = ContentService.FEATURE;
-        Async<ControllerOperation> submit = owner.contentTask(operation, request, input, type, ControllerOperation.class);
-        return owner.settle(request, feature, kind, submit, () -> owner.receipt(feature, request), progress)
-                .exceptionallyCompose(failure -> failure instanceof ControllerOperations.Uncertain
-                        ? originalProfile(owner).thenCompose(newOwner -> newOwner.settle(request, feature, kind,
-                                Async.completed(null), () -> newOwner.receipt(feature, request), progress))
-                        : Async.failed(failure))
-                .thenCompose(receipt -> {
-                    if (receipt.state() != ControllerOperation.State.SUCCEEDED) return Async.failed(new IllegalStateException("Controller Server Setup " + receipt.state().name()));
-                    return originalProfile(owner).thenCompose(newOwner -> {
-                        ContentModels.OperationRequest result = new ContentModels.OperationRequest(request);
-                        return newOwner.content("outcome", result, ContentModels.OperationRequest.class, ContentModels.Outcome.class)
-                                .thenCompose(outcome -> {
-                                    newOwner.checkReceipt(request, feature, kind, outcome.operation());
-                                    if (outcome.operation().state() != ControllerOperation.State.SUCCEEDED || outcome.result() == null || outcome.result().binding() == null) throw invalid();
-                                    ControllerBinding created = outcome.result().binding();
-                                    Workspace published = workspaces.get(hostId + "/" + created.scope().workspaceId());
-                                    if (published == null || !created.profileId().equals(newOwner.data.scope().workspaceId())
-                                            || !created.equals(published.data.binding()) || published.data.kind() != ControllerWorkspaceKind.INSTANCE) throw invalid();
-                                    return Async.completed(published.view);
-                                });
-                    });
-                });
+        return SshHostCreation.create(owner.creationProfile(), kind,
+                request -> owner.contentTask(operation, request, input, type, ControllerOperation.class),
+                () -> originalProfile(owner), scheduler, progress);
     }
 
-    private Async<Workspace> originalProfile(Workspace owner) {
+    private Async<SshHostCreation.Profile> originalProfile(Workspace owner) {
         String hostId = owner.host.id;
         String workspaceId = owner.view.identifier;
         return hosts().thenCompose(ignored -> servers(hostId)).thenApply(ignored -> {
             Workspace replacement = workspaces.get(workspaceId);
-            if (replacement == null || !owner.data.binding().equals(replacement.data.binding())) throw invalid();
-            return replacement;
+            if (replacement == null) throw invalid();
+            return replacement.creationProfile();
         });
-    }
-
-    private static ClientServerView server(Host host, String id, ControllerWorkspace workspace) {
-        ClientServerView view = new ClientServerView();
-        view.identifier = id;
-        view.uuid = id;
-        view.name = workspace.name();
-        view.software = workspace.product();
-        view.nodeName = host.endpoint.getHost();
-        view.backendType = SERVER_TYPE;
-        view.environment = Map.of();
-        return view;
     }
 
     Workspace workspace(ClientServerView server) {
         Workspace workspace = workspaces.get(server.identifier);
         return workspace == null || workspace.view != server ? null : workspace;
+    }
+
+    List<ClientServerView> terminalServers() {
+        return workspaces.values().stream().filter(workspace -> workspace.currentTarget() && SshHostServers.visible(workspace.data))
+                .map(Workspace::serverView).sorted(Comparator.comparing(server -> server.name, String.CASE_INSENSITIVE_ORDER)).toList();
+    }
+
+    Workspace collaborationWorkspace(Server registered) {
+        if (!"SSH".equals(registered.kind())) return null;
+        List<Workspace> matches = workspaces.values().stream().filter(workspace -> workspace.currentTarget()
+                && SshHostServers.sharingMatches(workspace.binding().association(), registered)).limit(2).toList();
+        return matches.size() == 1 ? matches.getFirst() : null;
+    }
+
+    private void replaceWorkspaces(String hostId, Map<String, Workspace> next) {
+        workspaces.entrySet().removeIf(entry -> {
+            if (!hostId.equals(entry.getValue().host.id) || next.containsKey(entry.getKey())) return false;
+            entry.getValue().resources.close();
+            return true;
+        });
+        next.forEach((id, target) -> {
+            Workspace previous = workspaces.put(id, target);
+            if (previous != null && previous.resources != target.resources) previous.resources.close();
+        });
     }
 
     ServerUiCapabilityProvider capabilities(ClientServerView server) {
@@ -458,8 +432,7 @@ final class BrowserRemoteHosts implements AutoCloseable {
 
     Async<ServerHealth> health(ClientServerView server) {
         Workspace workspace = workspace(server);
-        return workspace == null ? Async.failed(invalid())
-                : workspace.read("controller.server-execution.health", new ServerExecutionRequests.Empty(), ServerExecutionRequests.Empty.class, ServerHealth.class);
+        return workspace == null ? Async.failed(invalid()) : workspace.health();
     }
 
     private Async<ControllerCatalogue> catalogue(Connected connected, ControllerBinding binding) {
@@ -488,6 +461,11 @@ final class BrowserRemoteHosts implements AutoCloseable {
     private static String uuid(String value) {
         if (!UUID.fromString(value).toString().equals(value)) throw invalid();
         return value;
+    }
+
+    private static Host host(JsonObject value) {
+        return new Host(uuid(BrowserJson.string(value, "deviceId")), endpoint(BrowserJson.string(value, "endpoint")),
+                positive(BrowserJson.string(value, "endpointRevision")));
     }
 
     private static String positive(String value) {
@@ -521,6 +499,7 @@ final class BrowserRemoteHosts implements AutoCloseable {
         pending.clear();
         connections.clear();
         hosts.clear();
+        workspaces.values().forEach(workspace -> workspace.resources.close());
         workspaces.clear();
     }
 
@@ -552,21 +531,21 @@ final class BrowserRemoteHosts implements AutoCloseable {
     }
 
     final class Workspace {
-        private static final String STATUS = "controller.server-execution.status";
-        private static final String HEALTH = "controller.server-execution.health";
+        private static final String STATUS = SshHostServers.STATUS;
+        private static final String HEALTH = SshHostServers.HEALTH;
         private static final String SCOPE = "controller.server-execution.direct-scope";
-        private static final String SUBMIT = "controller.server-execution.submit";
+        private static final String SUBMIT = SshHostServers.SUBMIT;
         private static final String FIND = "controller.server-execution.direct-find";
-        private static final String OUTPUT = "controller.server-execution.output";
         private static final String CONTENT = "controller." + ContentService.FEATURE + ".";
-        private static final String SETTINGS = "controller.settings.";
         private static final String JOB = "controller.jobs.read";
         private static final List<String> ACTIONS = List.of("server.state", "health.read", "server.lifecycle", "server.kill", "console.command", "console.terminal",
-                "files.list", "files.write", "files.upload", "files.download", "settings.read", "settings.write", WORLD_MAP);
+                "files.list", "files.write", "files.upload", "files.download", "files.storage", "settings.read", "settings.write", "resources.read", WORLD_MAP);
         private final Host host;
         private final ControllerWorkspace data;
         private final ClientServerView view;
-        private final BrowserDirectFiles files;
+        private final SshHostResources.Slot resources;
+        private final SshHostServers.Appearance appearance = new SshHostServers.Appearance();
+        private final SshHostFiles files;
         private final ServerUiCapabilityProvider ui = new ServerUiCapabilityProvider() {
             @Override
             public Async<ServerCapabilities> refresh(ClientServerView server) {
@@ -599,11 +578,7 @@ final class BrowserRemoteHosts implements AutoCloseable {
             @Override
             public Async<ServerStatus> status(ClientServerView server) {
                 if (server != view) return Async.failed(invalid());
-                return read(STATUS, new ServerExecutionRequests.Empty(), ServerExecutionRequests.Empty.class, ExecutionStatus.class).thenApply(value -> {
-                    ServerStatus status = new ServerStatus();
-                    status.currentState = value.state().name();
-                    return status;
-                });
+                return SshHostServers.status(Workspace.this::read);
             }
 
             @Override
@@ -615,50 +590,105 @@ final class BrowserRemoteHosts implements AutoCloseable {
             @Override
             public Async<Void> setPower(ClientServerView server, String signal) {
                 if (server != view || signal == null) return Async.failed(invalid());
-                ExecutionControl.Action action = switch (signal.toLowerCase(Locale.ROOT)) {
-                    case "start" -> ExecutionControl.Action.START;
-                    case "stop" -> ExecutionControl.Action.STOP;
-                    case "restart" -> ExecutionControl.Action.RESTART;
-                    case "kill" -> ExecutionControl.Action.KILL;
-                    default -> null;
-                };
-                return action == null ? Async.failed(new IllegalArgumentException("Server Lifecycle Action Is Invalid")) : control(action, "");
+                return SshHostServers.power(Workspace.this::read, SCOPE, FIND, signal);
             }
         };
 
-        Workspace(Host host, ControllerWorkspace data, ClientServerView view) {
+        Workspace(Host host, ControllerWorkspace data, ClientServerView view, SshHostResources.Slot resources) {
             this.host = host;
             this.data = data;
             this.view = view;
-            files = new BrowserDirectFiles(this, view, new BrowserDirectTransfers(this, actions, scheduler));
+            this.resources = resources;
+            files = new SshHostFiles(view, () -> currentWorkspace().repairTarget(() -> true), action -> currentWorkspace().allows(action),
+                    new BrowserDirectTransfers(this, actions, scheduler));
         }
 
         boolean allows(String action) { return ui.availability(view, action).available(); }
-        BrowserDirectFiles files() { return files; }
-        ControllerScope scope() { return data.scope(); }
+        SshHostFiles files() { return files; }
+        ControllerBinding binding() { return data.binding(); }
 
-        ControllerWorldMapSource.Transport worldMap() {
-            return new ControllerWorldMapSource.Transport() {
-                @Override public Async<CatalogResponse> catalog(CatalogRequest request) {
-                    return mapRead(WorldMapCapabilities.CATALOG_ID, request, WorldMapCodecs.catalogRequest(), WorldMapCodecs.catalogResponse());
-                }
+        ClientServerView serverView() { return view; }
 
-                @Override public Async<SurfaceBatchResponse> surfaceBatch(SurfaceBatchRequest request) {
-                    return mapRead(WorldMapCapabilities.SURFACE_BATCH_ID, request, WorldMapCodecs.surfaceBatchRequest(), WorldMapCodecs.surfaceBatchResponse());
-                }
-
-                @Override public Async<SectionRangeResponse> sectionRange(SectionRangeRequest request) {
-                    return mapRead(WorldMapCapabilities.SECTION_RANGE_ID, request, WorldMapCodecs.sectionRangeRequest(), WorldMapCodecs.sectionRangeResponse());
-                }
-            };
+        ServerCollaborationSettingsProvider collaborationSettings(CollaborationComposition composition, Supplier<KeyValueStore> store) {
+            if (!sharingReady()) return ServerCollaborationSettingsProvider.unavailable("This Controller Does Not Offer ReCollab Settings");
+            return composition.sshOwner(binding().association(), view, this::sharingReady, store);
         }
 
-        private <Q, R> Async<R> mapRead(String id, Q request, ControllerCodec<Q> input, ControllerCodec<R> output) {
-            return invoke("controller." + id, newRequest(), input.encode(request)).thenApply(result -> {
-                if (!currentTarget()) throw new Async.Cancellation();
-                if (result.operation() != null) throw new IllegalStateException("World Map Read Returned An Operation");
-                return output.decode(result.value());
+        private boolean sharingReady() {
+            Workspace selected = currentWorkspace();
+            return selected.currentTarget() && SshHostServers.sharingReady(selected.data);
+        }
+
+        Async<ServerMetrics> metrics() { return SshHostServers.metrics(this::read); }
+
+        ContentResourceUi resources(ResourceMarketplaceProviderAdapter marketplace, RebaseConfigStore settings) {
+            if (!currentTarget()) return null;
+            return resources.get(() -> new SshHostResources(view, this::controllerSource, this::controllerReceipt, scheduler, marketplace,
+                    actions.persistentStore("ssh.resources." + view.identifier), settings, this::refreshResources));
+        }
+
+        private Async<Void> refreshResources() {
+            Workspace target = currentWorkspace();
+            return servers(host.id).<Void>thenApply(ignored -> null).exceptionallyCompose(failure ->
+                    failure instanceof Async.Cancellation || !target.currentTarget() ? Async.failed(failure) : target.reconnectResources());
+        }
+
+        private Async<Void> reconnectResources() {
+            RepairHandoff handoff = new RepairHandoff(this, () -> true);
+            return handoff.retry(handoff::replacement, 10).thenAccept(handoff::adopt).whenComplete((ignored, failure) -> handoff.close());
+        }
+
+        AsyncServerScheduleFeature schedules() { return SshHostSchedules.create(this::controllerSource, this::controllerReceipt, scheduler); }
+
+        BackupSettingsProvider backups(RemoteServerConfigurationTarget draft) {
+            return SshHostBackups.create(this::controllerSource, this::controllerReceipt, scheduler, draft,
+                    () -> SshHostServers.status(currentWorkspace()::read), null);
+        }
+
+        private SshHostServers.Source controllerSource() {
+            Workspace target = workspace(view);
+            return target == null || !target.currentTarget() ? null : new SshHostServers.Source(target.binding(), target::knownCatalogue,
+                    () -> target.current().thenCompose(connected -> catalogue(connected, target.binding())),
+                    target::invokeController);
+        }
+
+        private Async<ControllerInvocationResult> invokeController(ControllerCall<ControllerInvoke> call) {
+            return current().thenCompose(connected -> {
+                Async<ControllerCatalogue> loaded = connected.catalogues.get(binding());
+                return connected.client.invoke(call).whenComplete((unused, failure) -> {
+                    ControllerCatalogue known = loaded == null ? null : loaded.getNow(null);
+                    if (failure != null && known != null && known.stamp().equals(call.input().catalogueStamp())) connected.catalogues.remove(binding(), loaded);
+                });
             });
+        }
+
+        private Async<ControllerOperation> controllerReceipt(ControllerScope scope, String feature, ControllerRequest request) {
+            Workspace target = workspace(view);
+            if (target == null || !target.data.scope().equals(scope)) return Async.failed(new Async.Cancellation());
+            Async<ControllerOperation> received = target.receipt(feature, request);
+            if (!ContentService.FEATURE.equals(feature)) return received;
+            return received.exceptionallyCompose(failure -> {
+                if (failure instanceof Async.Cancellation || !target.currentTarget()) return Async.failed(failure);
+                return target.reconnectResources().thenCompose(ignored -> {
+                    Workspace replacement = workspace(view);
+                    return replacement != null && replacement.data.scope().equals(scope)
+                            ? replacement.receipt(feature, request) : Async.failed(new Async.Cancellation());
+                });
+            });
+        }
+
+        private ControllerCatalogue knownCatalogue() {
+            Connected connected = connections.get(host.id);
+            Async<ControllerCatalogue> pending = connected == null ? null : connected.catalogues.get(data.binding());
+            return pending == null ? null : pending.getNow(null);
+        }
+
+        private Async<Void> loadAppearance() { return appearance.load(this::read, view, this::currentTarget); }
+
+        SshHostWorldMap worldMap() {
+            Workspace owner = currentWorkspace();
+            var source = owner.controllerSource();
+            return source == null ? null : new SshHostWorldMap(source, owner::currentTarget);
         }
 
         private boolean streamsAvailable() {
@@ -674,65 +704,43 @@ final class BrowserRemoteHosts implements AutoCloseable {
             return switch (action) {
                 case "server.state" -> operation(catalogue, STATUS) != null;
                 case "health.read" -> operation(catalogue, HEALTH) != null;
+                case "resources.read" -> operation(catalogue, SshHostServers.RESOURCES) != null;
                 case "server.lifecycle", "server.kill", "console.command" -> operation(catalogue, SCOPE) != null
                         && operation(catalogue, SUBMIT) != null && operation(catalogue, FIND) != null;
-                case "console.terminal" -> streams && operation(catalogue, SCOPE) != null && operation(catalogue, OUTPUT) != null;
-                case "files.list" -> operation(catalogue, CONTENT + "files-query") != null;
-                case "files.write" -> operation(catalogue, CONTENT + "files-query") != null
-                        && operation(catalogue, CONTENT + "files-change") != null && operation(catalogue, CONTENT + "files-result") != null;
+                case "console.terminal" -> streams && SshHostConsole.supported(catalogue, SCOPE);
+                case "files.list", "files.write", "files.storage" -> SshHostFiles.supports(catalogue, action);
                 case "files.upload" -> streams && operation(catalogue, CONTENT + "files-query") != null
                         && operation(catalogue, CONTENT + "files-upload") != null && operation(catalogue, CONTENT + "files-ready") != null
                         && operation(catalogue, CONTENT + "files-transfer") != null && operation(catalogue, JOB) != null;
                 case "files.download" -> streams && operation(catalogue, CONTENT + "files-query") != null
                         && operation(catalogue, CONTENT + "files-download") != null && operation(catalogue, CONTENT + "files-ready") != null
                         && operation(catalogue, CONTENT + "files-transfer") != null && operation(catalogue, CONTENT + "files-read-batch") != null;
-                case "settings.read" -> operation(catalogue, SETTINGS + "read") != null;
-                case "settings.write" -> operation(catalogue, SETTINGS + "save") != null && operation(catalogue, JOB) != null;
-                case WORLD_MAP -> operation(catalogue, "controller." + WorldMapCapabilities.CATALOG_ID) != null
-                        && operation(catalogue, "controller." + WorldMapCapabilities.SURFACE_BATCH_ID) != null;
+                case "settings.read" -> SshHostSettings.supports(catalogue, action);
+                case "settings.write" -> SshHostSettings.supports(catalogue, action) && operation(catalogue, JOB) != null;
+                case WORLD_MAP -> SshHostWorldMap.supported(catalogue);
                 default -> false;
             };
         }
 
         private ControllerCatalogue.Entry operation(ControllerCatalogue catalogue, String id) {
-            return catalogue.operations().stream().filter(entry -> entry.ready() == ControllerReady.READY
-                    && entry.descriptor().capability().id().equals(id)).findFirst().orElse(null);
+            return SshHostServers.operation(catalogue, id);
         }
 
         private Async<Void> control(ExecutionControl.Action action, String command) {
-            return read(SCOPE, new ServerExecutionRequests.Empty(), ServerExecutionRequests.Empty.class, ServerExecutionRequests.Scope.class).thenCompose(scope -> {
-                String id = UUID.randomUUID().toString();
-                ServerExecutionRequests.Request request = new ServerExecutionRequests.Request(id, scope, action, command);
-                return read(SUBMIT, request, ServerExecutionRequests.Request.class, ServerExecutionRequests.Operation.class)
-                        .exceptionallyCompose(failure -> failure instanceof Async.Cancellation ? Async.failed(failure)
-                                : read(FIND, new ServerExecutionRequests.Find(id, scope.epoch()), ServerExecutionRequests.Find.class, ServerExecutionRequests.Operation.class)
-                                .exceptionallyCompose(recovery -> Async.failed(new IllegalStateException("Server Action Could Not Be Recovered", recovery))))
-                        .thenApply(result -> {
-                            ExecutionControl.Operation operation = result.value();
-                            if (!id.equals(operation.id()) || operation.state() != ExecutionControl.State.UNKNOWN
-                                    && (!scope.value().equals(operation.scope()) || action != operation.action())) throw invalid();
-                            if (operation.state() == ExecutionControl.State.FAILED || operation.state() == ExecutionControl.State.UNKNOWN) {
-                                throw new IllegalStateException(operation.detail().isBlank() ? "Server Action Could Not Be Confirmed" : operation.detail());
-                            }
-                            return null;
-                        });
-            });
+            return SshHostServers.control(this::read, SCOPE, FIND, action, command);
         }
 
-        Async<Void> console(Consumer<String> output) {
-            if (!allows("console.terminal")) return Async.failed(new IllegalStateException("Controller Console Is Unavailable"));
-            return read(SCOPE, new ServerExecutionRequests.Empty(), ServerExecutionRequests.Empty.class, ServerExecutionRequests.Scope.class).thenCompose(scope -> {
-                ServerExecutionRequests.Output input = new ServerExecutionRequests.Output(scope, "0", 0, 32768, 128);
-                return streamRead(OUTPUT, input, ServerExecutionRequests.Output.class, LinkLane.STREAMS, bytes -> Async.supply(() -> {
-                    if (!currentTarget()) throw new Async.Cancellation();
-                    if (bytes.length != 0) output.accept(new String(bytes, StandardCharsets.UTF_8));
-                    return null;
-                })).thenCompose(stream -> {
-                    Async<Void> completion = stream.completion();
-                    completion.whenComplete((ignored, failure) -> stream.close());
-                    return completion;
-                });
-            });
+        TerminalSessionProvider terminal() {
+            return SshHostConsole.provider(view.name, () -> currentTarget() && allows("console.terminal"), this::read, SCOPE,
+                    (input, output) -> streamRead(SshHostConsole.OUTPUT, input, ServerExecutionRequests.Output.class, LinkLane.STREAMS, bytes -> Async.supply(() -> {
+                        if (!currentTarget()) throw new Async.Cancellation();
+                        if (bytes.length != 0) output.accept(new String(bytes, StandardCharsets.UTF_8));
+                        return null;
+                    })).thenCompose(stream -> {
+                        Async<Void> completion = stream.completion();
+                        completion.whenComplete((ignored, failure) -> stream.close());
+                        return completion;
+                    }));
         }
 
         private <Q> Async<DirectControllerLink.ReadStream> streamRead(String id, Q input, Class<Q> type, LinkLane lane,
@@ -756,69 +764,91 @@ final class BrowserRemoteHosts implements AutoCloseable {
 
         boolean currentTarget() { return active() && workspaces.get(view.identifier) == this; }
 
+        boolean supportsRepair(String repair) {
+            Connected connected = connections.get(host.id);
+            Async<ControllerCatalogue> pending = connected == null ? null : connected.catalogues.get(data.binding());
+            ControllerCatalogue known = pending == null ? null : pending.getNow(null);
+            return currentTarget() && known != null && connected.link.available()
+                    && SshHostRepairs.supported(known, repair, operation(known, JOB) != null);
+        }
+
+        Async<Void> repair(String repair, BooleanSupplier selected) {
+            if (!selected.getAsBoolean() || !supportsRepair(repair)) return Async.failed(new UnsupportedOperationException("Server Repair Is Unavailable"));
+            if (!SshHostRepairs.changesBinding(repair)) return SshHostRepairs.repair(repairTarget(selected), repair, supportsRepair("java-runtime"));
+            RepairHandoff handoff = new RepairHandoff(this, selected);
+            var target = new SshHostRepairs.Target(data.binding(), this::read, this::submitRepair, handoff::receipt, scheduler, handoff::current);
+            return SshHostRepairs.repair(target, repair, supportsRepair("java-runtime"))
+                    .thenCompose(ignored -> handoff.refresh()).whenComplete((ignored, failure) -> handoff.close());
+        }
+
+        private Async<ServerHealth> health() {
+            return read(HEALTH, new ServerExecutionRequests.Empty(), ServerExecutionRequests.Empty.class, ServerHealth.class)
+                    .thenCompose(value -> supportsRepair("java-runtime") ? SshHostJava.health(repairTarget(() -> true), value) : Async.completed(value));
+        }
+
+        private SshHostRepairs.Target repairTarget(BooleanSupplier selected) {
+            return new SshHostRepairs.Target(data.binding(), this::read, this::submitRepair, this::repairReceipt, scheduler,
+                    () -> selected.getAsBoolean() && currentTarget());
+        }
+
+        private Async<ControllerOperation> repairReceipt(String feature, ControllerRequest request) {
+            return "java".equals(feature) ? read("controller.java.result", request, ControllerRequest.class, ControllerJava.Result.class)
+                    .thenApply(ControllerJava.Result::operation) : receipt(feature, request);
+        }
+
+        private <Q> Async<ControllerOperation> submitRepair(String operation, ControllerRequest request, Q input, Class<Q> type) {
+            return invoke(operation, request, input, type).thenApply(value -> CODECS.require(ControllerOperation.class).decode(value.value()));
+        }
+
+        private SshHostCreation.Profile creationProfile() {
+            return new SshHostCreation.Profile(data.binding(), request -> receipt(ContentService.FEATURE, request),
+                    request -> content("outcome", new ContentModels.OperationRequest(request), ContentModels.OperationRequest.class, ContentModels.Outcome.class),
+                    binding -> {
+                        Workspace published = workspaces.get(host.id + "/" + binding.scope().workspaceId());
+                        return published == null ? null : new SshHostCreation.Published(published.data, published.view);
+                    }, this::currentTarget);
+        }
+
         ControllerOperation checkReceipt(ControllerRequest request, String feature, String kind, ControllerOperation receipt) {
-            if (receipt == null || !request.id().equals(receipt.id()) || !data.scope().equals(receipt.scope())
-                    || !feature.equals(receipt.feature()) || !kind.equals(receipt.kind())) throw invalid();
-            return receipt;
+            return SshHostCreation.checkReceipt(data.scope(), request, feature, kind, receipt);
         }
 
         Async<ControllerOperation> settle(ControllerRequest request, String feature, String kind, Async<ControllerOperation> submit,
                                            Supplier<Async<ControllerOperation>> receipt) {
-            return settle(request, feature, kind, submit, receipt, null);
-        }
-
-        Async<ControllerOperation> settle(ControllerRequest request, String feature, String kind, Async<ControllerOperation> submit,
-                                           Supplier<Async<ControllerOperation>> receipt, Consumer<ControllerOperation> progress) {
-            return submit.handle((accepted, failure) -> {
-                if (failure instanceof Async.Cancellation || failure instanceof ControllerRejected || failure instanceof IllegalArgumentException) {
-                    return Async.<ControllerOperation>failed(failure);
-                }
-                return ControllerOperations.observeReceipt(data.scope(), feature, request,
-                        accepted == null ? null : checkReceipt(request, feature, kind, accepted), scheduler, System::currentTimeMillis,
-                        () -> receipt.get().thenApply(value -> checkReceipt(request, feature, kind, value)), this::currentTarget, progress);
-            }).thenCompose(result -> result);
+            return SshHostCreation.settle(data.scope(), feature, request, kind, submit, receipt, this::currentTarget, scheduler, null);
         }
 
         Async<ControllerOperation> receipt(String feature, ControllerRequest request) {
+            return invoke(JOB, newRequest(), receiptInput(feature, request)).thenApply(value -> CODECS.require(ControllerOperation.class).decode(value.value()));
+        }
+
+        private JsonObject receiptInput(String feature, ControllerRequest request) {
             JsonObject input = new JsonObject();
             input.addProperty("feature", feature);
             input.add("request", CODECS.require(ControllerRequest.class).encode(request));
-            return invoke(JOB, newRequest(), input).thenApply(value -> CODECS.require(ControllerOperation.class).decode(value.value()));
+            return input;
         }
+
+        private Workspace currentWorkspace() {
+            Workspace resident = workspaces.get(view.identifier);
+            return resident != null && resident.view == view && binding().sameOwner(resident.binding()) ? resident : this;
+        }
+
+        boolean selected() { return currentWorkspace().currentTarget(); }
 
         Async<JsonObject> settingsRequest(String action, JsonObject arguments) {
-            if ("settings.save".equals(action)) {
-                if (!allows("settings.write")) return Async.failed(new SecurityException("Changing Controller Settings Is Unavailable"));
-                ControllerSettingsModels.Change change = ControllerSettingsWire.change(arguments, BrowserJson.string(arguments, "expectedRevision"));
-                return changeSettings("save", "settings.save", change, ControllerSettingsModels.Change.class);
+            Workspace selected = currentWorkspace();
+            if (!selected.currentTarget()) return Async.failed(new Async.Cancellation());
+            if (!"settings.save".equals(action)) {
+                var target = selected.repairTarget(() -> true);
+                return SshHostSettings.request(target, false, action, arguments, () -> Async.completed(target));
             }
-            if (!"settings.read".equals(action)) return Async.failed(new IllegalArgumentException("Unknown Controller Settings Action"));
-            if (arguments.has("catalog")) {
-                return read(SETTINGS + "catalog", ControllerSettingsWire.catalog(arguments), ControllerSettingsModels.CatalogRequest.class,
-                        ControllerSettingsModels.CatalogPage.class).thenApply(ControllerSettingsWire::catalog);
-            }
-            if (arguments.has("refreshJava")) {
-                return changeSettings("refresh-java", "settings.java.refresh", new ControllerSettingsModels.Read(""), ControllerSettingsModels.Read.class);
-            }
-            return settingsSnapshot();
-        }
-
-        private Async<JsonObject> settingsSnapshot() {
-            return read(SETTINGS + "read", new ControllerSettingsModels.Read(""), ControllerSettingsModels.Read.class, ControllerSettingsModels.Snapshot.class)
-                    .thenApply(snapshot -> {
-                        if (!data.binding().equals(snapshot.binding())) throw invalid();
-                        return ControllerSettingsWire.snapshot(snapshot);
-                    });
-        }
-
-        private <Q> Async<JsonObject> changeSettings(String operation, String kind, Q input, Class<Q> type) {
-            ControllerRequest request = newRequest();
-            Async<ControllerOperation> submit = invoke(SETTINGS + operation, request, input, type)
-                    .thenApply(value -> CODECS.require(ControllerOperation.class).decode(value.value()));
-            return settle(request, "settings", kind, submit, () -> receipt("settings", request)).thenCompose(result -> {
-                if (result.state() != ControllerOperation.State.SUCCEEDED) return Async.failed(new IllegalStateException("Controller Settings " + result.state().name()));
-                return settingsSnapshot();
-            });
+            RepairHandoff handoff = new RepairHandoff(selected, this::selected);
+            var target = new SshHostRepairs.Target(selected.binding(), selected::read, selected::submitRepair,
+                    handoff::receipt, scheduler, handoff::current);
+            return SshHostSettings.request(target, selected.allows("settings.write"), action, arguments,
+                    () -> handoff.refresh().thenApply(ignored -> currentWorkspace().repairTarget(() -> true)))
+                    .whenComplete((ignored, failure) -> handoff.close());
         }
 
         <Q, T> Async<T> content(String path, Q input, Class<Q> requestType, Class<T> resultType) {
@@ -852,12 +882,137 @@ final class BrowserRemoteHosts implements AutoCloseable {
             return current().thenCompose(connected -> catalogue(connected, data.binding()).thenCompose(catalogue -> {
                 ControllerCatalogue.Entry selected = operation(catalogue, id);
                 if (selected == null) return Async.failed(new IllegalStateException("Controller Operation Is Unavailable"));
-                ControllerInvoke inputValue = new ControllerInvoke(catalogue.stamp(), id, input);
-                ControllerCall<ControllerInvoke> call = new ControllerCall<>(request, data.binding(), selected.revision(), inputValue);
-                return operation.apply(connected, call);
+                return operation.apply(connected, SshHostServers.call(catalogue, selected, id, request, input));
             }));
         }
     }
+
+    private final class RepairHandoff implements AutoCloseable {
+        private final Workspace original;
+        private final BooleanSupplier selected;
+        private final Connected previous;
+        private Repaired replacement;
+        private boolean closed;
+
+        private RepairHandoff(Workspace original, BooleanSupplier selected) {
+            this.original = original;
+            this.selected = selected;
+            previous = connections.get(original.host.id);
+        }
+
+        private boolean current() {
+            Host resident = hosts.get(original.host.id);
+            return !closed && selected.getAsBoolean() && original.currentTarget() && resident != null && original.host.endpoint.equals(resident.endpoint);
+        }
+
+        private Async<ControllerOperation> receipt(String feature, ControllerRequest request) {
+            if (!"settings".equals(feature)) return original.repairReceipt(feature, request);
+            if (replacement != null || !previous.link.available()) return readReceipt(feature, request);
+            return catalogue(previous, original.binding()).thenCompose(known -> readReceipt(previous, known, feature, request))
+                    .exceptionallyCompose(failure -> readReceipt(feature, request));
+        }
+
+        private Async<ControllerOperation> readReceipt(String feature, ControllerRequest request) {
+            return retry(() -> replacement().thenCompose(value -> readReceipt(value.connection(), value.catalogue(), feature, request)), 10);
+        }
+
+        private Async<ControllerOperation> readReceipt(Connected connected, ControllerCatalogue catalogue, String feature, ControllerRequest request) {
+            if (!current()) return Async.failed(new Async.Cancellation());
+            ControllerCatalogue.Entry entry = SshHostServers.operation(catalogue, Workspace.JOB);
+            if (entry == null) return Async.failed(invalid());
+            return connected.client.invoke(SshHostServers.call(catalogue, entry, Workspace.JOB, original.newRequest(), original.receiptInput(feature, request)))
+                    .thenApply(reply -> CODECS.require(ControllerOperation.class).decode(reply.value()));
+        }
+
+        private Async<Repaired> replacement() {
+            if (!current()) return Async.failed(new Async.Cancellation());
+            if (replacement != null && replacement.connection().link.available()) return Async.completed(replacement);
+            discard();
+            return api.sshHostRequest("GET", "", null, authority).thenCompose(body -> {
+                Host match = null;
+                for (JsonElement item : BrowserJson.array(body)) {
+                    Host observed = host(BrowserJson.object(item));
+                    if (!original.host.id.equals(observed.id)) continue;
+                    if (match != null || !original.host.endpoint.equals(observed.endpoint)) throw invalid();
+                    match = observed;
+                }
+                if (!current() || match == null) return Async.failed(invalid());
+                return open(match);
+            }).thenCompose(connected -> {
+                Async<Repaired> admission = connected.workspaces().thenCompose(rows -> {
+                    ControllerWorkspace updated = SshHostRepairs.repairWorkspace(original.binding(), rows);
+                    return catalogue(connected, updated.binding()).thenApply(known -> {
+                        if (!current()) throw new Async.Cancellation();
+                        return replacement = new Repaired(connected, updated, known, rows);
+                    });
+                });
+                admission.whenComplete((ignored, failure) -> { if (failure != null) connected.link.close(); });
+                return admission;
+            });
+        }
+
+        private <T> Async<T> retry(Supplier<Async<T>> attempt, int remaining) {
+            if (!current()) return Async.failed(new Async.Cancellation());
+            return attempt.get().exceptionallyCompose(failure -> {
+                discard();
+                if (!current() || remaining == 1) return Async.failed(failure);
+                Async<Void> delay = Async.pending();
+                TaskScheduler.ScheduledTask task = scheduler.schedule(() -> delay.complete(null), Duration.ofMillis(600));
+                return delay.onCancel(task::cancel).thenCompose(ignored -> retry(attempt, remaining - 1));
+            });
+        }
+
+        private Async<Void> refresh() {
+            if (!current()) return Async.failed(new Async.Cancellation());
+            if (replacement != null && replacement.connection().link.available() && !original.binding().equals(replacement.workspace().binding())) {
+                return Async.supply(() -> { adopt(replacement); return null; });
+            }
+            return previous.client.workspaces().handle((rows, failure) -> failure == null && Arrays.stream(rows)
+                    .anyMatch(row -> SshHostServers.visible(row) && original.binding().equals(row.binding()))).thenCompose(unchanged -> {
+                if (unchanged) return Async.completed(null);
+                return retry(this::replacement, 10).thenAccept(this::adopt);
+            });
+        }
+
+        private void adopt(Repaired value) {
+            if (!current() || !value.connection().link.available()) throw new Async.Cancellation();
+            Connected next = value.connection();
+            Map<String, Workspace> refreshed = new LinkedHashMap<>();
+            for (ControllerWorkspace row : value.rows()) {
+                if (row.removing() || !"remotely".equals(row.product())) continue;
+                if (!next.serviceId.equals(row.scope().serviceId()) || !next.serviceEpoch.equals(row.scope().epoch())) throw invalid();
+                String id = next.host.id + "/" + row.scope().workspaceId();
+                Workspace resident = workspaces.get(id);
+                boolean same = resident != null && resident.binding().sameOwner(row.binding());
+                ClientServerView view = same ? resident.view
+                        : SshHostServers.view(next.host.id, next.host.endpoint.getHost(), SERVER_TYPE, row);
+                if (refreshed.putIfAbsent(id, new Workspace(next.host, row, view, same ? resident.resources : new SshHostResources.Slot())) != null) throw invalid();
+            }
+            Workspace repaired = refreshed.get(original.view.identifier);
+            if (repaired == null || repaired.view != original.view || !repaired.binding().equals(value.workspace().binding())) throw invalid();
+            Async<Connected> opening = pending.remove(next.host.id);
+            if (opening != null) opening.cancel();
+            hosts.put(next.host.id, next.host);
+            Connected former = connections.put(next.host.id, next);
+            replaceWorkspaces(next.host.id, refreshed);
+            replacement = null;
+            if (former != null && former != next) former.link.close();
+            if (previous != null && previous != former && previous != next) previous.link.close();
+        }
+
+        private void discard() {
+            Repaired value = replacement;
+            replacement = null;
+            if (value != null) value.connection().link.close();
+        }
+
+        @Override public void close() {
+            closed = true;
+            discard();
+        }
+    }
+
+    private record Repaired(Connected connection, ControllerWorkspace workspace, ControllerCatalogue catalogue, ControllerWorkspace[] rows) { }
 
     private record Transport(DirectControllerLink link, String serviceId) implements ControllerTransport {
         @Override

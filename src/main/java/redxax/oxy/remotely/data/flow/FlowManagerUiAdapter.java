@@ -5,7 +5,10 @@ import redxax.oxy.remotely.host.ApplicationHost;
 import restudio.rebase.restudio.api.models.ServerModels.ClientServerView;
 import restudio.rebase.ui.worldmap.WorldMapDataProvider;
 import restudio.rebase.ui.worldmap.WorldMapSource;
+import restudio.rebase.worldmap.ControllerWorldMapSource;
 import restudio.rescreen.ui.core.Screen;
+
+import java.util.function.Function;
 
 public interface FlowManagerUiAdapter {
     default boolean activate(ApplicationHost host, Screen studioScreen, boolean fullEditor) {
@@ -57,7 +60,28 @@ public interface FlowManagerUiAdapter {
     }
 
     static FlowManagerUiAdapter generic() {
+        return generic(null);
+    }
+
+    static FlowManagerUiAdapter generic(Function<Object, ControllerWorldMapSource.Transport> terrain) {
         return new FlowManagerUiAdapter() {
+            @Override
+            public boolean openWorldMap(FlowManager manager, ApplicationHost host, String serverId, ClientServerView server,
+                                        String worldName, Object parent) {
+                if (terrain == null) return false;
+                String actualId = ReSyncServerIdentity.from(serverId, server).serverId();
+                if (actualId.isBlank()) return false;
+                Object target = server == null ? manager.findInstanceByServerId(actualId, null) : server;
+                Screen screen = parent instanceof Screen value ? value : host.getCurrentScreen();
+                ControllerWorldMapUi.open(manager, host, actualId, target, worldName, screen, terrain.apply(target));
+                return true;
+            }
+
+            @Override
+            public WorldMapSource worldMapSource(Object server, String worldName, WorldMapDataProvider live) {
+                return ControllerWorldMapUi.source(server, worldName, live, terrain == null ? null : terrain.apply(server));
+            }
+
             @Override
             public boolean activate(ApplicationHost host, Screen studioScreen, boolean fullEditor) {
                 if (host == null || studioScreen == null) return false;

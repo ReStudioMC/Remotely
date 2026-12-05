@@ -51,6 +51,8 @@ public interface RemotelyConfigStore extends RebaseConfigStore {
     default void setDev(boolean value) { set("remotely.isDev", String.valueOf(value)); save(); apply(); }
     default boolean getEnableDebugTools() { return bool("remotely.enableDebugTools", false); }
     default void setEnableDebugTools(boolean value) { set("remotely.enableDebugTools", String.valueOf(value)); save(); apply(); }
+    default boolean getCollaborationDirectConnections() { return bool("remotely.collaborationDirectConnections", true); }
+    default void setCollaborationDirectConnections(boolean value) { set("remotely.collaborationDirectConnections", String.valueOf(value)); }
     default boolean getCollaborationColorOverrideEnabled() { return bool("remotely.collaborationColorOverride", false); }
     default void setCollaborationColorOverrideEnabled(boolean value) { set("remotely.collaborationColorOverride", String.valueOf(value)); save(); }
     default int getCollaborationColor() {

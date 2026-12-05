@@ -50,6 +50,7 @@ public final class RemotelyComposition {
     public enum Environment {
         DESKTOP,
         ANDROID,
+        SUNSCREEN,
         BROWSER
     }
 
@@ -311,7 +312,7 @@ public final class RemotelyComposition {
     }
 
     public boolean assistantVisible() {
-        return environment != Environment.BROWSER && environment != Environment.ANDROID;
+        return environment == Environment.DESKTOP;
     }
 
     public ApplicationHost host() {

@@ -2,11 +2,11 @@ package redxax.oxy.remotely.web.platform;
 
 import com.google.gson.JsonElement;
 import redxax.oxy.remotely.collaboration.CollaborationComposition;
+import redxax.oxy.remotely.data.flow.ControllerWorldMapUi;
 import redxax.oxy.remotely.data.flow.FlowManager;
 import redxax.oxy.remotely.data.flow.FlowManagerUiAdapter;
 import redxax.oxy.remotely.data.flow.ReSyncServerIdentity;
 import redxax.oxy.remotely.data.flow.ReSyncNotificationLevel;
-import redxax.oxy.remotely.ui.server.PlayerManagementScreen;
 import redxax.oxy.remotely.data.flow.world.WorldOperationResult;
 import redxax.oxy.remotely.flow.data.ReSyncResourceDragPayload;
 import redxax.oxy.remotely.flow.ui.FlowEditorScreen;
@@ -14,14 +14,11 @@ import redxax.oxy.remotely.host.ApplicationHost;
 import redxax.oxy.remotely.host.ApplicationHostRegistry;
 import restudio.rebase.capability.CapabilityPrincipal;
 import restudio.rebase.restudio.api.models.ServerModels.ClientServerView;
-import restudio.rebase.ui.worldmap.CapabilityTerrain;
 import restudio.rebase.ui.worldmap.WorldMapDataProvider;
 import restudio.rebase.ui.worldmap.WorldMapSource;
-import restudio.rebase.worldmap.ControllerWorldMapSource;
 import restudio.rebase.worldmap.HostedWorldMapSource;
 import restudio.rescreen.platform.Async;
 import restudio.rescreen.platform.http.HttpHeaders;
-import restudio.rebase.ui.worldmap.WorldMapScreen;
 import restudio.rescreen.ui.core.Screen;
 
 import java.net.URI;
@@ -55,17 +52,17 @@ public final class BrowserFlowManagerUiAdapter implements FlowManagerUiAdapter {
                 : server;
         var direct = directWorkspace.apply(target);
         if (direct != null) {
-            if (direct.currentTarget()) openMap(manager, host, actualServerId, target, worldName, parentScreen, direct.worldMap());
+            if (direct.currentTarget()) ControllerWorldMapUi.open(manager, host, actualServerId, target, worldName, parentScreen, direct.worldMap());
             return true;
         }
         HostedMap hosted = hostedMap(actualServerId, target);
         if (hosted == null) {
-            openMap(manager, host, actualServerId, target, worldName, parentScreen, null);
+            ControllerWorldMapUi.open(manager, host, actualServerId, target, worldName, parentScreen, null);
             return true;
         }
 
         discover(HostedWorldMapSource.discover(http, hosted.origin(), hosted.authorization(), hosted.principal(), actualServerId),
-                host, current, hosted.authority(), source -> openMap(manager, host, actualServerId, target, worldName, parentScreen,
+                host, current, hosted.authority(), source -> ControllerWorldMapUi.open(manager, host, actualServerId, target, worldName, parentScreen,
                         source == null ? null : source.orElse(null)));
         return true;
     }
@@ -85,12 +82,12 @@ public final class BrowserFlowManagerUiAdapter implements FlowManagerUiAdapter {
         if (CollaborationComposition.isGuest(server)) return new WorldMapSource(server, live);
         ClientServerView view = BrowserServerScreenHost.asServerView(server);
         var direct = directWorkspace.apply(view);
-        if (direct != null) return worldMapSource(server, worldName, live, direct.worldMap());
+        if (direct != null) return ControllerWorldMapUi.source(server, worldName, live, direct.worldMap());
         String id = ReSyncServerIdentity.from(server instanceof String text ? text : "", view).serverId();
         HostedMap hosted = hostedMap(id, view);
         if (hosted == null) return new WorldMapSource(server, live);
         var source = new HostedWorldMapSource(http, hosted.origin(), hosted.authorization(), hosted.principal(), id);
-        return worldMapSource(server, worldName, live, source);
+        return ControllerWorldMapUi.source(server, worldName, live, source);
     }
 
     private record HostedMap(URI origin, String authority, CapabilityPrincipal principal, Supplier<HttpHeaders> authorization) { }
@@ -109,25 +106,6 @@ public final class BrowserFlowManagerUiAdapter implements FlowManagerUiAdapter {
             return HttpHeaders.empty().with("X-Remotely-Web-Ticket", ticket);
         };
         return new HostedMap(origin, authority, new CapabilityPrincipal(principal), authorization);
-    }
-
-    private static WorldMapSource worldMapSource(Object server, String worldName, WorldMapDataProvider live,
-                                                  ControllerWorldMapSource.Transport source) {
-        if (source == null) return new WorldMapSource(server, live);
-        return new WorldMapSource(server, live, () -> 0, new CapabilityTerrain(source, worldName));
-    }
-
-    private void openMap(FlowManager manager, ApplicationHost host, String serverId, ClientServerView server, String worldName,
-                         Screen parent, ControllerWorldMapSource.Transport source) {
-        if (source == null && !manager.isFlowClientReady(serverId)) {
-            host.notify("World Map Unavailable", "World Terrain Is Unavailable", ReSyncNotificationLevel.WARN);
-            return;
-        }
-        Object target = server == null ? manager.findInstanceByServerId(serverId, null) : server;
-        if (target == null) target = serverId;
-        WorldMapScreen map = PlayerManagementScreen.worldMap(parent, target, worldName, manager, serverId,
-                (selected, world, live) -> worldMapSource(selected, world, live, source));
-        host.setScreen(map);
     }
 
     @Override

@@ -9,6 +9,7 @@ import restudio.rebase.backend.DeveloperCapabilityProvider;
 import restudio.rebase.backend.FileExplorerProviders;
 import restudio.rebase.backend.RemotePath;
 import restudio.rebase.controller.ControllerTransport;
+import restudio.rebase.controller.ControllerUpdateNotice;
 import restudio.rebase.developer.search.WorkspaceFileIndex;
 import restudio.rebase.developer.search.WorkspaceFileCatalog;
 import restudio.rebase.developer.search.LogStartSearch;
@@ -120,7 +121,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
     private byte[] remoteHostPrivateKey = new byte[0];
     private Async<ServerScreenHost.HostView> remoteHostSetup;
     private PopupWidget remoteHostFingerprint;
-    private PopupWidget remoteHostConnectionPopup;
+    private PopupWidget remoteHostActionPopup;
     private PopupWidget webHostPairingPopup;
     private Async<Void> webHostPairingAttempt;
     private String browserHostAccount = "";
@@ -131,7 +132,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
     private RemoteHostType remoteHostType = RemoteHostType.SSH;
     private TabSwitchWidget remoteHostAuthModeSwitch;
     private TabsManager.Tab remoteHostEditTab;
-    private boolean remoteHostEditActions;
+    private MountableButtonWidget remoteHostUpdate;
     private long remoteHostFormGeneration;
     private final Object parent;
     private IconButton userButton;
@@ -160,6 +161,11 @@ public class ServerManagerScreen extends DesktopShellScreen {
     private static final String ROW_REMOTE_HOST_PASSPHRASE = "remoteHostPassphrase";
     private static final String ROW_REMOTE_HOST_REGISTRY_PATH = "remoteHostRegistryPath";
     private static final String ROW_REMOTE_HOST_CONTROLLER_UPDATE = "remoteHostControllerUpdate";
+    private static final String ROW_REMOTE_HOST_ROUTE = "remoteHostRoute";
+    private static final String ROW_REMOTE_HOST_STORAGE = "remoteHostStorage";
+    private static final String ROW_REMOTE_HOST_CONNECTION_SETUP = "remoteHostConnectionSetup";
+    private static final String ROW_REMOTE_HOST_LAST_REQUEST = "remoteHostLastRequest";
+    private static final String ROW_REMOTE_HOST_CREATION = "remoteHostCreation";
     private static final String ROW_REMOTE_HOST_WEB_PAIRING = "remoteHostWebPairing";
     private static final String ROW_REMOTE_HOST_HOME = "remoteHostHome";
 
@@ -209,6 +215,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
     private IconMessage reactorsNoServersIcon;
     private IconMessage collaborationNoServersIcon;
     private IconMessage pteroNoServersIcon;
+    private IconMessage sshNoServersIcon;
     private IconButton reactorInfo;
     private IconButton pteroInfo;
     private final List<ReactorPlanWidget> reactorPlanCards = new ArrayList<>();
@@ -230,6 +237,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
     private List<StatusCard> localStatusCards = List.of();
     private long localStatusRevision;
     private final Map<TabsManager.Tab, List<StatusCard>> sshStatusCards = new IdentityHashMap<>();
+    private final Map<TabsManager.Tab, ControllerUpdateNotice> sshUpdateOffers = new IdentityHashMap<>();
     private List<StatusCard> observedCards = List.of();
     private final List<AutoCloseable> stateSubscriptions = new ArrayList<>();
     private final Runnable instanceChangeListener = this::queueStartSourceRefresh;
@@ -552,8 +560,9 @@ public class ServerManagerScreen extends DesktopShellScreen {
         localNoServersIcon = new IconMessage(width / 2 - 32, height / 4, 64, 64, "Welcome To Remotely!\nI Guess We're Locally Now...\nClick Create To Start!\n\n\n Quick Tips:\nMiddle Click To Close Tabs\nSign In To Report Bugs & Give Feedback\nThere's A Very Powerfull Desktop Mode In The Settings!", "remotely.png");
         reactorsNoServersIcon = new IconMessage(width / 2 - 32, height / 4, 64, 64,
             "Reactor By ReStudio\nHigh-End & Affordable\nHosting For Everyone.\nOrder And Control Your\nServer Right Here & Now!", "Reactor.png");
-        collaborationNoServersIcon = new IconMessage(width / 2 - 32, height / 4, 64, 64, "No Shared Servers\nServers Shared With You Appear Here", "ReCollab.png");
+        collaborationNoServersIcon = new IconMessage(width / 2 - 32, height / 4, 64, 64, "No ReCollab Servers\nPaired And Shared Servers Appear Here", "ReCollab.png");
         pteroNoServersIcon = new IconMessage(width / 2 - 32, height / 4, 64, 64, "Panel Host\nLoading Servers...\nOpen Your Panel If No Servers Appear.", "server.png");
+        sshNoServersIcon = new IconMessage(width / 2 - 32, height / 4, 64, 64, "No Servers On This Host", "server.png");
         reactorInfo = new IconButton.Builder().size(300, 18).label(authenticated() ? "Learn More Here" : "Sign In").imagePath("external").autoWidthOnTextChange(true).onClick(this::openReactorAccessAction).build();
         reactorInfo.setX(width / 2 - (reactorInfo.getWidth() / 2));
         reactorInfo.setY(reactorsNoServersIcon.getY() + reactorsNoServersIcon.getContentHeight() + 5);
@@ -565,6 +574,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
         noServersOverlay.addWidget(reactorsNoServersIcon);
         noServersOverlay.addWidget(collaborationNoServersIcon);
         noServersOverlay.addWidget(pteroNoServersIcon);
+        noServersOverlay.addWidget(sshNoServersIcon);
         noServersOverlay.addWidget(reactorInfo);
         noServersOverlay.addWidget(pteroInfo);
     }
@@ -643,13 +653,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
         if (serverHost().supports(ServerScreenHost.Action.SIGN_OUT)) {
             builder.addConfirmHeaderButton("close.png", () -> serverHost().signOut(this), "Sign Out", ThemeManager.getAccent("danger"));
         }
-        builder.addIconItem("Controller Recovery", "history.png", this::showControllerRecovery, RemotelyClient.RECOVERY_SHORTCUT.display());
-
         showContextMenu(userButton.getX(), desktopBounds().taskbar().y(), builder);
-    }
-
-    private void showControllerRecovery() {
-        showControllerRecovery(serverHost());
     }
 
     public static void showControllerRecovery(ServerScreenHost serverHost) {
@@ -737,15 +741,17 @@ public class ServerManagerScreen extends DesktopShellScreen {
 
     private void updateOverlayIcons(Object tabData) {
         boolean isReactors = "RESTUDIO_MARKER".equals(tabData);
+        boolean isRemote = tabData instanceof ServerScreenHost.HostView;
         boolean isPtero = tabData instanceof ServerScreenHost.HostView host && host.panel();
         updateReactorAccessAction();
         boolean isCollaboration = "RECOLLAB_MARKER".equals(tabData);
-        if (localNoServersIcon != null) localNoServersIcon.setVisible(!isReactors && !isPtero && !isCollaboration);
+        if (localNoServersIcon != null) localNoServersIcon.setVisible(!isReactors && !isRemote && !isCollaboration);
         if (collaborationNoServersIcon != null) collaborationNoServersIcon.setVisible(isCollaboration);
         if (reactorsNoServersIcon != null) reactorsNoServersIcon.setVisible(isReactors);
         if (reactorInfo != null) reactorInfo.setVisible(isReactors);
         if (pteroNoServersIcon != null) pteroNoServersIcon.setVisible(isPtero);
         if (pteroInfo != null) pteroInfo.setVisible(isPtero);
+        if (sshNoServersIcon != null) sshNoServersIcon.setVisible(isRemote && !isPtero);
     }
 
     private void updateReactorAccessAction() {
@@ -1061,18 +1067,20 @@ public class ServerManagerScreen extends DesktopShellScreen {
     }
 
     private void loadBrowserHostTabs(boolean pairingRefresh) {
-        if (!serverHost().browserSshHostSetup()) return;
+        if (!serverHost().controllerSshHostSetup()) return;
         if (pairingRefresh && refreshingBrowserHosts) return;
         ServerScreenHost.AccountIdentity account = serverHost().accountIdentity();
-        String owner = account.authenticated() ? accountKey(account) : "";
+        boolean accountHosts = serverHost().browserSshHostSetup();
+        String owner = accountHosts && account.authenticated() ? accountKey(account) : "";
         if (!browserHostAccount.equals(owner)) {
             browserHostAccount = owner;
             if (controllerPairing == null || !controllerPairing.isVisible()) closeRemoteHostPopup();
+            if (remoteHostPopup != null) resetRemoteHostFields();
             for (int index = tabs().getTabs().size() - 1; index >= 0; index--) {
                 if (tabs().getTabs().get(index).getData() instanceof ServerScreenHost.HostView) tabs().removeTab(index);
             }
         }
-        if (!account.authenticated()) {
+        if (serverHost().browserSshHostSetup() && !account.authenticated()) {
             if (pairingRefresh) Notification.error("Hosts Could Not Refresh", "Sign In To Remotely Web, Then Refresh Hosts", null);
             return;
         }
@@ -1083,7 +1091,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
             if (pairingRefresh) refreshingBrowserHosts = false;
             if (!isCurrentCallback(generation)) return;
             ServerScreenHost.AccountIdentity currentAccount = serverHost().accountIdentity();
-            if (!compatibleAccountHydration(account, currentAccount) || failure != null) {
+            if (accountHosts && !compatibleAccountHydration(account, currentAccount) || failure != null) {
                 if (pairingRefresh && formGeneration == remoteHostFormGeneration) {
                     String detail = !currentAccount.authenticated() ? "Sign In To Remotely Web, Then Refresh Hosts"
                             : failure == null ? "Account Changed. Refresh Hosts Again." : rootMessage(failure);
@@ -1727,6 +1735,12 @@ public class ServerManagerScreen extends DesktopShellScreen {
         directInventory.remove(tab);
         visibleInventory.remove(tab);
         sshStatusCards.remove(tab);
+        dismissSshUpdateOffer(tab);
+    }
+
+    private void dismissSshUpdateOffer(TabsManager.Tab tab) {
+        ControllerUpdateNotice notice = sshUpdateOffers.remove(tab);
+        if (notice != null) notice.dismiss();
     }
 
     private void refreshPackList(TabsManager.Tab tab) {
@@ -1882,6 +1896,8 @@ public class ServerManagerScreen extends DesktopShellScreen {
         localStatusCards = List.of();
         localStatusRevision++;
         sshStatusCards.clear();
+        sshUpdateOffers.values().forEach(ControllerUpdateNotice::dismiss);
+        sshUpdateOffers.clear();
         observeStatusCards(null, List.of());
     }
 
@@ -1904,6 +1920,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
         private List<ServerModels.ClientServerView> missing = List.of();
         private Async<List<ServerModels.ClientServerView>> request;
         private Async<HostResult> hostRequest;
+        private ControllerUpdateNotice connecting;
         private List<HostRow> rows;
         private int index;
         private boolean cancelled;
@@ -1919,6 +1936,12 @@ public class ServerManagerScreen extends DesktopShellScreen {
         }
 
         private void loadHost(ServerScreenHost.HostView remote) {
+            if (host.controllerSshHostSetup() && tabs().getActiveTab() == tab && !host.sshControllerConnected(remote)) {
+                connecting = new ControllerUpdateNotice("SSH", remote.name(), action -> {
+                    if (isActiveScreen() && isCurrentTab(tab) && tab.getData() == remote) action.run();
+                });
+                connecting.show("Connecting SSH Controller", "", Notification.Type.INFO, true);
+            }
             hostRequest = Async.supplyAsync(() -> host.hostServers(remote)).thenCompose(value -> value)
                     .thenCompose(values -> Async.supplyAsync(() -> hostResult(host, values, stamp.networks())));
             hostRequest.whenComplete((result, failure) -> ScreenManager.getInstance().execute(() -> {
@@ -1927,18 +1950,38 @@ public class ServerManagerScreen extends DesktopShellScreen {
                     return;
                 }
                 if (failure != null) {
+                    ControllerUpdateNotice notice = connecting;
+                    connecting = null;
                     stop();
-                    if (host.browserSshHostSetup() && tabs().getActiveTab() == tab && !(failure instanceof Async.Cancellation)) {
+                    if (host.controllerSshHostSetup() && tabs().getActiveTab() == tab && !(failure instanceof Async.Cancellation)) {
                         if (tab.getWidget() != null) tab.getWidget().setAccent(ThemeManager.getAccent("danger"));
-                        new Notification("SSH Host Connection Failed", rootMessage(failure), Notification.Type.WARN, () -> {
+                        Runnable retry = () -> {
                             if (tabs().getActiveTab() != tab || !isCurrentTab(tab)) return;
                             invalidateTab(tab);
                             loadServersForTab(tab);
-                        });
+                        };
+                        if (notice == null) new Notification("SSH Controller Connection Failed", rootMessage(failure), Notification.Type.WARN, retry);
+                        else notice.show("SSH Controller Connection Failed", rootMessage(failure), Notification.Type.WARN, false, "Retry", failure, retry);
+                    } else if (notice != null) {
+                        notice.dismiss();
                     }
                     return;
                 }
-                if (host.browserSshHostSetup() && tab.getWidget() != null) tab.getWidget().setAccent(ThemeManager.getDefaultAccent());
+                boolean updateAvailable = host.sshControllerUpdateAvailable(remote);
+                if (!updateAvailable) dismissSshUpdateOffer(tab);
+                if (tabs().getActiveTab() == tab && updateAvailable && !sshUpdateOffers.containsKey(tab)) {
+                    ControllerUpdateNotice offer = connecting != null ? connecting : new ControllerUpdateNotice("SSH", remote.name(),
+                            action -> { if (isActiveScreen() && isCurrentTab(tab) && tab.getData() == remote) action.run(); });
+                    offer.show("SSH Controller Connected · Update Available", "Update The Controller On This Host", Notification.Type.WARN,
+                            false, "Update", null, () -> setupHostController(tab, true));
+                    sshUpdateOffers.put(tab, offer);
+                    connecting = null;
+                }
+                if (connecting != null) {
+                    connecting.show("SSH Controller Connected", "", Notification.Type.SUCCESS, false);
+                    connecting = null;
+                }
+                if (host.controllerSshHostSetup() && tab.getWidget() != null) tab.getWidget().setAccent(ThemeManager.getDefaultAccent());
                 rows = result.rows();
                 try {
                     prepare(result.servers());
@@ -2065,6 +2108,8 @@ public class ServerManagerScreen extends DesktopShellScreen {
         private void cancel() {
             if (!cancelled) {
                 cancelled = true;
+                if (connecting != null) connecting.dismiss();
+                connecting = null;
                 Async<List<ServerModels.ClientServerView>> pending = request;
                 request = null;
                 Async<HostResult> pendingHost = hostRequest;
@@ -2382,6 +2427,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
     private void onHostTabSelected(TabsManager.Tab tab) {
         startSources().changed();
         currentServerViews = List.of();
+        updateNoServersOverlayVisibility(false);
         startInventoryAuthority = "";
         startInventoryApi = null;
         contextMenuRequestGeneration++;
@@ -2417,7 +2463,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
         if (tabs().getActiveTab() != tab) {
             return;
         }
-        if (serverHost().browserSshHostSetup()) {
+        if (serverHost().controllerSshHostSetup()) {
             if (tab.getWidget() != null) tab.getWidget().setAccent(ThemeManager.getAccent("calm"));
             invalidateTab(tab);
             return;
@@ -2547,52 +2593,47 @@ public class ServerManagerScreen extends DesktopShellScreen {
     }
 
     private void onHostTabContextMenu(TabsManager.Tab tab) {
-        if (tab == null || !(tab.getData() instanceof ServerScreenHost.HostView host)) return;
-        if (serverHost().browserSshHostSetup()) openRemoteHostConnection(tab, host);
-        else openRemoteHostPopup(tab);
+        if (tab != null && tab.getData() instanceof ServerScreenHost.HostView) openRemoteHostPopup(tab);
     }
 
-    private void openRemoteHostConnection(TabsManager.Tab tab, ServerScreenHost.HostView host) {
-        closeRemoteHostPopup();
-        DirectControllerLink.Diagnostics diagnostics = serverHost().directHostDiagnostics(host);
-        PopupWidget.Builder builder = new PopupWidget.Builder(host.name()).width(415).setResizable(false);
-        builder.addRow(new PopupWidget.PopupRow.Builder("Connection Route").id("route")
-                .description(diagnostics == null ? "Disconnected" : "Direct WebSocket").build());
-        if (diagnostics != null) {
-            var setup = diagnostics.setup();
-            String account = setup.cloudAdmission() == null ? "" : " · Account " + connectionTime(setup.cloudAdmission());
-            builder.addRow(new PopupWidget.PopupRow.Builder("Connection Setup").id("setup")
-                    .description(connectionTime(setup.total()) + account + " · Socket " + connectionTime(setup.socketConnect())
-                            + " · Controller " + connectionTime(setup.controllerAdmission())).build());
-            var request = diagnostics.lastRequest();
-            if (request != null) {
-                String detail = request.controllerQueue() == null ? " · Controller Timing Unavailable" :
-                        " · Queue " + connectionTime(request.controllerQueue()) + " · Controller " + connectionTime(request.controllerExecution())
-                                + " · Transport And Reply " + connectionTime(request.replyTransport());
-                builder.addRow(new PopupWidget.PopupRow.Builder("Last Request").id("last-request")
-                        .description(connectionTime(request.total()) + detail).build());
-            }
-        }
-        remoteHostConnectionPopup = builder
-                .onClose(this::closeRemoteHostPopup)
-                .addTitleAction("Connect", () -> {
-                    closeRemoteHostPopup();
-                    connectRemoteHostAsync(host, () -> loadServersForTab(tab));
-                }, PopupWidget.TitleActionRole.PRIMARY)
-                .addTitleAction("Remove Host", () -> {
-                    if (remoteHostConnectionPopup == null) return;
-                    remoteHostConnectionPopup.setTitle("Remove " + host.name() + " From Remotely Web?");
-                    remoteHostConnectionPopup.clearRows();
-                    remoteHostConnectionPopup.clearTitleActions();
-                    remoteHostConnectionPopup.addTitleAction("Remove Host", () -> {
+    private void addRemoteHostConnectionRows(TabsManager.Tab tab, ServerScreenHost.HostView host) {
+        remoteHostPopup.removeRow(ROW_REMOTE_HOST_ROUTE);
+        remoteHostPopup.removeRow(ROW_REMOTE_HOST_STORAGE);
+        remoteHostPopup.removeRow(ROW_REMOTE_HOST_CONNECTION_SETUP);
+        remoteHostPopup.removeRow(ROW_REMOTE_HOST_LAST_REQUEST);
+        if (host == null || !serverHost().controllerSshHostSetup()) return;
+        remoteHostPopup.addRow(new PopupWidget.PopupRow.Builder("Connection Route").id(ROW_REMOTE_HOST_ROUTE)
+                .description(serverHost().sshConnectionRoute(host)).build());
+        var storage = serverHost().sshServerStorageApproval(host);
+        if (storage != null) {
+            remoteHostPopup.addRow(ROW_REMOTE_HOST_STORAGE, "", new MountableButtonWidget.Builder("Allow Server Creation")
+                    .description("Use ~/remotely/instances On This Host").onClick(() -> {
                         closeRemoteHostPopup();
-                        onDeleteRemoteHost(tab);
-                    }, "Revoke Web Access To This Controller", PopupWidget.TitleActionRole.DESTRUCTIVE);
-                    remoteHostConnectionPopup.addTitleAction("Cancel", this::closeRemoteHostPopup, PopupWidget.TitleActionRole.SECONDARY);
-                }, PopupWidget.TitleActionRole.DESTRUCTIVE)
-                .build();
-        remoteHostConnectionPopup.centerOnOwner();
-        remoteHostConnectionPopup.show();
+                        storage.get().whenComplete((ignored, failure) -> remotelyClient.getHost().execute(() -> {
+                            if (!isCurrentTab(tab) || failure instanceof Async.Cancellation) return;
+                            if (failure != null) {
+                                Notification.error("Server Storage Could Not Be Approved", NotificationDetails.describe(failure), failure);
+                                return;
+                            }
+                            loadServersForTab(tab);
+                        }));
+                    }).build());
+        }
+        DirectControllerLink.Diagnostics diagnostics = serverHost().directHostDiagnostics(host);
+        if (diagnostics == null) return;
+        var setup = diagnostics.setup();
+        String account = setup.cloudAdmission() == null ? "" : " · Account " + connectionTime(setup.cloudAdmission());
+        remoteHostPopup.addRow(new PopupWidget.PopupRow.Builder("Connection Setup").id(ROW_REMOTE_HOST_CONNECTION_SETUP)
+                .description(connectionTime(setup.total()) + account + " · Socket " + connectionTime(setup.socketConnect())
+                        + " · Controller " + connectionTime(setup.controllerAdmission())).build());
+        var request = diagnostics.lastRequest();
+        if (request != null) {
+            String detail = request.controllerQueue() == null ? " · Controller Timing Unavailable" :
+                    " · Queue " + connectionTime(request.controllerQueue()) + " · Controller " + connectionTime(request.controllerExecution())
+                            + " · Transport And Reply " + connectionTime(request.replyTransport());
+            remoteHostPopup.addRow(new PopupWidget.PopupRow.Builder("Last Request").id(ROW_REMOTE_HOST_LAST_REQUEST)
+                    .description(connectionTime(request.total()) + detail).build());
+        }
     }
 
     private static String connectionTime(Duration duration) {
@@ -2606,12 +2647,13 @@ public class ServerManagerScreen extends DesktopShellScreen {
             return;
         }
         remoteHostEditorRequested = false;
-        closeRemoteHostPopup();
-        resetRemoteHostFields();
-        if (serverHost().browserSshHostSetup()) {
-            remoteHostType = RemoteHostType.SSH;
+        if (serverHost().controllerSshHostSetup() && remoteHostType == RemoteHostType.SSH && remoteHostEditTab == null
+                && (!remoteHostNameInput.getText().isBlank() || !remoteHostIpInput.getText().isBlank())) {
             openRemoteHostPopup(null);
-        } else showRemoteHostTypes();
+            return;
+        }
+        resetRemoteHostFields();
+        showRemoteHostTypes();
     }
 
     private Accent getDesktopIconAccent(ServerModels.ClientServerView info, boolean isCreate) {
@@ -2627,7 +2669,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
         if (button == 0) {
             if (widget.getItem() == null) {
                 if ("RECOLLAB_MARKER".equals(tabs().getActiveTab().getData())) {
-                    CollaborationScreen.open(this, "", "");
+                    if (remotelyClient.collaboration() != null) remotelyClient.collaboration().openShared(this, remotelyClient);
                     return;
                 }
                 boolean isPteroTab = tabs().getActiveTab().getData() instanceof ServerScreenHost.HostView host && host.panel();
@@ -3402,8 +3444,9 @@ public class ServerManagerScreen extends DesktopShellScreen {
         addStartAction(entries, "terminal", "Terminal", "Open Terminal", ServerScreenHost.Action.GLOBAL_TERMINAL, () -> serverHost().openGlobalTerminal(this));
         addStartAction(entries, "create", "Create Server", "Create, Install Or Import A Server", ServerScreenHost.Action.CREATE_SERVER, this::showCreateChoice);
         addStartAction(entries, "host", "Connect Host", "Connect A Remote Server Host", ServerScreenHost.Action.REMOTE_HOST, () -> serverHost().openRemoteHost(this));
-        entries.add(new StartEntry("action:controller-recovery", "Controller Recovery", "Review Interrupted Operations", StartEntry.Category.ACTIONS,
-                Identifier.icon("history.png"), this::showControllerRecovery, List.of("Review", "Interrupted", RemotelyClient.RECOVERY_SHORTCUT.display())));
+        if (remotelyClient.collaboration() != null) entries.add(new StartEntry("action:pair-server-controller", "Pair RemotelyLink",
+                "Use A Code From The Minecraft Server Terminal", StartEntry.Category.ACTIONS, Identifier.icon("ReCollab.png"), this::openPluginPairing,
+                List.of("pair", "plugin", "mod", "ReCollab")));
         setStartEntries(entries);
     }
 
@@ -3494,6 +3537,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
         addServerPopup.setRowVisibility("modpackServerRow", !isPanelTab);
         addServerPopup.setRowVisibility("relaunchedSyncServerRow", !isPanelTab);
         addServerPopup.setRowVisibility("importServerRow", !isPanelTab);
+        addServerPopup.setRowVisibility("pairServerControllerRow", remotelyClient.collaboration() != null);
         addServerPopup.setX((width - addServerPopup.getWidth()) / 2);
         addServerPopup.setY((height - addServerPopup.getHeight()) / 2);
         addServerPopup.show();
@@ -3558,10 +3602,21 @@ public class ServerManagerScreen extends DesktopShellScreen {
         builder.addRow("modpackServerRow", "", modpackServerButton);
         builder.addRow("relaunchedSyncServerRow", "", relaunchedSyncServerButton);
         builder.addRow("importServerRow", "", importServerButton);
+        if (remotelyClient.collaboration() != null) builder.addRow("pairServerControllerRow", "", new IconButton.Builder()
+                .label("Pair RemotelyLink").imagePath("ReCollab.png").onClick(() -> {
+                    addServerPopup.hide();
+                    openPluginPairing();
+                }).build());
 
         addServerPopup = builder.build();
         addServerPopup.hide();
         addDrawableChild(addServerPopup);
+    }
+
+    private void openPluginPairing() {
+        CollaborationComposition collaboration = remotelyClient.collaboration();
+        if (collaboration != null) collaboration.openPluginPairing(this, () -> selectHostTab("recollab"));
+        else new Notification("Pairing Unavailable", "ReCollab Is Unavailable", Notification.Type.WARN);
     }
 
     private void updateManagerActionControls() {
@@ -3748,7 +3803,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
             case "PTERO" -> "Pterodactyl";
             case "CALAGOPUS" -> "Calagopus";
             case "CRAFTY" -> "Crafty Controller";
-            case "SSH" -> "SSH";
+            case "SSH", "SSH_CONTROLLER", "DIRECT_CONTROLLER" -> "SSH";
             default -> "Local";
         };
         String stateValue = serverHost().state(server).name();
@@ -4038,11 +4093,12 @@ public class ServerManagerScreen extends DesktopShellScreen {
     }
 
     private void createRemoteHostPopup() {
-        boolean browserSsh = serverHost().browserSshHostSetup();
+        boolean browserSsh = serverHost().controllerSshHostSetup();
         PopupWidget.Builder types = new PopupWidget.Builder("Choose Host Type").width(300).setResizable(false);
         for (RemoteHostType type : RemoteHostType.values()) {
+            boolean available = !browserSsh || !type.panel;
             MountableButtonWidget choice = new MountableButtonWidget.Builder(type.label)
-                    .description(type.description)
+                    .description(available ? type.description : "Connect This Panel In Desktop Remotely")
                     .onClick(() -> {
                         if (remoteHostType != type) {
                             resetRemoteHostFields();
@@ -4052,8 +4108,15 @@ public class ServerManagerScreen extends DesktopShellScreen {
                         openRemoteHostPopup(null);
                     })
                     .build();
+            choice.setActive(available);
             types.addRow("", choice);
         }
+        types.addRow("", new MountableButtonWidget.Builder("RemotelyLink")
+                .description("Use A Pairing Code From The Minecraft Server Terminal")
+                .onClick(() -> {
+                    remoteHostTypePopup.hide();
+                    openPluginPairing();
+                }).build());
         remoteHostTypePopup = types.build();
         remoteHostTypePopup.hide();
         addDrawableChild(remoteHostTypePopup);
@@ -4061,8 +4124,8 @@ public class ServerManagerScreen extends DesktopShellScreen {
         PopupWidget.Builder builder = new PopupWidget.Builder("Connect Remote Host").onClose(this::closeRemoteHostPopup)
                 .width(340).setResizable(false).setAntiOutOfBound(true).setBoundOffset(header().headerSize)
                 .addTitleAction(browserSsh ? "Connect" : "Test & Add", this::onConfirmRemoteHost,
-                        browserSsh ? "Install And Pair Over Approved Public SSH" : "Test & Add", PopupWidget.TitleActionRole.PRIMARY);
-        if (browserSsh) {
+                        serverHost().browserSshHostSetup() ? "Install And Pair Over Approved Public SSH" : "Connect Over SSH", PopupWidget.TitleActionRole.PRIMARY);
+        if (serverHost().browserSshHostSetup()) {
             controllerPairing = new PopupWidget.Builder("Pair Existing Controller").width(400).setResizable(false)
                     .addRow(new PopupWidget.PopupRow.Builder("Edit The Saved SSH Host In Desktop Remotely").build())
                     .addRow(new PopupWidget.PopupRow.Builder("Choose Pair With Remotely Web").build())
@@ -4073,7 +4136,8 @@ public class ServerManagerScreen extends DesktopShellScreen {
             addDrawableChild(controllerPairing);
             builder.addTitleAction("Pair Existing Controller", this::openControllerPairing,
                     "Connect To An Installed Controller Over LAN Or Tailscale", PopupWidget.TitleActionRole.SECONDARY);
-        } else builder.addTitleAction("Back", this::showRemoteHostTypes, PopupWidget.TitleActionRole.SECONDARY);
+        }
+        builder.addTitleAction("Back", this::showRemoteHostTypes, PopupWidget.TitleActionRole.SECONDARY);
 
         remoteHostNameInput = new TextInputWidget.Builder().size(18, 18).build();
         builder.addRow("Host Name", remoteHostNameInput);
@@ -4098,15 +4162,16 @@ public class ServerManagerScreen extends DesktopShellScreen {
         builder.addRow(ROW_REMOTE_HOST_PASSPHRASE, "Passphrase", remoteHostKeyPassphraseInput);
         remoteHostHomeInput = new TextInputWidget.Builder().size(18, 18).placeholder("Leave Empty For SSH Default").build();
         builder.addRow(ROW_REMOTE_HOST_HOME, "Home Directory", remoteHostHomeInput);
-        if (browserSsh) {
+        if (serverHost().controllerSshHostSetup()) {
             remoteHostApproveRoot = new ToggleWidget.Builder().compactTrack().build();
-            builder.addRow("Allow Creation And Import In ~/remotely/instances", remoteHostApproveRoot);
+            builder.addRow(ROW_REMOTE_HOST_CREATION,
+                    serverHost().browserSshHostSetup() ? "Allow Creation And Import In ~/remotely/instances" : "Allow Creation In ~/remotely/instances", remoteHostApproveRoot);
         }
         remoteHostRegistryPathInput = new TextInputWidget.Builder().size(18, 18).placeholder("Optional File Path For Multiple Users").build();
         builder.addRow(ROW_REMOTE_HOST_REGISTRY_PATH, "Shared Registry File", remoteHostRegistryPathInput);
-        builder.addRow(ROW_REMOTE_HOST_CONTROLLER_UPDATE, "", new MountableButtonWidget.Builder("Update Controller")
-                .description("Install The Current Controller Release On This Host")
-                .onClick(() -> setupHostController(remoteHostEditTab, true)).build());
+        remoteHostUpdate = new MountableButtonWidget.Builder("Update Controller")
+                .onClick(() -> setupHostController(remoteHostEditTab, true)).build();
+        builder.addRow(ROW_REMOTE_HOST_CONTROLLER_UPDATE, "", remoteHostUpdate);
         builder.addRow(ROW_REMOTE_HOST_WEB_PAIRING, "", new MountableButtonWidget.Builder("Pair With Remotely Web")
                 .description("Make This Saved SSH Controller Available In Remotely Web")
                 .onClick(this::openWebHostPairing).build());
@@ -4120,16 +4185,16 @@ public class ServerManagerScreen extends DesktopShellScreen {
         remoteHostIpInput.addOnEnter(w -> remoteHostPopup.setFocusedWidget(isPanelHostSelected() ? remoteHostPasswordInput : remoteHostPortInput));
         remoteHostPortInput.addOnEnter(w -> {
             if (remoteHostAuthModeSwitch.getCurrentIndex() != 1) remoteHostPopup.setFocusedWidget(remoteHostPasswordInput);
-            else if (!serverHost().browserSshHostSetup()) remoteHostPopup.setFocusedWidget(remoteHostKeyPathInput);
+            else if (!serverHost().controllerSshHostSetup()) remoteHostPopup.setFocusedWidget(remoteHostKeyPathInput);
         });
         remoteHostPasswordInput.addOnEnter(w -> {
-            if (remoteHostType == RemoteHostType.CRAFTY || serverHost().browserSshHostSetup()) onConfirmRemoteHost();
+            if (remoteHostType == RemoteHostType.CRAFTY || serverHost().controllerSshHostSetup()) onConfirmRemoteHost();
             else remoteHostPopup.setFocusedWidget(isPanelHostSelected() ? remoteHostSftpPasswordInput : remoteHostHomeInput);
         });
         remoteHostSftpPasswordInput.addOnEnter(w -> onConfirmRemoteHost());
         remoteHostKeyPathInput.addOnEnter(w -> remoteHostPopup.setFocusedWidget(remoteHostKeyPassphraseInput));
         remoteHostKeyPassphraseInput.addOnEnter(w -> {
-            if (serverHost().browserSshHostSetup()) onConfirmRemoteHost();
+            if (serverHost().controllerSshHostSetup()) onConfirmRemoteHost();
             else remoteHostPopup.setFocusedWidget(remoteHostHomeInput);
         });
         remoteHostHomeInput.addOnEnter(w -> remoteHostPopup.setFocusedWidget(remoteHostRegistryPathInput));
@@ -4137,7 +4202,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
     }
 
     private void showRemoteHostTypes() {
-        remoteHostPopup.hide();
+        closeRemoteHostPopup();
         remoteHostTypePopup.centerOnOwner();
         remoteHostTypePopup.show();
     }
@@ -4245,15 +4310,16 @@ public class ServerManagerScreen extends DesktopShellScreen {
         if (host != null) {
             RemoteHostType type;
             try {
-                type = RemoteHostType.fromId(host.type());
+                type = serverHost().controllerSshHostSetup() && !host.panel() ? RemoteHostType.SSH : RemoteHostType.fromId(host.type());
             } catch (IllegalArgumentException error) {
                 Notification.error("Host Type Unavailable", error);
                 return;
             }
+            closeRemoteHostPopup();
             resetRemoteHostFields();
             remoteHostType = type;
             remoteHostNameInput.setText(host.name());
-            remoteHostUserInput.setText(host.user().isBlank() ? "root" : host.user());
+            remoteHostUserInput.setText(host.user());
             remoteHostIpInput.setText(host.address());
             remoteHostPortInput.setText(String.valueOf(host.port()));
             remoteHostAuthModeSwitch.setCurrentIndex("KEY".equalsIgnoreCase(host.authMode()) ? 1 : 0);
@@ -4265,17 +4331,24 @@ public class ServerManagerScreen extends DesktopShellScreen {
         remoteHostTypePopup.hide();
         remoteHostPopup.setTitle((host == null ? "Connect " : "Edit ") + remoteHostType.label + " Host");
         boolean editing = host != null;
-        if (remoteHostEditActions != editing) {
-            remoteHostEditActions = editing;
-            remoteHostPopup.clearTitleActions();
-            remoteHostPopup.addTitleAction(editing ? "Save" : "Test & Add", this::onConfirmRemoteHost, PopupWidget.TitleActionRole.PRIMARY);
-            if (editing) {
-                remoteHostPopup.addTitleAction("Connect Controller", () -> setupHostController(remoteHostEditTab, false), PopupWidget.TitleActionRole.SECONDARY);
-                remoteHostPopup.addTitleAction("Delete", this::onDeleteRemoteHost, PopupWidget.TitleActionRole.DESTRUCTIVE);
-            } else {
-                remoteHostPopup.addTitleAction("Back", this::showRemoteHostTypes, PopupWidget.TitleActionRole.SECONDARY);
-            }
+        boolean paired = editing && serverHost().browserSshHostSetup();
+        remoteHostPopup.clearTitleActions();
+        if (!paired) {
+            String action = editing ? "Save" : serverHost().controllerSshHostSetup() ? "Connect" : "Test & Add";
+            remoteHostPopup.addTitleAction(action, this::onConfirmRemoteHost, PopupWidget.TitleActionRole.PRIMARY);
         }
+        if (editing) {
+            if (!host.panel()) remoteHostPopup.addTitleAction("Connect Controller", () -> setupHostController(editTab, false), PopupWidget.TitleActionRole.SECONDARY);
+            remoteHostPopup.addTitleAction("Delete", () -> confirmRemoteHostRemoval(editTab, host), PopupWidget.TitleActionRole.DESTRUCTIVE);
+            var update = serverHost().sshControllerUpdateAvailability(host);
+            remoteHostUpdate.setActive(update.available());
+            remoteHostUpdate.setDescription(update.available() ? "Install The Current Controller Release On This Host" : update.reason());
+        } else {
+            if (serverHost().browserSshHostSetup()) remoteHostPopup.addTitleAction("Pair Existing Controller", this::openControllerPairing,
+                    "Connect To An Installed Controller Over LAN Or Tailscale", PopupWidget.TitleActionRole.SECONDARY);
+            remoteHostPopup.addTitleAction("Back", this::showRemoteHostTypes, PopupWidget.TitleActionRole.SECONDARY);
+        }
+        addRemoteHostConnectionRows(editTab, host);
         for (PopupWidget.PopupRow row : remoteHostPopup.getRows()) {
             if (ROW_REMOTE_HOST_IP.equals(row.id)) row.setLabel(remoteHostType.panel ? "Panel URL" : "IP Or Domain");
             if (ROW_REMOTE_HOST_PASSWORD.equals(row.id)) row.setLabel(remoteHostType == RemoteHostType.CRAFTY ? "API Token" : remoteHostType.panel ? "API Key" : "Password");
@@ -4286,18 +4359,52 @@ public class ServerManagerScreen extends DesktopShellScreen {
     }
 
     private void setupHostController(TabsManager.Tab tab, boolean update) {
-        if (tab == null || !(tab.getData() instanceof ServerScreenHost.HostView host) || host.panel() || !"SSH".equalsIgnoreCase(host.type())) {
+        if (tab == null || !(tab.getData() instanceof ServerScreenHost.HostView host) || host.panel()) {
             new Notification("Controller Unavailable", "Choose An SSH Host", Notification.Type.WARN);
             return;
         }
         closeRemoteHostPopup();
-        if (update) {
-            serverHost().hostAction(host, "update-controller").whenComplete((ignored, failure) -> {
-                if (failure != null) ScreenManager.getInstance().execute(() -> new Notification.Builder()
-                        .message(host.name() + " · SSH Controller Update Unavailable").description(rootMessage(failure)).cause(failure)
-                        .collapsedLines(1).type(Notification.Type.ERROR).build());
+        if (!update) {
+            if (serverHost().controllerSshHostSetup()) connectRemoteHostAsync(host, () -> loadServersForTab(tab));
+            else serverHost().hostAction(host, "setup-controller");
+            return;
+        }
+        var available = serverHost().sshControllerUpdateAvailability(host);
+        if (!available.available()) {
+            new Notification("Controller Update Unavailable", available.reason(), Notification.Type.WARN);
+            return;
+        }
+        if (!serverHost().controllerSshHostSetup()) {
+            serverHost().updateSshController(host, ignored -> { }).whenComplete((ignored, failure) -> {
+                if (failure != null) ScreenManager.getInstance().execute(() -> Notification.error("SSH Controller Update Failed", rootMessage(failure), failure));
             });
-        } else serverHost().hostAction(host, "setup-controller");
+            return;
+        }
+        if (isCurrentTab(tab) && tab.getData() == host) updateSshController(tab, host);
+    }
+
+    private void updateSshController(TabsManager.Tab tab, ServerScreenHost.HostView host) {
+        dismissSshUpdateOffer(tab);
+        ControllerUpdateNotice notice = new ControllerUpdateNotice("SSH", host.name(), action -> {
+            if (isCurrentTab(tab) && tab.getData() == host) action.run();
+        });
+        notice.updating("Connecting To The SSH Host");
+        serverHost().updateSshController(host, detail -> remotelyClient.getHost().execute(() -> notice.progress(detail, -1)))
+                .whenComplete((ignored, failure) -> remotelyClient.getHost().execute(() -> {
+                    if (failure instanceof Async.Cancellation) {
+                        notice.dismiss();
+                        return;
+                    }
+                    if (failure != null) {
+                        notice.paused(rootMessage(failure), failure, () -> setupHostController(tab, true));
+                        return;
+                    }
+                    notice.updated("Connected To The Current Controller Release");
+                    if (isCurrentTab(tab) && tab.getData() == host) {
+                        invalidateTab(tab);
+                        loadServersForTab(tab);
+                    }
+                }));
     }
 
     private void openWebHostPairing() {
@@ -4361,6 +4468,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
     }
 
     private void onConfirmRemoteHost() {
+        if (remoteHostEditTab != null && serverHost().browserSshHostSetup()) return;
         if (remoteHostSetup != null) return;
         TabsManager.Tab editTab = remoteHostEditTab;
         boolean isEditing = editTab != null && editTab.getData() instanceof ServerScreenHost.HostView;
@@ -4381,14 +4489,14 @@ public class ServerManagerScreen extends DesktopShellScreen {
             return;
         }
         String id = isEditing && editTab.getData() instanceof ServerScreenHost.HostView host ? host.id() : "";
-        boolean browserSsh = serverHost().browserSshHostSetup();
+        boolean browserSsh = serverHost().controllerSshHostSetup();
         boolean useKey = "KEY".equals(authMode);
         if (browserSsh) {
             String missing = null;
             if (port < 1 || port > 65535) missing = "Enter An SSH Port From 1 To 65535";
             else if (remoteHostUserInput.getText().isBlank()) missing = "Enter The SSH User Name";
-            else if (useKey && remoteHostPrivateKey.length == 0) missing = "Choose An SSH Private Key";
-            else if (!useKey && remoteHostPasswordInput.getText().isEmpty()) missing = "Enter The SSH Password";
+            else if (!isEditing && useKey && remoteHostPrivateKey.length == 0) missing = "Choose An SSH Private Key";
+            else if (!isEditing && !useKey && remoteHostPasswordInput.getText().isEmpty()) missing = "Enter The SSH Password";
             if (missing != null) {
                 new Notification("SSH Details Required", missing, Notification.Type.ERROR);
                 return;
@@ -4405,11 +4513,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
         Notification notification = (browserSsh ? notice : notice.progress(0, 100)).build();
         Async<ServerScreenHost.HostView> save;
         if (browserSsh) {
-            byte[] key = useKey ? remoteHostPrivateKey : new byte[0];
-            if (useKey) remoteHostPrivateKey = new byte[0];
-            clearRemoteHostKey();
-            remoteHostPasswordInput.setText("");
-            remoteHostKeyPassphraseInput.setText("");
+            byte[] key = useKey ? remoteHostPrivateKey.clone() : new byte[0];
             save = serverHost().setupSshHost(draft, key, remoteHostApproveRoot != null && remoteHostApproveRoot.getValue(), (fingerprint, confirm) -> {
                 if (isCurrentCallback(generation) && formGeneration == remoteHostFormGeneration) showSshFingerprint(fingerprint, confirm);
             }, status -> {
@@ -4427,7 +4531,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
                 return;
             }
             if (failure != null) {
-                if (browserSsh && failure instanceof ServerScreenHost.SshHostRouteUnavailable) {
+                if (serverHost().browserSshHostSetup() && failure instanceof ServerScreenHost.SshHostRouteUnavailable) {
                     notification.update().message("SSH Route Unavailable").description(rootMessage(failure)).type(Notification.Type.WARN)
                             .action("Pair Existing Controller", () -> {
                                 if (isCurrentCallback(generation) && formGeneration == remoteHostFormGeneration) openControllerPairing();
@@ -4443,14 +4547,21 @@ public class ServerManagerScreen extends DesktopShellScreen {
                 notification.update().description("Connecting... 100%").progress(100, 100).commit();
                 notification.update().message("Host Ready").description(host.name()).type(Notification.Type.SUCCESS).loading(false).autoSlideOut(true).commit();
                 addHostTab(host);
-                if (formGeneration == remoteHostFormGeneration) closeRemoteHostPopup();
+                if (formGeneration == remoteHostFormGeneration) {
+                    if (browserSsh) resetRemoteHostFields();
+                    closeRemoteHostPopup();
+                }
                 return;
             }
             notification.update().message("Host Ready").description(host.name()).type(Notification.Type.SUCCESS).loading(false).autoSlideOut(true).commit();
             if (tabs().getTabs().contains(editTab)) {
                 editTab.setName(host.name());
                 editTab.setData(host);
-                if (editTab == tabs().getActiveTab()) scheduleStatusPolling();
+                if (editTab == tabs().getActiveTab()) {
+                    invalidateTab(editTab);
+                    loadServersForTab(editTab);
+                    scheduleStatusPolling();
+                }
             }
             if (formGeneration == remoteHostFormGeneration) closeRemoteHostPopup();
         }));
@@ -4502,34 +4613,38 @@ public class ServerManagerScreen extends DesktopShellScreen {
         boolean usePanel = isPanelHostSelected();
         boolean useSftp = usePanel && remoteHostType != RemoteHostType.CRAFTY;
         boolean useKey = !usePanel && remoteHostAuthModeSwitch != null && remoteHostAuthModeSwitch.getCurrentIndex() == 1;
-        boolean browserSsh = serverHost().browserSshHostSetup();
+        boolean browserSsh = serverHost().controllerSshHostSetup();
+        boolean paired = remoteHostEditTab != null && serverHost().browserSshHostSetup();
         if (remoteHostPopup != null) {
-            remoteHostPopup.setRowVisibility(ROW_REMOTE_HOST_USER, !usePanel);
+            remoteHostPopup.setRowVisibility(ROW_REMOTE_HOST_USER, !usePanel && !paired);
             remoteHostPopup.setRowVisibility(ROW_REMOTE_HOST_IP, true);
             remoteHostPopup.setRowVisibility(ROW_REMOTE_HOST_PORT, !usePanel);
-            remoteHostPopup.setRowVisibility(ROW_REMOTE_HOST_PASSWORD, usePanel || !useKey);
-            remoteHostPopup.setRowVisibility(ROW_REMOTE_HOST_AUTH_MODE, !usePanel);
+            remoteHostPopup.setRowVisibility(ROW_REMOTE_HOST_PASSWORD, !paired && (usePanel || !useKey));
+            remoteHostPopup.setRowVisibility(ROW_REMOTE_HOST_AUTH_MODE, !usePanel && !paired);
             remoteHostPopup.setRowVisibility(ROW_REMOTE_HOST_SFTP_PASSWORD, useSftp);
             remoteHostPopup.setRowVisibility(ROW_REMOTE_HOST_KEY_PATH, useKey && !browserSsh);
-            remoteHostPopup.setRowVisibility(ROW_REMOTE_HOST_KEY_UPLOAD, useKey && browserSsh);
-            remoteHostPopup.setRowVisibility(ROW_REMOTE_HOST_PASSPHRASE, useKey);
+            remoteHostPopup.setRowVisibility(ROW_REMOTE_HOST_KEY_UPLOAD, useKey && browserSsh && !paired);
+            remoteHostPopup.setRowVisibility(ROW_REMOTE_HOST_PASSPHRASE, useKey && !paired);
             remoteHostPopup.setRowVisibility(ROW_REMOTE_HOST_REGISTRY_PATH, !usePanel && !browserSsh);
             remoteHostPopup.setRowVisibility(ROW_REMOTE_HOST_HOME, !usePanel && !browserSsh);
             remoteHostPopup.setRowVisibility(ROW_REMOTE_HOST_CONTROLLER_UPDATE, !usePanel && remoteHostEditTab != null);
+            remoteHostPopup.setRowVisibility(ROW_REMOTE_HOST_CREATION, remoteHostEditTab == null);
             remoteHostPopup.setRowVisibility(ROW_REMOTE_HOST_WEB_PAIRING, remoteHostType == RemoteHostType.SSH
                     && remoteHostEditTab != null && serverHost().supportsWebHostPairing());
         }
+        remoteHostNameInput.setActive(!paired);
+        remoteHostIpInput.setActive(!paired);
         if (remoteHostUserInput != null) {
-            remoteHostUserInput.setActive(!usePanel);
-            remoteHostUserInput.setVisible(!usePanel);
+            remoteHostUserInput.setActive(!usePanel && !paired);
+            remoteHostUserInput.setVisible(!usePanel && !paired);
         }
         if (remoteHostPortInput != null) {
-            remoteHostPortInput.setActive(!usePanel);
+            remoteHostPortInput.setActive(!usePanel && !paired);
             remoteHostPortInput.setVisible(!usePanel);
         }
         if (remoteHostPasswordInput != null) {
-            remoteHostPasswordInput.setActive(usePanel || !useKey);
-            remoteHostPasswordInput.setVisible(usePanel || !useKey);
+            remoteHostPasswordInput.setActive(!paired && (usePanel || !useKey));
+            remoteHostPasswordInput.setVisible(!paired && (usePanel || !useKey));
         }
         if (remoteHostSftpPasswordInput != null) {
             remoteHostSftpPasswordInput.setActive(useSftp);
@@ -4552,8 +4667,8 @@ public class ServerManagerScreen extends DesktopShellScreen {
             remoteHostHomeInput.setVisible(!usePanel && !browserSsh);
         }
         if (remoteHostAuthModeSwitch != null) {
-            remoteHostAuthModeSwitch.setActive(!usePanel);
-            remoteHostAuthModeSwitch.setVisible(!usePanel);
+            remoteHostAuthModeSwitch.setActive(!usePanel && !paired);
+            remoteHostAuthModeSwitch.setVisible(!usePanel && !paired);
         }
     }
 
@@ -4561,8 +4676,20 @@ public class ServerManagerScreen extends DesktopShellScreen {
         return remoteHostType.panel;
     }
 
-    private void onDeleteRemoteHost() {
-        onDeleteRemoteHost(remoteHostEditTab);
+    private void confirmRemoteHostRemoval(TabsManager.Tab tab, ServerScreenHost.HostView host) {
+        if (!serverHost().controllerSshHostSetup()) {
+            onDeleteRemoteHost(tab);
+            return;
+        }
+        closeRemoteHostPopup();
+        remoteHostActionPopup = new PopupWidget.Builder(serverHost().sshHostRemovalPrompt(host)).width(340).setResizable(false)
+                .onClose(this::closeRemoteHostPopup)
+                .addRow(new PopupWidget.PopupRow.Builder(serverHost().sshHostRemovalDetail()).build())
+                .addTitleAction("Remove Host", () -> {
+                    closeRemoteHostPopup();
+                    if (isCurrentTab(tab) && tab.getData() == host) onDeleteRemoteHost(tab);
+                }, PopupWidget.TitleActionRole.DESTRUCTIVE).build();
+        remoteHostActionPopup.centerOnOwner().show();
     }
 
     private void onDeleteRemoteHost(TabsManager.Tab editTab) {
@@ -4625,20 +4752,17 @@ public class ServerManagerScreen extends DesktopShellScreen {
         remoteHostEditTab = null;
         closeWebHostPairing();
         if (controllerPairing != null) controllerPairing.hide();
-        if (remoteHostConnectionPopup != null) {
-            remoteHostConnectionPopup.hide();
-            remoteHostConnectionPopup = null;
+        if (remoteHostActionPopup != null) {
+            remoteHostActionPopup.hide();
+            remoteHostActionPopup = null;
         }
-        if (serverHost().browserSshHostSetup()) {
+        if (serverHost().controllerSshHostSetup()) {
             if (remoteHostSetup != null) {
                 Async<ServerScreenHost.HostView> setup = remoteHostSetup;
                 remoteHostSetup = null;
                 setup.cancel();
             }
             hideSshFingerprint();
-            clearRemoteHostKey();
-            if (remoteHostPasswordInput != null) remoteHostPasswordInput.setText("");
-            if (remoteHostKeyPassphraseInput != null) remoteHostKeyPassphraseInput.setText("");
         }
         if (remoteHostPopup != null) remoteHostPopup.hide();
         if (remoteHostTypePopup != null) remoteHostTypePopup.hide();
@@ -4667,8 +4791,12 @@ public class ServerManagerScreen extends DesktopShellScreen {
 
     @Override
     public void removed() {
-        if (serverHost().browserSshHostSetup()) closeRemoteHostPopup();
-        else closeWebHostPairing();
+        if (serverHost().controllerSshHostSetup()) {
+            closeRemoteHostPopup();
+            clearRemoteHostKey();
+            if (remoteHostPasswordInput != null) remoteHostPasswordInput.setText("");
+            if (remoteHostKeyPassphraseInput != null) remoteHostKeyPassphraseInput.setText("");
+        } else closeWebHostPairing();
         watchStatus(false);
         clearRefreshFailures();
         StartSources sources = searchSources;
@@ -4774,6 +4902,8 @@ public class ServerManagerScreen extends DesktopShellScreen {
             collaborationNoServersIcon.setY(height / 4);
             pteroNoServersIcon.setX(width / 2 - (pteroNoServersIcon.getWidth() / 2));
             pteroNoServersIcon.setY(height / 4);
+            sshNoServersIcon.setX(width / 2 - (sshNoServersIcon.getWidth() / 2));
+            sshNoServersIcon.setY(height / 4);
             pteroInfo.setX(width / 2 - (pteroInfo.getWidth() / 2));
             pteroInfo.setY(pteroNoServersIcon.getY() + pteroNoServersIcon.getHeight() + (12 * 5));
         }

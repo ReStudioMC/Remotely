@@ -30,6 +30,8 @@ public class ServerJvmSettingsController {
     private TextInputWidget jvmArgsInput;
     private DoubleSliderWidget processorSlider;
     private DropDownWidget<RuntimeOption> runtimeDropdown;
+    private final Runnable localRuntimesChanged = this::refreshLocalRuntimes;
+    private boolean observingLocalRuntimes;
     private boolean runtimeLoading;
     private long projection;
 
@@ -39,17 +41,7 @@ public class ServerJvmSettingsController {
         refreshJvmArgs();
         if (runtimeDropdown != null) {
             ServerJvmSettingsProvider current = provider();
-            RuntimeOption fallback = new RuntimeOption(current.remote() ? "Auto-install compatible Java" : "Auto-detect (Default)", null, 0);
-            List<RuntimeOption> runtimes = new ArrayList<>();
-            runtimes.add(fallback);
-            runtimes.addAll(current.remote() ? remoteRuntimes() : current.runtimes());
-            String path = current.remote() ? parseRemoteJavaPath(getJvmArgs()) : parseJavaPath(getJvmArgs());
-            RuntimeOption selected = runtimes.stream().filter(runtime -> Objects.equals(runtime.path(), path)).findFirst().orElse(null);
-            if (selected == null && path != null) {
-                selected = new RuntimeOption("Configured Java", path, 0);
-                runtimes.add(selected);
-            }
-            runtimeDropdown.setItems(runtimes, selected == null ? fallback : selected);
+            setRuntimeOptions(current.remote() ? remoteRuntimes() : current.runtimes(), current.remote());
         }
         runtimeLoading = false;
         if (setting != null && (setting.hasFocusedInput() || setting.hasPendingChanges() || processorSlider != null && processorSlider.hasCollaborationState())) return;
@@ -157,6 +149,10 @@ public class ServerJvmSettingsController {
                 builder.addRow(new PopupWidget.PopupRow.Builder("Manual Remote Java Path", remoteJavaInput)
                         .description(manualPath.reason()).build());
             } else {
+                if (!observingLocalRuntimes) {
+                    observingLocalRuntimes = true;
+                    provider.observeLocalRuntimes(localRuntimesChanged);
+                }
                 List<RuntimeOption> runtimes = new ArrayList<>();
                 RuntimeOption defaultRuntime = new RuntimeOption("Auto-detect (Default)", null, 0);
                 runtimes.add(defaultRuntime);
@@ -301,6 +297,29 @@ public class ServerJvmSettingsController {
         }
     }
 
+    private void refreshLocalRuntimes() {
+        List<RuntimeOption> runtimes;
+        try { runtimes = provider().runtimes(); }
+        catch (IllegalStateException unavailable) { return; }
+        ScreenManager.getInstance().execute(() -> {
+            if (runtimeDropdown != null && !provider().remote()) setRuntimeOptions(runtimes, false);
+        });
+    }
+
+    private void setRuntimeOptions(List<RuntimeOption> available, boolean remote) {
+        RuntimeOption fallback = new RuntimeOption(remote ? "Auto-install compatible Java" : "Auto-detect (Default)", null, 0);
+        List<RuntimeOption> runtimes = new ArrayList<>();
+        runtimes.add(fallback);
+        runtimes.addAll(available);
+        String path = remote ? parseRemoteJavaPath(getJvmArgs()) : parseJavaPath(getJvmArgs());
+        RuntimeOption selected = runtimes.stream().filter(runtime -> Objects.equals(runtime.path(), path)).findFirst().orElse(null);
+        if (selected == null && path != null) {
+            selected = new RuntimeOption("Configured Java", path, 0);
+            runtimes.add(selected);
+        }
+        runtimeDropdown.setItems(runtimes, selected == null ? fallback : selected);
+    }
+
     private void refreshRemoteRuntimes() {
         if (runtimeLoading) return;
         runtimeLoading = true;
@@ -313,17 +332,7 @@ public class ServerJvmSettingsController {
                     if (runtimeDropdown == null) return;
                     runtimeDropdown.setHint(failure == null ? "" : "Remote Java Runtimes Could Not Load");
                     if (failure != null) return;
-                    List<RuntimeOption> runtimes = new ArrayList<>();
-                    RuntimeOption fallback = new RuntimeOption("Auto-install compatible Java", null, 0);
-                    runtimes.add(fallback);
-                    runtimes.addAll(available);
-                    String path = parseRemoteJavaPath(getJvmArgs());
-                    RuntimeOption selected = runtimes.stream().filter(runtime -> Objects.equals(runtime.path(), path)).findFirst().orElse(null);
-                    if (selected == null && path != null) {
-                        selected = new RuntimeOption("Configured Java", path, 0);
-                        runtimes.add(selected);
-                    }
-                    runtimeDropdown.setItems(runtimes, selected == null ? fallback : selected);
+                    setRuntimeOptions(available, true);
                 }));
     }
 

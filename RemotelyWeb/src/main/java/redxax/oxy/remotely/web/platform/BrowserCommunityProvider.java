@@ -83,6 +83,11 @@ public final class BrowserCommunityProvider implements ReStudioCommunityProvider
     }
 
     @Override
+    public Async<String> claimPluginController(String code) {
+        return client.claimPluginController(code);
+    }
+
+    @Override
     public boolean isAuthenticated() {
         return client.isAuthenticated();
     }

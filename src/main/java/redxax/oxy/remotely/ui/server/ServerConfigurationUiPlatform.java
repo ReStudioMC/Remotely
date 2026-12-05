@@ -29,6 +29,8 @@ public interface ServerConfigurationUiPlatform {
 
     boolean linkedModpack();
 
+    default boolean managesLauncher() { return true; }
+
     VersionSettingsTarget versionTarget();
 
     VersionSettingsCatalog versionCatalog();

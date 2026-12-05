@@ -34,9 +34,9 @@ class BrowserManagerCapabilityTest {
             assertFalse(availability.reason().isBlank());
         }
         assertTrue(BrowserServerScreenHost.remoteHostAvailability(true, false, true).available());
-        assertEquals("SSH Host Setup Requires The Owner Account",
+        assertEquals("Host Setup Requires The Owner Account",
                 BrowserServerScreenHost.remoteHostAvailability(true, true, true).reason());
-        assertEquals("Reconnect Your Account To Add An SSH Host",
+        assertEquals("Reconnect Your Account To Add A Host",
                 BrowserServerScreenHost.remoteHostAvailability(true, false, false).reason());
     }
 

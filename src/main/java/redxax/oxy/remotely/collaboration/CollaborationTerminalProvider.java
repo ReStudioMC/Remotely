@@ -64,7 +64,7 @@ public final class CollaborationTerminalProvider implements TerminalSessionProvi
         for (Output output : listeners) output.deliver(text, bytes);
     }
 
-    void failed(String reason) {
+    public void failed(String reason) {
         if (closed || !target.active()) return;
         if (reason.isBlank() || reason.length() > 200) throw new IllegalArgumentException("Console Failure Is Invalid");
         List<Output> listeners;

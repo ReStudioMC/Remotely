@@ -213,6 +213,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         EULA,
         SERVER_JAR,
         FORGE_SETUP,
+        JAVA_RUNTIME,
         START_SCRIPT
     }
 
@@ -658,10 +659,9 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         if (resourcePoolController != null) {
             resourcePoolController.dispose();
         }
-        TaskScheduler poolScheduler = remotelyClient == null || remotelyClient.getComposition() == null
-                ? TaskScheduler.unavailable() : remotelyClient.getComposition().scheduler();
-        resourcePoolController = remotelyClient == null ? null : new ResourcePoolController(
-                remotelyClient.getApiClient(), poolScheduler, () -> screenHost().accountIdentity().subjectId());
+        var poolApi = remotelyClient == null ? null : remotelyClient.getApiClient();
+        resourcePoolController = poolApi == null ? null : new ResourcePoolController(poolApi, remotelyClient.getComposition().scheduler(),
+                () -> screenHost().accountIdentity().subjectId());
         if (resourcePoolController != null) {
             resourcePoolController.listen(snapshot -> screenHost().application().execute(() -> applyResourcePool(snapshot)));
         }
@@ -975,6 +975,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
     protected void setupHeader(){
         header().addRight("close.png", this::closeScreen, "Close");
         if (screenHost().supports(ServerScreenHost.Action.RESYNC_STUDIO)) header().addRight("ReSync.png", this::openReSyncStudio, "ReSync");
+        if (screenHost().collaboration() != null || screenHost().supports(ServerScreenHost.Action.WORLD)) header().addRight("map.png", this::openInstanceWorlds, "View World Map");
         if (screenHost().supports(ServerScreenHost.Action.FILE_EXPLORER)) header().addRight("explorer.png", this::exploreInstanceFiles, "File Explorer");
         if (screenHost().supports(ServerScreenHost.Action.SERVER_CONFIGURATION)) header().addRight("edit.png", this::openInstanceSettings, "Server Settings");
         if (screenHost().supports(ServerScreenHost.Action.DEVELOPMENT)) header().addRight("merge.png", this::openDevModeScreen, "Development");
@@ -1568,6 +1569,16 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
             }
             serverViews.put(stamp, next);
             context.serverViewDirty = false;
+            ServerModels.ClientServerView shared = next.server();
+            if (CollaborationComposition.isGuest(target) && shared != null && !developmentTabs.containsKey(context)) {
+                tabContexts.entrySet().stream().filter(entry -> entry.getValue() == context).findFirst().ifPresent(entry -> {
+                    TabsManager.Tab tab = entry.getKey();
+                    String name = shared.name;
+                    if (name != null && !name.isBlank() && !Objects.equals(tab.getName(), name)) tab.setName(name);
+                    Identifier icon = host.iconProvider().getQuickIconId(host.iconTarget(shared));
+                    if (icon != null) tab.setIcon(icon);
+                });
+            }
             if (getActiveContext() == context) {
                 bindCapabilityListener(context, next.server());
                 onStateChanged(next.state(), false);
@@ -1716,6 +1727,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         header().setButtonVisible("steve.png", server && !screenHost().collaborationResourceId(target).isBlank());
         header().setButtonVisible("history.png", target != null && recoveryActionAvailable(detailsTarget(target)));
         header().setButtonVisible("ReSync.png", server && serverActionAvailable(serverView, ServerScreenHost.Action.RESYNC_STUDIO));
+        header().setButtonVisible("map.png", screenHost().collaborationWorldMapAvailable(serverView));
         header().setButtonVisible("explorer.png", serverView != null && serverActionAvailable(serverView, ServerScreenHost.Action.FILE_EXPLORER)
                 && knownCapabilities(context).availability(serverView, ServerUiCapabilityProvider.Capability.FILES).available());
         header().setButtonVisible("edit.png", serverView != null && serverActionAvailable(serverView, ServerScreenHost.Action.SERVER_CONFIGURATION));
@@ -2135,6 +2147,10 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
             ViewEntry active = context.views.isEmpty() ? null
                     : context.views.get(Math.clamp(context.selectedViewIndex, 0, context.views.size() - 1));
             onViewChanged(context, active);
+            if (context instanceof ServerTabStatusContext status) {
+                status.capabilitiesChanged();
+                if (context == getActiveContext()) refreshActiveStatusBarResources();
+            }
         });
         context.capabilityListener = listener;
         provider.addCapabilityListener(listener);
@@ -2147,16 +2163,17 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         Object target = development == null ? context.instance : development.remote;
         String previousName = detailsTarget(target).name();
         String name = tab.getName();
-        screenHost().renameInstance(target, name)
-                .exceptionally(failure -> {
+        CollaborationGuestTarget guest = screenHost().collaborationGuest(target);
+        (guest == null ? screenHost().renameInstance(target, name) : guest.rename(name))
+                .whenComplete((ignored, failure) -> {
                     screenHost().application().execute(() -> {
                         if (tabContexts.get(tab) == context) {
-                            tab.setName(previousName);
+                            if (failure != null) tab.setName(previousName);
+                            else if (guest != null && guest.active()) tab.setName(guest.name());
                             persistTerminalState();
                         }
-                        host().notify("Rename Failed", message(failure), ReSyncNotificationLevel.WARN, failure);
+                        if (failure != null) host().notify("Rename Failed", message(failure), ReSyncNotificationLevel.WARN, failure);
                     });
-                    return null;
                 });
         persistTerminalState();
     }
@@ -2460,6 +2477,10 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
             for (FileExplorerProviders.Root root : serverRoots) {
                 if (root.context() instanceof ServerModels.ClientServerView) continue;
                 addTerminalServer(builder, root.context(), root.name(), root.path().toString(), root.icon(), serverIds);
+            }
+            for (ServerModels.ClientServerView server : screenHost().connectedSshTerminalServers()) {
+                addTerminalServer(builder, server, server.name, server.nodeName,
+                        screenHost().iconProvider().getQuickIconId(screenHost().iconTarget(server)), serverIds);
             }
             builder.endBatch();
             serversRequest.whenComplete((servers, serverFailure) -> screenHost().application().execute(() -> {
@@ -3307,7 +3328,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
             String description = issueDescription(check, target, repairing, knownOwner);
             String icon = switch (target) {
                 case EULA -> "info.png";
-                case SERVER_JAR, FORGE_SETUP -> "java.png";
+                case SERVER_JAR, FORGE_SETUP, JAVA_RUNTIME -> "java.png";
                 case START_SCRIPT -> "script.png";
                 case NONE -> check.id().equals("network:server-port") ? "reverse.png" : "report.png";
             };
@@ -3322,6 +3343,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
                     String label = switch (target) {
                         case EULA -> "Accept EULA";
                         case FORGE_SETUP -> "Set Up Forge";
+                        case JAVA_RUNTIME -> "Install Java";
                         case START_SCRIPT -> "Fix Startup";
                         default -> "Repair";
                     };
@@ -3357,6 +3379,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
             if (repairing) return switch (target) {
                 case EULA -> "Accepting EULA";
                 case FORGE_SETUP -> "Setting Up Forge";
+                case JAVA_RUNTIME -> "Installing Java On The Host";
                 default -> "Repairing";
             };
             if (check.state() != ServerHealth.CheckState.FAILED) return "Could Not Verify";
@@ -3367,7 +3390,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
             return switch (target) {
                 case EULA -> "Accept To Launch";
                 case FORGE_SETUP -> "Forge Needs To Be Installed";
-                case SERVER_JAR, START_SCRIPT -> "Required To Launch";
+                case SERVER_JAR, START_SCRIPT, JAVA_RUNTIME -> "Required To Launch";
                 case NONE -> "Check Failed";
             };
         }
@@ -3466,6 +3489,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
             case "minecraft:eula" -> ServerHealthRepair.EULA;
             case "minecraft:server-jar" -> ServerHealthRepair.SERVER_JAR;
             case "minecraft:forge-installation" -> ServerHealthRepair.FORGE_SETUP;
+            case "minecraft:java-runtime" -> ServerHealthRepair.JAVA_RUNTIME;
             case "startup" -> ServerHealthRepair.START_SCRIPT;
             default -> ServerHealthRepair.NONE;
         };
@@ -3485,6 +3509,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
             case EULA -> "eula";
             case SERVER_JAR -> "server-jar";
             case FORGE_SETUP, START_SCRIPT -> "start-script";
+            case JAVA_RUNTIME -> "java-runtime";
             case NONE -> "";
         };
     }
@@ -3551,6 +3576,11 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
     private void exploreInstanceFiles(){
         Object target = ensureSidecar();
         if (target != null) screenHost().openFileExplorer(this, screenHost().serverView(target));
+    }
+
+    private void openInstanceWorlds() {
+        Object target = ensureSidecar();
+        if (target != null) screenHost().openWorld(this, screenHost().serverView(target));
     }
 
     private void openReSyncStudio(){
@@ -4128,6 +4158,11 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         MetricsRequest request = statusCtx.tryStartRequest(nowMs);
         if (request == null) return;
         Object target = ctx.instance;
+        if (!statusCtx.metricsAvailable()) {
+            clearStatusMetrics(ctx, statusCtx);
+            statusCtx.finishRequest(request);
+            return;
+        }
         long generation = terminalViewGeneration;
         readServer(() -> screenHost().serverView(target) == null ? Async.completed(null)
                 : screenHost().metrics(remotelyClient.getApiClient(), target)).whenComplete((metrics, failure) ->
@@ -4137,7 +4172,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
                         statusCtx.finishRequest(request);
                         return;
                     }
-                    if (failure == null && metrics != null && !isInactiveMetricsState(ctx.instance)) {
+                    if (failure == null && metrics != null && statusCtx.metricsAvailable() && !isInactiveMetricsState(ctx.instance)) {
                         reportSharedMetrics(target, metrics.memoryBytes() > 0 || metrics.uptimeMs() > 0 ? "Received Values" : "Received Empty Values");
                         ctx.metrics = metrics;
                         statusCtx.update(metrics);
@@ -4197,6 +4232,11 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         int cpu = (int) Math.clamp(Math.round(metrics.cpuPercent()), 0L, (long) Integer.MAX_VALUE);
         screenHost().application().updateServerActivityMetrics(context.instance, metrics.players(), metrics.maxPlayers(),
                 metrics.uptimeMs(), cpu, toMegabytes(metrics.memoryBytes()), toMegabytes(metrics.memoryLimitBytes()));
+    }
+
+    private static String formatCpuPercent(double percent) {
+        if (percent > 0 && percent < 0.01) return "<0.01%";
+        return String.format(Locale.ROOT, percent > 0 && percent < 1 ? "%.2f%%" : "%.0f%%", percent);
     }
 
     private static int toMegabytes(long bytes) {
@@ -4651,7 +4691,6 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         private IconButton networkWidget;
         private Object statusTarget;
         private String connectionInfo = "Loading...";
-        private String connectionLabel = connectionInfo;
         private long copiedUntilMs;
         private long copyActionToken;
         private boolean connectionRequestInFlight;
@@ -4662,6 +4701,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         private long lastNetworkRequestAtMs;
         private NetworkOverviewProvider.OverviewState networkState;
         private final MetricsRequestGate metricsRequests = new MetricsRequestGate();
+        private boolean metricsAdvertised;
 
         private ServerTabStatusContext(Object instance, Object id) {
             super(instance, id);
@@ -4683,13 +4723,13 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
             connectionRequestInFlight = false;
             lastConnectionRequestAtMs = 0;
             connectionInfo = "Loading...";
-            connectionLabel = connectionInfo;
             copiedUntilMs = 0;
             copyActionToken++;
             networkRequestSequence++;
             networkRequestInFlight = false;
             lastNetworkRequestAtMs = 0;
             networkState = null;
+            metricsAdvertised = metricsAvailable();
         }
 
         @Override
@@ -4701,13 +4741,14 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         public void setupStatusBar(StatusBarBuilder builder) {
             resetTarget();
             if (connectionWidget == null) {
-                connectionWidget = new IconButton.Builder().imagePath("clipboard.png").label(connectionLabel)
+                connectionWidget = new IconButton.Builder().imagePath("clipboard.png").label(connectionInfo)
                         .hint("Click To Copy").autoWidthOnTextChange(true).size(0, 14).iconSize(12).iconPadding(2)
                         .transparent(true).animateElevation(false).entranceAnimation(false).elevateOnFocused(false).build();
             }
             if (uptimeWidget == null) uptimeWidget = statusButton("Uptime: -");
             if (cpuWidget == null) cpuWidget = statusButton("Cpu: -");
             if (ramWidget == null) ramWidget = statusButton("Ram: -");
+            if (!metricsAvailable()) clearMetrics();
             if (networkWidget == null) {
                 networkWidget = new IconButton.Builder().imagePath("velocity.png").label("")
                         .hint("Network").autoWidthOnTextChange(true).size(0, 14).iconSize(12).iconPadding(2)
@@ -4729,7 +4770,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
 
         private void refreshConnectionInfo(long nowMs) {
             resetTarget();
-            if (access() != null) {
+            if (access() != null || !addressAvailable()) {
                 if (connectionRequestInFlight) connectionRequestSequence++;
                 connectionRequestInFlight = false;
                 lastConnectionRequestAtMs = 0;
@@ -4757,8 +4798,6 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         private void updateConnectionInfo(String value) {
             connectionInfo = value == null || value.isBlank() ? "Unknown" : value.endsWith(":25565")
                     ? value.substring(0, value.length() - 6) : value;
-            connectionLabel = connectionInfo.endsWith(".dev.reproxy.link:25655")
-                    ? connectionInfo.substring(0, connectionInfo.length() - ":25655".length()) : connectionInfo;
             updateConnectionWidget();
         }
 
@@ -4776,16 +4815,24 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
             if (connectionWidget == null) return;
             ServerTerminalPlatform.Access access = access();
             if (access != null) {
+                connectionWidget.setVisible(true);
                 connectionWidget.setMessage(access.message());
                 connectionWidget.setIcon("ReCollab.png");
                 connectionWidget.setHint(access.message());
                 connectionWidget.setOnClick(null);
                 return;
             }
+            CollaborationGuestTarget guest = screenHost().collaborationGuest(target());
+            if (!addressAvailable() || guest != null && guest.pluginController() && "Unknown".equals(connectionInfo)) {
+                connectionWidget.setVisible(false);
+                connectionWidget.setOnClick(null);
+                return;
+            }
+            connectionWidget.setVisible(true);
             boolean copied = System.currentTimeMillis() < copiedUntilMs;
             String address = connectionInfo;
             Object target = target();
-            connectionWidget.setMessage(copied ? "Copied" : connectionLabel);
+            connectionWidget.setMessage(copied ? "Copied" : address);
             connectionWidget.setIcon(copied ? "checkmark.png" : "clipboard.png");
             connectionWidget.setHint("Click To Copy");
             connectionWidget.setOnClick("Unknown".equals(connectionInfo) || "Loading...".equals(connectionInfo) ? null : () -> {
@@ -4869,15 +4916,48 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
             metricsRequests.invalidate();
         }
 
+        private boolean addressAvailable() {
+            if (!CollaborationComposition.isGuest(target())) return true;
+            CollaborationGuestTarget guest = screenHost().collaborationGuest(target());
+            return guest != null && guest.connectionInfoAvailable();
+        }
+
+        private boolean metricsAvailable() {
+            if (!CollaborationComposition.isGuest(target())) return true;
+            CollaborationGuestTarget guest = screenHost().collaborationGuest(target());
+            return guest != null && guest.capabilities().availability(guest.view(), ServerUiCapabilityProvider.Capability.RESOURCES).available();
+        }
+
+        private void capabilitiesChanged() {
+            updateConnectionWidget();
+            boolean available = metricsAvailable();
+            if (available == metricsAdvertised) return;
+            metricsAdvertised = available;
+            metricsRequests.invalidate();
+            metricsRequests.lastRequestAtMs = 0;
+            clearStatusMetrics(this, this);
+        }
+
         private void update(ServerScreenHost.ServerMetrics usage) {
             if (usage == null) return;
-            if (uptimeWidget != null) uptimeWidget.setMessage("Uptime: " + formatUptime(usage.uptimeMs()));
-            if (cpuWidget != null) cpuWidget.setMessage("CPU: " + String.format(Locale.ROOT, "%.0f%%", usage.cpuPercent()));
+            if (cpuWidget != null) cpuWidget.setVisible(true);
+            if (ramWidget != null) ramWidget.setVisible(true);
+            if (uptimeWidget != null) {
+                uptimeWidget.setMessage("Uptime: " + formatUptime(usage.uptimeMs()));
+                uptimeWidget.setHint("");
+            }
+            if (cpuWidget != null) cpuWidget.setMessage("CPU: " + formatCpuPercent(usage.cpuPercent()));
             if (ramWidget != null) ramWidget.setMessage("RAM: " + formatBytes(usage.memoryBytes()) + (usage.memoryLimitBytes() > 0 ? "/" + formatBytes(usage.memoryLimitBytes()) : ""));
         }
 
         private void clearMetrics() {
-            if (uptimeWidget != null) uptimeWidget.setMessage("Uptime: -");
+            boolean available = metricsAvailable();
+            if (cpuWidget != null) cpuWidget.setVisible(available);
+            if (ramWidget != null) ramWidget.setVisible(available);
+            if (uptimeWidget != null) {
+                uptimeWidget.setMessage(available ? "Uptime: -" : "Metrics Unavailable");
+                uptimeWidget.setHint(available ? "" : "This Session Does Not Provide Uptime, CPU Or Memory Usage");
+            }
             if (cpuWidget != null) cpuWidget.setMessage("CPU: -");
             if (ramWidget != null) ramWidget.setMessage("RAM: -");
         }
@@ -4913,7 +4993,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         List<String> info = new ArrayList<>();
         if (context.metrics != null) {
             info.add("Uptime: " + formatUptime(context.metrics.uptimeMs()));
-            info.add("CPU: " + Math.round(context.metrics.cpuPercent()) + "%");
+            info.add("CPU: " + formatCpuPercent(context.metrics.cpuPercent()));
             info.add("Players: " + context.metrics.players() + (context.metrics.maxPlayers() > 0 ? "/" + context.metrics.maxPlayers() : ""));
         }
         ServerView view = knownView(context);

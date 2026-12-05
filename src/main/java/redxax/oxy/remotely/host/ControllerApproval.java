@@ -19,7 +19,6 @@ import restudio.rebase.reproxy.ReProxyModels.Connection;
 import restudio.rebase.util.ssh.SshControllerConnection;
 
 import java.time.Instant;
-import java.time.temporal.ChronoUnit;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
@@ -41,6 +40,7 @@ final class ControllerApproval {
     private final String workspace;
     private final SshControllerConnection peer;
     private final ServerCollaborationClient cloud;
+    private final AsyncReStudioApiClient api;
     private final ControllerOwnerPairing pairing;
     private final Supplier<String> owner;
     private final Function<Consent, CompletableFuture<Boolean>> consent;
@@ -55,6 +55,7 @@ final class ControllerApproval {
         this.workspace = Objects.requireNonNull(workspace);
         this.peer = peer;
         this.cloud = Objects.requireNonNull(cloud);
+        this.api = Objects.requireNonNull(api);
         this.owner = Objects.requireNonNull(owner);
         this.consent = Objects.requireNonNull(consent);
         this.active = Objects.requireNonNull(active);
@@ -283,7 +284,7 @@ final class ControllerApproval {
         return current.thenCompose(valid -> {
             require(expected, registered.ownerId());
             if (valid) return CompletableFuture.completedFuture(new ControllerOwnerPairing.Granted(snapshot.device(), existing.orElseThrow()));
-            return pairing.grant(device, registered, scope, expires(), plan -> {
+            return deadline(expected, registered.ownerId()).thenCompose(expires -> pairing.grant(device, registered, scope, expires, plan -> {
                 require(expected, registered.ownerId());
                 if (!snapshot.device().deviceId().toString().equals(plan.deviceId()) || !snapshot.device().revision().equals(plan.deviceRevision())
                         || !registered.resourceId().equals(plan.resourceId()) || !scope.grantId().equals(plan.id()) || !scope.scope().equals(plan.scope())
@@ -291,7 +292,7 @@ final class ControllerApproval {
                     throw new SecurityException("The Requested ReProxy Grant Changed");
                 }
                 return startApproved ? CompletableFuture.completedFuture(true) : approveProxy.apply(plan.expiresAt());
-            });
+            }));
         });
     }
 
@@ -336,14 +337,14 @@ final class ControllerApproval {
             ControllerDeviceAccess.Identity hostingDevice, CompletableFuture<Hosting> result) {
         require(expected, registered.ownerId());
         ControllerDeviceFeature.ScopeApproval scope = new ControllerDeviceFeature.ScopeApproval(UUID.randomUUID().toString(), "HOST_COLLABORATION", null, null);
-        return pairing.grant(device, registered, scope, expires(), plan -> {
+        return deadline(expected, registered.ownerId()).thenCompose(expires -> pairing.grant(device, registered, scope, expires, plan -> {
             requirePreparation(result);
             require(expected, registered.ownerId());
             if (!hostingDevice.deviceId().toString().equals(plan.deviceId()) || !hostingDevice.revision().equals(plan.deviceRevision())
                     || !registered.resourceId().equals(plan.resourceId()) || !scope.grantId().equals(plan.id()) || !scope.scope().equals(plan.scope())
                     || plan.connectionId() != null || plan.bindingId() != null) throw new SecurityException("The Requested Sharing Grant Changed");
             return CompletableFuture.completedFuture(true);
-        }).thenCompose(granted -> { requirePreparation(result); return link(expected, registered, granted); });
+        })).thenCompose(granted -> { requirePreparation(result); return link(expected, registered, granted); });
     }
 
     private static boolean onlyHostingScope(List<ControllerDeviceFeature.ScopeApproval> scopes) {
@@ -403,8 +404,9 @@ final class ControllerApproval {
     private CompletableFuture<ControllerDeviceFeature.Snapshot> pairDevice(ControllerBinding expected, ControllerAssociation registered,
             List<ControllerDeviceFeature.ScopeApproval> scopes, Function<ControllerOwnerPairing.Plan, CompletableFuture<Boolean>> approve) {
         require(expected, registered.ownerId());
-        return peer == null ? pairing.pairLocal(projection, device, this::binding, registered, scopes, expires(), approve)
-                : pairing.pair(peer, device, this::binding, () -> projection.feature(workspace, "device").revision(), registered, scopes, expires(), approve);
+        return deadline(expected, registered.ownerId()).thenCompose(expires -> peer == null
+                ? pairing.pairLocal(projection, device, this::binding, registered, scopes, expires, approve)
+                : pairing.pair(peer, device, this::binding, () -> projection.feature(workspace, "device").revision(), registered, scopes, expires, approve));
     }
 
     private CompletableFuture<ControllerBinding> link(ControllerBinding expected, ControllerAssociation registered, ControllerOwnerPairing.Granted grant) {
@@ -437,5 +439,10 @@ final class ControllerApproval {
                 ? "Host Collaboration" : "Connect Through ReProxy (" + scope.connectionId() + ")").toList());
     }
 
-    private static Instant expires() { return Instant.now().plus(APPROVAL_DAYS, ChronoUnit.DAYS).truncatedTo(ChronoUnit.MILLIS); }
+    private CompletableFuture<Instant> deadline(ControllerBinding expected, String account) {
+        return JvmAsyncBridge.toFuture(api.controllerApprovalDeadline(() -> {
+            require(expected, account);
+            return true;
+        }));
+    }
 }

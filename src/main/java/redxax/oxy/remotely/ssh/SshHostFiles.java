@@ -1,8 +1,9 @@
-package redxax.oxy.remotely.web.platform;
+package redxax.oxy.remotely.ssh;
 
 import redxax.oxy.remotely.ui.settings.data.ServerSettingsDocumentStore;
 import restudio.rebase.backend.CapabilityDescriptor;
 import restudio.rebase.backend.CapabilityIds;
+import restudio.rebase.backend.FileSpace;
 import restudio.rebase.backend.RemoteFileSystemProvider;
 import restudio.rebase.backend.RemotePath;
 import restudio.rebase.backend.TransferSink;
@@ -15,12 +16,15 @@ import restudio.rebase.content.ContentFileModels.Query;
 import restudio.rebase.content.ContentFileModels.QueryKind;
 import restudio.rebase.content.ContentFileModels.Result;
 import restudio.rebase.content.ContentFileModels.ResultRequest;
+import restudio.rebase.content.ContentFileModels.StorageDirectory;
+import restudio.rebase.content.ContentFileModels.StorageQuery;
 import restudio.rebase.content.ContentFileModels.View;
 import restudio.rebase.content.ContentService;
+import restudio.rebase.controller.ControllerCatalogue;
 import restudio.rebase.controller.ControllerOperation;
 import restudio.rebase.controller.ControllerOperations;
-import restudio.rebase.controller.ControllerRequest;
 import restudio.rebase.restudio.api.models.ServerModels.ClientServerView;
+import restudio.rebase.storage.StorageBreakdownIndex;
 import restudio.rescreen.platform.Async;
 
 import java.time.Instant;
@@ -32,17 +36,37 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.function.BiConsumer;
 import java.util.function.BooleanSupplier;
+import java.util.function.Predicate;
+import java.util.function.Supplier;
 
-final class BrowserDirectFiles implements RemoteFileSystemProvider {
+public final class SshHostFiles implements RemoteFileSystemProvider {
     private static final int TEXT_LIMIT = ContentFileModels.INLINE_TEXT_BYTES;
-    private final BrowserRemoteHosts.Workspace workspace;
-    private final ClientServerView server;
-    private final BrowserDirectTransfers transfers;
+    public interface Transfers {
+        Async<Void> upload(List<TransferSource> sources, RemotePath destination, BiConsumer<Long, Long> progress, Runnable current);
+        Async<Void> downloadToDevice(List<RemotePath> sources, BiConsumer<Long, Long> progress, BooleanSupplier cancelled);
+    }
 
-    BrowserDirectFiles(BrowserRemoteHosts.Workspace workspace, ClientServerView server, BrowserDirectTransfers transfers) {
-        this.workspace = workspace;
+    private static final String CONTENT = "controller." + ContentService.FEATURE + ".";
+    private final ClientServerView server;
+    private final Supplier<SshHostRepairs.Target> selected;
+    private final Predicate<String> allows;
+    private final Transfers transfers;
+
+    public SshHostFiles(ClientServerView server, Supplier<SshHostRepairs.Target> selected, Predicate<String> allows, Transfers transfers) {
         this.server = server;
+        this.selected = selected;
+        this.allows = allows;
         this.transfers = transfers;
+    }
+
+    public static boolean supports(ControllerCatalogue catalogue, String action) {
+        return SshHostServers.operation(catalogue, CONTENT + "files-query") != null && switch (action) {
+            case "files.list" -> true;
+            case "files.write" -> SshHostServers.operation(catalogue, CONTENT + "files-change") != null
+                    && SshHostServers.operation(catalogue, CONTENT + "files-result") != null;
+            case "files.storage" -> SshHostServers.operation(catalogue, CONTENT + "files-storage") != null;
+            default -> false;
+        };
     }
 
     @Override public Map<String, CapabilityDescriptor> capabilities() {
@@ -55,12 +79,12 @@ final class BrowserDirectFiles implements RemoteFileSystemProvider {
     @Override public CapabilityDescriptor operationCapability(String operation, List<RemotePath> sources, RemotePath destination) {
         String id = operation == null || operation.isBlank() ? CapabilityIds.FILES : operation;
         boolean supported = switch (id) {
-            case CapabilityIds.FILES -> workspace.allows("files.list");
+            case CapabilityIds.FILES -> allows.test("files.list");
             case CapabilityIds.COPY, CapabilityIds.MOVE, CapabilityIds.WRITE, CapabilityIds.CREATE_FILE,
-                 CapabilityIds.DELETE, CapabilityIds.RENAME, CapabilityIds.CREATE_DIRECTORY -> workspace.allows("files.write");
-            case CapabilityIds.TRANSFER -> workspace.allows("files.download") || workspace.allows("files.upload");
-            case CapabilityIds.UPLOAD -> workspace.allows("files.upload");
-            case CapabilityIds.DOWNLOAD -> workspace.allows("files.download");
+                 CapabilityIds.DELETE, CapabilityIds.RENAME, CapabilityIds.CREATE_DIRECTORY -> allows.test("files.write");
+            case CapabilityIds.TRANSFER -> transfers != null && (allows.test("files.download") || allows.test("files.upload"));
+            case CapabilityIds.UPLOAD -> transfers != null && allows.test("files.upload");
+            case CapabilityIds.DOWNLOAD -> transfers != null && allows.test("files.download");
             default -> false;
         };
         return supported ? CapabilityDescriptor.supported(id) : CapabilityDescriptor.unavailable(id, "Controller File Operation Is Unavailable");
@@ -78,6 +102,35 @@ final class BrowserDirectFiles implements RemoteFileSystemProvider {
             case "homeDir" -> "/";
             default -> null;
         };
+    }
+
+    @Override public FileSpace fileSpace() {
+        var target = selected.get();
+        if (!target.current().getAsBoolean()) return null;
+        var scope = target.binding().scope();
+        return new FileSpace("SSH_CONTROLLER", scope.serviceId(), scope.workspaceId(), server.identifier, "/");
+    }
+
+    @Override public StorageBreakdownIndex.DirectorySource storageIndex(RemotePath root) {
+        return RemotePath.root().equals(root) && allows.test("files.storage") ? this::storageDirectory : null;
+    }
+
+    private Async<StorageBreakdownIndex.DirectoryResult> storageDirectory(String path, boolean refresh) {
+        var target = selected.get();
+        var query = new StorageQuery(name(RemotePath.of(path)), refresh);
+        return target.read().read(CONTENT + "files-storage", query, StorageQuery.class, StorageDirectory.class).thenApply(directory -> {
+            if (!target.current().getAsBoolean()) throw new Async.Cancellation();
+            if (!query.directory().equals(directory.directory()) && !directory.directory().isEmpty()) {
+                throw new IllegalStateException("The Storage Folder Changed");
+            }
+            if (directory.oversized()) return null;
+            var files = directory.entries().stream().map(entry -> new StorageBreakdownIndex.ListedFile(entry.name(), entry.directory(),
+                    Long.parseLong(entry.bytes()), Integer.parseInt(entry.unknownFiles()))).toList();
+            String stamp = target.binding().revision() + "/" + directory.revision();
+            var index = new StorageBreakdownIndex.IndexedDirectory(Long.parseLong(directory.bytes()), Long.parseLong(directory.checkedAt()),
+                    stamp, true, files, false, Integer.parseInt(directory.unknownFiles()));
+            return new StorageBreakdownIndex.DirectoryResult("/" + directory.directory(), index);
+        });
     }
 
     @Override public Async<List<FileEntry>> ls(RemotePath directory) {
@@ -119,13 +172,13 @@ final class BrowserDirectFiles implements RemoteFileSystemProvider {
         return query(QueryKind.BOUNDED_TEXT, path, Math.min(maxBytes, TEXT_LIMIT)).thenApply(result -> new BoundedText(result.text(), result.truncated()));
     }
 
-    ServerSettingsDocumentStore documents() {
+    public ServerSettingsDocumentStore documents() {
         return new ServerSettingsDocumentStore() {
             private final Map<String, Document> observed = new LinkedHashMap<>();
 
             public Async<Document> read(String file) {
                 RemotePath target = path(file);
-                return exists(target).thenCompose(exists -> exists ? BrowserDirectFiles.this.read(target).thenApply(text -> new Document(true, text))
+                return exists(target).thenCompose(exists -> exists ? SshHostFiles.this.read(target).thenApply(text -> new Document(true, text))
                         : Async.completed(new Document(false, ""))).thenApply(document -> {
                     observed.put(file, document);
                     return document;
@@ -172,8 +225,11 @@ final class BrowserDirectFiles implements RemoteFileSystemProvider {
         if (sources == null || sources.isEmpty()) {
             return new TransferTask(Async.failed(new IllegalArgumentException("Select Files To Upload")), () -> {});
         }
+        if (transfers == null || !allows.test("files.upload")) {
+            return new TransferTask(Async.failed(new UnsupportedOperationException("Controller Upload Is Unavailable")), () -> {});
+        }
         Async<Void> operation = transfers.upload(sources, destination, progress, () -> {
-            if (!workspace.currentTarget()) throw new Async.Cancellation();
+            if (!selected.get().current().getAsBoolean()) throw new Async.Cancellation();
             current.run();
         });
         operation.whenComplete((ignored, failure) -> sources.forEach(TransferSource::close));
@@ -192,6 +248,7 @@ final class BrowserDirectFiles implements RemoteFileSystemProvider {
     }
 
     @Override public Async<DeviceDownloadResult> downloadToDevice(List<RemotePath> sources, BiConsumer<Long, Long> progress, BooleanSupplier cancelled) {
+        if (transfers == null || !allows.test("files.download")) return Async.failed(new UnsupportedOperationException("Controller Download Is Unavailable"));
         return transfers.downloadToDevice(sources, progress, cancelled == null ? () -> false : cancelled)
                 .thenApply(ignored -> DeviceDownloadResult.started());
     }
@@ -203,11 +260,13 @@ final class BrowserDirectFiles implements RemoteFileSystemProvider {
         }));
     }
 
-    private Async<View> query(Query query) { return workspace.content("files-query", query, Query.class, View.class); }
+    private Async<View> query(Query query) {
+        return selected.get().read().read(CONTENT + "files-query", query, Query.class, View.class);
+    }
 
     private Async<Void> change(Kind kind, List<RemotePath> source, RemotePath destination, String text) {
         return Async.supply(() -> {
-            List<String> paths = source.stream().map(BrowserDirectFiles::name).toList();
+            List<String> paths = source.stream().map(SshHostFiles::name).toList();
             String target = destination == null ? null : name(destination);
             LinkedHashSet<String> observed = new LinkedHashSet<>(paths);
             if (target != null) observed.add(target);
@@ -217,11 +276,10 @@ final class BrowserDirectFiles implements RemoteFileSystemProvider {
     }
 
     private Async<Void> submit(Change change) {
-        ControllerRequest request = workspace.newRequest();
+        var target = selected.get();
         String kind = "files-" + change.kind().name().toLowerCase(Locale.ROOT);
-        Async<ControllerOperation> submit = workspace.contentTask("files-change", request, change, Change.class, ControllerOperation.class);
-        return workspace.settle(request, ContentService.FEATURE, kind, submit, () ->
-                workspace.content("files-result", new ResultRequest(request), ResultRequest.class, Result.class).thenApply(Result::operation))
+        return target.settle(ContentService.FEATURE, kind, CONTENT + "files-change", change, Change.class, request ->
+                target.read().read(CONTENT + "files-result", new ResultRequest(request), ResultRequest.class, Result.class).thenApply(Result::operation))
                 .exceptionallyCompose(failure -> Async.failed(failure instanceof ControllerOperations.Uncertain
                         ? new UncertainFileEffect(server.identifier, "File Change", "Direct Controller", failure) : failure))
                 .thenApply(receipt -> {
@@ -230,7 +288,7 @@ final class BrowserDirectFiles implements RemoteFileSystemProvider {
                 });
     }
 
-    static String name(RemotePath path) {
+    public static String name(RemotePath path) {
         if (path == null) throw new IllegalArgumentException("Select A Controller File");
         if (path.equals(RemotePath.root()) || path.asString().equals(".")) return "";
         String value = path.asString();

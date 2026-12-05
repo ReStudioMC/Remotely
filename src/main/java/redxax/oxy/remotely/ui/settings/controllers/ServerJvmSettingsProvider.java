@@ -18,6 +18,8 @@ public interface ServerJvmSettingsProvider {
 
     List<RuntimeOption> runtimes();
 
+    default void observeLocalRuntimes(Runnable listener) { }
+
     List<RuntimeOption> remoteRuntimes();
 
     Async<Void> refreshRemoteRuntimes();
