@@ -120,6 +120,10 @@ func runScopedExecutionHost(scope string) error {
 }
 
 func openScopedExecutionAuthority(account *controllerAccountIdentity, scope string) (*scopedExecutionAuthority, error) {
+	return openDesktopAuthority(account, scope, true)
+}
+
+func openDesktopAuthority(account *controllerAccountIdentity, scope string, forExecution bool) (*scopedExecutionAuthority, error) {
 	product, channel, selected := strings.Cut(scope, "/")
 	if !selected || product != "remotely" && product != "relaunched" || channel != "stable" && channel != "development" {
 		return nil, errors.New("Scoped Execution Product Or Channel Is Unavailable")
@@ -138,7 +142,7 @@ func openScopedExecutionAuthority(account *controllerAccountIdentity, scope stri
 	authority.metadata[enrollment] = stamp
 	authority.enrollmentHash = controllerBytesDigest(raw)
 	if enrolled.adoptedScope() == scope {
-		if runtime.GOOS != "windows" || product != "remotely" {
+		if (forExecution && runtime.GOOS != "windows") || product != "remotely" {
 			return nil, errors.New("Retained Execution Requires An Anchored Windows Remotely Layout")
 		}
 		original, err := parseControllerAccountLayout(filepath.Join(authority.locator, "installation"), enrolled.original)
@@ -300,7 +304,7 @@ func (authority *scopedExecutionAuthority) selected() (*scopedExecutionSelection
 		return nil, err
 	}
 	selection := &scopedExecutionSelection{stamp: stamp, digest: controllerBytesDigest(raw)}
-	if err := decodeControllerRecord(raw, selection, scopedExecutionSelectionFields); err != nil || selection.Schema != 4 || selection.Kind != "LOCAL_JAVA" ||
+	if err := decodeControllerRecord(raw, selection, scopedExecutionSelectionFields); err != nil || (selection.Schema != 4 && !(authority.scope == "" && selection.Schema == 2)) || selection.Kind != "LOCAL_JAVA" ||
 		selection.Account != authority.account || selection.Layout != authority.layout || !controllerActivationPattern.MatchString(selection.Launch) ||
 		!controllerToken(selection.Build) || !controllerDigest(selection.ArtifactHash) || !controllerDigest(selection.JavaHash) ||
 		selection.Release != "local-"+selection.ArtifactHash || !authority.validPreviousSelection(selection) ||
@@ -346,7 +350,7 @@ func (authority *scopedExecutionAuthority) validPreviousSelection(selection *sco
 	if selection.Previous == "" {
 		return selection.PreviousHash == controllerBytesDigest(nil)
 	}
-	if !authority.adopted {
+	if !authority.adopted && authority.scope != "" {
 		return false
 	}
 	raw, err := base64.StdEncoding.DecodeString(selection.Previous)
@@ -358,7 +362,7 @@ func (authority *scopedExecutionAuthority) validPreviousSelection(selection *sco
 		_, err := parseControllerSelection(raw)
 		return len(raw) <= 24576 && err == nil
 	}
-	if previous.Schema != 2 || previous.Kind != "LOCAL_JAVA" || previous.Account != authority.account || previous.Layout != authority.layout ||
+	if selection.Schema != 4 || runtime.GOOS != "windows" || previous.Schema != 2 || previous.Kind != "LOCAL_JAVA" || previous.Account != authority.account || previous.Layout != authority.layout ||
 		!controllerActivationPattern.MatchString(previous.Launch) || !controllerToken(previous.Build) || !controllerDigest(previous.ArtifactHash) ||
 		previous.Release != "local-"+previous.ArtifactHash || !controllerDigest(previous.JavaHash) || !validScopedExecutionPath(previous.Java) ||
 		!validScopedExecutionPath(previous.Artifact) || filepath.Dir(previous.Artifact) != filepath.Join(authority.runtime, "controller-classpath") ||
@@ -390,6 +394,28 @@ func (selection *scopedExecutionSelection) filesCurrent() error {
 }
 
 func (authority *scopedExecutionAuthority) prove(pid int) (*executionOwner, error) {
+	owner, err := authority.observeOwner(pid, requireScopedExecutionOwner)
+	if err != nil {
+		return nil, err
+	}
+	selected := owner.scoped.selection
+	env, err := executionEnvironment(selected.Java, authority.runtime)
+	if err != nil {
+		owner.close()
+		return nil, err
+	}
+	config := executionLauncherConfig{directory: authority.runtime, requests: filepath.Join(authority.runtime, "execution"),
+		java: selected.Java, classpath: selected.Artifact, env: env, current: func() error {
+			if err := authority.requestsCurrent(); err != nil {
+				return err
+			}
+			return selected.filesCurrent()
+		}}
+	owner.start = config.start
+	return owner, nil
+}
+
+func (authority *scopedExecutionAuthority) observeOwner(pid int, authenticate func(*controllerDiscovery) error) (*executionOwner, error) {
 	selected, err := authority.selected()
 	if err != nil {
 		return nil, err
@@ -431,7 +457,11 @@ func (authority *scopedExecutionAuthority) prove(pid int) (*executionOwner, erro
 		return nil, err
 	}
 	active, _, err := readControllerRetirement(authority.runtime)
-	if err != nil || active == nil || active.SchemaVersion != controllerClaimRetirement || active.State != "ACTIVE" || active.OperationID != "" ||
+	expectedSchema := controllerClaimRetirement
+	if selected.Schema == 2 {
+		expectedSchema = 2
+	}
+	if err != nil || active == nil || active.SchemaVersion != expectedSchema || active.State != "ACTIVE" || active.OperationID != "" ||
 		active.ServiceID != owner.service || active.Epoch != owner.epoch || active.BuildID != selected.Build || active.ReleaseID != selected.Release ||
 		active.ManifestSHA256 != selected.ArtifactHash || active.PendingEffects != 0 || !active.RecoveryRequired {
 		return nil, errors.New("Scoped Execution Peer Has No Matching Active Retirement")
@@ -445,7 +475,7 @@ func (authority *scopedExecutionAuthority) prove(pid int) (*executionOwner, erro
 	if err := grant.current(pid); err != nil {
 		return nil, err
 	}
-	if err := requireScopedExecutionOwner(endpoint); err != nil {
+	if err := authenticate(endpoint); err != nil {
 		return nil, err
 	}
 	if err := grant.current(pid); err != nil {
@@ -457,18 +487,6 @@ func (authority *scopedExecutionAuthority) prove(pid int) (*executionOwner, erro
 	if stamp, err := controllerFileIdentity(discoveryPath); err != nil || stamp != discoveryStamp {
 		return nil, errors.New("Scoped Execution Discovery Changed During Admission")
 	}
-	env, err := executionEnvironment(selected.Java, authority.runtime)
-	if err != nil {
-		return nil, err
-	}
-	config := executionLauncherConfig{directory: authority.runtime, requests: filepath.Join(authority.runtime, "execution"),
-		java: selected.Java, classpath: selected.Artifact, env: env, current: func() error {
-			if err := authority.requestsCurrent(); err != nil {
-				return err
-			}
-			return selected.filesCurrent()
-		}}
-	owner.start = config.start
 	admitted = true
 	return owner, nil
 }
@@ -537,8 +555,11 @@ func (authority *scopedExecutionAuthority) requireCommand(pid int, selected *sco
 		return errors.New("Scoped Execution Peer Classpath Or Entry Is Invalid")
 	}
 	product, channel, _ := strings.Cut(authority.scope, "/")
-	required := map[string]string{"restudio.controller.scopedProduct": product, "restudio.controller.selectionFile": filepath.Join(authority.install, "selected.json"),
+	required := map[string]string{"restudio.controller.selectionFile": filepath.Join(authority.install, "selected.json"),
 		"restudio.controller.releaseId": selected.Release, "restudio.controller.manifestSha256": selected.ArtifactHash, "restudio.controller.launchId": selected.Launch}
+	if authority.scope != "" {
+		required["restudio.controller.scopedProduct"] = product
+	}
 	if channel == "stable" {
 		required["restudio.controller.scopedChannel"] = channel
 	}
@@ -552,7 +573,7 @@ func (authority *scopedExecutionAuthority) requireCommand(pid int, selected *sco
 			continue
 		}
 		key, value, _ := strings.Cut(argument[2:], "=")
-		if key == "restudio.controller.scopedChannel" && channel == "development" {
+		if key == "restudio.controller.scopedChannel" && channel != "stable" || key == "restudio.controller.scopedProduct" && authority.scope == "" {
 			return errors.New("Scoped Execution Peer Startup Identity Changed")
 		}
 		if expected, required := required[key]; required {

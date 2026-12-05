@@ -125,7 +125,10 @@ func cmdControllerPlan(args []string) {
 	if err := flags.Parse(args); err != nil { fmt.Fprintln(os.Stderr,err); os.Exit(2) }
 	manifest, _, err := readControllerModernManifest(*path,*digest)
 	if err != nil { fmt.Fprintln(os.Stderr,err); os.Exit(1) }
-	if err := preflightControllerHostBroker(""); err != nil {
+	if err = requireControllerInstallerOwner(); err == nil {
+		err = preflightControllerHostBroker("")
+	}
+	if err != nil {
 		var unavailable *controllerHostUnavailable
 		if errors.As(err, &unavailable) {
 			err = writeControllerResult(map[string]string{"state": "UNAVAILABLE", "capability": unavailable.Capability, "detail": unavailable.Detail})

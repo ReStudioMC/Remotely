@@ -1,0 +1,23 @@
+{
+  "RT_VERSION": {
+    "#1": {
+      "0000": {
+        "fixed": {
+          "file_version": "1.4.0.0",
+          "product_version": "1.4.0.0"
+        },
+        "info": {
+          "0409": {
+            "CompanyName": "ReStudio",
+            "FileDescription": "Remotely ReCollab Helper",
+            "FileVersion": "1.4.0",
+            "InternalName": "RemotelyAgent",
+            "OriginalFilename": "remotely-agent.exe",
+            "ProductName": "Remotely",
+            "ProductVersion": "1.4.0"
+          }
+        }
+      }
+    }
+  }
+}

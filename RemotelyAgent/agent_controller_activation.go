@@ -29,6 +29,19 @@ type controllerActivation struct {
 }
 
 func readControllerActivation(root string) (*controllerActivation, []byte, error) {
+	activation, raw, err := readControllerActivationRecord(root)
+	if err != nil || activation == nil {
+		return nil, raw, err
+	}
+	switch activation.State {
+	case "READY", "ROLLED_BACK", "RETIRED":
+		return nil, raw, nil
+	default:
+		return activation, raw, nil
+	}
+}
+
+func readControllerActivationRecord(root string) (*controllerActivation, []byte, error) {
 	path := filepath.Join(root, "activation.pending.json")
 	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
 		return nil, nil, nil
@@ -88,15 +101,157 @@ func readControllerActivation(root string) (*controllerActivation, []byte, error
 		if pending.Epoch == "" || pending.Epoch != pending.Next.Epoch {
 			return nil, nil, errors.New("Controller Ready Activation Epoch Changed")
 		}
-		return nil, raw, nil
+		return &pending, raw, nil
 	}
 	if pending.Previous == nil && pending.Next.Previous != "" || pending.Previous != nil && (pending.Next.Previous != pending.Previous.ManifestSHA256 || pending.Previous.ServiceID != "" && pending.Next.ServiceID != pending.Previous.ServiceID) {
 		return nil, nil, errors.New("Controller Activation Handoff Identity Changed")
 	}
-	if terminal {
-		return nil, raw, nil
-	}
 	return &pending, raw, nil
+}
+
+func restoreControllerDiscoverySelection(root, runtimeDir string, observed *controllerDiscovery, info *controllerRemoteInfo) (*controllerSelection, error) {
+	missing := controllerUnavailable("CONTROLLER_SELECTION_MISSING", "The Running Controller Has No Selection And Its Original Owner Could Not Be Verified. Recover The Original Selection On The SSH Host")
+	if runtime.GOOS != "linux" || info.Ready != "READY" {
+		return nil, missing
+	}
+	account, err := controllerAccount()
+	if err != nil || root != filepath.Join(account.LocatorDirectory, "installation") {
+		return nil, missing
+	}
+	busy := controllerUnavailable("CONTROLLER_SELECTION_BUSY", "The Controller Selection Could Not Be Rechecked While An Owner Operation Holds The Installation. Retry Discovery")
+	updateUnlock, err := controllerFileLock(filepath.Join(root, "ssh-update.lock"))
+	if err != nil {
+		return nil, busy
+	}
+	defer updateUnlock()
+	accountUnlock, installUnlock, err := lockControllerInstallation(account, root)
+	if err != nil {
+		return nil, busy
+	}
+	defer accountUnlock()
+	defer installUnlock()
+	selected, err := readControllerSelection(root)
+	if err != nil {
+		return nil, controllerSelectionRecovery(root)
+	}
+	if selected != nil {
+		return selected, nil
+	}
+	path := filepath.Join(root, "selected.json")
+	publication := controllerUnavailable("CONTROLLER_SELECTION_PUBLICATION", "The Missing Controller Selection Has An Unsettled Publication. Complete The Original Owner Recovery Before SSH Setup")
+	document, err := controllerDocumentPublication(path)
+	if err != nil {
+		return nil, publication
+	}
+	if stamp, err := document.snapshot(); err != nil || stamp != ([5]string{}) {
+		return nil, publication
+	}
+	update, err := readControllerUpdate(root)
+	if err != nil || update != nil && update.Phase != "DONE" {
+		return nil, publication
+	}
+	retirement, err := readControllerLegacyRetirement(root)
+	if err != nil || retirement != nil && retirement.State != "TERMINAL" {
+		return nil, publication
+	}
+	layout, err := readControllerAccountLayout(root)
+	if err != nil || layout.AccountID != account.ID || layout.RuntimePath != runtimeDir {
+		return nil, missing
+	}
+	discovery, err := readControllerDiscovery(runtimeDir)
+	if err != nil || *discovery != *observed {
+		return nil, missing
+	}
+	activation, _, err := readControllerActivationRecord(root)
+	if err != nil || activation == nil || activation.State != "READY" {
+		return nil, missing
+	}
+	selected = activation.Next
+	if selected.ServiceID != discovery.ServiceID || selected.Epoch != discovery.Epoch || selected.LaunchID != discovery.LaunchID || selected.BuildID != discovery.Build {
+		return nil, missing
+	}
+	active, activeStamp, err := readControllerRetirement(runtimeDir)
+	if err != nil || active == nil || active.State != "ACTIVE" || active.OperationID != "" ||
+		active.ManifestSHA256 != selected.ManifestSHA256 || active.ReleaseID != selected.ReleaseID || active.BuildID != selected.BuildID ||
+		active.ServiceID != selected.ServiceID || active.Epoch != selected.Epoch || selected.claims() != (active.SchemaVersion == controllerClaimRetirement) {
+		return nil, missing
+	}
+	if err := controllerModernRegistry(runtimeDir, selected.ServiceID); err != nil {
+		return nil, missing
+	}
+	release := filepath.Join(root, "releases", selected.ManifestSHA256)
+	manifest, raw, err := readControllerModernManifest(filepath.Join(release, "manifest.json"), selected.ManifestSHA256)
+	if err != nil || manifest.BuildID != selected.BuildID || manifest.ReleaseID != selected.ReleaseID ||
+		manifest.ProtocolVersion != info.ProtocolVersion || manifest.MinimumProtocolVersion != info.MinimumProtocolVersion {
+		return nil, missing
+	}
+	if err := verifyControllerRelease(release, manifest, raw); err != nil {
+		return nil, missing
+	}
+	if err := verifyControllerFile(selected.JavaPath, selected.JavaSHA256, selected.JavaBytes); err != nil {
+		return nil, missing
+	}
+	receipt, err := requireControllerBrokerReceipt(root, selected)
+	if err != nil || receipt.Kind != "systemd-user" || receipt.ServiceID != selected.ServiceID || controllerSecretPath(receipt.Target) != nil {
+		return nil, missing
+	}
+	if !controllerStartupPublicationSettled(root, receipt) {
+		return nil, publication
+	}
+	arguments := controllerArguments(release, layout, manifest, selected.LaunchID)
+	if receipt.CommandSHA256 != controllerCommandIdentity(selected.JavaPath, arguments, release) {
+		return nil, missing
+	}
+	watch, err := observeControllerProcess(discovery.PID)
+	if err != nil {
+		return nil, missing
+	}
+	defer watch.close()
+	process := watch.identity()
+	command, err := json.Marshal(append([]string{selected.JavaPath}, arguments...))
+	if err != nil || process.Kind != "PROCESS_CONTROLLER" || process.AccountID != account.ID || process.RuntimePath != runtimeDir ||
+		process.LaunchID != selected.LaunchID || process.Executable != selected.JavaPath || process.CommandSHA256 != controllerBytesDigest(command) {
+		return nil, missing
+	}
+	if err := verifyControllerHostBroker(root, receipt, discovery); err != nil {
+		return nil, missing
+	}
+	confirmed, err := inspectInstalledController(discovery)
+	if err != nil || confirmed.Ready != "READY" || confirmed.MinimumProtocolVersion != manifest.MinimumProtocolVersion || watch.current() != nil {
+		return nil, missing
+	}
+	if _, stamp, err := readControllerRetirement(runtimeDir); err != nil || stamp != activeStamp {
+		return nil, missing
+	}
+	if stamp, err := document.snapshot(); err != nil || stamp != ([5]string{}) {
+		return nil, publication
+	}
+	restored, err := json.Marshal(selected)
+	if err != nil || publishControllerNewFile(path, append(restored, '\n')) != nil {
+		return nil, controllerUnavailable("CONTROLLER_SELECTION_WRITE", "The Verified Controller Selection Could Not Be Restored. Retry Discovery Or Recover The Original Selection On The SSH Host")
+	}
+	return selected, nil
+}
+
+func controllerStartupPublicationSettled(root string, receipt *controllerStartupReceipt) bool {
+	path := filepath.Join(root, "startup.pending.json")
+	if err := controllerSecretPath(path); err != nil {
+		return errors.Is(err, os.ErrNotExist)
+	}
+	raw, err := readControllerBytes(path, 131072)
+	if err != nil {
+		return false
+	}
+	var settled struct {
+		SchemaVersion int    `json:"schemaVersion"`
+		State         string `json:"state"`
+		ServiceID     string `json:"serviceId"`
+		Target        string `json:"target"`
+		SHA256        string `json:"sha256"`
+	}
+	return decodeControllerRecord(raw, &settled, []string{"schemaVersion", "state", "serviceId", "target", "sha256"}) == nil &&
+		settled.SchemaVersion == 1 && settled.State == "SETTLED" && settled.Target == receipt.Target && settled.SHA256 == receipt.SHA256 &&
+		(settled.ServiceID == "" || settled.ServiceID == receipt.ServiceID)
 }
 
 func sameControllerActivationSelection(expected, current *controllerSelection) bool {

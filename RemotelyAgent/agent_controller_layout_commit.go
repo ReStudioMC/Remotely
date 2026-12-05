@@ -85,6 +85,10 @@ func readControllerLayoutClaim(root string) (*controllerLayoutClaim, error) {
 }
 
 func resumeControllerAccountLayout(root string, account *controllerAccountIdentity) error {
+	return resumeClaimedControllerLayout(root, account, nil)
+}
+
+func resumeClaimedControllerLayout(root string, account *controllerAccountIdentity, prove func(*controllerAccountLayout) error) error {
 	claim, err := readControllerLayoutClaim(root)
 	if err != nil || claim == nil {
 		return err
@@ -121,6 +125,11 @@ func resumeControllerAccountLayout(root string, account *controllerAccountIdenti
 	} else {
 		if claim.SchemaVersion != 2 {
 			return errors.New("Original Controller Layout Claim Requires Its Published Layout")
+		}
+		if prove != nil {
+			if err := prove(&claim.Layout); err != nil {
+				return err
+			}
 		}
 		if err := publishControllerNewFile(path, claim.LayoutBytes); err != nil {
 			return err

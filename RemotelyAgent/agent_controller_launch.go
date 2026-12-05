@@ -233,7 +233,7 @@ func launchControllerSelectionLocked(digest, selectedJava, selectedJavaDigest st
 	}
 	locked()
 	if preserve {
-		if err := requireUnstartedController(root, account); err != nil {
+		if err := requireUnstartedController(root, account, ""); err != nil {
 			return nil, err
 		}
 	}
@@ -271,7 +271,7 @@ func launchControllerSelectionLocked(digest, selectedJava, selectedJavaDigest st
 	}
 	laidOut := controllerPhase("launch.layout")
 	defer laidOut()
-	layout, err := ensureControllerAccountLayout(root, account)
+	layout, err := ensureControllerAccountLayout(root, account, preserve)
 	if err != nil {
 		return nil, err
 	}
@@ -538,7 +538,7 @@ func launchControllerSelectionLocked(digest, selectedJava, selectedJavaDigest st
 		if superseded {
 			err = controllerRuntimeWithoutOwner(runtimeDir, true)
 		} else {
-			adoptedServiceID, err = controllerAdoptRuntime(root, runtimeDir)
+			adoptedServiceID, err = controllerAdoptRuntimeForLaunch(root, runtimeDir, account, preserve)
 		}
 		if err != nil {
 			return nil, err
@@ -903,17 +903,19 @@ func cmdControllerJava(args []string) {
 }
 
 func cmdControllerDiscover(args []string) {
+	capability := len(args) == 1 && args[0] == "--direct-enrollment-capability"
 	setup := len(args) == 1 && args[0] == "--setup"
 	direct := len(args) == 1 && args[0] == "--configure-direct"
 	proof := len(args) == 2 && args[0] == "--setup-proof" && controllerSetupEnvironment(args[1])
 	enroll := (len(args) == 3 || len(args) == 4 && args[3] == "--approve-default-root") && args[0] == "--configure-direct-enroll" && controllerActivationPattern.MatchString(args[1]) && controllerSetupEnvironment(args[2])
 	renew := len(args) == 2 && args[0] == "--renew-direct" && controllerSetupEnvironment(args[1])
 	approve := len(args) == 2 && args[0] == "--approve-direct-root" && controllerSetupEnvironment(args[1])
-	if len(args) != 0 && !setup && !direct && !proof && !enroll && !renew && !approve {
+	if len(args) != 0 && !setup && !direct && !proof && !enroll && !renew && !approve && !capability {
 		fmt.Fprintln(os.Stderr, "Controller Discovery Does Not Accept Paths")
 		os.Exit(2)
 	}
-	result, err := discoverController()
+	owner, err := discoverController()
+	result := map[string]any{"state": "SETUP_PENDING"}
 	if err != nil {
 		var unavailable *controllerHostUnavailable
 		if !errors.As(err, &unavailable) {
@@ -921,16 +923,18 @@ func cmdControllerDiscover(args []string) {
 			os.Exit(1)
 		}
 		result = map[string]any{"state": "UNAVAILABLE", "capability": unavailable.Capability, "detail": unavailable.Detail}
+	} else if owner != nil {
+		result = owner.response()
 	}
 	if setup && result["state"] == "READY" {
 		result = map[string]any{"state": result["state"], "lifetime": result["lifetime"], "build": result["build"], "protocol": result["protocol"], "minimumProtocol": result["minimumProtocol"]}
 	}
-	if direct || proof || enroll || renew || approve {
+	if direct || proof || enroll || renew || approve || capability {
 		if result["state"] != "READY" {
 			fmt.Fprintln(os.Stderr, "Controller Must Be Ready To Configure Direct Access")
 			os.Exit(1)
 		}
-		configured, err := setupDirectController(result, args)
+		configured, err := setupDirectController(owner, args)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
@@ -958,21 +962,44 @@ func controllerSetupEnvironment(environment string) bool {
 	return environment == "PRODUCTION" || environment == "DEVELOPMENT"
 }
 
-func setupDirectController(observed map[string]any, args []string) (any, error) {
-	root, err := controllerInstallRoot()
+type controllerAttachment struct {
+	discovery       *controllerDiscovery
+	discoveryFile   string
+	lifetime        string
+	broker          string
+	minimumProtocol int
+}
+
+func (owner *controllerAttachment) response() map[string]any {
+	d := owner.discovery
+	return map[string]any{"state": "READY", "lifetime": owner.lifetime, "broker": owner.broker, "port": d.Port, "streamPort": d.StreamPort,
+		"token": d.Token, "serviceId": d.ServiceID, "epoch": d.Epoch, "build": d.Build, "protocol": d.Protocol, "minimumProtocol": owner.minimumProtocol}
+}
+
+func setupDirectController(owner *controllerAttachment, args []string) (any, error) {
+	runtimeDir := filepath.Dir(owner.discoveryFile)
+	discovery, err := readControllerEndpoint(owner.discoveryFile)
 	if err != nil {
 		return nil, err
 	}
-	runtimeDir, err := controllerRuntimeDirectory(root)
-	if err != nil {
-		return nil, err
-	}
-	discovery, err := readControllerDiscovery(runtimeDir)
-	if err != nil {
-		return nil, err
-	}
-	if discovery.ServiceID != observed["serviceId"] || discovery.Epoch != observed["epoch"] || discovery.Port != observed["port"] {
+	if *discovery != *owner.discovery {
 		return nil, errors.New("Controller Owner Changed Before Direct Configuration")
+	}
+	capability := args[0] == "--direct-enrollment-capability"
+	if args[0] == "--configure-direct-enroll" || capability {
+		service := os.Getenv("RESTUDIO_DIRECT_EXPECTED_SERVICE")
+		epoch := os.Getenv("RESTUDIO_DIRECT_EXPECTED_EPOCH")
+		build := os.Getenv("RESTUDIO_DIRECT_EXPECTED_BUILD")
+		if (service != "" || epoch != "" || build != "") && (service != discovery.ServiceID || epoch != discovery.Epoch || build != discovery.Build) {
+			return nil, errors.New("Controller Owner Changed Before Direct Configuration")
+		}
+	}
+	if capability {
+		operator, err := operatorDirectTLS(runtimeDir)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"directEnrollmentVersion": "1", "managedCertificate": !operator}, nil
 	}
 	if args[0] == "--setup-proof" {
 		var proof struct {
@@ -1030,7 +1057,10 @@ func setupTicketCharacters(ticket []byte) bool {
 	return true
 }
 
-func discoverController() (map[string]any, error) {
+func discoverController() (*controllerAttachment, error) {
+	if desktop, err := discoverDesktopController(); err != nil || desktop != nil {
+		return desktop, err
+	}
 	root, err := controllerInstallRoot()
 	if err != nil {
 		return nil, err
@@ -1054,8 +1084,14 @@ func discoverController() (map[string]any, error) {
 		return nil, err
 	}
 	selected, err := readControllerSelection(root)
-	if err != nil || selected == nil {
-		return nil, errors.New("Controller Selection Requires Recovery")
+	if err != nil {
+		return nil, controllerSelectionRecovery(root)
+	}
+	if selected == nil {
+		selected, err = restoreControllerDiscoverySelection(root, runtimeDir, discovery, info)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if err := requireControllerActiveSelection(runtimeDir, selected, discovery, info); err != nil {
 		return nil, err
@@ -1064,10 +1100,10 @@ func discoverController() (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"state": "READY", "lifetime": "SSH_INDEPENDENT", "broker": broker, "port": discovery.Port, "streamPort": discovery.StreamPort, "token": discovery.Token, "serviceId": discovery.ServiceID, "epoch": discovery.Epoch, "build": discovery.Build, "protocol": discovery.Protocol, "minimumProtocol": info.MinimumProtocolVersion}, nil
+	return &controllerAttachment{discovery, filepath.Join(runtimeDir, "controller.properties"), "SSH_INDEPENDENT", broker, info.MinimumProtocolVersion}, nil
 }
 
-func discoverUnstartedController(root string) (map[string]any, error) {
+func discoverUnstartedController(root string) (*controllerAttachment, error) {
 	account, err := controllerAccount()
 	if err != nil {
 		return nil, err
@@ -1077,14 +1113,14 @@ func discoverUnstartedController(root string) (map[string]any, error) {
 		return nil, err
 	}
 	defer unlock()
-	if err := requireUnstartedController(root, account); err != nil {
+	if err := requireUnstartedController(root, account, ""); err != nil {
 		return nil, err
 	}
-	return map[string]any{"state": "SETUP_PENDING"}, nil
+	return nil, nil
 }
 
-func requireUnstartedController(root string, account *controllerAccountIdentity) error {
-	recovery := errors.New("Controller Discovery Is Missing. Preserve Existing Controller Recovery Evidence")
+func requireUnstartedController(root string, account *controllerAccountIdentity, lockedRuntime string) error {
+	recovery := controllerRuntimeRecovery("Controller Discovery Is Missing And Owner Records Require Recovery")
 	if root != filepath.Join(account.LocatorDirectory, "installation") {
 		return recovery
 	}
@@ -1106,7 +1142,7 @@ func requireUnstartedController(root string, account *controllerAccountIdentity)
 		}
 	}
 	legacy := controllerLegacyEvidence(root)
-	for _, path := range []string{filepath.Join(root, "startup.json"), filepath.Join(legacy, "legacy-inspection.json"), filepath.Join(legacy, "legacy-retirement.json")} {
+	for _, path := range []string{filepath.Join(root, "startup.json"), filepath.Join(root, "startup.pending.json"), filepath.Join(legacy, "legacy-inspection.json"), filepath.Join(legacy, "legacy-retirement.json")} {
 		if _, err := os.Lstat(path); err == nil {
 			return recovery
 		} else if !errors.Is(err, os.ErrNotExist) {
@@ -1133,7 +1169,7 @@ func requireUnstartedController(root string, account *controllerAccountIdentity)
 	} else {
 		layout, err := readControllerAccountLayout(root)
 		if err != nil {
-			return fmt.Errorf("Controller Account Layout Requires Recovery: %w", err)
+			return controllerRuntimeRecovery("The Controller Account Layout Could Not Be Verified")
 		}
 		if claim != nil && (claim.Layout != *layout || len(claim.ObservedProcesses) != 0) {
 			return recovery
@@ -1141,8 +1177,13 @@ func requireUnstartedController(root string, account *controllerAccountIdentity)
 		runtimes = []string{layout.RuntimePath}
 	}
 	for _, runtimeDir := range runtimes {
-		if err := requireControllerUnclaimedRuntime(runtimeDir, allowMissing); err != nil {
-			return fmt.Errorf("Controller Runtime Requires Recovery: %w", err)
+		if err := requireControllerUnclaimedRuntime(runtimeDir, allowMissing, runtimeDir == lockedRuntime); err != nil {
+			return err
+		}
+	}
+	if allowMissing {
+		if _, err := controllerKnownRuntimeCandidate(runtimes); err != nil {
+			return controllerRuntimeRecovery("The Existing Controller Runtime Layout Could Not Be Selected")
 		}
 	}
 	if err := preflightControllerHostBroker(account.Home); err != nil {
@@ -1153,38 +1194,53 @@ func requireUnstartedController(root string, account *controllerAccountIdentity)
 		return err
 	}
 	if !idle {
-		return errors.New("Controller Discovery Is Missing And The User Service Could Not Be Ruled Out")
+		return controllerRuntimeRecovery("Controller Discovery Is Missing And The User Service Could Not Be Ruled Out")
 	}
 	return nil
 }
 
-func requireControllerUnclaimedRuntime(runtimeDir string, allowMissing bool) error {
+func controllerRuntimeRecovery(detail string) error {
+	return controllerUnavailable("CONTROLLER_RUNTIME_RECOVERY", detail+". Preserve Owner Recovery")
+}
+
+func requireControllerUnclaimedRuntime(runtimeDir string, allowMissing, locked bool) error {
 	if _, err := os.Lstat(runtimeDir); allowMissing && errors.Is(err, os.ErrNotExist) {
 		return nil
 	} else if err != nil {
-		return err
+		return controllerRuntimeRecovery("The Controller Runtime Directory Could Not Be Inspected")
 	}
 	if err := controllerSecurePath(runtimeDir, true); err != nil {
-		return err
+		return controllerRuntimeRecovery("The Controller Runtime Directory Is Unsafe")
 	}
-	path := filepath.Join(runtimeDir, "service.lock")
-	if _, err := os.Lstat(path); err == nil {
-		identity, err := controllerFileIdentity(path)
-		if err != nil {
-			return err
+	if !locked {
+		path := filepath.Join(runtimeDir, "service.lock")
+		if _, err := os.Lstat(path); err == nil {
+			identity, err := controllerFileIdentity(path)
+			if err != nil {
+				return controllerRuntimeRecovery("The Controller Runtime Lock Could Not Be Verified")
+			}
+			lock, err := retainControllerRuntimeLock(path, identity)
+			if err != nil {
+				return controllerRuntimeRecovery("The Controller Runtime Lock Could Not Be Verified")
+			}
+			defer lock.close()
+			if err := lock.acquire(); err != nil {
+				return controllerRuntimeRecovery("The Controller Runtime Lock Could Not Be Acquired")
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return controllerRuntimeRecovery("The Controller Runtime Lock Could Not Be Verified")
 		}
-		lock, err := retainControllerRuntimeLock(path, identity)
-		if err != nil {
-			return err
-		}
-		defer lock.close()
-		if err := lock.acquire(); err != nil {
-			return err
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return err
 	}
-	return controllerEmptyRuntime(runtimeDir)
+	switch err := controllerRuntimeWithoutOwner(runtimeDir, runtime.GOOS == "linux"); err {
+	case nil:
+		return nil
+	case errControllerRuntimeAuthority:
+		return controllerRuntimeRecovery("The Controller Runtime Contains Owner Evidence")
+	case errControllerRuntimeUnsafeLog:
+		return controllerRuntimeRecovery("The Controller Runtime Startup Log Is Unsafe")
+	default:
+		return controllerRuntimeRecovery("The Controller Runtime Contents Could Not Be Verified")
+	}
 }
 
 func controllerJavaLibraryPath(root, java string) string {
@@ -1239,7 +1295,34 @@ func readControllerSelection(root string) (*controllerSelection, error) {
 	if err := controllerSecretPath(path); err != nil {
 		return nil, err
 	}
+	if desktopControllerSelection(raw) {
+		return nil, desktopControllerUpdate()
+	}
 	return parseControllerSelection(raw)
+}
+
+func desktopControllerSelection(raw []byte) bool {
+	var header struct {
+		SchemaVersion int    `json:"schemaVersion"`
+		Kind          string `json:"kind"`
+	}
+	return json.Unmarshal(raw, &header) == nil && header.Kind == "LOCAL_JAVA" && (header.SchemaVersion == 2 || header.SchemaVersion == 4)
+}
+
+func desktopControllerUpdate() error {
+	return controllerUnavailable("CONTROLLER_SELECTION_LOCAL_OWNER", "This Controller Is Managed By Its Desktop App. Use That App To Start Or Update It")
+}
+
+func controllerSelectionRecovery(root string) error {
+	path := filepath.Join(root, "selected.json")
+	if err := controllerSecretPath(path); err != nil {
+		return controllerUnavailable("CONTROLLER_SELECTION_UNSAFE", "The Controller Selection Could Not Be Verified As A Private File. Recover Its Original Ownership On The SSH Host")
+	}
+	raw, err := readControllerBytes(path, 65536)
+	if err == nil && desktopControllerSelection(raw) {
+		return desktopControllerUpdate()
+	}
+	return controllerUnavailable("CONTROLLER_SELECTION_INVALID", "The Controller Selection Is Invalid Or Unsupported. Recover The Original Selection On The SSH Host")
 }
 
 func parseControllerSelection(raw []byte) (*controllerSelection, error) {
@@ -1676,7 +1759,10 @@ func writeControllerJSON(root, name string, value any) error {
 }
 
 func readControllerDiscovery(runtimeDir string) (*controllerDiscovery, error) {
-	path := filepath.Join(runtimeDir, "controller.properties")
+	return readControllerEndpoint(filepath.Join(runtimeDir, "controller.properties"))
+}
+
+func readControllerEndpoint(path string) (*controllerDiscovery, error) {
 	if err := controllerSecretPath(path); err != nil {
 		return nil, err
 	}
@@ -1944,31 +2030,31 @@ func controllerEmptyRuntime(runtimeDir string) error {
 	return controllerRuntimeWithoutOwner(runtimeDir, false)
 }
 
+var errControllerRuntimeAuthority = errors.New("Controller Selection Is Missing But Runtime Authority Exists. Preserve Owner Recovery")
+var errControllerRuntimeLaunchLog = errors.New("The Controller Runtime Retains A Startup Log. Verify Owner Recovery Before Launch")
+var errControllerRuntimeUnsafeLog = errors.New("The Controller Runtime Startup Log Is Unsafe. Preserve Owner Recovery")
+
 func controllerRuntimeWithoutOwner(runtimeDir string, allowLaunchLog bool) error {
 	entries, err := os.ReadDir(runtimeDir)
 	if err != nil {
 		return err
 	}
+	hasOutput := false
 	for _, entry := range entries {
-		if entry.Name() == "service.lock" {
-			continue
-		}
-		if entry.Name() == "controller-launch.log" {
-			if allowLaunchLog {
-				if err := controllerSecretPath(controllerBrokerLog(runtimeDir)); err != nil {
-					return err
-				}
-				continue
-			}
+		switch entry.Name() {
+		case "service.lock":
+		case "controller-launch.log":
 			info, err := entry.Info()
-			if err != nil {
-				return err
+			if err != nil || !info.Mode().IsRegular() || controllerSecretPath(controllerBrokerLog(runtimeDir)) != nil {
+				return errControllerRuntimeUnsafeLog
 			}
-			if info.Mode().IsRegular() && info.Size() == 0 {
-				continue
-			}
+			hasOutput = info.Size() != 0
+		default:
+			return errControllerRuntimeAuthority
 		}
-		return errors.New("Controller Selection Is Missing But Runtime Authority Exists. Preserve Owner Recovery")
+	}
+	if hasOutput && !allowLaunchLog {
+		return errControllerRuntimeLaunchLog
 	}
 	return nil
 }

@@ -51,8 +51,14 @@ func parseControllerAccountLayout(root string, raw []byte) (*controllerAccountLa
 	if err := decodeControllerRecord(raw, &layout, []string{"schemaVersion", "accountId", "layoutId", "runtimePath", "userDataPath", "installPath"}); err != nil {
 		return nil, err
 	}
-	if layout.SchemaVersion != 1 || !controllerActivationPattern.MatchString(layout.LayoutID) || layout.InstallPath != root {
+	if layout.SchemaVersion != 1 || !controllerActivationPattern.MatchString(layout.LayoutID) {
 		return nil, errors.New("Controller Account Layout Identity Changed. Preserve Owner Recovery")
+	}
+	if layout.AccountID != controllerCurrentAccountID() {
+		return nil, controllerUnavailable("CONTROLLER_LAYOUT_ACCOUNT", "The Saved Controller Layout Belongs To A Different OS Account. Connect With Its Original Account")
+	}
+	if layout.InstallPath != root {
+		return nil, controllerUnavailable("CONTROLLER_LAYOUT_INSTALL", "The Saved Controller Installation Folder Differs From This Account's Controller Folder. Restore The Original Layout And Folder Together")
 	}
 	for _, path := range []string{layout.RuntimePath, layout.UserDataPath, layout.InstallPath} {
 		if !filepath.IsAbs(path) || filepath.Clean(path) != path || strings.ContainsAny(path, "\x00\r\n") {
@@ -61,9 +67,6 @@ func parseControllerAccountLayout(root string, raw []byte) (*controllerAccountLa
 		if err := controllerSecurePath(path, true); err != nil {
 			return nil, err
 		}
-	}
-	if layout.AccountID != controllerCurrentAccountID() {
-		return nil, errors.New("Controller Account Layout Belongs To Another Account")
 	}
 	if layout.RuntimePath == layout.InstallPath || layout.UserDataPath == layout.InstallPath || layout.RuntimePath == layout.UserDataPath {
 		return nil, errors.New("Controller Account Layout Roles Conflict")

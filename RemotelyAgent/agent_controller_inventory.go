@@ -75,37 +75,18 @@ func controllerCandidateLayout(root string, account *controllerAccountIdentity) 
 	if err != nil {
 		return nil, nil, err
 	}
-	candidates := make(map[string]bool)
-	for _, path := range known {
-		entries, err := os.ReadDir(path)
-		if errors.Is(err, os.ErrNotExist) {
-			continue
-		}
-		if err != nil {
-			return nil, nil, errors.New("A Known Controller Runtime Cannot Be Inspected")
-		}
-		if err := controllerSecurePath(path, true); err != nil {
-			return nil, nil, err
-		}
-		if len(entries) != 0 {
-			candidates[path] = true
-		}
-	}
-	if len(candidates) > 1 {
-		return nil, nil, errors.New("Multiple Existing Controller Runtimes Require Exact Owner Recovery")
+	selected, err := controllerKnownRuntimeCandidate(known)
+	if err != nil {
+		return nil, nil, err
 	}
 	data, err := controllerDefaultData(account)
 	if err != nil {
 		return nil, nil, err
 	}
-	selected := filepath.Join(data, "shared", "runtime", "managed-process-controller")
-	for path := range candidates {
-		selected = path
-		parent := filepath.Dir(path)
-		if filepath.Base(parent) != "runtime" || filepath.Base(filepath.Dir(parent)) != "shared" || !strings.HasPrefix(filepath.Base(path), "managed-process-controller") {
-			return nil, nil, errors.New("Existing Controller User Data Requires Authenticated Local Layout Adoption")
-		}
-		data = filepath.Dir(filepath.Dir(parent))
+	if selected == "" {
+		selected = filepath.Join(data, "shared", "runtime", "managed-process-controller")
+	} else {
+		data = filepath.Dir(filepath.Dir(filepath.Dir(selected)))
 	}
 	id, err := controllerUUID()
 	if err != nil {
@@ -114,6 +95,36 @@ func controllerCandidateLayout(root string, account *controllerAccountIdentity) 
 	layout := &controllerAccountLayout{SchemaVersion: 1, AccountID: account.ID, LayoutID: id, RuntimePath: selected, UserDataPath: data, InstallPath: root}
 	processes, err := controllerRecordedProcesses(layout)
 	return layout, processes, err
+}
+
+func controllerKnownRuntimeCandidate(known []string) (string, error) {
+	selected := ""
+	for _, path := range known {
+		entries, err := os.ReadDir(path)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return "", errors.New("A Known Controller Runtime Cannot Be Inspected")
+		}
+		if err := controllerSecurePath(path, true); err != nil {
+			return "", err
+		}
+		if len(entries) == 0 {
+			continue
+		}
+		if selected != "" && selected != path {
+			return "", errors.New("Multiple Existing Controller Runtimes Require Exact Owner Recovery")
+		}
+		selected = path
+	}
+	if selected != "" {
+		parent := filepath.Dir(selected)
+		if filepath.Base(parent) != "runtime" || filepath.Base(filepath.Dir(parent)) != "shared" || !strings.HasPrefix(filepath.Base(selected), "managed-process-controller") {
+			return "", errors.New("Existing Controller User Data Requires Authenticated Local Layout Adoption")
+		}
+	}
+	return selected, nil
 }
 
 func controllerRecordedProcesses(layout *controllerAccountLayout) ([]controllerProcessIdentity, error) {
@@ -199,7 +210,7 @@ func publishControllerAccountLayout(account *controllerAccountIdentity, layout *
 	return syncControllerDirectory(account.LocatorDirectory)
 }
 
-func ensureControllerAccountLayout(root string, account *controllerAccountIdentity) (*controllerAccountLayout, error) {
+func ensureControllerAccountLayout(root string, account *controllerAccountIdentity, preserve bool) (*controllerAccountLayout, error) {
 	if err := resumeControllerAccountLayout(root, account); err != nil {
 		return nil, err
 	}
@@ -226,13 +237,24 @@ func ensureControllerAccountLayout(root string, account *controllerAccountIdenti
 		return nil, err
 	}
 	defer owner()
-	if _, err := controllerAdoptRuntime(root, candidate.RuntimePath); err != nil {
+	if _, err := controllerAdoptRuntimeForLaunch(root, candidate.RuntimePath, account, preserve); err != nil {
 		return nil, err
 	}
 	if err := publishControllerAccountLayout(account, candidate, processes); err != nil {
 		return nil, err
 	}
 	return candidate, nil
+}
+
+func controllerAdoptRuntimeForLaunch(root, runtimeDir string, account *controllerAccountIdentity, preserve bool) (string, error) {
+	if preserve {
+		return "", requireUnstartedController(root, account, runtimeDir)
+	}
+	serviceID, err := controllerAdoptRuntime(root, runtimeDir)
+	if runtime.GOOS == "linux" && errors.Is(err, errControllerRuntimeLaunchLog) {
+		return "", requireUnstartedController(root, account, runtimeDir)
+	}
+	return serviceID, err
 }
 
 func controllerAdoptRuntime(root, runtimeDir string) (string, error) {
