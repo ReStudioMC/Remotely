@@ -10,6 +10,7 @@ import restudio.rescreen.logging.LogSettings;
 import restudio.rescreen.logging.ReLog;
 import restudio.rescreen.platform.Presentation;
 import restudio.rescreen.platform.android.AndroidDiagnostics;
+import restudio.rescreen.ui.core.ScreenManager;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
@@ -19,6 +20,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.ArrayDeque;
 import java.util.UUID;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -35,6 +37,9 @@ final class AndroidLogs implements AutoCloseable {
     private static final long TERMINAL_TRACE_MILLIS = 25_000;
     private static final long HIDDEN_HEAP_MILLIS = 75_000;
     private static final long HEAP_BYTES = 100L * 1024 * 1024;
+    private static final long FOREGROUND_SEND_MILLIS = 2_000;
+    private static final long BACKGROUND_SEND_MILLIS = 30_000;
+    private static final int BACKGROUND_FLUSH_BYTES = 32 * 1024;
     private final Gson gson = new Gson();
     private final String stream = UUID.randomUUID().toString();
     private final ArrayDeque<Chunk> queue = new ArrayDeque<>();
@@ -60,6 +65,10 @@ final class AndroidLogs implements AutoCloseable {
     private boolean heapDumped;
     private String screen = "";
     private long hiddenSince;
+    private ScheduledFuture<?> sendTask;
+    private ScheduledFuture<?> hiddenTask;
+    private long sendDue = Long.MAX_VALUE;
+    private final Runnable presentationChanged = this::presentationChanged;
 
     private static final class Chunk {
         private final byte[] data;
@@ -77,7 +86,11 @@ final class AndroidLogs implements AutoCloseable {
         }
         ReLog.initialize(new LogSettings("Remotely", application.getFilesDir().toPath().resolve("logs"), 7,
                 16L * 1024 * 1024, LogSettings.ColorMode.NEVER, true));
-        if (logs != null) logs.worker.scheduleWithFixedDelay(logs::send, 1, 2, TimeUnit.SECONDS);
+        if (logs != null) {
+            ScreenManager.getInstance().addPresentationListener(logs.presentationChanged);
+            logs.presentationChanged();
+            logs.scheduleSend(FOREGROUND_SEND_MILLIS);
+        }
         return logs;
     }
 
@@ -147,6 +160,66 @@ final class AndroidLogs implements AutoCloseable {
             }
             queue.addLast(new Chunk(data));
             queued += data.length;
+            scheduleSend(Presentation.active() ? FOREGROUND_SEND_MILLIS : queued >= BACKGROUND_FLUSH_BYTES ? 250L : BACKGROUND_SEND_MILLIS);
+        }
+    }
+
+    private synchronized void scheduleSend(long delayMillis) {
+        if (closed || worker.isShutdown()) return;
+        long clamped = Math.max(0L, delayMillis);
+        long due = SystemClock.elapsedRealtime() + clamped;
+        if (sendTask != null && !sendTask.isDone() && due >= sendDue) return;
+        if (sendTask != null) sendTask.cancel(false);
+        sendDue = due;
+        try {
+            sendTask = worker.schedule(this::send, clamped, TimeUnit.MILLISECONDS);
+        } catch (RuntimeException ignored) {
+            sendTask = null;
+            sendDue = Long.MAX_VALUE;
+        }
+    }
+
+    private void presentationChanged() {
+        synchronized (this) {
+            if (closed || worker.isShutdown()) return;
+            if (Presentation.active()) {
+                hiddenSince = 0;
+                if (hiddenTask != null) {
+                    hiddenTask.cancel(false);
+                    hiddenTask = null;
+                }
+                if (pending != null || !queue.isEmpty() || dropped != 0 || droppedEvents.get() != 0) {
+                    scheduleSend(FOREGROUND_SEND_MILLIS);
+                }
+                return;
+            }
+            if (captureEnabled && (!hiddenTraced || !heapDumped)) {
+                long now = SystemClock.elapsedRealtime();
+                if (hiddenSince == 0) hiddenSince = now;
+                if (hiddenTask == null || hiddenTask.isDone()) {
+                    long nextDelay = hiddenTraced ? HIDDEN_HEAP_MILLIS : HIDDEN_TRACE_MILLIS;
+                    try {
+                        hiddenTask = worker.schedule(this::runHiddenCapture, nextDelay, TimeUnit.MILLISECONDS);
+                    } catch (RuntimeException ignored) {
+                        hiddenTask = null;
+                    }
+                }
+            }
+        }
+    }
+
+    private void runHiddenCapture() {
+        traceHidden();
+        synchronized (this) {
+            hiddenTask = null;
+            if (!closed && !Presentation.active() && captureEnabled && !heapDumped && hiddenSince != 0 && !worker.isShutdown()) {
+                long remaining = Math.max(250L, HIDDEN_HEAP_MILLIS - (SystemClock.elapsedRealtime() - hiddenSince));
+                try {
+                    hiddenTask = worker.schedule(this::runHiddenCapture, remaining, TimeUnit.MILLISECONDS);
+                } catch (RuntimeException ignored) {
+                    hiddenTask = null;
+                }
+            }
         }
     }
 
@@ -254,7 +327,10 @@ final class AndroidLogs implements AutoCloseable {
     }
 
     private void send() {
-        traceHidden();
+        synchronized (this) {
+            sendTask = null;
+            sendDue = Long.MAX_VALUE;
+        }
         HttpURLConnection connection = null;
         try {
             byte[] bytes = batch();
@@ -280,14 +356,30 @@ final class AndroidLogs implements AutoCloseable {
         } catch (Exception ignored) {
         } finally {
             if (connection != null) connection.disconnect();
+            synchronized (this) {
+                if (!closed) {
+                    if (pending != null) scheduleSend(Presentation.active() ? 5_000L : BACKGROUND_SEND_MILLIS);
+                    else if (!queue.isEmpty() || dropped != 0 || droppedEvents.get() != 0) scheduleSend(250L);
+                }
+            }
         }
     }
 
     @Override
     public void close() {
+        ScreenManager.getInstance().removePresentationListener(presentationChanged);
         synchronized (this) {
             if (closed) return;
             closed = true;
+            if (sendTask != null) {
+                sendTask.cancel(false);
+                sendTask = null;
+            }
+            if (hiddenTask != null) {
+                hiddenTask.cancel(false);
+                hiddenTask = null;
+            }
+            sendDue = Long.MAX_VALUE;
             queue.clear();
             queued = 0;
             pending = null;

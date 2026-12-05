@@ -10,6 +10,7 @@ import android.os.Process;
 import android.util.AtomicFile;
 import restudio.rebase.collaboration.CollaborationChannel.Diagnostic;
 import restudio.rebase.collaboration.CollaborationChannel.Reason;
+import restudio.rescreen.platform.Presentation;
 import restudio.rescreen.platform.android.AndroidDiagnostics;
 
 import java.io.File;
@@ -29,6 +30,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.Future;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -63,6 +65,7 @@ final class AndroidCrashes {
     private boolean loaded;
     private boolean recovered;
     private boolean announced;
+    private ScheduledFuture<?> retryTask;
 
     private record Report(AtomicFile file, byte[] bytes) {}
     private record Note(String key, byte[] bytes) {}
@@ -99,7 +102,16 @@ final class AndroidCrashes {
             }
             flush();
         });
-        worker.scheduleWithFixedDelay(this::flush, 15, 15, TimeUnit.SECONDS);
+    }
+
+    private synchronized void scheduleRetry(long delayMillis) {
+        if (crashing.get() || worker.isShutdown()) return;
+        if (retryTask != null && !retryTask.isDone()) return;
+        try {
+            retryTask = worker.schedule(this::flush, delayMillis, TimeUnit.MILLISECONDS);
+        } catch (RuntimeException ignored) {
+            retryTask = null;
+        }
     }
 
     static String process() {
@@ -313,6 +325,9 @@ final class AndroidCrashes {
 
     private void flush() {
         try {
+            synchronized (this) {
+                retryTask = null;
+            }
             load();
             if (!recovered) {
                 try { recovered = recover(); }
@@ -325,7 +340,14 @@ final class AndroidCrashes {
             }
             if (!announced) announced = save("start-" + process, bytes(header("Android Process Started")));
             send();
-        } catch (Throwable ignored) {}
+        } catch (Throwable ignored) {
+        } finally {
+            boolean hasWork;
+            synchronized (this) {
+                hasWork = !recovered || !announced || !notes.isEmpty() || !pending.isEmpty();
+            }
+            if (hasWork) scheduleRetry(Presentation.active() ? 15_000L : 60_000L);
+        }
     }
 
     private void send() {

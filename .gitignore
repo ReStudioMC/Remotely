@@ -74,6 +74,8 @@ mono_crash.*
 
 # Build results
 [Dd]ebug/
+!/RemotelyAndroid/src/debug/
+/RemotelyAndroid/src/debug/AndroidManifest.xml
 [Dd]ebugPublic/
 [Rr]elease/
 [Rr]eleases/
