@@ -102,9 +102,10 @@ public class ReSyncServerLiveSettingsProvider implements ServerLiveSettingsProvi
         boolean start = false;
         synchronized (this) {
             listeners.add(listener);
-            if (poll == null && flowManager != null && serverId() != null && !serverId().isBlank()) {
-                observed = flowManager.currentServerConnectionToken(serverId());
-                capabilities = flowManager.getPlayerControlCapabilities(serverId());
+            if (poll == null && flowManager != null) {
+                String selected = serverId();
+                observed = selected == null || selected.isBlank() ? null : flowManager.currentServerConnectionToken(selected);
+                capabilities = observed == null ? null : flowManager.getPlayerControlCapabilities(selected);
                 observedStatus = status();
                 poll = TaskSchedulers.current().scheduleAtFixedRate(this::refresh, Duration.ofSeconds(1), Duration.ofSeconds(1));
                 start = true;
@@ -135,11 +136,12 @@ public class ReSyncServerLiveSettingsProvider implements ServerLiveSettingsProvi
     }
 
     private void refresh() {
-        FlowManager.ServerConnectionToken current = flowManager.currentServerConnectionToken(serverId());
+        String selected = serverId();
+        FlowManager.ServerConnectionToken current = selected == null || selected.isBlank() ? null : flowManager.currentServerConnectionToken(selected);
         synchronized (this) {
             syncWatch(current == null || !connected() ? null : current.source());
         }
-        JsonObject currentCapabilities = flowManager.getPlayerControlCapabilities(serverId());
+        JsonObject currentCapabilities = current == null ? null : flowManager.getPlayerControlCapabilities(selected);
         String currentStatus = status();
         List<Consumer<String>> notify;
         boolean changed;

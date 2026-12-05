@@ -12,6 +12,7 @@ import restudio.rebase.reproxy.ControllerProxy;
 import restudio.rebase.reproxy.ControllerProxyClient;
 import restudio.rebase.reproxy.ReProxyModels.Connection;
 import restudio.rescreen.platform.Async;
+import restudio.rescreen.platform.Presentation;
 import restudio.rescreen.platform.TaskScheduler;
 import restudio.rescreen.ui.core.Screen;
 import restudio.rescreen.ui.core.ScreenManager;
@@ -210,7 +211,7 @@ public final class ControllerProxySettings implements AutoCloseable {
             }), TaskSchedulers.current(), Duration.ofSeconds(20));
         }
         catch (RuntimeException failure) { request = Async.failed(failure); }
-        request.whenComplete((value, failure) -> ScreenManager.getInstance().execute(() -> {
+        request.whenComplete((value, failure) -> ScreenManager.getInstance().executeQuiet(() -> {
             reading = null;
             boolean changed = refreshQueued;
             refreshQueued = false;
@@ -237,7 +238,7 @@ public final class ControllerProxySettings implements AutoCloseable {
             observeChanges();
             if (opened && !closed && active.getAsBoolean()) {
                 if (poll != null) poll.cancel();
-                poll = TaskSchedulers.current().schedule(this::refresh, Duration.ofSeconds(5));
+                poll = TaskSchedulers.current().schedule(this::refresh, Presentation.active() ? Duration.ofSeconds(5) : Duration.ofSeconds(30));
             }
             if (failure == null) result.complete(null);
             else result.fail(failure);
