@@ -124,7 +124,7 @@ public final class RemotelyApplication extends Application {
         if (resumed == activity) resumed = null;
         updateNetworkUsage();
         if (owner != null && owner.activity == activity) owner.view.pause();
-        if (service != null) service.update(notice, resumed == null);
+        if (service != null) service.update(notice);
         connectionLog("Android Activity Paused");
     }
 
@@ -165,7 +165,7 @@ public final class RemotelyApplication extends Application {
         requireMainThread();
         serviceStarting = false;
         service = source;
-        source.update(notice, resumed == null);
+        source.update(notice);
     }
 
     void serviceDestroyed(AndroidConnectionService source) {
@@ -196,7 +196,7 @@ public final class RemotelyApplication extends Application {
 
     private void updateConnections() {
         updateNetworkUsage();
-        if (service != null) service.update(notice, resumed == null);
+        if (service != null) service.update(notice);
         if (notice == null) return;
         if (resumed == null || waiting != resumed || resumed.isFinishing() || resumed.isDestroyed()) return;
         if (service == null && !serviceStarting && !serviceBlocked) {
@@ -225,18 +225,18 @@ public final class RemotelyApplication extends Application {
     AndroidReScreenView.RenderUsage renderUsage() { return owner == null || owner.view == null ? null : owner.view.renderUsage(); }
 
     private void updateNetworkUsage() {
-        boolean active = resumed != null || notice != null;
         networkUsage.state(resumed != null, notice != null);
-        if (networkSampling == active) return;
-        networkSampling = active;
+        long interval = resumed != null ? 1_000L : notice != null && AndroidDiagnostics.enabled(this) ? 30_000L : 0L;
+        if (networkSampleInterval == interval) return;
+        networkSampleInterval = interval;
         main.removeCallbacks(networkSample);
-        if (active) main.postDelayed(networkSample, 1_000);
+        if (interval > 0) main.postDelayed(networkSample, interval);
     }
 
     private void sampleNetworkUsage() {
-        if (!networkSampling) return;
+        if (networkSampleInterval <= 0) return;
         networkUsage.sample();
-        main.postDelayed(networkSample, 1_000);
+        main.postDelayed(networkSample, networkSampleInterval);
     }
 
     void connectionLog(String message) { connectionLog(message, null); }

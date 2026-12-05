@@ -1,6 +1,12 @@
 package redxax.oxy.remotely.android;
 
 import android.app.Notification;
+import android.content.BroadcastReceiver;
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
+import android.os.Build;
+import android.os.PowerManager;
 import android.os.SystemClock;
 import redxax.oxy.remotely.RemotelyClient;
 import redxax.oxy.remotely.collaboration.CollaborationComposition;
@@ -24,9 +30,11 @@ import restudio.rescreen.logging.LogSource;
 import restudio.rescreen.logging.LogTypes;
 import restudio.rescreen.logging.ReLog;
 import restudio.rescreen.platform.Async;
+import restudio.rescreen.platform.Presentation;
 import restudio.rescreen.platform.TaskScheduler;
 import restudio.rescreen.theme.Accent;
 import restudio.rescreen.theme.ThemeManager;
+import restudio.rescreen.ui.core.ScreenManager;
 
 import java.time.Duration;
 import java.util.ArrayList;
@@ -49,8 +57,9 @@ public final class AndroidSessionNotice implements AutoCloseable {
     private static final long EVENT_MS = 4_200;
     private static final long COUNT_MS = 2_000;
     private static final long COLLABORATION_REFRESH_MS = 1_000;
-    private static final long STATUS_MS = 5_000;
 
+    private final Context context;
+    private final PowerManager power;
     private final AndroidHost host;
     private final RemotelyClient client;
     private final AndroidConfig config;
@@ -65,6 +74,8 @@ public final class AndroidSessionNotice implements AutoCloseable {
     private final AtomicBoolean started = new AtomicBoolean();
     private final AtomicLong generation = new AtomicLong();
     private final ServerPlayerEvents players;
+    private final Runnable presentationChanged = this::request;
+    private BroadcastReceiver screenReceiver;
     private TaskScheduler.ScheduledTask timer;
     private volatile Object account;
     private Object selected;
@@ -80,11 +91,18 @@ public final class AndroidSessionNotice implements AutoCloseable {
 
     public AndroidSessionNotice(AndroidHost host, RemotelyClient client, AndroidConfig config, TaskScheduler scheduler,
                                 Consumer<Runnable> dispatch, Consumer<AndroidConnectionService.Notice> changed) {
-        this(host, client, config, scheduler, dispatch, changed, false);
+        this(null, host, client, config, scheduler, dispatch, changed, false);
     }
 
     public AndroidSessionNotice(AndroidHost host, RemotelyClient client, AndroidConfig config, TaskScheduler scheduler,
                                 Consumer<Runnable> dispatch, Consumer<AndroidConnectionService.Notice> changed, boolean debug) {
+        this(null, host, client, config, scheduler, dispatch, changed, debug);
+    }
+
+    public AndroidSessionNotice(Context context, AndroidHost host, RemotelyClient client, AndroidConfig config, TaskScheduler scheduler,
+                                Consumer<Runnable> dispatch, Consumer<AndroidConnectionService.Notice> changed, boolean debug) {
+        this.context = context == null ? null : context.getApplicationContext();
+        this.power = this.context == null ? null : this.context.getSystemService(PowerManager.class);
         this.host = Objects.requireNonNull(host);
         this.client = Objects.requireNonNull(client);
         this.config = Objects.requireNonNull(config);
@@ -110,7 +128,27 @@ public final class AndroidSessionNotice implements AutoCloseable {
     public void start() {
         if (closed || !started.compareAndSet(false, true)) return;
         config.notificationListener(this::request);
+        ScreenManager.getInstance().addPresentationListener(presentationChanged);
+        if (context != null) {
+            IntentFilter filter = new IntentFilter();
+            filter.addAction(Intent.ACTION_SCREEN_ON);
+            filter.addAction(Intent.ACTION_SCREEN_OFF);
+            screenReceiver = new BroadcastReceiver() {
+                @Override public void onReceive(Context receiverContext, Intent intent) {
+                    request();
+                }
+            };
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                context.registerReceiver(screenReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+            } else {
+                context.registerReceiver(screenReceiver, filter);
+            }
+        }
         request();
+    }
+
+    private boolean screenInteractive() {
+        return power == null || power.isInteractive();
     }
 
     void activity(Object target) {
@@ -192,7 +230,7 @@ public final class AndroidSessionNotice implements AutoCloseable {
         AndroidConfig.NotificationOptions options = config.notificationOptions();
         if (!options.keepAlive() || !host.noticeCurrent(account)) {
             reset();
-            schedule(Duration.ofSeconds(5));
+            schedule(Duration.ofSeconds(60));
             return;
         }
         Set<Key> retained = new HashSet<>();
@@ -228,15 +266,27 @@ public final class AndroidSessionNotice implements AutoCloseable {
             if (!retained.contains(entry.key) || !entry.current()) retire(entry);
         }
         long now = SystemClock.elapsedRealtime();
+        boolean foreground = Presentation.active();
+        boolean interactive = foreground || screenInteractive();
+        long metricsInterval = 15_000L;
+        long statusInterval = !interactive ? (options.serverState() ? 60_000L : 120_000L) : foreground ? 10_000L : 15_000L;
         for (Entry entry : List.copyOf(entries.values())) {
             entry.observePlayers(options.playerEvents() || options.playerCount());
-            if (pollMetrics && options.resourceUsage() && now - entry.lastUiMetrics >= 5_000 && now - entry.lastMetrics >= 5_000) entry.refreshMetrics(now);
-            entry.refreshStatus(now);
+            if (pollMetrics && interactive && options.resourceUsage() && now - entry.lastUiMetrics >= metricsInterval && now - entry.lastMetrics >= metricsInterval) {
+                entry.refreshMetrics(now);
+            }
+            entry.refreshStatus(now, statusInterval);
         }
         players.tick(now);
         publish();
         boolean animated = entries.values().stream().anyMatch(entry -> !entry.moments.isEmpty());
-        schedule(Duration.ofSeconds(!entries.isEmpty() && (options.playerEvents() || options.playerCount() || options.serverState()) ? animated ? 1 : 3 : 5));
+        long delaySeconds;
+        if (entries.isEmpty() && joined().isEmpty()) delaySeconds = 60L;
+        else if (!interactive) delaySeconds = 60L;
+        else if (animated && (options.playerEvents() || options.playerCount() || options.serverState())) delaySeconds = 2L;
+        else if (!foreground) delaySeconds = 15L;
+        else delaySeconds = 10L;
+        schedule(Duration.ofSeconds(delaySeconds));
     }
 
     private Entry entry(Key key, Object target, ServerUiCapabilityProvider provider, CollaborationGuestTarget guest, TerminalObservation.Admission admission) {
@@ -425,6 +475,12 @@ public final class AndroidSessionNotice implements AutoCloseable {
         closed = true;
         generation.incrementAndGet();
         config.notificationListener(null);
+        ScreenManager.getInstance().removePresentationListener(presentationChanged);
+        if (context != null && screenReceiver != null) {
+            try { context.unregisterReceiver(screenReceiver); }
+            catch (IllegalArgumentException ignored) { }
+            screenReceiver = null;
+        }
         if (timer != null) timer.cancel();
         dispatch.accept(() -> {
             if (runtime != null) runtime.removeListener(collaborationChanged);
@@ -636,7 +692,7 @@ public final class AndroidSessionNotice implements AutoCloseable {
             }));
         }
 
-        private void refreshStatus(long now) {
+        private void refreshStatus(long now, long intervalMillis) {
             if (!current()) return;
             CollaborationGuestTarget shared = sharedTarget();
             if (shared != null) {
@@ -666,12 +722,12 @@ public final class AndroidSessionNotice implements AutoCloseable {
                 updateState(value == null ? ServerState.UNKNOWN : value.suspended() ? ServerState.STOPPED
                         : value.installing() ? ServerState.INSTALLING : ServerState.parse(value.currentState()), now);
             }
-            if (now < nextStatus) return;
+            if (now < nextStatus && nextStatus - now <= intervalMillis) return;
             TerminalObservation source = leases.stream().filter(ViewLease::current).map(ViewLease::observation).findFirst().orElse(null);
             statusObservation = source;
             statusGeneration = source == null ? 0 : source.generation();
             statusStarted = now;
-            nextStatus = now + STATUS_MS;
+            nextStatus = now + intervalMillis;
             try {
                 if (source != null) pendingStatus = Async.supplyAsync(source::status).thenCompose(value -> value);
                 else {

@@ -14,7 +14,6 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.IBinder;
-import android.os.PowerManager;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -26,7 +25,6 @@ public final class AndroidConnectionService extends Service {
     private static final String DISMISSED = "redxax.oxy.remotely.android.CONNECTION_DISMISSED";
     private RemotelyApplication application;
     private NotificationManager notifications;
-    private PowerManager.WakeLock wake;
     private Notice shown;
     private boolean foreground;
     private boolean stopping;
@@ -50,11 +48,6 @@ public final class AndroidConnectionService extends Service {
         channel.setDescription("Server Connections Kept Active In The Background");
         channel.setShowBadge(false);
         notifications.createNotificationChannel(channel);
-        PowerManager power = getSystemService(PowerManager.class);
-        if (power != null) {
-            wake = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Remotely:Connections");
-            wake.setReferenceCounted(false);
-        }
         application.connectionLog("Android Connection Service Created");
     }
 
@@ -72,11 +65,10 @@ public final class AndroidConnectionService extends Service {
         return START_NOT_STICKY;
     }
 
-    void update(Notice notice, boolean background) {
+    void update(Notice notice) {
         if (stopping) return;
         if (notice == null) {
             stopping = true;
-            releaseWake();
             shown = null;
             if (foreground) stopForeground(STOP_FOREGROUND_REMOVE);
             foreground = false;
@@ -96,15 +88,10 @@ public final class AndroidConnectionService extends Service {
                 }
                 shown = notice;
             }
-            if (background && wake != null && !wake.isHeld()) {
-                wake.acquire();
-                application.connectionLog("Android Background Connection Wake Acquired");
-            } else if (!background) releaseWake();
         } catch (RuntimeException failure) {
             stopping = true;
             application.serviceFailed(this);
             application.connectionLog("Android Connection Service Could Not Stay Active", failure);
-            releaseWake();
             shown = null;
             if (foreground) stopForeground(STOP_FOREGROUND_REMOVE);
             foreground = false;
@@ -198,17 +185,10 @@ public final class AndroidConnectionService extends Service {
         return PendingIntent.getService(this, 43, intent, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
     }
 
-    private void releaseWake() {
-        if (wake == null || !wake.isHeld()) return;
-        wake.release();
-        application.connectionLog("Android Background Connection Wake Released");
-    }
-
     @Override public IBinder onBind(Intent intent) { return null; }
 
     @Override
     public void onDestroy() {
-        releaseWake();
         if (foreground) stopForeground(STOP_FOREGROUND_REMOVE);
         foreground = false;
         shown = null;
