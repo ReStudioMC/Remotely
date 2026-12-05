@@ -8,12 +8,14 @@ import (
 	"sync"
 	"time"
 
+	"github.com/pion/stun/v4"
 	"github.com/pion/webrtc/v4"
 )
 
 const rtcPacketLimit = 16 * 1024
 const rtcDescriptionLimit = 24 * 1024
 const rtcProtocol = "restudio-link-v1"
+const rtcSTUNServer = "stun:stun.l.google.com:19302"
 
 func controllerPeer(args []string) error {
 	if len(args) != 1 || (args[0] != "offer" && args[0] != "answer") {
@@ -24,7 +26,16 @@ func controllerPeer(args []string) error {
 	settings.SetIncludeLoopbackCandidate(true)
 	settings.SetSCTPMaxMessageSize(rtcPacketLimit)
 	settings.SetSCTPMaxReceiveBufferSize(1024 * 1024)
-	pc, err := webrtc.NewAPI(webrtc.WithSettingEngine(settings)).NewPeerConnection(webrtc.Configuration{})
+	settings.SetSTUNGatherTimeout(1500 * time.Millisecond)
+	server := os.Getenv("RESTUDIO_RECOLLAB_STUN")
+	if server == "" {
+		server = rtcSTUNServer
+	}
+	var configuration webrtc.Configuration
+	if uri, err := stun.ParseURI(server); err == nil && uri.Scheme == stun.SchemeTypeSTUN {
+		configuration.ICEServers = []webrtc.ICEServer{{URLs: []string{server}}}
+	}
+	pc, err := webrtc.NewAPI(webrtc.WithSettingEngine(settings)).NewPeerConnection(configuration)
 	if err != nil {
 		return err
 	}
@@ -73,7 +84,7 @@ func controllerPeer(args []string) error {
 	}
 	pc.OnDataChannel(bind)
 	pc.OnConnectionStateChange(func(state webrtc.PeerConnectionState) {
-		if state == webrtc.PeerConnectionStateDisconnected || state == webrtc.PeerConnectionStateFailed || state == webrtc.PeerConnectionStateClosed {
+		if state == webrtc.PeerConnectionStateFailed || state == webrtc.PeerConnectionStateClosed {
 			end()
 		}
 	})
@@ -82,14 +93,13 @@ func controllerPeer(args []string) error {
 		if err := pc.SetLocalDescription(desc); err != nil {
 			return err
 		}
-		timer := time.NewTimer(12 * time.Second)
+		timer := time.NewTimer(3 * time.Second)
 		defer timer.Stop()
 		select {
 		case <-gathered:
 		case <-done:
 			return io.EOF
 		case <-timer.C:
-			return errors.New("ICE Gathering Expired")
 		}
 		result := pc.LocalDescription()
 		if result == nil || len(result.SDP) == 0 || len(result.SDP) > rtcDescriptionLimit {
