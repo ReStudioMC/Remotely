@@ -15,8 +15,9 @@ import redxax.oxy.remotely.data.player.model.UnifiedPlayer;
 import restudio.rebase.minecraft.player.PlayerData;
 import redxax.oxy.remotely.data.playerdata.PlayerDataManager;
 import redxax.oxy.remotely.data.playerdata.sources.PlayerDataFailure;
-import restudio.rescreen.ui.core.ScreenManager;
+import restudio.rescreen.platform.Presentation;
 import restudio.rescreen.platform.TaskScheduler;
+import restudio.rescreen.ui.core.ScreenManager;
 import restudio.rescreen.logging.LogSource;
 import restudio.rescreen.logging.LogTypes;
 import restudio.rescreen.logging.ReLog;
@@ -325,6 +326,7 @@ public final class PlayerManagementService {
     }
 
     private void poll() {
+        if (!Presentation.active()) return;
         long now = System.currentTimeMillis();
         for (Entry entry : entries.values()) {
             if (!current(entry) || entry.listeners.isEmpty()) continue;

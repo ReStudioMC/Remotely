@@ -58,6 +58,7 @@ import restudio.rescreen.util.Notification;
 import java.util.*;
 import java.time.Duration;
 import restudio.rescreen.platform.Async;
+import restudio.rescreen.platform.Presentation;
 import restudio.rescreen.platform.TaskScheduler;
 import java.util.function.Consumer;
 import java.util.function.BiConsumer;
@@ -1446,8 +1447,7 @@ public class PlayerManagerController {
                 if (snapshot == null || snapshot.owner().isBlank()) {
                     String reason = snapshot == null ? "" : snapshot.availability().reason();
                     setLoadState(LoadState.FAILED, reason.isBlank() ? "Player State Is Unavailable" : reason);
-                } else if (policyFailure != null) setLoadState(LoadState.FAILED, policyFailure.message());
-                else setLoadState(LoadState.LOADING, "");
+                } else setLoadState(LoadState.LOADED, policyFailure == null ? "" : policyFailure.message());
                 return;
             }
             setLoadState(LoadState.LOADED, policyFailure == null ? "" : policyFailure.message());
@@ -1977,7 +1977,8 @@ public class PlayerManagerController {
                                     ? Math.min(policyFailure.delay() * 2, 30_000_000_000L) : 2_000_000_000L;
                             policyFailure = new PolicyFailure(provider, server, generation, current.owner(), current.epoch(), current.generation(),
                                     current.availability().status(), message, delay, System.nanoTime() + delay);
-                            if (policyDemanded()) setLoadState(policyProjection == null ? LoadState.FAILED : LoadState.LOADED, message);
+                            if (policyDemanded()) setLoadState(current.presenceCurrent(System.currentTimeMillis()) || policyProjection != null
+                                    ? LoadState.LOADED : LoadState.FAILED, message);
                             result.fail(error);
                         } finally {
                             if (policyRead == result && result.isDone()) policyRead = null;
@@ -2879,6 +2880,7 @@ public class PlayerManagerController {
         private Async<PlayerSnapshot> snapshotRead;
         private TaskScheduler.ScheduledTask poll;
         private TaskScheduler.ScheduledTask expiry;
+        private Runnable presentationWake;
         private Object rosterOwner;
         private PlayerRosterObservation rosterObservation;
 
@@ -2923,6 +2925,7 @@ public class PlayerManagerController {
                     rosterObservation = null;
                     if (poll != null) poll.cancel();
                     poll = null;
+                    clearPresentationWake();
                     if (expiry != null) expiry.cancel();
                     expiry = null;
                     presenceAdmitted = false;
@@ -2945,6 +2948,13 @@ public class PlayerManagerController {
             refresh(true);
         }
 
+        private void clearPresentationWake() {
+            Runnable wake = presentationWake;
+            if (wake == null) return;
+            presentationWake = null;
+            ScreenManager.getInstance().removePresentationListener(wake);
+        }
+
         private synchronized void refresh(boolean fast) {
             if (!enabled || !demanded || service == null || this != unifiedPlayerSource) return;
             if (rosterObservation != null && !rosterObservation.active()) {
@@ -2960,13 +2970,14 @@ public class PlayerManagerController {
             }
             if (poll != null) poll.cancel();
             poll = null;
+            clearPresentationWake();
             reading = true;
             long ticket = ++request;
             Async<PlayerSnapshot> source = Async.supplyAsync(() -> capabilities.playerSnapshot(instance)).thenCompose(request -> request);
             snapshotRead = Async.withTimeout(source, TaskSchedulers.current(), Duration.ofMillis(capabilities.playerTimeoutMillis(instance)));
             snapshotRead.whenComplete((players, error) -> {
                 if (error != null) source.cancel();
-                ScreenManager.getInstance().execute(() -> {
+                ScreenManager.getInstance().executeQuiet(() -> {
                     synchronized (UnifiedPlayerSource.this) {
                         if (!enabled || !demanded || ticket != request || this != unifiedPlayerSource) return;
                         reading = false;
@@ -3004,6 +3015,7 @@ public class PlayerManagerController {
 
         private void scheduleRefresh() {
             if (!enabled || !demanded || this != unifiedPlayerSource) return;
+            clearPresentationWake();
             boolean watching = rosterObservation != null && rosterObservation.active();
             long now = System.currentTimeMillis();
             long delay = refreshDelay;
@@ -3018,17 +3030,32 @@ public class PlayerManagerController {
                     delay = Math.min(delay, capabilities.playerFallbackPollMillis(instance));
                 }
                 if (present) delay = Math.min(delay, Math.max(1000, backendPlayers.freshUntil() - now - 1000));
+                if (!Presentation.active()) delay = Math.max(delay, 30_000L);
             }
             long ticket = request;
             poll = TaskSchedulers.current().schedule(() -> {
                 synchronized (UnifiedPlayerSource.this) {
                     if (!enabled || !demanded || ticket != request || this != unifiedPlayerSource) return;
                     poll = null;
+                    clearPresentationWake();
                     refresh(false);
                 }
                 ReSyncPlayerSource source = reSyncPlayerSource;
                 if (!watching && source != null) source.refresh();
             }, Duration.ofMillis(delay));
+            if (!watching && !Presentation.active() && delay >= 30_000L) {
+                Runnable wake = () -> {
+                    if (Presentation.active()) synchronized (UnifiedPlayerSource.this) {
+                        if (enabled && demanded && ticket == request && this == unifiedPlayerSource) {
+                            clearPresentationWake();
+                            refresh(false);
+                        }
+                    }
+                };
+                presentationWake = wake;
+                ScreenManager.getInstance().addPresentationListener(wake);
+                if (Presentation.active()) wake.run();
+            }
         }
 
         private void startRosterObservation() {
