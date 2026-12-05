@@ -5023,6 +5023,10 @@ public class ServerManagerScreen extends DesktopShellScreen {
         return data instanceof ServerScreenHost.HostView host ? host : null;
     }
 
+    public ServerScreenHost.HostView diagnosticHost() {
+        return tabsManager == null ? null : activeHostView();
+    }
+
     private static Stream<ServerModels.ClientServerView> serverWidgets(Stream<? extends AnimatedWidget> widgets) {
         return widgets.<ServerModels.ClientServerView>mapMulti((widget, sink) -> {
             if (widget instanceof DesktopIconWidget<?> icon

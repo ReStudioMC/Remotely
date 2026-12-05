@@ -123,7 +123,7 @@ public class RemotelyManager implements IRebaseManager, AutoCloseable {
     private final DesktopContentPacks contentPacks;
     private final DesktopControllerOwners controllerOwners = new DesktopControllerOwners();
     private record SshOwner(RemoteHost host, SSHManager.ConnectionBinding binding, DesktopSshController controller, SshMigration migration) { }
-    private final Map<String, SshOwner> sshControllers = new HashMap<>();
+    private final Map<String, SshOwner> sshControllers = new ConcurrentHashMap<>();
     private final Map<DesktopSshController, SshSetup> sshSetups = new IdentityHashMap<>();
     private final Runnable controllerInstances = this::enrollLocalServers;
     private final AtomicBoolean controllerChangePending = new AtomicBoolean();
@@ -144,8 +144,8 @@ public class RemotelyManager implements IRebaseManager, AutoCloseable {
     private boolean controllerStartupChecked;
     private boolean controllerRetryPending;
     private long controllerRetryDelay;
-    private boolean servicesClosed;
-    private boolean servicesDraining;
+    private volatile boolean servicesClosed;
+    private volatile boolean servicesDraining;
     private CompletableFuture<Void> drainingServices;
     private CompletableFuture<Void> closingServices;
     private final Map<String, CompletableFuture<Void>> drains = new ConcurrentHashMap<>();
@@ -286,7 +286,11 @@ public class RemotelyManager implements IRebaseManager, AutoCloseable {
         return !instanceManager.localInventoryComplete() || !instanceManager.localServersCurrent(local) || !local.servers().isEmpty();
     }
 
-    public synchronized CompletableFuture<Void> readyLocalProfile() {
+    public CompletableFuture<Void> readyLocalProfile() {
+        return controller.connection().thenCompose(ignored -> readyLocalProfileAfterConnection());
+    }
+
+    private synchronized CompletableFuture<Void> readyLocalProfileAfterConnection() {
         try {
             requireServicesOpen();
             if (servicesDraining) throw new IllegalStateException("Remotely Services Are Closing");
@@ -321,12 +325,11 @@ public class RemotelyManager implements IRebaseManager, AutoCloseable {
         JavaManager.LocalRoute owner = controller.javaRoutes().local();
         if (!owner.equals(javaInventoryOwner) || javaInventoryRefresh == null || javaInventoryRefresh.isCompletedExceptionally()) {
             javaInventoryOwner = owner;
-            javaInventoryRefresh = javaManager.ensureRuntimes().thenComposeAsync(ignored -> {
+            javaInventoryRefresh = javaManager.loadRuntimeInventory().thenRun(() -> {
                 synchronized (this) {
                     if (!controllerConnected() || !owner.equals(controller.javaRoutes().local())) {
-                        return CompletableFuture.failedFuture(new IllegalStateException("Java Ownership Changed"));
+                        throw new IllegalStateException("Java Ownership Changed");
                     }
-                    return javaManager.getRuntimes().isEmpty() ? javaManager.refreshRuntimes() : CompletableFuture.completedFuture(null);
                 }
             });
         }
@@ -358,6 +361,10 @@ public class RemotelyManager implements IRebaseManager, AutoCloseable {
     }
 
     public CompletableFuture<DesktopControllerSession.TerminalServer> readyLocalServer(Instance instance) {
+        return controller.connection().thenCompose(ignored -> readyLocalServerAfterConnection(instance));
+    }
+
+    private CompletableFuture<DesktopControllerSession.TerminalServer> readyLocalServerAfterConnection(Instance instance) {
         CompletableFuture<Void> connecting;
         synchronized (this) {
             try {
@@ -1216,7 +1223,7 @@ public class RemotelyManager implements IRebaseManager, AutoCloseable {
     }
     public synchronized DesktopSshController existingSshController(Instance instance) {
         BackendConfig config = instance.getBackendConfig();
-        SshOwner current = config == null || config.credentials == null ? null : sshControllers.get(config.credentials.get("hostId"));
+        SshOwner current = sshOwner(config == null || config.credentials == null ? null : config.credentials.get("hostId"));
         if (current == null || !current.binding().current() || !current.controller().ready()) throw new IllegalStateException("Connect This SSH Controller First");
         return current.controller();
     }
@@ -1229,9 +1236,16 @@ public class RemotelyManager implements IRebaseManager, AutoCloseable {
 
     public synchronized DesktopSshController connectedSshController(RemoteHost host) {
         requireSshHost(host);
-        SshOwner current = sshControllers.get(host.hostId);
+        SshOwner current = sshOwner(host.hostId);
         return current != null && current.host() == host && current.binding().current() && current.controller().ready() ? current.controller() : null;
     }
+
+    public DesktopSshController boundSshController(String hostId) {
+        SshOwner owner = sshOwner(hostId);
+        return servicesClosed || servicesDraining || owner == null || !owner.binding().current() || sshOwner(hostId) != owner ? null : owner.controller();
+    }
+
+    private SshOwner sshOwner(String hostId) { return hostId == null ? null : sshControllers.get(hostId); }
 
     private CompletableFuture<InstanceManager.SshServerRetirement> removeSshServer(RemoteHost host, Instance instance, boolean permanent) {
         try {
@@ -1256,7 +1270,7 @@ public class RemotelyManager implements IRebaseManager, AutoCloseable {
 
     private synchronized BackendFeatures sshFeatures(BackendConfig config, Instance instance) {
         if (config == null || config.credentials == null) return BackendFeatures.empty();
-        SshOwner current = sshControllers.get(config.credentials.get("hostId"));
+        SshOwner current = sshOwner(config.credentials.get("hostId"));
         if (current == null) return BackendFeatures.empty();
         if (!current.binding().current()) throw new BackendUnavailable(new IllegalStateException("Reconnect The Registered SSH Controller Before Opening This Server"));
         try {

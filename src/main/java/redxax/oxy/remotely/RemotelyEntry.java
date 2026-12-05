@@ -1,13 +1,20 @@
 package redxax.oxy.remotely;
 
 import redxax.oxy.remotely.config.RemotelyConfigManager;
+import redxax.oxy.remotely.collaboration.CollaborationComposition;
 import redxax.oxy.remotely.host.DesktopServerHost;
 import redxax.oxy.remotely.host.ReScreenApplicationHost;
 import redxax.oxy.remotely.ui.widgets.ServerPulseTitleExtension;
 import redxax.oxy.remotely.network.DesktopNetworkAccess;
+import redxax.oxy.remotely.ui.server.ServerDetailsScreen;
+import redxax.oxy.remotely.ui.server.ServerManagerScreen;
+import redxax.oxy.remotely.ui.server.ServerScreenHost;
 import restudio.rebase.Rebase;
+import restudio.rebase.instance.Instance;
 import restudio.rebase.minecraft.assets.MinecraftAssetsManager;
 import restudio.rebase.platform.jvm.JvmAsyncBridge;
+import restudio.rebase.restudio.reporting.DesktopTesterReports;
+import restudio.rebase.restudio.reporting.TesterReports;
 import restudio.rebase.ui.widgets.DesktopTerminalModelProvider;
 import restudio.rebase.update.UpdateAvailablePopup;
 import restudio.rescreen.platform.IDrawContext;
@@ -20,6 +27,7 @@ import restudio.rescreen.ReStudioEntry;
 import restudio.rescreen.config.Config;
 import restudio.rescreen.ui.core.Screen;
 import restudio.rescreen.ui.core.ScreenManager;
+import restudio.rescreen.ui.core.DiagnosticReports;
 import restudio.rescreen.ui.rescreen.ReScreen;
 import restudio.rescreen.ui.widgets.WindowTitleExtension;
 import restudio.rescreen.util.Identifier;
@@ -328,6 +336,49 @@ public class RemotelyEntry extends ReStudioEntry {
     @Override
     public List<WindowTitleExtension> getWindowTitleExtensions() {
         return windowTitleExtensions;
+    }
+
+    @Override
+    public DiagnosticReports diagnosticReports() {
+        return desktopDiagnosticReports();
+    }
+
+    public static DiagnosticReports desktopDiagnosticReports() {
+        return DesktopTesterReports.create("Remotely", RemotelyEntry.class, RemotelyEntry::diagnosticController);
+    }
+
+    private static TesterReports.Target diagnosticController(Screen screen) {
+        if (screen instanceof ServerDetailsScreen details) {
+            Object target = details.collaborationTarget();
+            if (CollaborationComposition.isGuest(target)) return TesterReports.Target.unavailable("none");
+            if (target instanceof Instance instance) {
+                if (DesktopServerHost.isSshInstance(instance)) {
+                    var credentials = instance.getBackendConfig().credentials;
+                    return diagnosticSsh(credentials == null ? null : credentials.get("hostId"));
+                }
+                if (instance.getBackendConfig() != null && instance.getBackendConfig().type != null
+                        && !instance.getBackendConfig().type.isBlank() && !"LOCAL".equalsIgnoreCase(instance.getBackendConfig().type)) {
+                    return TesterReports.Target.unavailable("hosted");
+                }
+            } else if (target != null) return TesterReports.Target.unavailable("hosted");
+        }
+        if (screen instanceof ServerManagerScreen servers) {
+            ServerScreenHost.HostView host = servers.diagnosticHost();
+            if (host != null) {
+                if (host.panel()) return TesterReports.Target.unavailable("hosted", host.id());
+                return diagnosticSsh(host.id());
+            }
+        }
+        return DesktopTesterReports.localController();
+    }
+
+    private static TesterReports.Target diagnosticSsh(String hostId) {
+        if (hostId == null || hostId.isBlank()) return TesterReports.Target.unavailable("ssh");
+        if (!(Rebase.get() instanceof RemotelyManager manager)) return TesterReports.Target.unavailable("ssh", hostId);
+        return DesktopTesterReports.sshController(hostId, () -> {
+            var bound = manager.boundSshController(hostId);
+            return bound == null ? null : bound.connectedPeer();
+        });
     }
 
     @Override
