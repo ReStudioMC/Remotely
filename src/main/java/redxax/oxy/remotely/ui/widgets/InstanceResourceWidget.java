@@ -192,10 +192,12 @@ public class InstanceResourceWidget extends InstalledResourceWidget {
     }
 
     private void open(int button) {
-        if (button == 0 && resource.getProjectId() != null && resource.getProviderName() != null) {
-            playSound(Sound.CREATE);
-            provider.openResource(parentScreen, resource, refreshCallback);
-        }
+        if (button != 0 || cleanedUp || !resource.hasMarketplaceProject() && !resource.hasPageUrl()) return;
+        ScreenManager screens = ScreenManager.getInstance();
+        ResourceContainerItem item = resource;
+        playSound(Sound.CREATE);
+        provider.openResource(parentScreen, item, refreshCallback,
+                () -> !cleanedUp && resource == item && screens.isScreenActive(parentScreen));
     }
 
     @Override
