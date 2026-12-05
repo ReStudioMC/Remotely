@@ -188,7 +188,7 @@ public final class ServerContentSyncSettingsController {
         InstanceOption instance = ServerContentSyncProvider.SOURCE_LOCAL_INSTANCE.equalsIgnoreCase(link.sourceKind())
                 ? linkedInstance(link.sourceId()) : null;
         PlanPreview plan = snapshot.pendingPlan();
-        boolean hasChanges = plan != null && plan.hasChanges();
+        boolean hasDetails = plan != null && (plan.hasChanges() || !plan.unavailable().isEmpty());
 
         String title = linkedDisplayName(link);
         linkedRowWidget.setName(title);
@@ -197,8 +197,8 @@ public final class ServerContentSyncSettingsController {
         linkedRowWidget.setIcon(instance != null && instance.customIcon() ? instance.icon() : ServerContentSyncProvider.RELAUNCHED_ICON);
 
         syncNowButton.setActive(!busy);
-        viewChangesButton.setVisible(hasChanges);
-        viewChangesButton.setActive(!busy && hasChanges);
+        viewChangesButton.setVisible(hasDetails);
+        viewChangesButton.setActive(!busy && hasDetails);
         editSettingsButton.setActive(!busy);
         unlinkButton.setActive(!busy);
 
@@ -347,7 +347,7 @@ public final class ServerContentSyncSettingsController {
                         .autoSlideOut(true);
             } else {
                 progress.update()
-                        .message("Content Synced")
+                        .message(outcome.unavailable() > 0 ? "Content Sync Finished With Skipped Files" : "Content Synced")
                         .description(formatOutcomeSummary(outcome))
                         .type(Notification.Type.SUCCESS)
                         .loading(false)
@@ -384,10 +384,12 @@ public final class ServerContentSyncSettingsController {
         anyListed |= addChangeSection(builder, "Removed", "", plan.removedPaths());
         anyListed |= addChangeSection(builder, "Preserved Conflicts", "Kept Existing Server Files", plan.preservedConflicts());
         anyListed |= addChangeSection(builder, "Client-Only Skipped", "Skipped Automatically For Servers", plan.skippedClientOnly());
+        anyListed |= addChangeSection(builder, "Files Unavailable On Remote Host", plan.blocked()
+                ? "Sync Needs Every Required Mod Or Plugin" : "Existing Server Files Will Be Kept", plan.unavailable());
         if (!anyListed) {
             builder.addRow("", message("No Pending Changes", "Server Content Matches The Linked Source"));
         }
-        if (plan.hasChanges()) {
+        if (plan.hasChanges() && !plan.blocked()) {
             builder.addTitleAction("Sync Now", this::applySync, PopupWidget.TitleActionRole.PRIMARY);
         }
         PopupWidget popup = builder.build();
@@ -437,7 +439,7 @@ public final class ServerContentSyncSettingsController {
         String behaviorLabel = RelaunchedSyncPopup.SyncBehavior.fromPolicy(current.link().applyPolicy()).label();
         if (checking) return behaviorLabel + " • Checking...";
         PlanPreview plan = current.pendingPlan();
-        if (plan != null && plan.hasChanges()) return behaviorLabel + " • " + formatPlanSummary(plan);
+        if (plan != null && (plan.hasChanges() || !plan.unavailable().isEmpty())) return behaviorLabel + " • " + formatPlanSummary(plan);
         if (!current.statusMessage().isBlank()) return behaviorLabel + " • " + current.statusMessage();
         return behaviorLabel + " • Up To Date";
     }
@@ -474,6 +476,7 @@ public final class ServerContentSyncSettingsController {
         if (!plan.removedPaths().isEmpty()) parts.add("-" + plan.removedPaths().size() + " Removed");
         if (!plan.preservedConflicts().isEmpty()) parts.add(plan.preservedConflicts().size() + " Preserved");
         if (!plan.skippedClientOnly().isEmpty()) parts.add(plan.skippedClientOnly().size() + " Client-Only Skipped");
+        if (!plan.unavailable().isEmpty()) parts.add(plan.unavailable().size() + " Unavailable On Remote Host");
         if (!parts.isEmpty()) return String.join(", ", parts);
         return !plan.summary().isBlank() ? plan.summary() : "Up To Date";
     }
@@ -485,6 +488,7 @@ public final class ServerContentSyncSettingsController {
         if (outcome.removed() > 0) parts.add("-" + outcome.removed() + " Removed");
         if (outcome.preserved() > 0) parts.add(outcome.preserved() + " Preserved");
         if (outcome.skippedClientOnly() > 0) parts.add(outcome.skippedClientOnly() + " Client-Only Skipped");
+        if (outcome.unavailable() > 0) parts.add(outcome.unavailable() + " Unavailable On Remote Host");
         if (!parts.isEmpty()) return String.join(", ", parts);
         return !outcome.message().isBlank() ? outcome.message() : "Server Content Is Up To Date";
     }

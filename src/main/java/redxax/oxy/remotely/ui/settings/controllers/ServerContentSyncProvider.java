@@ -81,7 +81,9 @@ public interface ServerContentSyncProvider {
             List<String> removedPaths,
             List<String> preservedConflicts,
             List<String> skippedClientOnly,
-            long uploadBytes) {
+            long uploadBytes,
+            List<String> unavailable,
+            boolean blocked) {
         public PlanPreview {
             sourceId = sourceId == null ? "" : sourceId;
             sourceName = sourceName == null ? "" : sourceName;
@@ -92,6 +94,7 @@ public interface ServerContentSyncProvider {
             removedPaths = removedPaths == null ? List.of() : List.copyOf(removedPaths);
             preservedConflicts = preservedConflicts == null ? List.of() : List.copyOf(preservedConflicts);
             skippedClientOnly = skippedClientOnly == null ? List.of() : List.copyOf(skippedClientOnly);
+            unavailable = List.copyOf(unavailable);
             if (uploadBytes < 0L) uploadBytes = 0L;
         }
     }
@@ -103,6 +106,7 @@ public interface ServerContentSyncProvider {
             int preserved,
             List<String> conflicts,
             int skippedClientOnly,
+            int unavailable,
             String appliedRevision,
             String message) {
         public ApplyOutcome {

@@ -36,7 +36,6 @@ import restudio.rebase.content.jvm.PackEngine;
 import restudio.rebase.content.jvm.ServerContentSync;
 import restudio.rebase.content.jvm.SyncLinkConfig;
 import restudio.rebase.content.jvm.SyncTreeApply;
-import restudio.rebase.content.jvm.SyncSource;
 import restudio.rebase.content.jvm.VerifiedTransfer;
 import restudio.rebase.instance.Instance;
 import restudio.rebase.instance.InstanceEdit;
@@ -551,8 +550,9 @@ public final class DesktopServerContentSyncService implements AutoCloseable, Ser
             }
         };
         return CompletableFuture.supplyAsync(() -> requireInstance(state), SYNC_WORKER)
-                .thenComposeAsync(managed -> prepareTarget(state, managed), SYNC_WORKER)
-                .thenComposeAsync(target -> preparePlan(state, state.link, target, progress), SYNC_WORKER).handleAsync((prepared, failure) -> {
+                .thenComposeAsync(managed -> prepareTarget(state, managed).thenComposeAsync(target ->
+                        preparePlan(state, state.link, target, LifecycleManager.isLocal(managed), progress), SYNC_WORKER), SYNC_WORKER)
+                .handleAsync((prepared, failure) -> {
             try {
                 if (failure != null) {
                     logSyncFailure(state, "Check Server Content Sync", failure);
@@ -573,7 +573,7 @@ public final class DesktopServerContentSyncService implements AutoCloseable, Ser
                 ServerContentSync.SyncPlan plan = prepared.plan();
                 state.lastCheckedAt = System.currentTimeMillis();
                 state.lastError = null;
-                state.statusMessage = plan.hasChanges() ? plan.summary() : "Up To Date";
+                state.statusMessage = plan.hasChanges() || !plan.unavailable().isEmpty() ? plan.summary() : "Up To Date";
                 state.syncing = false;
                 state.notifyListeners();
                 return state.pendingPreview;
@@ -613,10 +613,10 @@ public final class DesktopServerContentSyncService implements AutoCloseable, Ser
         return CompletableFuture.supplyAsync(() -> requireInstance(state), SYNC_WORKER)
                 .thenComposeAsync(managed -> prepareTarget(state, managed).thenComposeAsync(target -> {
                     SyncLinkConfig config = state.link;
-                    PreparedPlan reusable = explicitUserAction ? state.takeReusablePlan(config) : null;
+                    PreparedPlan reusable = explicitUserAction ? state.takeReusablePlan(config, target) : null;
                     if (!explicitUserAction) state.clearPlan(false);
                     BiConsumer<String, Integer> progress = (message, percent) -> forwardProgress(state, externalProgress, message, percent, 10, 65);
-                    CompletableFuture<PreparedPlan> plan = reusable == null ? preparePlan(state, config, target, progress)
+                    CompletableFuture<PreparedPlan> plan = reusable == null ? preparePlan(state, config, target, LifecycleManager.isLocal(managed), progress)
                             : CompletableFuture.completedFuture(reusable);
                     return plan.thenComposeAsync(prepared -> applyPrepared(state, managed, target, config, prepared, explicitUserAction, externalProgress),
                             SYNC_WORKER);
@@ -642,12 +642,17 @@ public final class DesktopServerContentSyncService implements AutoCloseable, Ser
                     throw failure instanceof CompletionException completion ? completion : new CompletionException(failure);
                 }
                 ServerContentSync.SyncResult result = record.result();
-                ServerContentSyncProvider.ApplyOutcome outcome = toOutcome(result);
+                ServerContentSyncProvider.ApplyOutcome outcome = toOutcome(result, record.preview().unavailable().size());
                 state.lastApplyStatus = result.status();
                 state.lastError = null;
                 state.statusMessage = outcome.message();
                 if (result.status() == ServerContentSync.Status.APPLIED || result.status() == ServerContentSync.Status.NO_CHANGES) {
                     state.clearPlan(true);
+                    if (!record.preview().unavailable().isEmpty()) {
+                        var preview = record.preview();
+                        state.pendingPreview = new ServerContentSyncProvider.PlanPreview(preview.sourceId(), preview.sourceName(), preview.revision(), false,
+                                outcome.message(), List.of(), List.of(), List.of(), List.of(), List.of(), 0, preview.unavailable(), false);
+                    }
                     if (result.appliedRevision() != null && !result.appliedRevision().isBlank()) {
                         updateLastSyncedRevision(state, result.appliedRevision());
                     }
@@ -673,11 +678,11 @@ public final class DesktopServerContentSyncService implements AutoCloseable, Ser
             state.lastCheckedAt = System.currentTimeMillis();
             state.statusMessage = plan.hasChanges() ? "Applying Server Changes" : "Up To Date";
             state.notifyListeners();
-            if (progress != null) progress.accept(plan.hasChanges() ? "Copying Server Files" : "Up To Date", plan.hasChanges() ? 80 : 100);
+            if (progress != null) progress.accept(plan.hasChanges() ? "Preparing Server Changes" : "Up To Date", plan.hasChanges() ? 80 : 100);
 
             return syncEngine.apply(plan, target, config.applyPolicy(), explicitUserAction, tempRoot,
                     (message, percent) -> forwardProgress(state, progress, message, percent, 80, 19),
-                    (operationId, restart) -> rememberCommit(state, target, operationId, restart, plan.desired().revision())
+                    (operationId, restart) -> rememberCommit(state, target, operationId, restart, plan.appliedRevision())
             ).thenApplyAsync(result -> {
                 if (result.status() == ServerContentSync.Status.APPLIED) {
                     invalidateCommittedRoot(managed);
@@ -685,7 +690,8 @@ public final class DesktopServerContentSyncService implements AutoCloseable, Ser
                 }
                 if (progress != null) {
                     boolean ready = result.status() == ServerContentSync.Status.APPLIED || result.status() == ServerContentSync.Status.NO_CHANGES;
-                    progress.accept(ready ? "Server Content Ready" : toOutcome(result).message(), ready ? 100 : -1);
+                    progress.accept(ready && plan.unavailable().isEmpty() ? "Server Content Ready" : toOutcome(result, plan.unavailable().size()).message(),
+                            ready ? 100 : -1);
                 }
                 return new ApplyRecord(result, preview);
             }, SYNC_WORKER);
@@ -789,7 +795,8 @@ public final class DesktopServerContentSyncService implements AutoCloseable, Ser
     }
 
     private void finishPendingCommit(ServerSyncState state, boolean committed) {
-        SyncLinkConfig config = committed ? state.link.withLastSyncedRevision(state.pendingCommit.appliedRevision()) : state.link;
+        String revision = state.pendingCommit.appliedRevision();
+        SyncLinkConfig config = committed && revision != null ? state.link.withLastSyncedRevision(revision) : state.link;
         try {
             saveLinkState(state, config, null);
         } catch (IOException failure) {
@@ -868,12 +875,12 @@ public final class DesktopServerContentSyncService implements AutoCloseable, Ser
         }
     }
 
-    private CompletableFuture<PreparedPlan> preparePlan(ServerSyncState state, SyncLinkConfig config, BackendSyncTarget target,
+    private CompletableFuture<PreparedPlan> preparePlan(ServerSyncState state, SyncLinkConfig config, BackendSyncTarget target, boolean local,
                                                          BiConsumer<String, Integer> progress) {
         if (closed) return CompletableFuture.failedFuture(new IllegalStateException("Content Sync Service Is Closed"));
         if (config.sourceKind() == SyncLinkConfig.SourceKind.LOCAL_INSTANCE) {
-            SyncSource source = buildLocalInstanceSource(state, config, progress);
-            return syncEngine.plan(source, target, tempRoot, progress).thenApply(plan -> new PreparedPlan(plan, null));
+            LocalInstanceSyncSource source = buildLocalInstanceSource(state, config, progress);
+            return syncEngine.planRelaunched(source, target, local, tempRoot, progress).thenApply(plan -> new PreparedPlan(plan, null));
         }
 
         return trackedRelease(config, progress).thenComposeAsync(release -> stageTrackedRelease(release, progress)
@@ -885,7 +892,7 @@ public final class DesktopServerContentSyncService implements AutoCloseable, Ser
                         }, SYNC_WORKER), SYNC_WORKER), SYNC_WORKER);
     }
 
-    private SyncSource buildLocalInstanceSource(ServerSyncState state, SyncLinkConfig config, BiConsumer<String, Integer> progress) {
+    private LocalInstanceSyncSource buildLocalInstanceSource(ServerSyncState state, SyncLinkConfig config, BiConsumer<String, Integer> progress) {
         WatchSource source = watchSource(state, config);
         if (source == null) throw new IllegalStateException("Linked Relaunched Instance Folder Is Unavailable: " + config.sourceId());
         Path root = source.root.path;
@@ -1579,11 +1586,13 @@ public final class DesktopServerContentSyncService implements AutoCloseable, Ser
                 plan.removedPaths(),
                 plan.preservedConflicts(),
                 skippedPaths,
-                plan.uploadBytes()
+                plan.uploadBytes(),
+                plan.unavailable().stream().map(ServerContentSync.UnavailableFile::path).sorted().toList(),
+                plan.blocked()
         );
     }
 
-    private static ServerContentSyncProvider.ApplyOutcome toOutcome(ServerContentSync.SyncResult result) {
+    private static ServerContentSyncProvider.ApplyOutcome toOutcome(ServerContentSync.SyncResult result, int unavailable) {
         String status = switch (result.status()) {
             case APPLIED -> "APPLIED";
             case NO_CHANGES -> "NO_CHANGES";
@@ -1596,6 +1605,9 @@ public final class DesktopServerContentSyncService implements AutoCloseable, Ser
             case DEFERRED_SERVER_RUNNING -> "Waiting For Server To Stop Before Applying Changes";
             case REQUIRES_MANUAL_APPROVAL -> "Changes Are Ready For Manual Apply";
         };
+        if (unavailable > 0 && (result.status() == ServerContentSync.Status.APPLIED || result.status() == ServerContentSync.Status.NO_CHANGES)) {
+            message = unavailable + " Files Unavailable On Remote Host";
+        }
         return new ServerContentSyncProvider.ApplyOutcome(
                 status,
                 result.installed(),
@@ -1603,6 +1615,7 @@ public final class DesktopServerContentSyncService implements AutoCloseable, Ser
                 result.preserved(),
                 result.conflicts(),
                 result.skippedClientOnly().size(),
+                unavailable,
                 result.appliedRevision(),
                 message
         );
@@ -1790,7 +1803,7 @@ public final class DesktopServerContentSyncService implements AutoCloseable, Ser
             }
         }
 
-        private PreparedPlan takeReusablePlan(SyncLinkConfig config) {
+        private PreparedPlan takeReusablePlan(SyncLinkConfig config, BackendSyncTarget target) {
             PreparedPlan candidate;
             synchronized (planLock) {
                 candidate = pendingPlan;
@@ -1804,7 +1817,7 @@ public final class DesktopServerContentSyncService implements AutoCloseable, Ser
             boolean sameSource = config.sourceId().equals(candidate.plan().desired().sourceId())
                     || (config.sourceKind() == SyncLinkConfig.SourceKind.LOCAL_INSTANCE
                     && DesktopRelaunchedInstanceDiscovery.sameInstance(config.sourceId(), candidate.plan().desired().sourceId()));
-            if (validStage && sameSource) {
+            if (validStage && sameSource && candidate.plan().reusableFor(target)) {
                 return candidate;
             }
             candidate.close();
@@ -1860,7 +1873,7 @@ public final class DesktopServerContentSyncService implements AutoCloseable, Ser
                                  boolean restartAfterCommit, String appliedRevision) {
         private PendingCommit {
             if (version != PENDING_COMMIT_VERSION || operationId == null || root == null || root.isBlank()
-                    || appliedRevision == null || appliedRevision.isBlank()) {
+                    || appliedRevision != null && appliedRevision.isBlank()) {
                 throw new IllegalArgumentException("Invalid Pending Sync Commit");
             }
         }
