@@ -216,5 +216,5 @@ public final class BrowserDiagnosticsClient implements BrowserRuntimeDiagnostics
     }
 
     @JSBody(script = "const meta = document.querySelector('meta[name=\"remotely-build-id\"]'); return meta && meta.content ? String(meta.content).slice(0, 128) : '';" )
-    private static native String buildId();
+    static native String buildId();
 }

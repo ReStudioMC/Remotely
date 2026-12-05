@@ -116,7 +116,7 @@ public final class BrowserHttpTransport implements HttpTransport {
             try {
                 if (uploadProgress == null) {
                     fetchBrowser(requestId, request.uri().toString(), request.method(), wireHeaders,
-                            encoded, timeout, noRedirect, current::getAsBoolean, callback(requestId));
+                            encoded, timeout, noRedirect, endpointPolicy.permitsCredentials(request.uri()), current::getAsBoolean, callback(requestId));
                 } else {
                     fetchBrowserUpload(requestId, request.uri().toString(), request.method(), wireHeaders,
                             encoded, timeout, callback(requestId));
@@ -745,7 +745,7 @@ public final class BrowserHttpTransport implements HttpTransport {
     private static native void fetchBrowserUpload(int requestId, String url, String method, String headersJson, String body, long timeout,
                                                   BrowserCallback callback);
 
-    @JSBody(params = {"requestId", "url", "method", "headersJson", "body", "timeout", "noRedirect", "permitted", "callback"}, script = """
+    @JSBody(params = {"requestId", "url", "method", "headersJson", "body", "timeout", "noRedirect", "allowCredentials", "permitted", "callback"}, script = """
             var controllers = window.__remotelyFetchControllers || (window.__remotelyFetchControllers = {});
             var key = String(requestId);
             var target = new URL(url, window.location.href);
@@ -753,8 +753,8 @@ public final class BrowserHttpTransport implements HttpTransport {
             var backend = '';
             try { backend = new URL(backendValue, window.location.href).origin; } catch (error) { backend = ''; }
             var hosted = target.origin === backend && target.pathname.startsWith('/api/remotely-web/capabilities/');
-            var options = {method: method, headers: JSON.parse(headersJson || '{}'), credentials: target.origin === backend ? 'include' : 'omit',
-                redirect: noRedirect || hosted ? 'error' : 'follow'};
+            var options = {method: method, headers: JSON.parse(headersJson || '{}'), credentials: allowCredentials && target.origin === backend ? 'include' : 'omit',
+                redirect: noRedirect || hosted || target.origin === backend && !allowCredentials ? 'error' : 'follow'};
             var controller = typeof AbortController === 'undefined' ? null : new AbortController();
             if (controller) {
                 options.signal = controller.signal;
@@ -848,7 +848,7 @@ public final class BrowserHttpTransport implements HttpTransport {
             });
             """)
     private static native void fetchBrowser(int requestId, String url, String method, String headersJson, String body, long timeout,
-                                            boolean noRedirect, BrowserPermit permitted, BrowserCallback callback);
+                                            boolean noRedirect, boolean allowCredentials, BrowserPermit permitted, BrowserCallback callback);
 
     @JSBody(params = {"requestId", "url", "method", "headersJson", "body", "timeout", "callback"}, script = """
             var controllers = window.__remotelyFetchControllers || (window.__remotelyFetchControllers = {});

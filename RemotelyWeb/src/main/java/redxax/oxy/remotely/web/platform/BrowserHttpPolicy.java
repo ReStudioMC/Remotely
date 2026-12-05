@@ -1,6 +1,7 @@
 package redxax.oxy.remotely.web.platform;
 
 import restudio.rescreen.platform.http.HttpEndpointPolicy;
+import restudio.rebase.restudio.reporting.TesterReports;
 
 import java.net.URI;
 import java.util.Locale;
@@ -20,7 +21,8 @@ public final class BrowserHttpPolicy implements HttpEndpointPolicy {
 
     @Override
     public boolean permitsCredentials(URI uri) {
-        if (!permits(uri)) {
+        if (!permits(uri) || ("/api" + TesterReports.SUBMIT_PATH).equals(uri.getPath())
+                || ("/api" + TesterReports.CAPABILITY_PATH).equals(uri.getPath())) {
             return false;
         }
         String backend = BrowserLaunchSession.backendOrigin();

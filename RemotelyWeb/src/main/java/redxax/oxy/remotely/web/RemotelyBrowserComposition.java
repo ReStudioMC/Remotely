@@ -44,6 +44,7 @@ import redxax.oxy.remotely.web.platform.BrowserRemotelyServerApi;
 import redxax.oxy.remotely.web.platform.BrowserRewindTransport;
 import redxax.oxy.remotely.web.platform.BrowserRemotelyConfigStore;
 import redxax.oxy.remotely.web.platform.BrowserTaskScheduler;
+import redxax.oxy.remotely.web.platform.BrowserTesterReports;
 import redxax.oxy.remotely.web.platform.BrowserServerScreenHost;
 import restudio.rescreen.platform.browser.BrowserWebSocketTransport;
 import restudio.rescreen.platform.browser.BrowserRenderAssetResolver;
@@ -191,6 +192,7 @@ public final class RemotelyBrowserComposition {
             adapters = new BrowserAdapters(new BrowserClock(), new BrowserTaskScheduler(), new BrowserHttpTransport(), new BrowserWebSocketTransport());
             closeState.adapters(adapters);
             BrowserAdapters activeAdapters = adapters;
+            ScreenManager.getInstance().setDiagnosticReports(BrowserTesterReports.create(activeAdapters.http(), activeAdapters.scheduler()));
             BrowserDiagnosticsClient diagnostics = new BrowserDiagnosticsClient(activeAdapters.http());
             BrowserTaskScheduler.setDiagnostics(diagnostics);
             host.setHttpTransport(activeAdapters.http());
