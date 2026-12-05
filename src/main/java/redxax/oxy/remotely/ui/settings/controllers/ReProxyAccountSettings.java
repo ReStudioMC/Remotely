@@ -676,8 +676,16 @@ final class ReProxyAccountSettings {
     }
 
     private Async<Void> assign(String addressId, AddressSpec address, boolean start) {
+        if (address != null && loading) {
+            long epoch = generation;
+            String identity = account;
+            return reloaded().thenCompose(ignored -> valid(epoch, identity)
+                    ? assign(addressId, address, start) : Async.failed(new Async.Cancellation()));
+        }
         if (summary == null) return Async.failed(new IllegalStateException("Refresh And Try Again"));
-        Connection owner = addressId == null ? null : summary.connections().stream()
+        Connection owner = address != null ? visibleConnections().stream().filter(connection -> connection.address() != null
+                && address.label().equals(connection.address().label()) && address.suffixId().equals(connection.address().suffixId())).findFirst().orElse(null)
+                : addressId == null ? null : summary.connections().stream()
                 .filter(value -> value.address() != null && addressId.equals(value.address().id())).findFirst().orElse(null);
         if (owner != null && target.matches(owner.binding())) {
             preferred = owner.id();

@@ -161,6 +161,9 @@ public final class ReProxyManager {
 
         public static CreationIntent create(String account, Server server, int port, AddressSpec address, String requestId) {
             if (server == null || !server.local()) throw new IllegalArgumentException("Choose A Local Server To Create An Address");
+            if (address != null && address.label() != null && address.label().contains("--")) {
+                throw new IllegalArgumentException("Use Single Hyphens Between Letters Or Numbers");
+            }
             return new CreationIntent(1, account, server.id(), requestId, server.name(), port, address,
                     operationKey(), operationKey(), operationKey(), null, null, null, operationKey(), "", "", null);
         }

@@ -19,7 +19,7 @@ import java.util.Locale;
 import java.util.function.Consumer;
 
 public final class ReProxyPicker {
-    private static final String LABEL = "[a-z0-9](?:[a-z0-9-]{1,30}[a-z0-9])";
+    private static final String LABEL = "[a-z0-9](?!.*--)[a-z0-9-]{1,30}[a-z0-9]";
 
     private ReProxyPicker() {
     }
@@ -108,7 +108,8 @@ public final class ReProxyPicker {
             if (busy[0]) return;
             String value = name.getText().trim().toLowerCase(Locale.ROOT);
             if (!value.matches(LABEL)) {
-                error.setMessage("Use 3 To 32 Letters, Numbers Or Hyphens");
+                error.setMessage(value.contains("--") ? "Use Single Hyphens Between Letters Or Numbers"
+                        : "Use 3 To 32 Letters, Numbers Or Hyphens. Start And End With A Letter Or Number");
                 popup.setRowVisibility("error", true);
                 return;
             }
