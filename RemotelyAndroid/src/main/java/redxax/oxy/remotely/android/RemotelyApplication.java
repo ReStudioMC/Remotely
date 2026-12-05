@@ -5,6 +5,7 @@ import android.app.Application;
 import android.content.Intent;
 import android.content.MutableContextWrapper;
 import android.content.pm.PackageManager;
+import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.PowerManager;
@@ -21,13 +22,18 @@ import restudio.rescreen.platform.android.AndroidScheduler;
 import restudio.rescreen.platform.android.AndroidNetworks;
 import restudio.rescreen.platform.android.AndroidWebSocketTransport;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.util.Arrays;
+import java.util.List;
+
 public final class RemotelyApplication extends Application {
     private static final int CLOSE_ATTEMPTS = 3;
     private static final long CLOSE_TIMEOUT = 15_000;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Runnable networkSample = this::sampleNetworkUsage;
     private AndroidNetworkUsage networkUsage;
-    private boolean networkSampling;
+    private long networkSampleInterval;
     private AndroidHttpTransport http;
     private AndroidHttpTransport drain;
     private AndroidWebSocketTransport sockets;
@@ -274,6 +280,26 @@ public final class RemotelyApplication extends Application {
     Async<SelectedZip> pickPanorama(AndroidReScreenView view) {
         RemotelyActivity activity = pickerActivity(view);
         return activity == null ? Async.failed(new IllegalStateException("Open Remotely To Choose A Panorama")) : activity.pickPanorama();
+    }
+
+    Async<byte[]> pickSshKey(AndroidReScreenView view) {
+        RemotelyActivity activity = pickerActivity(view);
+        if (activity == null) return Async.failed(new IllegalStateException("Open Remotely To Choose An SSH Key"));
+        return activity.pickDocument("*/*").thenCompose(uri -> uri == null ? Async.completed(new byte[0]) : Async.supplyAsync(() -> {
+            try (var input = getContentResolver().openInputStream(uri)) {
+                if (input == null) throw new IOException("The SSH Key Could Not Be Opened");
+                int limit = 128 * 1024;
+                byte[] key = input.readNBytes(limit + 1);
+                if (key.length <= limit) return key;
+                Arrays.fill(key, (byte) 0);
+                throw new IOException("The SSH Key Exceeds The Size Limit");
+            } catch (IOException failure) { throw new UncheckedIOException(failure); }
+        }));
+    }
+
+    Async<List<Uri>> pickUpload(AndroidReScreenView view) {
+        RemotelyActivity activity = pickerActivity(view);
+        return activity == null ? Async.failed(new IllegalStateException("Open Remotely To Choose Files")) : activity.pickDocuments(true, "*/*");
     }
 
     Async<String> pickWallpaper(AndroidReScreenView view) {

@@ -123,12 +123,12 @@ public final class AndroidComposition {
                 .initializationHook(value -> value.collaboration().attach(value))
                 .build();
         client = new RemotelyClient(composition);
-        files = new AndroidFiles();
+        files = new AndroidFiles(application.getContentResolver(), () -> application.pickUpload(view), view::execute);
         client.initialize();
         ServerManagerScreen screen = view.manager().getDesktopSuperScreen() instanceof ServerManagerScreen existing
                 ? existing : new ServerManagerScreen(null, client);
         screen.enableNavigation();
-        notice = new AndroidSessionNotice(host, client, config, application.scheduler(), application::execute,
+        notice = new AndroidSessionNotice(application, host, client, config, application.scheduler(), application::execute,
                 value -> application.connections(this, value), AndroidDiagnostics.enabled(application));
         host.notice(notice);
         notice.start();

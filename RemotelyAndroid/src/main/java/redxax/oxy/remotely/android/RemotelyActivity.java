@@ -25,10 +25,13 @@ import restudio.rebase.minecraft.assets.PanoramaPlatform.SelectedZip;
 import restudio.rescreen.platform.Async;
 import restudio.rescreen.platform.android.AndroidReScreenView;
 
+import java.util.ArrayList;
+import java.util.List;
+
 public final class RemotelyActivity extends Activity {
     private static final int DOCUMENT_PICKER = 102;
     private AndroidReScreenView screen;
-    private Async<Uri> documentSelection;
+    private Async<List<Uri>> documentSelection;
     private FrameLayout content;
     private boolean immersiveWindow;
     private boolean resumed;
@@ -95,10 +98,15 @@ public final class RemotelyActivity extends Activity {
     }
 
     Async<Uri> pickDocument(String mimeType, String... mimeTypes) {
+        return pickDocuments(false, mimeType, mimeTypes).thenApply(files -> files.isEmpty() ? null : files.getFirst());
+    }
+
+    Async<List<Uri>> pickDocuments(boolean multiple, String mimeType, String... mimeTypes) {
         if (documentSelection != null) return Async.failed(new IllegalStateException("The File Picker Is Already Open"));
-        Async<Uri> result = Async.pending();
+        Async<List<Uri>> result = Async.pending();
         documentSelection = result;
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType(mimeType);
+        if (multiple) intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
         if (mimeTypes.length > 0) intent.putExtra(Intent.EXTRA_MIME_TYPES, mimeTypes);
         try {
             startActivityForResult(intent, DOCUMENT_PICKER);
@@ -113,9 +121,22 @@ public final class RemotelyActivity extends Activity {
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
         if (requestCode != DOCUMENT_PICKER || documentSelection == null) return;
-        Async<Uri> result = documentSelection;
+        Async<List<Uri>> result = documentSelection;
         documentSelection = null;
-        result.complete(resultCode == RESULT_OK && data != null ? data.getData() : null);
+        if (resultCode != RESULT_OK || data == null) {
+            result.complete(List.of());
+        } else if (data.getClipData() != null) {
+            var clips = data.getClipData();
+            List<Uri> uris = new ArrayList<>(clips.getItemCount());
+            for (int i = 0; i < clips.getItemCount(); i++) {
+                Uri uri = clips.getItemAt(i).getUri();
+                if (uri != null) uris.add(uri);
+            }
+            result.complete(List.copyOf(uris));
+        } else {
+            Uri uri = data.getData();
+            result.complete(uri == null ? List.of() : List.of(uri));
+        }
     }
 
     void showScreen(AndroidReScreenView view) {
@@ -194,9 +215,9 @@ public final class RemotelyActivity extends Activity {
     @Override protected void onDestroy() {
         application().activityLog(this, "Android Activity Destroyed");
         if (documentSelection != null) {
-            Async<Uri> result = documentSelection;
+            Async<List<Uri>> result = documentSelection;
             documentSelection = null;
-            result.complete(null);
+            result.complete(List.of());
         }
         getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(back);
         application().release(this);
