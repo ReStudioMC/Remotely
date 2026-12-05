@@ -4,13 +4,17 @@ import redxax.oxy.remotely.ui.settings.data.ServerSettingsDocumentTarget;
 import restudio.rebase.settings.controllers.VersionSettingsTarget;
 import restudio.rebase.settings.controllers.ModpackSettingsTarget;
 import restudio.rebase.instance.loaders.ModLoader;
+import restudio.rebase.resource.ResourceType;
 import restudio.rebase.restudio.api.models.ServerModels;
+import restudio.rebase.ui.screens.resources.ResourceContainerItem;
 
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.Locale;
+import java.util.List;
 import java.util.Map;
 import java.util.Collection;
+import java.util.Objects;
 import java.util.Set;
 
 public class RemoteServerConfigurationTarget implements ServerConfigurationTarget, ServerSettingsDocumentTarget, VersionSettingsTarget, ModpackSettingsTarget {
@@ -305,6 +309,22 @@ public class RemoteServerConfigurationTarget implements ServerConfigurationTarge
         putEnvironment("MODPACK_PROJECT_ID", projectId);
         putEnvironment("MODPACK_VERSION_ID", versionId);
         putEnvironment("MODPACK_VERSION_NUMBER", versionNumber);
+    }
+
+    public static void projectModpack(ServerModels.ClientServerView view, List<ResourceContainerItem> resources) {
+        ResourceContainerItem pack = resources.stream().filter(value -> value.getType() == ResourceType.MODPACK).findFirst().orElse(null);
+        synchronized (view) {
+            Map<String, String> environment = new LinkedHashMap<>(view.environment == null ? Map.of() : view.environment);
+            view.linkedModpack = pack != null;
+            for (String key : List.of("MODPACK_PROVIDER", "MODPACK_PROJECT_ID", "MODPACK_VERSION_ID", "MODPACK_VERSION_NUMBER")) environment.remove(key);
+            if (pack != null) {
+                environment.put("MODPACK_PROVIDER", Objects.requireNonNullElse(pack.getProviderName(), ""));
+                environment.put("MODPACK_PROJECT_ID", Objects.requireNonNullElse(pack.getProjectId(), ""));
+                environment.put("MODPACK_VERSION_ID", Objects.requireNonNullElse(pack.getVersionId(), ""));
+                environment.put("MODPACK_VERSION_NUMBER", Objects.requireNonNullElse(pack.getVersion(), ""));
+            }
+            view.environment = environment;
+        }
     }
     @Override public void copyServerSoftwareFrom(ModpackSettingsTarget source) {
         versionId(source.versionId());
