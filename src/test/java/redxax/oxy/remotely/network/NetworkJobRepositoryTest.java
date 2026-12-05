@@ -14,6 +14,7 @@ import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Properties;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -99,6 +100,12 @@ class NetworkJobRepositoryTest {
         Instance moved = new Instance("Proxy", "1.21.8", directory.resolve("proxy").toString());
         Instance stale = new Instance("Lobby", "1.21.8", directory.resolve("lobby").toString());
         Instance unknown = new Instance("Unknown", "1.21.8", directory.resolve("unknown").toString());
+        Properties copied = new Properties();
+        copied.setProperty("name", "Unknown Copy");
+        copied.setProperty("version", unknown.getVersionId());
+        copied.setProperty("path", directory.resolve("unknown-copy").toString());
+        copied.setProperty("instanceId", unknown.getInstanceId());
+        Instance copy = Instance.load(copied);
         NetworkMember proxy = NetworkMember.proxy(moved.getInstanceId(), 25565);
         NetworkMember lobby = new NetworkMember(stale.getInstanceId(), UUID.randomUUID().toString(), "lobby", NetworkMemberRole.LOBBY, "local", "127.0.0.1", 25566, 0, false);
         NetworkDefinition base = NetworkDefinition.create("Current", moved.getInstanceId(), NetworkForwardingPolicy.secureDefault("current-secret"),
@@ -129,7 +136,7 @@ class NetworkJobRepositoryTest {
             @Override public void deleteRuntimeCredential(String networkId, String nodeId) { cleaned.add(networkId); }
         });
         try {
-            List<Instance> instances = List.of(moved, stale, unknown);
+            List<Instance> instances = List.of(moved, stale, unknown, copy);
             assertThrows(IllegalStateException.class, () -> manager.recoverCompletedJobs(instances).join());
             assertEquals(current.networkId(), moved.getNetworkId());
             assertEquals(proxy.nodeId(), moved.getNetworkNodeId());
@@ -140,6 +147,11 @@ class NetworkJobRepositoryTest {
             assertTrue(saved.context().containsKey("metadataFinalizationV1"));
             assertThrows(IllegalStateException.class, () -> manager.recoverCompletedJobs(instances).join());
             assertEquals(List.of(oldNetworkId, oldNetworkId), cleaned);
+            assertEquals(conflict, jobs.loadAll().stream().filter(job -> job.jobId().equals(conflict.jobId())).findFirst().orElseThrow());
+            List<NetworkValidationIssue> issues = manager.reconcileInstanceBindings(List.of(unknown, copy));
+            assertTrue(issues.stream().anyMatch(issue -> issue.code().equals("binding.identity.ambiguous") && issue.subject().equals(unknown.getInstanceId())));
+            assertTrue(unknown.isNetworkMember());
+            assertFalse(copy.isNetworkMember());
         } finally {
             manager.close();
         }

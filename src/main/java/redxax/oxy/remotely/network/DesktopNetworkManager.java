@@ -95,7 +95,7 @@ public final class DesktopNetworkManager implements NetworkManager<Instance, Por
     private final Object mutationGuard = new Object();
     private final List<Consumer<List<NetworkDefinition>>> listeners = BrowserSafeState.list();
     private volatile NetworkCatalog networkCatalog = NetworkCatalog.empty();
-    private volatile List<Instance> runtimeInstances = List.of();
+    private volatile Map<String, Instance> runtimeInstances = Map.of();
     private final Object runtimeEndpointLock = new Object();
     private volatile Map<String, RuntimeEndpoint> runtimeEndpoints = Map.of();
     private long endpointGeneration;
@@ -105,6 +105,24 @@ public final class DesktopNetworkManager implements NetworkManager<Instance, Por
     private final Set<String> recoveringSavedNetworks = ConcurrentHashMap.newKeySet();
 
     private record RuntimeEndpoint(Instance instance, BackendConfig config, String path, String type, Map<String, String> credentials, long revision, String stamp) {
+    }
+
+    private record RecoveryInventory(Map<String, Instance> available, Map<String, List<Instance>> ambiguous) {
+        static RecoveryInventory from(Collection<Instance> instances) {
+            Map<String, Instance> available = new LinkedHashMap<>();
+            Map<String, List<Instance>> ambiguous = new LinkedHashMap<>();
+            InstanceManager.instancesById(instances == null ? List.of() : instances).forEach((id, matches) -> {
+                if (matches.size() == 1) available.put(id, matches.getFirst());
+                else ambiguous.put(id, matches);
+            });
+            return new RecoveryInventory(Collections.unmodifiableMap(available), Collections.unmodifiableMap(ambiguous));
+        }
+
+        void requireUnambiguous(String networkId, Collection<String> memberIds) {
+            if (ambiguous.isEmpty()) return;
+            List<String> conflicts = memberIds.stream().filter(ambiguous::containsKey).toList();
+            if (!conflicts.isEmpty()) throw new IllegalStateException("Duplicate Network Server Identity In " + networkId + ": " + conflicts);
+        }
     }
 
     private volatile String loadError = "";
@@ -189,8 +207,10 @@ public final class DesktopNetworkManager implements NetworkManager<Instance, Por
     }
 
     private synchronized void refreshRuntime(Collection<NetworkDefinition> definitions, Collection<Instance> instances) {
-        List<Instance> snapshot = instances == null ? List.of() : List.copyOf(instances);
-        Map<String, Instance> indexed = indexInstances(snapshot);
+        refreshRuntime(definitions, Collections.unmodifiableMap(indexInstances(instances)));
+    }
+
+    private synchronized void refreshRuntime(Collection<NetworkDefinition> definitions, Map<String, Instance> indexed) {
         Map<String, RuntimeEndpoint> admitted = new LinkedHashMap<>();
         Map<String, RuntimeEndpoint> previous = runtimeEndpoints;
         for (NetworkDefinition network : definitions) {
@@ -210,7 +230,7 @@ public final class DesktopNetworkManager implements NetworkManager<Instance, Por
         Map<String, RuntimeEndpoint> prepared = Map.copyOf(admitted);
         synchronized (runtimeEndpointLock) {
             runtimeEndpoints = prepared;
-            runtimeInstances = snapshot;
+            runtimeInstances = indexed;
         }
         runtimeMonitor.refresh(definitions);
     }
@@ -1690,12 +1710,17 @@ public final class DesktopNetworkManager implements NetworkManager<Instance, Por
                 job -> shouldRecoverLifecycle(job, networkCatalog.byId().get(job.networkId())));
         StartupTiming.mark("remotely.network-recovery.jobs." + jobs.size());
         StartupTiming.mark("remotely.network-recovery.lifecycle." + lifecycle.size());
+        if (jobs.isEmpty() && lifecycle.isEmpty()) {
+            selectingSavedRecovery = false;
+            return Async.completed(null);
+        }
+        RecoveryInventory inventory = RecoveryInventory.from(instances);
         Map<String, List<Supplier<Async<Void>>>> byNetwork = new LinkedHashMap<>();
         for (NetworkJob job : jobs) {
-            byNetwork.computeIfAbsent(job.networkId(), ignored -> new ArrayList<>()).add(() -> recoverCompletedJob(job, instances));
+            byNetwork.computeIfAbsent(job.networkId(), ignored -> new ArrayList<>()).add(() -> recoverCompletedJob(job, inventory));
         }
         for (NetworkLifecycleJob job : lifecycle) {
-            byNetwork.computeIfAbsent(job.networkId(), ignored -> new ArrayList<>()).add(() -> recoverCompletedLifecycleJob(job, instances));
+            byNetwork.computeIfAbsent(job.networkId(), ignored -> new ArrayList<>()).add(() -> recoverCompletedLifecycleJob(job, inventory));
         }
         recoveringSavedNetworks.addAll(byNetwork.keySet());
         selectingSavedRecovery = false;
@@ -1741,6 +1766,8 @@ public final class DesktopNetworkManager implements NetworkManager<Instance, Por
                     || catalog.byInstanceId().containsKey(instance.getInstanceId())) continue;
             orphans.computeIfAbsent(instance.getNetworkId(), ignored -> new LinkedHashSet<>()).add(instance.getInstanceId());
         }
+        if (orphans.isEmpty()) return Async.completed(null);
+        RecoveryInventory inventory = RecoveryInventory.from(instances);
         List<Throwable> failures = new ArrayList<>();
         Async<Void> recovery = Async.completed(null);
         for (var orphan : orphans.entrySet()) {
@@ -1750,7 +1777,8 @@ public final class DesktopNetworkManager implements NetworkManager<Instance, Por
             for (NetworkJob job : dissolves) {
                 recovery = recovery.thenCompose(ignored -> withMutationLock(job.networkId(), "", true, () -> {
                     if (getNetwork(job.networkId()).isPresent() || jobManager.getJob(job.jobId()).filter(job::equals).isEmpty()) return Async.completed(null);
-                    return finalizeDissolve(job, instances);
+                    requireRecoveryTargets(job, null, inventory);
+                    return finalizeDissolve(job, inventory.available().values());
                 })).handle((ignored, failure) -> {
                     if (failure != null) failures.add(failure);
                     return null;
@@ -1781,13 +1809,13 @@ public final class DesktopNetworkManager implements NetworkManager<Instance, Por
         }
     }
 
-    private Async<Void> recoverCompletedJob(NetworkJob job, Collection<Instance> instances) {
+    private Async<Void> recoverCompletedJob(NetworkJob job, RecoveryInventory inventory) {
         try (var ignored = Profiler.scope("remotely.network.finalization.recovery-dispatch")) {
-            return profileFinalization("remotely.network.finalization.recovery", () -> dispatchCompletedJob(job, instances));
+            return profileFinalization("remotely.network.finalization.recovery", () -> dispatchCompletedJob(job, inventory));
         }
     }
 
-    private Async<Void> dispatchCompletedJob(NetworkJob job, Collection<Instance> instances) {
+    private Async<Void> dispatchCompletedJob(NetworkJob job, RecoveryInventory inventory) {
         boolean enrollment = enrollmentRenewal(job) && "true".equals(job.context().get("enrollmentMetadataPending"));
         return withMutationLock(job.networkId(), enrollment ? job.jobId() : "", true, () -> {
             NetworkJob current = jobManager.getJob(job.jobId()).orElse(null);
@@ -1799,6 +1827,7 @@ public final class DesktopNetworkManager implements NetworkManager<Instance, Por
                 return recovered.status() == NetworkJobStatus.SUCCEEDED || recovered.status() == NetworkJobStatus.ROLLED_BACK
                         ? Async.completed(null) : Async.failed(new IllegalStateException(recovered.message()));
             }
+            Collection<Instance> instances = inventory.available().values();
             if (job.type() == NetworkJobType.QUICK_CREATE) {
                 boolean dissolved = jobManager.getJobs(job.networkId()).stream().anyMatch(value -> value.type() == NetworkJobType.DELETE
                         && value.status() == NetworkJobStatus.SUCCEEDED && "dissolve".equals(value.context().get("operation")));
@@ -1806,8 +1835,10 @@ public final class DesktopNetworkManager implements NetworkManager<Instance, Por
                     jobManager.completeCreationMetadata(job.jobId());
                     return Async.completed(null);
                 }
+                requireRecoveryTargets(job, network, inventory);
                 return finalizeCreation(job, instances);
             }
+            requireRecoveryTargets(job, network, inventory);
             return switch (job.type()) {
                 case DELETE -> finalizeDissolve(job, instances);
                 case DETACH -> finalizeDetach(job, instances);
@@ -1821,17 +1852,42 @@ public final class DesktopNetworkManager implements NetworkManager<Instance, Por
         });
     }
 
-    private Async<Void> recoverCompletedLifecycleJob(NetworkLifecycleJob job, Collection<Instance> instances) {
+    private void requireRecoveryTargets(NetworkJob job, NetworkDefinition network, RecoveryInventory inventory) {
+        if (inventory.ambiguous().isEmpty()) return;
+        Set<String> ids = new LinkedHashSet<>();
+        if (network != null) network.members().forEach(member -> ids.add(member.instanceId()));
+        String contextKey = switch (job.type()) {
+            case DELETE -> "removedNetwork";
+            case ADOPT, ATTACH -> "candidate";
+            case QUICK_CREATE, ROTATE_SECRET -> "network";
+            default -> "";
+        };
+        String encoded = contextKey.isBlank() ? "" : job.context().getOrDefault(contextKey, "");
+        if (!encoded.isBlank()) {
+            GSON.fromJson(encoded, NetworkDefinition.class).migrated().members().forEach(member -> ids.add(member.instanceId()));
+        }
+        switch (job.type()) {
+            case ATTACH, DETACH -> ids.add(job.context().getOrDefault("instanceId", ""));
+            case QUICK_CREATE -> job.documents().forEach(document -> ids.add(document.key().instanceId()));
+            case DELETE -> ids.addAll(commaSeparated(job.context().get("memberIds")));
+            default -> { }
+        }
+        inventory.requireUnambiguous(job.networkId(), ids);
+    }
+
+    private Async<Void> recoverCompletedLifecycleJob(NetworkLifecycleJob job, RecoveryInventory inventory) {
         try (var ignored = Profiler.scope("remotely.network.lifecycle-finalization.recovery-dispatch")) {
-            return profileFinalization("remotely.network.lifecycle-finalization.recovery", () -> dispatchCompletedLifecycleJob(job, instances));
+            return profileFinalization("remotely.network.lifecycle-finalization.recovery", () -> dispatchCompletedLifecycleJob(job, inventory));
         }
     }
 
-    private Async<Void> dispatchCompletedLifecycleJob(NetworkLifecycleJob job, Collection<Instance> instances) {
+    private Async<Void> dispatchCompletedLifecycleJob(NetworkLifecycleJob job, RecoveryInventory inventory) {
         NetworkDefinition network = getNetwork(job.networkId()).orElse(null);
         return shouldRecoverLifecycle(job, network) ? withMutationLock(job.networkId(), "", true, () -> {
             NetworkDefinition current = getNetwork(job.networkId()).orElse(null);
-            return shouldRecoverLifecycle(job, current) ? finalizeLifecycle(job, instances) : Async.completed(null);
+            if (!shouldRecoverLifecycle(job, current)) return Async.completed(null);
+            inventory.requireUnambiguous(job.networkId(), current.members().stream().map(NetworkMember::instanceId).toList());
+            return finalizeLifecycle(job, inventory.available().values());
         }) : Async.completed(null);
     }
 
@@ -1851,9 +1907,14 @@ public final class DesktopNetworkManager implements NetworkManager<Instance, Por
         if (instances == null || closed || selectingSavedRecovery || !loadError.isBlank()) {
             return List.of();
         }
-        List<Instance> instanceSnapshot = instances.stream().filter(Objects::nonNull).toList();
+        RecoveryInventory inventory = RecoveryInventory.from(instances);
         List<NetworkValidationIssue> issues = new ArrayList<>();
-        for (Instance instance : instanceSnapshot) {
+        inventory.ambiguous().forEach((id, matches) -> {
+            if (getNetworkForInstance(id).isPresent() || matches.stream().anyMatch(Instance::isNetworkMember)) {
+                issues.add(new NetworkValidationIssue(NetworkValidationIssue.Severity.WARNING, "binding.identity.ambiguous", id, "Duplicate Network Server Identity"));
+            }
+        });
+        for (Instance instance : inventory.available().values()) {
             Optional<NetworkDefinition> owner = getNetworkForInstance(instance.getInstanceId());
             if (owner.isEmpty()) {
                 if (instance.isNetworkMember()) {
@@ -1870,7 +1931,7 @@ public final class DesktopNetworkManager implements NetworkManager<Instance, Por
                 issues.add(new NetworkValidationIssue(NetworkValidationIssue.Severity.INFO, "binding.reconciled", instance.getInstanceId(), "Updated network binding to revision " + network.revision()));
             }
         }
-        refreshRuntime(getNetworks(), instanceSnapshot);
+        refreshRuntime(getNetworks(), inventory.available());
         return List.copyOf(issues);
     }
 
