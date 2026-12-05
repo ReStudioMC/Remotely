@@ -80,6 +80,7 @@ jobs:
       rebase_ref: ${{ steps.dependencies.outputs.rebase }}
       resync_ref: ${{ steps.dependencies.outputs.resync }}
       reproxy_ref: ${{ steps.dependencies.outputs.reproxy }}
+      rertc_ref: ${{ steps.dependencies.outputs.rertc }}
       commits: ${{ steps.dependencies.outputs.commits }}
       tooling: ${{ steps.dependencies.outputs.tooling }}
     steps:
@@ -358,6 +359,13 @@ jobs:
         token: ${{ secrets.REPROJECTS_PAT }}
         path: ReProjects/ReProxy
         ref: ${{ needs.prepare.outputs.reproxy_ref }}
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      if: needs.prepare.outputs.rertc_ref != ''
+      with:
+        repository: ReStudioMC/ReRTC
+        token: ${{ secrets.REPROJECTS_PAT }}
+        path: ReProjects/ReRTC
+        ref: ${{ needs.prepare.outputs.rertc_ref }}
     - name: Reuse Admitted Artifact
       id: reuse
       working-directory: ReProjects/Remotely
@@ -383,13 +391,16 @@ jobs:
     - name: Record Frozen Sources
       working-directory: ReProjects/Remotely
       shell: bash
-      env:
-        RELEASE_COMMITS: '{"Remotely": "${{ needs.prepare.outputs.source_ref }}", "ReStudio": "${{ needs.prepare.outputs.tools_ref }}", "ReScreen": "${{ needs.prepare.outputs.rescreen_ref }}", "Remodel": "${{ needs.prepare.outputs.remodel_ref }}", "Rebase": "${{ needs.prepare.outputs.rebase_ref }}", "ReSync": "${{ needs.prepare.outputs.resync_ref }}", "ReProxy": "${{ needs.prepare.outputs.reproxy_ref }}"}'
       run: |
         python3 - <<'PYCODE'
-        import json, os
+        import json, os, subprocess
         from pathlib import Path
-        Path('release-artifacts/provenance.json').write_text(json.dumps({'schemaVersion': 1, 'version': os.environ['RELEASE_VERSION'], 'commits': json.loads(os.environ['RELEASE_COMMITS'])}, indent=2) + '\n')
+        commits = json.loads(os.environ['RELEASE_FROZEN_COMMITS'])
+        for repository, commit in commits.items():
+            actual = subprocess.check_output(['git', '-C', '../' + repository, 'rev-parse', 'HEAD'], text=True).strip()
+            if actual != commit:
+                raise ValueError(f'{repository} differs from the frozen build commit')
+        Path('release-artifacts/provenance.json').write_text(json.dumps({'schemaVersion': 1, 'version': os.environ['RELEASE_VERSION'], 'commits': commits}, indent=2) + '\n')
         PYCODE
       if: steps.reuse.outputs.reused != 'true'
     - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
@@ -492,6 +503,11 @@ jobs:
         mkdir -p "$HOME/ReTests/tmp"
         export TMPDIR="$HOME/ReTests/tmp" TMP="$HOME/ReTests/tmp" TEMP="$HOME/ReTests/tmp"
         python3 ../ReStudio/scripts/packaging/desktop.py package --config packaging/app.json --jar "release-input/jar/Remotely-$RELEASE_VERSION.jar" --jdk "$JAVA_HOME" --version "$RELEASE_VERSION" --platform linux --architecture x64 --output build/packaging/linux --format appimage --format deb --format rpm --format arch --format tar.gz
+        if [[ "$RELEASE_OPERATION" == release ]]; then
+          if ! python3 ../ReStudio/scripts/packaging/channels.py sign-release-rpm --config packaging/app.json --manifest build/packaging/linux/manifest.json; then
+            printf 'RPM Channel Publication Requires A Previously Qualified Signed RPM\n' >&2
+          fi
+        fi
         python3 ../ReStudio/scripts/packaging/release.py build-stores --config packaging/app.json --manifest build/packaging/linux/manifest.json --channel '${{ needs.prepare.outputs.channel }}' --image build/packaging/linux/image --jar "release-input/jar/Remotely-$RELEASE_VERSION.jar" --jdk "$JAVA_HOME" --output build/packaging/linux/stores
       if: steps.reuse.outputs.reused != 'true'
     - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
@@ -963,6 +979,13 @@ jobs:
         token: ${{ secrets.REPROJECTS_PAT }}
         path: ReProjects/ReProxy
         ref: ${{ needs.prepare.outputs.reproxy_ref }}
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      if: needs.prepare.outputs.rertc_ref != ''
+      with:
+        repository: ReStudioMC/ReRTC
+        token: ${{ secrets.REPROJECTS_PAT }}
+        path: ReProjects/ReRTC
+        ref: ${{ needs.prepare.outputs.rertc_ref }}
     - name: Set Up JDK 21
       uses: actions/setup-java@c1e323688fd81a25caa38c78aa6df2d33d3e20d9
       with:
