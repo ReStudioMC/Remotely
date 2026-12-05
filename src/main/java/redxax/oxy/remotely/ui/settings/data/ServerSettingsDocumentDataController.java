@@ -633,10 +633,10 @@ public class ServerSettingsDocumentDataController implements ServerSettingsDataC
     private void addSetting(Map<String, Setting.Builder> grouped, FieldBinding binding) {
         Setting.Builder builder = grouped.computeIfAbsent(binding.field.group(), Setting.Builder::new);
         if (isGeneratorSettingsField(binding.field)) {
-            builder.addOption(singleBiomeGeneratorOption(binding));
-            builder.addOption(rawGeneratorOption(binding));
+            builder.addOption(available(binding, singleBiomeGeneratorOption(binding)));
+            builder.addOption(available(binding, rawGeneratorOption(binding)));
         } else {
-            ConfigOption<?> option = option(binding);
+            ConfigOption<?> option = available(binding, option(binding));
             fieldOptions.put(binding, option);
             if (isWorldField(binding.field)) {
                 addWorldSetting(builder, binding, option);
@@ -644,6 +644,11 @@ public class ServerSettingsDocumentDataController implements ServerSettingsDataC
                 builder.addOption(option);
             }
         }
+    }
+
+    private ConfigOption<?> available(FieldBinding binding, ConfigOption<?> option) {
+        option.addAvailabilityCondition(() -> store.editable(binding.document.definition.relativePath()));
+        return option;
     }
 
     @SuppressWarnings("unchecked")
@@ -1736,7 +1741,7 @@ public class ServerSettingsDocumentDataController implements ServerSettingsDataC
         return "\"" + serialized.replace("\\", "\\\\").replace("\"", "\\\"") + "\"";
     }
 
-    private String escapePropertyValue(String value) {
+    public static String escapePropertyValue(String value) {
         StringBuilder escaped = new StringBuilder(value.length());
         for (int index = 0; index < value.length(); index++) {
             char character = value.charAt(index);

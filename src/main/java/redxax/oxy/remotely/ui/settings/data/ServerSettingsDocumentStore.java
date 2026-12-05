@@ -10,6 +10,8 @@ public interface ServerSettingsDocumentStore {
 
     Async<Void> write(String relativePath, String content);
 
+    default boolean editable(String relativePath) { return true; }
+
     default Async<List<Entry>> list(String relativePath) {
         return Async.completed(List.of());
     }

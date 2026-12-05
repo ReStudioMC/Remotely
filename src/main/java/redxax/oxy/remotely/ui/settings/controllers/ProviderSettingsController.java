@@ -21,6 +21,7 @@ import java.util.function.Supplier;
 public final class ProviderSettingsController implements AutoCloseable {
     private final ServerSettingsFeature provider;
     private final Runnable changed;
+    private final String tab;
     private final Map<String, Control> controls = new LinkedHashMap<>();
     private ServerSettingsFeature.Snapshot snapshot;
     private List<Setting> settings;
@@ -31,7 +32,8 @@ public final class ProviderSettingsController implements AutoCloseable {
     public ProviderSettingsController(ServerSettingsFeature provider, Runnable changed) {
         this.provider = provider;
         this.changed = changed;
-        status(provider == null ? "Panel Settings Are Unavailable In This Session" : "Loading Panel Settings");
+        tab = provider == null ? "Panel" : provider.settingsTab();
+        status(provider == null ? "Settings Are Unavailable In This Session" : "Loading " + tab + " Settings");
     }
 
     public List<Setting> settings() {
@@ -43,9 +45,10 @@ public final class ProviderSettingsController implements AutoCloseable {
         if (provider == null) return Async.completed(null);
         if (loading != null && !loading.isDone()) return loading;
         long current = ++generation;
+        settings.forEach(Setting::clearFocus);
         snapshot = null;
         controls.clear();
-        status("Loading Panel Settings");
+        status("Loading " + tab + " Settings");
         changed.run();
         Async<Void> settled = Async.pending();
         loading = settled;
@@ -66,7 +69,6 @@ public final class ProviderSettingsController implements AutoCloseable {
 
     public Async<Void> save() {
         if (closed) return Async.failed(new Async.Cancellation());
-        if (provider == null || snapshot == null) return Async.failed(new IllegalStateException("Load Panel Settings Before Saving"));
         Map<String, String> changes = changes();
         if (changes.isEmpty()) return Async.completed(null);
         long current = ++generation;
@@ -86,7 +88,7 @@ public final class ProviderSettingsController implements AutoCloseable {
         controls.forEach((key, control) -> {
             ServerSettingsFeature.Field field = control.field();
             String next = control.value().get();
-            if (field != null && field.editable() && !Objects.equals(field.value(), next)) changes.put(key, next);
+            if (field != null && field.editable() && !Objects.equals(control.initial(), next)) changes.put(key, next);
         });
         return changes;
     }
@@ -119,12 +121,16 @@ public final class ProviderSettingsController implements AutoCloseable {
                 reset = () -> dropdown.setSelectedItem(initial);
             } else {
                 TextInputWidget text = new TextInputWidget.Builder().text(field.value()).password(field.secret()).build();
+                if (field.value().length() > text.getMaxLength()) {
+                    text.setMaxLength(field.value().length());
+                    text.setText(field.value());
+                }
                 input = text;
                 value = text::getText;
                 reset = () -> text.setText(field.value());
             }
             input.setActive(field.editable());
-            controls.put(field.key(), new Control(field, value, reset));
+            controls.put(field.key(), new Control(field, value.get(), value, reset));
             String description = field.description() + (field.editable() ? "" : " • Read Only");
             MountableButtonWidget row = new MountableButtonWidget.Builder(field.name()).description(description).addWidget(input).build();
             Setting group = groups.computeIfAbsent(field.group(), name -> new Setting.Builder(name).build());
@@ -142,9 +148,9 @@ public final class ProviderSettingsController implements AutoCloseable {
                 @Override public void cancel() { controls.values().forEach(control -> control.reset().run()); }
             });
         }
-        Setting reload = new Setting.Builder("Panel").build();
-        reload.addRow("", new MountableButtonWidget.Builder("Reload Panel Settings")
-                .description("Reloads Current Values And Discards Unsaved Panel Changes").onClick(() -> load()).build());
+        Setting reload = new Setting.Builder(tab).build();
+        reload.addRow("", new MountableButtonWidget.Builder("Reload " + tab + " Settings")
+                .description(provider.reloadDescription()).onClick(() -> load()).build());
         List<Setting> next = new ArrayList<>(groups.values());
         next.add(reload);
         settings = List.copyOf(next);
@@ -152,8 +158,8 @@ public final class ProviderSettingsController implements AutoCloseable {
     }
 
     private void status(String description) {
-        Setting status = new Setting.Builder("Panel Settings").build();
-        status.addRow("", new MountableButtonWidget.Builder("Panel Settings").description(description).build());
+        Setting status = new Setting.Builder(tab + " Settings").build();
+        status.addRow("", new MountableButtonWidget.Builder(tab + " Settings").description(description).build());
         if (provider != null) status.addRow("", new MountableButtonWidget.Builder("Reload").onClick(() -> load()).build());
         settings = List.of(status);
     }
@@ -161,7 +167,7 @@ public final class ProviderSettingsController implements AutoCloseable {
     private static String message(Throwable failure) {
         Throwable cause = failure;
         while (cause.getCause() != null) cause = cause.getCause();
-        return cause.getMessage() == null ? "Panel Settings Could Not Be Loaded" : cause.getMessage();
+        return cause.getMessage() == null ? "Settings Could Not Be Loaded" : cause.getMessage();
     }
 
     @Override
@@ -172,5 +178,5 @@ public final class ProviderSettingsController implements AutoCloseable {
         controls.clear();
     }
 
-    private record Control(ServerSettingsFeature.Field field, Supplier<String> value, Runnable reset) {}
+    private record Control(ServerSettingsFeature.Field field, String initial, Supplier<String> value, Runnable reset) {}
 }
