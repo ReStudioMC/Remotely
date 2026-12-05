@@ -1,0 +1,124 @@
+{
+  "hand_animation_on_swap": false,
+  "model": {
+    "type": "minecraft:select",
+    "property": "minecraft:display_context",
+    "cases": [
+      {
+        "when": ["firstperson_righthand", "firstperson_lefthand"],
+        "model": {
+          "type": "minecraft:composite",
+          "models": [
+            {"type": "minecraft:model", "model": "sunscreen:item/runtime_slot", "tints": [{"type": "minecraft:custom_model_data", "index": 0, "default": 0}]},
+            {
+              "type": "minecraft:condition",
+              "property": "minecraft:keybind_down",
+              "keybind": "key.attack",
+              "on_true": {"type": "minecraft:model", "model": "sunscreen:item/runtime_slot", "tints": [{"type": "minecraft:constant", "value": 16121947}]},
+              "on_false": {"type": "minecraft:empty"}
+            },
+            {
+              "type": "minecraft:condition",
+              "property": "minecraft:keybind_down",
+              "keybind": "key.use",
+              "on_true": {"type": "minecraft:model", "model": "sunscreen:item/runtime_slot", "tints": [{"type": "minecraft:constant", "value": 16122203}]},
+              "on_false": {"type": "minecraft:empty"}
+            },
+            {
+              "type": "minecraft:condition",
+              "property": "minecraft:keybind_down",
+              "keybind": "key.sneak",
+              "on_true": {"type": "minecraft:model", "model": "sunscreen:item/runtime_slot", "tints": [{"type": "minecraft:constant", "value": 16123739}]},
+              "on_false": {"type": "minecraft:empty"}
+            },
+            {
+              "type": "minecraft:condition",
+              "property": "minecraft:keybind_down",
+              "keybind": "key.sprint",
+              "on_true": {"type": "minecraft:model", "model": "sunscreen:item/runtime_slot", "tints": [{"type": "minecraft:constant", "value": 16123995}]},
+              "on_false": {"type": "minecraft:empty"}
+            },
+            {
+              "type": "minecraft:condition",
+              "property": "minecraft:keybind_down",
+              "keybind": "key.inventory",
+              "on_true": {"type": "minecraft:model", "model": "sunscreen:item/runtime_slot", "tints": [{"type": "minecraft:constant", "value": 16124507}]},
+              "on_false": {"type": "minecraft:empty"}
+            },
+            {
+              "type": "minecraft:condition",
+              "property": "minecraft:keybind_down",
+              "keybind": "key.pickItem",
+              "on_true": {"type": "minecraft:model", "model": "sunscreen:item/runtime_slot", "tints": [{"type": "minecraft:constant", "value": 16125275}]},
+              "on_false": {"type": "minecraft:empty"}
+            },
+            {
+              "type": "minecraft:condition",
+              "property": "minecraft:keybind_down",
+              "keybind": "key.hotbar.1",
+              "on_true": {"type": "minecraft:model", "model": "sunscreen:item/runtime_slot", "tints": [{"type": "minecraft:constant", "value": 16130139}]},
+              "on_false": {"type": "minecraft:empty"}
+            },
+            {
+              "type": "minecraft:condition",
+              "property": "minecraft:keybind_down",
+              "keybind": "key.hotbar.2",
+              "on_true": {"type": "minecraft:model", "model": "sunscreen:item/runtime_slot", "tints": [{"type": "minecraft:constant", "value": 16130395}]},
+              "on_false": {"type": "minecraft:empty"}
+            },
+            {
+              "type": "minecraft:condition",
+              "property": "minecraft:keybind_down",
+              "keybind": "key.hotbar.3",
+              "on_true": {"type": "minecraft:model", "model": "sunscreen:item/runtime_slot", "tints": [{"type": "minecraft:constant", "value": 16130651}]},
+              "on_false": {"type": "minecraft:empty"}
+            },
+            {
+              "type": "minecraft:condition",
+              "property": "minecraft:keybind_down",
+              "keybind": "key.hotbar.4",
+              "on_true": {"type": "minecraft:model", "model": "sunscreen:item/runtime_slot", "tints": [{"type": "minecraft:constant", "value": 16130907}]},
+              "on_false": {"type": "minecraft:empty"}
+            },
+            {
+              "type": "minecraft:condition",
+              "property": "minecraft:keybind_down",
+              "keybind": "key.hotbar.5",
+              "on_true": {"type": "minecraft:model", "model": "sunscreen:item/runtime_slot", "tints": [{"type": "minecraft:constant", "value": 16131163}]},
+              "on_false": {"type": "minecraft:empty"}
+            },
+            {
+              "type": "minecraft:condition",
+              "property": "minecraft:keybind_down",
+              "keybind": "key.hotbar.6",
+              "on_true": {"type": "minecraft:model", "model": "sunscreen:item/runtime_slot", "tints": [{"type": "minecraft:constant", "value": 16131419}]},
+              "on_false": {"type": "minecraft:empty"}
+            },
+            {
+              "type": "minecraft:condition",
+              "property": "minecraft:keybind_down",
+              "keybind": "key.hotbar.7",
+              "on_true": {"type": "minecraft:model", "model": "sunscreen:item/runtime_slot", "tints": [{"type": "minecraft:constant", "value": 16131675}]},
+              "on_false": {"type": "minecraft:empty"}
+            },
+            {
+              "type": "minecraft:condition",
+              "property": "minecraft:keybind_down",
+              "keybind": "key.hotbar.8",
+              "on_true": {"type": "minecraft:model", "model": "sunscreen:item/runtime_slot", "tints": [{"type": "minecraft:constant", "value": 16131931}]},
+              "on_false": {"type": "minecraft:empty"}
+            },
+            {
+              "type": "minecraft:condition",
+              "property": "minecraft:keybind_down",
+              "keybind": "key.hotbar.9",
+              "on_true": {"type": "minecraft:model", "model": "sunscreen:item/runtime_slot", "tints": [{"type": "minecraft:constant", "value": 16132187}]},
+              "on_false": {"type": "minecraft:empty"}
+            }
+          ]
+        }
+      }
+    ],
+    "fallback": {"type": "minecraft:empty"}
+  }
+}

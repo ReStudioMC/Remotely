@@ -1,0 +1,25 @@
+modLoader="javafml"
+loaderVersion="[1,)"
+license="Remotely License"
+
+[[mods]]
+modId="remotely_server_controller"
+version="${modVersion}"
+displayName="RemotelyLink"
+authors="RedxAx"
+description="Connects a dedicated Minecraft server to Remotely."
+
+[[mixins]]
+config="remotely-link.mixins.json"
+
+[[dependencies.remotely_server_controller]]
+modId="neoforge"
+type="required"
+versionRange="[21.10.64,21.11)"
+side="SERVER"
+
+[[dependencies.remotely_server_controller]]
+modId="minecraft"
+type="required"
+versionRange="[1.21.10]"
+side="SERVER"

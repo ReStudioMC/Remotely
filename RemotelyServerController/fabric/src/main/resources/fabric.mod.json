@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "id": "remotely_server_controller",
+  "version": "${modVersion}",
+  "name": "RemotelyLink",
+  "description": "Connects a Minecraft dedicated server to Remotely.",
+  "authors": ["RedxAx"],
+  "license": "Remotely License",
+  "environment": "server",
+  "entrypoints": {
+    "server": ["redxax.oxy.remotely.servercontroller.fabric.FabricServerController"]
+  },
+  "mixins": ["remotely-link.mixins.json"],
+  "depends": {
+    "fabricloader": ">=0.18.4",
+    "fabric-lifecycle-events-v1": ">=2.6.9",
+    "minecraft": "1.21.10",
+    "java": ">=21"
+  }
+}

@@ -641,6 +641,12 @@ tasks {
 }
 
 if (useReStudioSourceDependencies) {
+    tasks.register("testerRegressionCheck") {
+        group = "verification"
+        description = "Checks Shared Tester Regressions With Local Source Fixtures"
+        dependsOn(gradle.includedBuild("Rebase").task(":testerRegressionCheck"))
+    }
+
     tasks.register("publishSourceDependenciesToMavenLocal") {
         group = "publishing"
         dependsOn(
@@ -852,3 +858,33 @@ components.named<AdhocComponentWithVariants>("java") {
 }
 
 apply(from = file(desktopTools.get()).resolve("archives.gradle"))
+
+val sunscreenApi by sourceSets.creating
+val sunscreen by sourceSets.creating {
+    compileClasspath += sunscreenApi.output + sourceSets.main.get().output + configurations.compileClasspath.get()
+}
+val sunscreenRuntimeGroups = setOf("com.google.code.gson", "org.joml", "io.github.canary-prism", "org.jetbrains")
+val sunscreenLibraries = configurations.runtimeClasspath.get().incoming.artifactView {
+    attributes.attribute(LibraryElements.LIBRARY_ELEMENTS_ATTRIBUTE, objects.named(LibraryElements.CLASSES))
+    componentFilter {
+        it !is org.gradle.api.artifacts.component.ModuleComponentIdentifier ||
+            it.group in sunscreenRuntimeGroups || it.group in setOf("dev.restudio", "restudio.resync")
+    }
+}.files
+val sunscreenResources = configurations.runtimeClasspath.get().incoming.artifactView {
+    attributes.attribute(LibraryElements.LIBRARY_ELEMENTS_ATTRIBUTE, objects.named(LibraryElements.RESOURCES))
+    componentFilter { it is org.gradle.api.artifacts.component.ProjectComponentIdentifier }
+}.files
+val sunscreenApp = layout.buildDirectory.file("sunscreen/sunscreen-app.zip")
+val packageSunscreen by tasks.registering(Exec::class) {
+    group = "distribution"
+    val runtime = files(sunscreen.output, sourceSets.main.get().output, sunscreenLibraries, sunscreenResources)
+    val packager = file(desktopTools.get())
+    val script = file("packaging/sunscreen.py")
+    inputs.files(script, packager.resolve("controller.py"), runtime)
+    outputs.file(sunscreenApp)
+    doFirst {
+        commandLine(listOf("python3", "-B", script.absolutePath, packager.absolutePath, sunscreenApp.get().asFile.absolutePath) +
+            runtime.files.filter(File::exists).map(File::getAbsolutePath).sorted())
+    }
+}

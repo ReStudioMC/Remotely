@@ -1,0 +1,81 @@
+name: RemotelyLink
+provides: [RemotelyServerController]
+version: '${version}'
+main: redxax.oxy.remotely.servercontroller.bukkit.RemotelyPlugin
+api-version: '1.21'
+description: Connects a Minecraft server to Remotely
+softdepend: [Sunscreen]
+commands:
+  remotely:
+    description: Open the Remotely menu or pair RemotelyLink from the local console
+    usage: /remotely open
+permissions:
+  remotely.sunscreen.operator:
+    description: Use standard server management actions in the Remotely menu
+    default: false
+    children:
+      sunscreen.runtime: true
+      remotely.sunscreen.open: true
+      remotely.sunscreen.server.state: true
+      remotely.sunscreen.players.list: true
+      remotely.sunscreen.terminal.view: true
+      remotely.sunscreen.terminal.command: true
+      remotely.sunscreen.file.list: true
+      remotely.sunscreen.file.read: true
+      remotely.sunscreen.file.write: true
+      remotely.sunscreen.file.create: true
+      remotely.sunscreen.file.delete: true
+      remotely.sunscreen.file.move: true
+      remotely.sunscreen.settings.read: true
+      remotely.sunscreen.settings.save: true
+      remotely.sunscreen.worldmap.read: true
+  remotely.sunscreen.open:
+    description: Open the Remotely menu in Minecraft
+    default: false
+  remotely.sunscreen.server.state:
+    description: View the server status in the Remotely menu
+    default: false
+  remotely.sunscreen.players.list:
+    description: View online players in the Remotely menu
+    default: false
+  remotely.sunscreen.terminal.view:
+    description: Read server console output in the Remotely menu
+    default: false
+  remotely.sunscreen.terminal.command:
+    description: Run server console commands from the Remotely menu
+    default: false
+  remotely.sunscreen.file.list:
+    description: Browse server files in the Remotely menu
+    default: false
+  remotely.sunscreen.file.read:
+    description: Read server files in the Remotely menu
+    default: false
+  remotely.sunscreen.file.write:
+    description: Save changes to server files from the Remotely menu
+    default: false
+  remotely.sunscreen.file.create:
+    description: Create server files from the Remotely menu
+    default: false
+  remotely.sunscreen.file.delete:
+    description: Delete server files from the Remotely menu
+    default: false
+  remotely.sunscreen.file.move:
+    description: Move server files from the Remotely menu
+    default: false
+  remotely.sunscreen.settings.read:
+    description: View Minecraft server settings in the Remotely menu
+    default: false
+  remotely.sunscreen.settings.save:
+    description: Save Minecraft server settings from the Remotely menu
+    default: false
+  remotely.sunscreen.worldmap.read:
+    description: View the world map in the Remotely menu
+    default: false
+  remotely.sunscreen.resources.read:
+    description: Browse installed and available resources in the Remotely menu
+    default: false
+  remotely.sunscreen.resources.install:
+    description: Install verified resources through the Remotely menu
+    default: false
+    children:
+      remotely.sunscreen.resources.read: true

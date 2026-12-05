@@ -1,0 +1,1166 @@
+{
+  "targets": {
+    "menu_close": {
+      "width": 12,
+      "height": 1,
+      "persistent": true
+    },
+    "menu_close_next": {
+      "width": 12,
+      "height": 1
+    },
+    "menu_cache": {
+      "width": 800,
+      "height": 900,
+      "persistent": true
+    },
+    "draw": {
+      "width": 512,
+      "height": 128,
+      "persistent": true
+    },
+    "stage": {
+      "width": 512,
+      "height": 128,
+      "persistent": true
+    },
+    "texture": {
+      "width": 1024,
+      "height": 1024,
+      "persistent": true
+    },
+    "texture_stage": {
+      "width": 1024,
+      "height": 1024,
+      "persistent": true
+    },
+    "manifest": {
+      "width": 9,
+      "height": 1,
+      "persistent": true
+    },
+    "manifest_next": {
+      "width": 9,
+      "height": 1
+    },
+    "tags": {
+      "width": 512,
+      "height": 17,
+      "persistent": true
+    },
+    "verified": {
+      "width": 512,
+      "height": 17
+    },
+    "sums": {
+      "width": 68,
+      "height": 2
+    },
+    "ready": {
+      "width": 2,
+      "height": 1
+    },
+    "settled": {
+      "width": 1,
+      "height": 1,
+      "persistent": true
+    },
+    "pointer": {
+      "width": 3,
+      "height": 1
+    },
+    "hover": {
+      "width": 5,
+      "height": 1,
+      "persistent": true
+    },
+    "hover_next": {
+      "width": 5,
+      "height": 1
+    },
+    "clean": {},
+    "scene": {
+      "persistent": true
+    },
+    "wheel": {
+      "width": 20,
+      "height": 2,
+      "persistent": true
+    },
+    "wheel_next": {
+      "width": 20,
+      "height": 2
+    },
+    "scroll": {
+      "width": 256,
+      "height": 9,
+      "persistent": true
+    },
+    "scroll_next": {
+      "width": 256,
+      "height": 9
+    },
+    "raster_keys": {
+      "width": 576,
+      "height": 1,
+      "persistent": true
+    },
+    "raster_keys_next": {
+      "width": 576,
+      "height": 1
+    },
+    "dirty": {
+      "width": 1,
+      "height": 1
+    },
+    "paint_tiles": {
+      "width": 32,
+      "height": 16
+    },
+    "motion": {
+      "width": 256,
+      "height": 96,
+      "persistent": true
+    },
+    "motion_next": {
+      "width": 256,
+      "height": 96
+    },
+    "text": {
+      "width": 14,
+      "height": 1,
+      "persistent": true
+    },
+    "text_next": {
+      "width": 14,
+      "height": 1
+    },
+    "notice": {
+      "width": 17,
+      "height": 512,
+      "persistent": true
+    },
+    "notice_next": {
+      "width": 17,
+      "height": 512
+    },
+    "cards": {
+      "width": 1024,
+      "height": 1024,
+      "persistent": true
+    },
+    "clock": {
+      "width": 3,
+      "height": 1,
+      "persistent": true
+    },
+    "cursor_state": {
+      "width": 14,
+      "height": 1,
+      "persistent": true
+    },
+    "cursor_state_next": {
+      "width": 14,
+      "height": 1
+    },
+    "clock_next": {
+      "width": 3,
+      "height": 1
+    },
+    "area": {
+      "width": 12,
+      "height": 1,
+      "persistent": true
+    },
+    "area_next": {
+      "width": 12,
+      "height": 1
+    },
+    "dropdown": {
+      "width": 19,
+      "height": 32,
+      "persistent": true
+    },
+    "dropdown_next": {
+      "width": 19,
+      "height": 32
+    },
+    "entrance": {
+      "width": 1024,
+      "height": 7,
+      "persistent": true
+    },
+    "entrance_next": {
+      "width": 1024,
+      "height": 7
+    },
+    "map_view": {
+      "width": 24,
+      "height": 2,
+      "persistent": true
+    },
+    "map_view_next": {
+      "width": 24,
+      "height": 2
+    }
+  },
+  "passes": [
+    {
+      "vertex_shader": "minecraft:core/screenquad",
+      "fragment_shader": "remotely:post/carrier_manifest",
+      "inputs": [
+        {
+          "sampler_name": "In",
+          "target": "minecraft:main"
+        },
+        {
+          "sampler_name": "Previous",
+          "target": "manifest"
+        }
+      ],
+      "output": "manifest_next"
+    },
+    {
+      "vertex_shader": "remotely:post/carrier_stage",
+      "fragment_shader": "remotely:post/carrier_verify",
+      "inputs": [
+        {
+          "sampler_name": "In",
+          "target": "minecraft:main"
+        },
+        {
+          "sampler_name": "Manifest",
+          "target": "manifest_next"
+        },
+        {
+          "sampler_name": "Tags",
+          "target": "tags"
+        },
+        {
+          "sampler_name": "Settled",
+          "target": "settled"
+        }
+      ],
+      "output": "verified"
+    },
+    {
+      "vertex_shader": "remotely:post/carrier_stage",
+      "fragment_shader": "remotely:post/carrier_tags",
+      "inputs": [
+        {
+          "sampler_name": "Verified",
+          "target": "verified"
+        },
+        {
+          "sampler_name": "Manifest",
+          "target": "manifest_next"
+        },
+        {
+          "sampler_name": "Settled",
+          "target": "settled"
+        }
+      ],
+      "output": "tags"
+    },
+    {
+      "vertex_shader": "remotely:post/carrier_stage",
+      "fragment_shader": "remotely:post/carrier_draw",
+      "inputs": [
+        {
+          "sampler_name": "In",
+          "target": "minecraft:main"
+        },
+        {
+          "sampler_name": "Verified",
+          "target": "verified"
+        },
+        {
+          "sampler_name": "Manifest",
+          "target": "manifest_next"
+        },
+        {
+          "sampler_name": "Settled",
+          "target": "settled"
+        }
+      ],
+      "output": "stage"
+    },
+    {
+      "vertex_shader": "remotely:post/carrier_stage",
+      "fragment_shader": "remotely:post/carrier_texture",
+      "inputs": [
+        {
+          "sampler_name": "In",
+          "target": "minecraft:main"
+        },
+        {
+          "sampler_name": "Verified",
+          "target": "verified"
+        },
+        {
+          "sampler_name": "Manifest",
+          "target": "manifest_next"
+        },
+        {
+          "sampler_name": "Settled",
+          "target": "settled"
+        }
+      ],
+      "output": "texture_stage"
+    },
+    {
+      "vertex_shader": "remotely:post/carrier_stage",
+      "fragment_shader": "remotely:post/carrier_sum",
+      "inputs": [
+        {
+          "sampler_name": "Manifest",
+          "target": "manifest_next"
+        },
+        {
+          "sampler_name": "Tags",
+          "target": "tags"
+        },
+        {
+          "sampler_name": "Settled",
+          "target": "settled"
+        }
+      ],
+      "output": "sums"
+    },
+    {
+      "vertex_shader": "minecraft:core/screenquad",
+      "fragment_shader": "remotely:post/carrier_ready",
+      "inputs": [
+        {
+          "sampler_name": "Manifest",
+          "target": "manifest_next"
+        },
+        {
+          "sampler_name": "Sums",
+          "target": "sums"
+        },
+        {
+          "sampler_name": "Settled",
+          "target": "settled"
+        }
+      ],
+      "output": "ready"
+    },
+    {
+      "vertex_shader": "remotely:post/carrier_commit",
+      "fragment_shader": "remotely:post/carrier_commit",
+      "inputs": [
+        {
+          "sampler_name": "Stage",
+          "target": "stage"
+        },
+        {
+          "sampler_name": "Ready",
+          "target": "ready"
+        }
+      ],
+      "output": "draw"
+    },
+    {
+      "vertex_shader": "remotely:post/carrier_commit",
+      "fragment_shader": "remotely:post/carrier_commit",
+      "inputs": [
+        {
+          "sampler_name": "Stage",
+          "target": "texture_stage"
+        },
+        {
+          "sampler_name": "Ready",
+          "target": "ready"
+        }
+      ],
+      "output": "texture"
+    },
+    {
+      "vertex_shader": "minecraft:core/screenquad",
+      "fragment_shader": "remotely:post/carrier_copy",
+      "inputs": [
+        {
+          "sampler_name": "In",
+          "target": "ready"
+        }
+      ],
+      "output": "settled"
+    },
+    {
+      "vertex_shader": "minecraft:core/screenquad",
+      "fragment_shader": "remotely:post/carrier_copy",
+      "inputs": [
+        {
+          "sampler_name": "In",
+          "target": "manifest_next"
+        }
+      ],
+      "output": "manifest"
+    },
+    {
+      "vertex_shader": "minecraft:core/screenquad",
+      "fragment_shader": "remotely:post/client_clock",
+      "inputs": [
+        {
+          "sampler_name": "Previous",
+          "target": "clock"
+        }
+      ],
+      "output": "clock_next"
+    },
+    {
+      "vertex_shader": "minecraft:core/screenquad",
+      "fragment_shader": "remotely:post/carrier_copy",
+      "inputs": [
+        {
+          "sampler_name": "In",
+          "target": "clock_next"
+        }
+      ],
+      "output": "clock"
+    },
+    {
+      "vertex_shader": "minecraft:core/screenquad",
+      "fragment_shader": "remotely:post/pointer",
+      "inputs": [
+        {
+          "sampler_name": "In",
+          "target": "minecraft:main"
+        }
+      ],
+      "output": "pointer"
+    },
+    {
+      "vertex_shader": "minecraft:core/screenquad",
+      "fragment_shader": "remotely:post/wheel",
+      "inputs": [
+        {
+          "sampler_name": "Draw",
+          "target": "draw"
+        },
+        {
+          "sampler_name": "Pointer",
+          "target": "pointer"
+        },
+        {
+          "sampler_name": "Previous",
+          "target": "wheel"
+        },
+        {
+          "sampler_name": "Dropdown",
+          "target": "dropdown"
+        },
+        {
+          "sampler_name": "Clock",
+          "target": "clock"
+        }
+      ],
+      "output": "wheel_next"
+    },
+    {
+      "vertex_shader": "minecraft:core/screenquad",
+      "fragment_shader": "remotely:post/carrier_copy",
+      "inputs": [
+        {
+          "sampler_name": "In",
+          "target": "wheel_next"
+        }
+      ],
+      "output": "wheel"
+    },
+    {
+      "vertex_shader": "minecraft:core/screenquad",
+      "fragment_shader": "remotely:post/dropdown_state",
+      "inputs": [
+        {
+          "sampler_name": "Draw",
+          "target": "draw"
+        },
+        {
+          "sampler_name": "Pointer",
+          "target": "pointer"
+        },
+        {
+          "sampler_name": "Previous",
+          "target": "dropdown"
+        },
+        {
+          "sampler_name": "Clock",
+          "target": "clock"
+        },
+        {
+          "sampler_name": "Scroll",
+          "target": "scroll"
+        },
+        {
+          "sampler_name": "Wheel",
+          "target": "wheel"
+        }
+      ],
+      "output": "dropdown_next"
+    },
+    {
+      "vertex_shader": "minecraft:core/screenquad",
+      "fragment_shader": "remotely:post/carrier_copy",
+      "inputs": [
+        {
+          "sampler_name": "In",
+          "target": "dropdown_next"
+        }
+      ],
+      "output": "dropdown"
+    },
+    {
+      "vertex_shader": "minecraft:core/screenquad",
+      "fragment_shader": "remotely:post/map_view",
+      "inputs": [
+        {
+          "sampler_name": "Draw",
+          "target": "draw"
+        },
+        {
+          "sampler_name": "Pointer",
+          "target": "pointer"
+        },
+        {
+          "sampler_name": "Wheel",
+          "target": "wheel"
+        },
+        {
+          "sampler_name": "Previous",
+          "target": "map_view"
+        },
+        {
+          "sampler_name": "Clock",
+          "target": "clock"
+        }
+      ],
+      "output": "map_view_next"
+    },
+    {
+      "vertex_shader": "minecraft:core/screenquad",
+      "fragment_shader": "remotely:post/carrier_copy",
+      "inputs": [
+        {
+          "sampler_name": "In",
+          "target": "map_view_next"
+        }
+      ],
+      "output": "map_view"
+    },
+    {
+      "vertex_shader": "minecraft:core/screenquad",
+      "fragment_shader": "remotely:post/scroll",
+      "inputs": [
+        {
+          "sampler_name": "Clock",
+          "target": "clock"
+        },
+        {
+          "sampler_name": "Pointer",
+          "target": "pointer"
+        },
+        {
+          "sampler_name": "Draw",
+          "target": "draw"
+        },
+        {
+          "sampler_name": "Wheel",
+          "target": "wheel"
+        },
+        {
+          "sampler_name": "Previous",
+          "target": "scroll"
+        }
+      ],
+      "output": "scroll_next"
+    },
+    {
+      "vertex_shader": "minecraft:core/screenquad",
+      "fragment_shader": "remotely:post/carrier_copy",
+      "inputs": [
+        {
+          "sampler_name": "In",
+          "target": "scroll_next"
+        }
+      ],
+      "output": "scroll"
+    },
+    {
+      "vertex_shader": "minecraft:core/screenquad",
+      "fragment_shader": "remotely:post/hover",
+      "inputs": [
+        {
+          "sampler_name": "Draw",
+          "target": "draw"
+        },
+        {
+          "sampler_name": "Pointer",
+          "target": "pointer"
+        },
+        {
+          "sampler_name": "Previous",
+          "target": "hover"
+        },
+        {
+          "sampler_name": "Scroll",
+          "target": "scroll"
+        },
+        {
+          "sampler_name": "Clock",
+          "target": "clock"
+        },
+        {
+          "sampler_name": "Dropdown",
+          "target": "dropdown"
+        }
+      ],
+      "output": "hover_next"
+    },
+    {
+      "vertex_shader": "minecraft:core/screenquad",
+      "fragment_shader": "remotely:post/carrier_copy",
+      "inputs": [
+        {
+          "sampler_name": "In",
+          "target": "hover_next"
+        }
+      ],
+      "output": "hover"
+    },
+    {
+      "vertex_shader": "remotely:post/motion",
+      "fragment_shader": "remotely:post/motion",
+      "inputs": [
+        {
+          "sampler_name": "Draw",
+          "target": "draw"
+        },
+        {
+          "sampler_name": "Hover",
+          "target": "hover"
+        },
+        {
+          "sampler_name": "Previous",
+          "target": "motion"
+        },
+        {
+          "sampler_name": "Manifest",
+          "target": "manifest"
+        },
+        {
+          "sampler_name": "Clock",
+          "target": "clock"
+        }
+      ],
+      "output": "motion_next"
+    },
+    {
+      "vertex_shader": "remotely:post/motion",
+      "fragment_shader": "remotely:post/carrier_copy",
+      "inputs": [
+        {
+          "sampler_name": "In",
+          "target": "motion_next"
+        },
+        {
+          "sampler_name": "Draw",
+          "target": "draw"
+        }
+      ],
+      "output": "motion"
+    },
+    {
+      "vertex_shader": "minecraft:core/screenquad",
+      "fragment_shader": "remotely:post/carrier_clean",
+      "inputs": [
+        {
+          "sampler_name": "In",
+          "target": "minecraft:main"
+        }
+      ],
+      "output": "clean"
+    },
+    {
+      "vertex_shader": "minecraft:core/screenquad",
+      "fragment_shader": "remotely:post/text_input",
+      "inputs": [
+        {
+          "sampler_name": "Draw",
+          "target": "draw"
+        },
+        {
+          "sampler_name": "Pointer",
+          "target": "pointer"
+        },
+        {
+          "sampler_name": "Scroll",
+          "target": "scroll"
+        },
+        {
+          "sampler_name": "Previous",
+          "target": "text"
+        },
+        {
+          "sampler_name": "Clock",
+          "target": "clock"
+        }
+      ],
+      "output": "text_next"
+    },
+    {
+      "vertex_shader": "minecraft:core/screenquad",
+      "fragment_shader": "remotely:post/carrier_copy",
+      "inputs": [
+        {
+          "sampler_name": "In",
+          "target": "text_next"
+        }
+      ],
+      "output": "text"
+    },
+    {
+      "vertex_shader": "minecraft:core/screenquad",
+      "fragment_shader": "remotely:post/area_input",
+      "inputs": [
+        {
+          "sampler_name": "Draw",
+          "target": "draw"
+        },
+        {
+          "sampler_name": "Pointer",
+          "target": "pointer"
+        },
+        {
+          "sampler_name": "Scroll",
+          "target": "scroll"
+        },
+        {
+          "sampler_name": "Previous",
+          "target": "area"
+        },
+        {
+          "sampler_name": "Hover",
+          "target": "hover"
+        }
+      ],
+      "output": "area_next"
+    },
+    {
+      "vertex_shader": "minecraft:core/screenquad",
+      "fragment_shader": "remotely:post/carrier_copy",
+      "inputs": [
+        {
+          "sampler_name": "In",
+          "target": "area_next"
+        }
+      ],
+      "output": "area"
+    },
+    {
+      "vertex_shader": "minecraft:core/screenquad",
+      "fragment_shader": "remotely:post/raster_keys",
+      "inputs": [
+        {
+          "sampler_name": "In",
+          "target": "clean"
+        },
+        {
+          "sampler_name": "Hover",
+          "target": "hover"
+        },
+        {
+          "sampler_name": "Scroll",
+          "target": "scroll"
+        },
+        {
+          "sampler_name": "Text",
+          "target": "text"
+        },
+        {
+          "sampler_name": "Area",
+          "target": "area"
+        },
+        {
+          "sampler_name": "Draw",
+          "target": "draw"
+        },
+        {
+          "sampler_name": "PaintClock",
+          "target": "clock"
+        }
+      ],
+      "output": "raster_keys_next"
+    },
+    {
+      "vertex_shader": "minecraft:core/screenquad",
+      "fragment_shader": "remotely:post/entrance_state",
+      "inputs": [
+        {
+          "sampler_name": "Previous",
+          "target": "entrance"
+        },
+        {
+          "sampler_name": "Draw",
+          "target": "draw"
+        },
+        {
+          "sampler_name": "Clock",
+          "target": "clock"
+        },
+        {
+          "sampler_name": "Pointer",
+          "target": "pointer"
+        },
+        {
+          "sampler_name": "Scroll",
+          "target": "scroll"
+        }
+      ],
+      "output": "entrance_next"
+    },
+    {
+      "vertex_shader": "minecraft:core/screenquad",
+      "fragment_shader": "remotely:post/carrier_copy",
+      "inputs": [
+        {
+          "sampler_name": "In",
+          "target": "entrance_next"
+        }
+      ],
+      "output": "entrance"
+    },
+    {
+      "vertex_shader": "minecraft:core/screenquad",
+      "fragment_shader": "remotely:post/raster_dirty",
+      "inputs": [
+        {
+          "sampler_name": "Old",
+          "target": "raster_keys"
+        },
+        {
+          "sampler_name": "New",
+          "target": "raster_keys_next"
+        },
+        {
+          "sampler_name": "Ready",
+          "target": "ready"
+        },
+        {
+          "sampler_name": "Motion",
+          "target": "motion"
+        },
+        {
+          "sampler_name": "Entrance",
+          "target": "entrance"
+        },
+        {
+          "sampler_name": "Map",
+          "target": "map_view"
+        }
+      ],
+      "output": "dirty"
+    },
+    {
+      "vertex_shader": "minecraft:core/screenquad",
+      "fragment_shader": "remotely:post/paint_tiles",
+      "inputs": [
+        {
+          "sampler_name": "Draw",
+          "target": "draw"
+        },
+        {
+          "sampler_name": "Dirty",
+          "target": "dirty"
+        },
+        {
+          "sampler_name": "Old",
+          "target": "raster_keys"
+        },
+        {
+          "sampler_name": "New",
+          "target": "raster_keys_next"
+        },
+        {
+          "sampler_name": "Motion",
+          "target": "motion"
+        }
+      ],
+      "output": "paint_tiles"
+    },
+    {
+      "vertex_shader": "minecraft:core/screenquad",
+      "fragment_shader": "remotely:post/carrier_copy",
+      "inputs": [
+        {
+          "sampler_name": "In",
+          "target": "raster_keys_next"
+        }
+      ],
+      "output": "raster_keys"
+    },
+    {
+      "vertex_shader": "remotely:post/raster",
+      "fragment_shader": "remotely:post/rescreen",
+      "inputs": [
+        {
+          "sampler_name": "In",
+          "target": "clean"
+        },
+        {
+          "sampler_name": "Draw",
+          "target": "draw"
+        },
+        {
+          "sampler_name": "Texture",
+          "target": "texture"
+        },
+        {
+          "sampler_name": "Hover",
+          "target": "hover"
+        },
+        {
+          "sampler_name": "Scroll",
+          "target": "scroll"
+        },
+        {
+          "sampler_name": "Dirty",
+          "target": "dirty"
+        },
+        {
+          "sampler_name": "Tiles",
+          "target": "paint_tiles"
+        },
+        {
+          "sampler_name": "Motion",
+          "target": "motion"
+        },
+        {
+          "sampler_name": "Text",
+          "target": "text"
+        },
+        {
+          "sampler_name": "Area",
+          "target": "area"
+        },
+        {
+          "sampler_name": "PaintClock",
+          "target": "map_view"
+        },
+        {
+          "sampler_name": "Entrance",
+          "target": "entrance"
+        }
+      ],
+      "output": "scene"
+    },
+    {
+      "vertex_shader": "minecraft:core/screenquad",
+      "fragment_shader": "remotely:post/notice_state",
+      "inputs": [
+        {
+          "sampler_name": "Draw",
+          "target": "draw"
+        },
+        {
+          "sampler_name": "Pointer",
+          "target": "pointer"
+        },
+        {
+          "sampler_name": "Previous",
+          "target": "notice"
+        },
+        {
+          "sampler_name": "Clock",
+          "target": "clock"
+        }
+      ],
+      "output": "notice_next"
+    },
+    {
+      "vertex_shader": "minecraft:core/screenquad",
+      "fragment_shader": "remotely:post/carrier_copy",
+      "inputs": [
+        {
+          "sampler_name": "In",
+          "target": "notice_next"
+        }
+      ],
+      "output": "notice"
+    },
+    {
+      "vertex_shader": "remotely:post/notice_paint",
+      "fragment_shader": "remotely:post/notice_paint",
+      "inputs": [
+        {
+          "sampler_name": "Draw",
+          "target": "draw"
+        },
+        {
+          "sampler_name": "Texture",
+          "target": "texture"
+        },
+        {
+          "sampler_name": "Ready",
+          "target": "ready"
+        },
+        {
+          "sampler_name": "Manifest",
+          "target": "manifest"
+        }
+      ],
+      "output": "cards"
+    },
+    {
+      "vertex_shader": "minecraft:core/screenquad",
+      "fragment_shader": "remotely:post/menu_close",
+      "inputs": [
+        {
+          "sampler_name": "Draw",
+          "target": "draw"
+        },
+        {
+          "sampler_name": "Pointer",
+          "target": "pointer"
+        },
+        {
+          "sampler_name": "Previous",
+          "target": "menu_close"
+        },
+        {
+          "sampler_name": "Clock",
+          "target": "clock"
+        },
+        {
+          "sampler_name": "Ready",
+          "target": "ready"
+        }
+      ],
+      "output": "menu_close_next"
+    },
+    {
+      "vertex_shader": "minecraft:core/screenquad",
+      "fragment_shader": "remotely:post/carrier_copy",
+      "inputs": [
+        {
+          "sampler_name": "In",
+          "target": "menu_close_next"
+        }
+      ],
+      "output": "menu_close"
+    },
+    {
+      "vertex_shader": "minecraft:core/screenquad",
+      "fragment_shader": "remotely:post/cursor_state",
+      "inputs": [
+        {
+          "sampler_name": "Draw",
+          "target": "draw"
+        },
+        {
+          "sampler_name": "Pointer",
+          "target": "pointer"
+        },
+        {
+          "sampler_name": "Hover",
+          "target": "hover"
+        },
+        {
+          "sampler_name": "Scroll",
+          "target": "scroll"
+        },
+        {
+          "sampler_name": "Previous",
+          "target": "cursor_state"
+        },
+        {
+          "sampler_name": "Clock",
+          "target": "clock"
+        }
+      ],
+      "output": "cursor_state_next"
+    },
+    {
+      "vertex_shader": "minecraft:core/screenquad",
+      "fragment_shader": "remotely:post/carrier_copy",
+      "inputs": [
+        {
+          "sampler_name": "In",
+          "target": "cursor_state_next"
+        }
+      ],
+      "output": "cursor_state"
+    },
+    {
+      "vertex_shader": "remotely:post/menu_cache",
+      "fragment_shader": "remotely:post/menu_cache",
+      "inputs": [
+        {
+          "sampler_name": "In",
+          "target": "scene"
+        },
+        {
+          "sampler_name": "MenuClose",
+          "target": "menu_close"
+        }
+      ],
+      "output": "menu_cache"
+    },
+    {
+      "vertex_shader": "minecraft:core/screenquad",
+      "fragment_shader": "remotely:post/compose",
+      "inputs": [
+        {
+          "sampler_name": "MenuCache",
+          "target": "menu_cache"
+        },
+        {
+          "sampler_name": "Clean",
+          "target": "clean"
+        },
+        {
+          "sampler_name": "MenuClose",
+          "target": "menu_close"
+        },
+        {
+          "sampler_name": "In",
+          "target": "scene"
+        },
+        {
+          "sampler_name": "Draw",
+          "target": "draw"
+        },
+        {
+          "sampler_name": "Pointer",
+          "target": "pointer"
+        },
+        {
+          "sampler_name": "Cursor",
+          "target": "cursor_state"
+        },
+        {
+          "sampler_name": "Texture",
+          "target": "texture"
+        },
+        {
+          "sampler_name": "Notice",
+          "target": "notice"
+        },
+        {
+          "sampler_name": "Cards",
+          "target": "cards"
+        },
+        {
+          "sampler_name": "Clock",
+          "target": "map_view"
+        },
+        {
+          "sampler_name": "Dropdown",
+          "target": "dropdown"
+        }
+      ],
+      "output": "minecraft:main"
+    }
+  ]
+}

@@ -1,0 +1,7 @@
+{
+  "pack": {
+    "description": "Remotely Menu Resources",
+    "min_format": [97, 1],
+    "max_format": [97, 1]
+  }
+}
