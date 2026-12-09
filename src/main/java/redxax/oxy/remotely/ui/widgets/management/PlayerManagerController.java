@@ -1,6 +1,7 @@
 package redxax.oxy.remotely.ui.widgets.management;
 
 import restudio.rebase.backend.player.PlayerSnapshot;
+import restudio.rebase.backend.player.PlayerEquipment;
 import restudio.rebase.backend.player.PlayerRosterObservation;
 import restudio.rebase.backend.player.PlayerPolicies;
 import com.google.gson.JsonArray;
@@ -69,6 +70,7 @@ import com.google.gson.JsonObject;
 import redxax.oxy.remotely.data.managed.PlayerActionJson;
 
 public class PlayerManagerController {
+    private static final long POLICY_REFRESH_INTERVAL_NANOS = Duration.ofSeconds(5).toNanos();
 
     public enum LoadState {
         LOADING,
@@ -137,6 +139,7 @@ public class PlayerManagerController {
     private volatile long policyGeneration;
     private PolicyProjection policyProjection;
     private PolicyFailure policyFailure;
+    private long policyRefreshAt;
     private Async<Void> policyRead;
     private boolean policyReadRequired;
     private long streamGeneration;
@@ -740,7 +743,7 @@ public class PlayerManagerController {
             if (!availability.available()) {
                 applyAvailability(availability);
                 if (isCapabilityLoading(availability)) Async.supplyAsync(() -> provider.refresh(target)).thenCompose(request -> request).exceptionally(error -> null);
-            } else {
+            } else if (loadState != LoadState.LOADED) {
                 setLoadState(LoadState.LOADING, "");
             }
             playerService.refreshSources();
@@ -1130,15 +1133,93 @@ public class PlayerManagerController {
         return playerDataManager;
     }
 
-    public Async<Map<String, MinecraftRenderItem>> readCrowdEquipment(UnifiedPlayer player) {
+    public record CrowdEquipment(Map<UUID, Map<String, MinecraftRenderItem>> items, Set<UUID> failed) {
+        public CrowdEquipment {
+            items = Map.copyOf(items);
+            failed = Set.copyOf(failed);
+        }
+    }
+
+    public Async<CrowdEquipment> readCrowdEquipment(List<UnifiedPlayer> players, Consumer<Map<UUID, Map<String, MinecraftRenderItem>>> residentReady) {
         PlayerDataManager source = playerDataManager;
-        if (!serviceReady || source == null) return Async.completed(null);
+        if (!serviceReady || source == null) return Async.completed(new CrowdEquipment(Map.of(), Set.of()));
         long revision = source.identityRevision();
+        PlayerSnapshot captured = backendPlayers;
+        ServerUiCapabilityProvider provider = capabilities;
+        Object target = instance;
         String server = getReSyncServerId();
+        BooleanSupplier current = () -> playerDataManager == source && source.identityRevision() == revision && provider == capabilities && target == instance;
+        TaskScheduler scheduler = TaskSchedulers.current();
+        return AsyncTools.supply(scheduler, () -> {
+            Map<UUID, Map<String, MinecraftRenderItem>> items = new LinkedHashMap<>();
+            if (!current.getAsBoolean()) return items;
+            for (UnifiedPlayer player : players) {
+                PlayerData data = liveEquipment(player);
+                if (data == null) {
+                    PlayerDataManager.Resident resident = source.resident(player.getUuid(), player.getName(), player.isOnline());
+                    if (resident.inventory()) data = resident.data();
+                }
+                if (data != null) items.put(player.getUuid(), PlayerAppearance.projectEquipment(server, data));
+            }
+            return items;
+        }).thenCompose(items -> {
+            if (!current.getAsBoolean()) return Async.completed(new CrowdEquipment(Map.of(), Set.of()));
+            List<UnifiedPlayer> missing = players.stream().filter(player -> !items.containsKey(player.getUuid())).toList();
+            if (missing.isEmpty()) return Async.completed(new CrowdEquipment(items, Set.of()));
+            if (!items.isEmpty()) residentReady.accept(Map.copyOf(items));
+            if (captured != null && !captured.owner().isBlank()) {
+                List<UUID> ids = missing.stream().map(UnifiedPlayer::getUuid).toList();
+                PlayerEquipment.Query query = new PlayerEquipment.Query(captured.stamp(), ids);
+                Async<PlayerEquipment.Snapshot> request = Async.supplyAsync(() -> provider.playerEquipment(target, query)).thenCompose(value -> value);
+                Async<PlayerEquipment.Snapshot> bounded = policyDeadline(request, Duration.ofMillis(provider.playerTimeoutMillis(target)));
+                return bounded.exceptionally(failure -> null).thenCompose(reply -> {
+                    if (!current.getAsBoolean()) return Async.completed(new CrowdEquipment(Map.of(), Set.of()));
+                    if (reply == null) return readFallbackCrowdEquipment(missing, source, server, current, items);
+                    return AsyncTools.supply(scheduler, () -> {
+                        if (!current.getAsBoolean()) return new CrowdEquipment(Map.of(), Set.of());
+                        PlayerSnapshot latest = backendPlayers;
+                        if (latest == null || !samePlayerOwner(captured.stamp(), latest.stamp())
+                                || !samePlayerOwner(query.expected(), reply.stamp())) return new CrowdEquipment(items, Set.copyOf(ids));
+                        Set<UUID> remaining = new HashSet<>(ids);
+                        for (PlayerEquipment.Entry entry : reply.entries()) {
+                            if (!remaining.remove(entry.player())) return new CrowdEquipment(items, Set.copyOf(ids));
+                            PlayerEquipment.Look look = entry.equipment();
+                            items.put(entry.player(), look == null ? Map.of()
+                                    : PlayerAppearance.projectEquipment(server, look.armor(), look.mainHand(), look.offHand()));
+                        }
+                        return new CrowdEquipment(items, remaining);
+                    });
+                });
+            }
+            return readFallbackCrowdEquipment(missing, source, server, current, items);
+        });
+    }
+
+    private Async<CrowdEquipment> readFallbackCrowdEquipment(List<UnifiedPlayer> missing, PlayerDataManager source, String server,
+                                                             BooleanSupplier current, Map<UUID, Map<String, MinecraftRenderItem>> base) {
+        Map<UUID, Map<String, MinecraftRenderItem>> items = new LinkedHashMap<>(base);
+        Set<UUID> failed = new HashSet<>();
+        int limit = Math.min(missing.size(), 4);
+        List<Async<Void>> reads = new ArrayList<>(limit);
+        for (int index = 0; index < limit; index++) {
+            UnifiedPlayer player = missing.get(index);
+            reads.add(readSingleCrowdEquipment(player, source, server, current).whenComplete((gear, failure) -> {
+                synchronized (items) {
+                    if (failure == null && gear != null) items.put(player.getUuid(), gear);
+                    else failed.add(player.getUuid());
+                }
+            }).thenApply(ignored -> null));
+        }
+        return Async.allOf(reads.toArray(Async[]::new)).handle((ignored, failure) -> {
+            synchronized (items) { return new CrowdEquipment(items, failed); }
+        });
+    }
+
+    private Async<Map<String, MinecraftRenderItem>> readSingleCrowdEquipment(UnifiedPlayer player, PlayerDataManager source, String server, BooleanSupplier current) {
         Async<Map<String, MinecraftRenderItem>> result = Async.pending();
-        BooleanSupplier current = () -> !result.isDone() && playerDataManager == source && source.identityRevision() == revision;
+        BooleanSupplier active = () -> !result.isDone() && current.getAsBoolean();
         AsyncTools.run(TaskSchedulers.current(), () -> {
-            if (!current.getAsBoolean()) {
+            if (!active.getAsBoolean()) {
                 result.complete(null);
                 return;
             }
@@ -1148,15 +1229,15 @@ public class PlayerManagerController {
             result.onCancel(live::cancel);
             live.whenComplete((data, failure) -> {
                 try {
-                    if (!current.getAsBoolean() || data != null) {
-                        finishCrowdEquipment(result, current, server, data);
+                    if (!active.getAsBoolean() || data != null) {
+                        finishCrowdEquipment(result, active, server, data);
                         return;
                     }
                     PlayerDataManager.Resident resident = source.resident(player.getUuid(), player.getName(), player.isOnline());
-                    if (resident.inventory()) finishCrowdEquipment(result, current, server, resident.data());
+                    if (resident.inventory()) finishCrowdEquipment(result, active, server, resident.data());
                     else source.refreshIfDue(player.getUuid(), player.getName(), player.isOnline(), 5000L).whenComplete((loaded, error) -> {
                         PlayerDataManager.Resident ready = source.resident(player.getUuid(), player.getName(), player.isOnline());
-                        finishCrowdEquipment(result, current, server, ready.inventory() ? ready.data() : null);
+                        finishCrowdEquipment(result, active, server, ready.inventory() ? ready.data() : null);
                     });
                 } catch (RuntimeException error) {
                     result.fail(error);
@@ -1206,7 +1287,7 @@ public class PlayerManagerController {
     }
 
     private PlayerData liveEquipment(UnifiedPlayer player) {
-        if (!isReSyncPlayerManagementAvailable()) return null;
+        if (!player.isOnline() || !isReSyncPlayerManagementAvailable()) return null;
         PlayerDossier dossier = getPlayerDossier(player.getUuid());
         if (dossier == null || !dossier.isOnline()) return null;
         var facet = dossier.getFacets().get("playerData");
@@ -1813,6 +1894,7 @@ public class PlayerManagerController {
             read = policyRead;
             policyRead = null;
             policyFailure = null;
+            policyRefreshAt = System.nanoTime();
         }
         if (read != null) read.cancel();
     }
@@ -1899,10 +1981,14 @@ public class PlayerManagerController {
             if (snapshot == null || snapshot.owner().isBlank()) {
                 return force ? Async.failed(new IllegalStateException("Refresh Players Before Loading Policies")) : Async.completed(null);
             }
-            if (!force && policyFailure != null && System.nanoTime() - policyFailure.retryAt() < 0) return Async.completed(null);
             if (policyRead != null && !policyRead.isDone()) {
                 policyReadRequired |= force;
                 return policyRead;
+            }
+            if (!force) {
+                long now = System.nanoTime();
+                if (policyFailure != null && now - policyFailure.retryAt() < 0) return Async.completed(null);
+                if (policyFailure == null && policyProjection != null && now - policyRefreshAt < 0) return Async.completed(null);
             }
             ticket = ++policyGeneration;
             result = Async.pending();
@@ -1915,78 +2001,84 @@ public class PlayerManagerController {
             if (!policyDemanded()) updatePlayerDemand();
         }));
         Duration timeout = Duration.ofMillis(provider.playerTimeoutMillis(server));
-        Async<PreparedPolicy> pending = policyDeadline(pages.players(""), timeout)
-                .thenCompose(ignored -> pages.readIps(timeout))
-                .thenCompose(ips -> AsyncTools.supply(TaskSchedulers.current(), () -> pages.prepare(ips)));
-        result.onCancel(pending::cancel);
-        pending
-                .whenComplete((prepared, failure) -> ScreenManager.getInstance().execute(() -> {
-                    synchronized (playerFiles) {
-                        PlayerSnapshot current = backendPlayers;
-                        if (ticket != policyGeneration || generation != serviceGeneration || provider != capabilities || server != instance
-                                || result.isCancelled() || current == null
-                                || !samePlayerOwner(snapshot.stamp(), current.stamp()) || snapshot.availability().status() != current.availability().status()) {
-                            pending.cancel();
-                            if (policyRead == result) policyRead = null;
-                            result.fail(new IllegalStateException("Server Generation Changed. Refresh Players"));
-                            return;
-                        }
-                        try {
-                            if (failure != null) {
-                                pending.cancel();
-                                throw new IllegalStateException(failure.getMessage(), failure);
-                            }
-                            if (prepared != null) {
-                                if (playerFiles.value() != prepared.base()) throw new IllegalStateException("Player Policies Changed. Refresh Players");
-                                playerFiles.apply(prepared.value());
-                                long projection = ++projectionRequest;
-                                PlayerService source = playerService;
-                                BooleanSupplier valid = () -> ticket == policyGeneration && generation == serviceGeneration && provider == capabilities && server == instance
-                                        && projection == projectionRequest && source == playerService && playerFiles.value() == prepared.value()
-                                        && !result.isCancelled() && backendPlayers != null
-                                        && snapshot.availability().status() == backendPlayers.availability().status() && samePlayerOwner(snapshot.stamp(), backendPlayers.stamp());
-                                applyBatches(source, prepared.batches(), 0, valid).whenComplete((applied, error) -> ScreenManager.getInstance().execute(() -> {
-                                    if (policyRead == result) policyRead = null;
-                                    if (!valid.getAsBoolean()) result.fail(new IllegalStateException("Server Generation Changed. Refresh Players"));
-                                    else if (error != null) result.fail(error);
-                                    else {
-                                        policyProjection = prepared.policy();
-                                        policyFailure = null;
-                                        if (policyDemanded()) setLoadState(LoadState.LOADED, "");
-                                        result.complete(null);
-                                        syncPlayers();
-                                    }
-                                }));
-                                return;
-                            }
-                            if (ticket != policyGeneration || result.isCancelled()) {
-                                result.fail(new IllegalStateException("Server Generation Changed. Refresh Players"));
-                                return;
-                            }
-                            policyFailure = null;
-                            if (policyDemanded()) setLoadState(LoadState.LOADED, "");
-                            result.complete(null);
-                        } catch (RuntimeException error) {
-                            if (ticket != policyGeneration || result.isCancelled()) {
-                                result.fail(error);
-                                return;
-                            }
-                            String message = error.getMessage() == null || error.getMessage().isBlank() ? "Player Policies Could Not Be Loaded" : error.getMessage();
-                            if (message.length() > 512) message = message.substring(0, 512);
-                            long delay = policyFailure != null && policyFailure.matches(provider, server, generation, current)
-                                    ? Math.min(policyFailure.delay() * 2, 30_000_000_000L) : 2_000_000_000L;
-                            policyFailure = new PolicyFailure(provider, server, generation, current.owner(), current.epoch(), current.generation(),
-                                    current.availability().status(), message, delay, System.nanoTime() + delay);
-                            if (policyDemanded()) setLoadState(current.presenceCurrent(System.currentTimeMillis()) || policyProjection != null
-                                    ? LoadState.LOADED : LoadState.FAILED, message);
-                            result.fail(error);
-                        } finally {
-                            if (policyRead == result && result.isDone()) policyRead = null;
-                        }
-                    }
-                    syncPlayers();
-                }));
+        Async<Void> playerPolicies = Async.supply(() -> policyDeadline(pages.players(""), timeout)).thenCompose(read -> read);
+        Async<IpPolicy> ipPolicies = Async.supply(() -> pages.readIps(timeout)).thenCompose(read -> read);
+        BooleanSupplier current = () -> {
+            PlayerSnapshot observed = backendPlayers;
+            return ticket == policyGeneration && generation == serviceGeneration && provider == capabilities && server == instance
+                    && !result.isCancelled() && observed != null && samePlayerOwner(snapshot.stamp(), observed.stamp())
+                    && snapshot.availability().status() == observed.availability().status();
+        };
+        Async<Void> saved = playerPolicies.thenCompose(ignored -> AsyncTools.supply(TaskSchedulers.current(), pages::preparePlayers))
+                .thenCompose(prepared -> publishPolicy(prepared, current));
+        Async<Void> pending = saved.thenCompose(ignored -> ipPolicies).thenCompose(ips -> {
+            if (ips == null) return Async.completed(null);
+            return onUi(() -> {
+                if (!current.getAsBoolean()) throw new IllegalStateException("Server Generation Changed. Refresh Players");
+                return policyProjection == null || policyProjection.ips() == ips ? null : playerFiles.value();
+            }).thenCompose(base -> base == null ? Async.completed(null)
+                    : AsyncTools.supply(TaskSchedulers.current(), () -> pages.prepare(base, ips, false))
+                            .thenCompose(prepared -> publishPolicy(prepared, current)));
+        });
+        result.onCancel(() -> {
+            pending.cancel();
+            saved.cancel();
+            playerPolicies.cancel();
+            ipPolicies.cancel();
+        });
+        pending.whenComplete((ignored, failure) -> ScreenManager.getInstance().execute(() -> {
+            synchronized (playerFiles) {
+                if (policyRead == result) policyRead = null;
+                if (!current.getAsBoolean()) {
+                    ipPolicies.cancel();
+                    result.fail(new IllegalStateException("Server Generation Changed. Refresh Players"));
+                    return;
+                }
+                if (failure == null) {
+                    policyFailure = null;
+                    policyRefreshAt = System.nanoTime() + POLICY_REFRESH_INTERVAL_NANOS;
+                    result.complete(null);
+                    return;
+                }
+                ipPolicies.cancel();
+                PlayerSnapshot observed = backendPlayers;
+                String message = failure.getMessage() == null || failure.getMessage().isBlank() ? "Player Policies Could Not Be Loaded" : failure.getMessage();
+                if (message.length() > 512) message = message.substring(0, 512);
+                long delay = policyFailure != null && policyFailure.matches(provider, server, generation, observed)
+                        ? Math.min(policyFailure.delay() * 2, 30_000_000_000L) : 2_000_000_000L;
+                policyFailure = new PolicyFailure(provider, server, generation, observed.owner(), observed.epoch(), observed.generation(),
+                        observed.availability().status(), message, delay, System.nanoTime() + delay);
+                if (policyDemanded()) setLoadState(loadState == LoadState.LOADED || observed.presenceCurrent(System.currentTimeMillis()) || policyProjection != null
+                        ? LoadState.LOADED : LoadState.FAILED, message);
+                result.fail(failure);
+            }
+        }));
         return result;
+    }
+
+    private Async<Void> publishPolicy(PreparedPolicy prepared, BooleanSupplier current) {
+        if (prepared == null) return Async.completed(null);
+        return onUi(() -> {
+            long projection;
+            PlayerService source;
+            synchronized (playerFiles) {
+                if (!current.getAsBoolean() || playerFiles.value() != prepared.base()) throw new IllegalStateException("Player Policies Changed. Refresh Players");
+                playerFiles.apply(prepared.value());
+                projection = ++projectionRequest;
+                source = playerService;
+            }
+            BooleanSupplier valid = () -> current.getAsBoolean() && source == playerService && projection == projectionRequest && playerFiles.value() == prepared.value();
+            return applyBatches(source, prepared.batches(), 0, valid).thenCompose(ignored -> PlayerManagerController.<Void>onUi(() -> {
+                synchronized (playerFiles) {
+                    if (!valid.getAsBoolean()) throw new IllegalStateException("Server Generation Changed. Refresh Players");
+                    policyProjection = prepared.policy();
+                    policyFailure = null;
+                }
+                if (policyDemanded()) setLoadState(LoadState.LOADED, "");
+                syncPlayers();
+                return null;
+            }));
+        }).thenCompose(request -> request);
     }
 
     private static <T> Async<T> policyDeadline(Async<T> request, Duration timeout) {
@@ -2053,7 +2145,7 @@ public class PlayerManagerController {
         private Async<IpPolicy> readIps(Duration timeout) {
             Async<IpPolicy> read = Async.supplyAsync(() -> provider.playerIpPoliciesAvailable(server)
                     ? new IpPages().read("") : Async.completed(IpPolicy.EMPTY)).thenCompose(request -> request);
-            return policyDeadline(read, timeout).exceptionally(failure -> IpPolicy.EMPTY);
+            return policyDeadline(read, timeout).exceptionally(failure -> null);
         }
 
         private final class IpPages {
@@ -2084,9 +2176,13 @@ public class PlayerManagerController {
             }
         }
 
-        private PreparedPolicy prepare(IpPolicy ipPolicy) {
+        private PreparedPolicy preparePlayers() {
+            if (resident != null && resident.key().players().equals(revision)) return null;
+            return prepare(base, resident == null ? IpPolicy.EMPTY : resident.ips(), true);
+        }
+
+        private PreparedPolicy prepare(PlayerFiles.Value base, IpPolicy ipPolicy, boolean includePlayers) {
             PolicyKey key = new PolicyKey(expected.owner(), expected.epoch(), expected.generation(), revision);
-            if (resident != null && resident.key().equals(key) && resident.ips() == ipPolicy) return null;
             PlayerFiles files = PlayerFiles.copy(base);
             Map<UUID, UnifiedPlayer> players = new LinkedHashMap<>();
             for (UnifiedPlayer player : source.getRegistry().getAll()) players.put(player.getUuid(), player.copy());
@@ -2095,7 +2191,8 @@ public class PlayerManagerController {
             JsonArray members = new JsonArray();
             JsonArray ips = new JsonArray();
             PlayerUpdateBatch batch = new PlayerUpdateBatch("player-files", 1000);
-            for (PlayerPolicies.Entry entry : entries) {
+            List<PlayerPolicies.Entry> changedPlayers = includePlayers ? entries : List.of();
+            for (PlayerPolicies.Entry entry : changedPlayers) {
                 JsonObject value = new JsonObject();
                 value.addProperty("uuid", entry.playerId().toString());
                 value.addProperty("name", entry.name());
@@ -2120,10 +2217,12 @@ public class PlayerManagerController {
                 update.clearIp();
                 batch.add(update);
             }
-            files.properties("white-list=" + whitelistEnabled);
-            files.members(members.toString());
-            files.accept("ops.json", true, operators.toString());
-            files.accept("banned-players.json", true, banned.toString());
+            if (includePlayers) {
+                files.properties("white-list=" + whitelistEnabled);
+                files.members(members.toString());
+                files.accept("ops.json", true, operators.toString());
+                files.accept("banned-players.json", true, banned.toString());
+            }
             files.accept("banned-ips.json", !ipPolicy.revision().isEmpty(), ips.toString());
             List<PlayerUpdateBatch> batches = new ArrayList<>();
             PlayerUpdateBatch chunk = new PlayerUpdateBatch("player-files", 1000);
@@ -2390,10 +2489,17 @@ public class PlayerManagerController {
     }
 
     private Async<Void> applyBatches(PlayerService source, List<PlayerUpdateBatch> batches, int index, BooleanSupplier current) {
+        if (batches.isEmpty() || index >= batches.size()) return Async.completed(null);
         return onUi(() -> {
             if (!current.getAsBoolean()) throw new IllegalStateException("Player Files Changed. Refresh And Try Again");
-            if (index < batches.size()) source.submitUpdate(batches.get(index));
-            return index + 1;
+            int end = Math.min(index + 64, batches.size());
+            source.beginNotificationBatch();
+            try {
+                for (int cursor = index; cursor < end; cursor++) source.submitUpdate(batches.get(cursor));
+            } finally {
+                source.endNotificationBatch();
+            }
+            return end;
         }).thenCompose(next -> next < batches.size() ? applyBatches(source, batches, next, current) : Async.completed(null));
     }
 
@@ -3103,8 +3209,9 @@ public class PlayerManagerController {
             if (changed) service.applySnapshot(snapshot);
             else service.renewSnapshot(snapshot);
             presenceAdmitted = snapshot.presenceCurrent(now);
+            if (changed) preparePlayers(service, serviceGeneration);
             if (policyDemanded() && this == unifiedPlayerSource) {
-                if (changed) projectFiles().exceptionally(error -> null);
+                if (changed && (!residentPlayers || policyProjection != null)) projectFiles().exceptionally(error -> null);
                 if (residentPlayers) observePolicies();
             }
             if (expiry != null) expiry.cancel();

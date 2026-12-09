@@ -11,6 +11,7 @@ import restudio.rebase.backend.player.PlayerActionResult;
 import restudio.rebase.backend.player.PlayerPolicies;
 import restudio.rebase.backend.player.PlayerCustomActions;
 import restudio.rebase.backend.player.PlayerDetails;
+import restudio.rebase.backend.player.PlayerEquipment;
 
 import redxax.oxy.remotely.RemotelyServerApi;
 import redxax.oxy.remotely.data.flow.player.PlayerDossier;
@@ -285,6 +286,10 @@ public interface ServerUiCapabilityProvider {
 
     default Async<PlayerActionResult> playerStoppedCommand(Object server, PlayerCommand command) {
         return Async.completed(PlayerActionResult.unavailable(command.operationId(), "Saved Player Action Is Unavailable"));
+    }
+
+    default Async<PlayerEquipment.Snapshot> playerEquipment(Object server, PlayerEquipment.Query query) {
+        return Async.completed(null);
     }
 
     default Async<PlayerDetails.Result> playerDetails(Object server, PlayerDetails.Request request) {

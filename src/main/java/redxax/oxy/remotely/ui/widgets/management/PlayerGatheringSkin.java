@@ -13,6 +13,7 @@ import java.util.Map;
 import java.util.WeakHashMap;
 
 public final class PlayerGatheringSkin implements AutoCloseable {
+    public record Sample(Identifier image, long revision, PixelImage pixels) {}
     private record Resident(long revision, MinecraftFigures.Skin skin) {}
 
     private static final Map<Identifier, Resident> resident = new WeakHashMap<>();
@@ -37,26 +38,59 @@ public final class PlayerGatheringSkin implements AutoCloseable {
         return lease.image();
     }
 
-    public MinecraftFigures.Skin skin() { return skin(image()); }
+    public MinecraftFigures.Skin skin() {
+        MinecraftFigures.Skin cached = cachedSkin();
+        if (cached != null) return cached;
+        Sample sample = sample();
+        if (sample == null) return null;
+        MinecraftFigures.Skin built = decode(sample, true);
+        remember(sample.image(), sample.revision(), built);
+        return built;
+    }
 
-    private MinecraftFigures.Skin skin(Identifier image) {
+    public MinecraftFigures.Skin cachedSkin() {
+        Identifier image = image();
         if (closed || image == null) return null;
+        ImageAssetRegistry current = currentAssets();
+        long revision = current.imageRevision(image);
+        Resident cached = resident.get(image);
+        return cached != null && cached.revision() == revision ? cached.skin() : null;
+    }
+
+    public Sample sample() {
+        Identifier image = image();
+        if (closed || image == null) return null;
+        ImageAssetRegistry current = currentAssets();
+        long revision = current.imageRevision(image);
+        PixelImage sample = current.sampleImage(image, 64);
+        if (sample == null || current.imageRevision(image) != revision) return null;
+        return new Sample(image, revision, sample);
+    }
+
+    public static MinecraftFigures.Skin decode(Sample sample, boolean detail) {
+        if (sample == null || sample.pixels() == null) return null;
+        PixelImage pixels = sample.pixels();
+        int width = pixels.width(), height = pixels.height();
+        ModelImage texture = new ModelImage(width, height, ModelImage.TYPE_INT_ARGB);
+        for (int y = 0; y < height; y++) for (int x = 0; x < width; x++) texture.setRGB(x, y, pixels.argb(y * width + x));
+        MinecraftFigures.Skin skin = MinecraftFigures.Skin.fromSkin(texture);
+        if (skin != null && !detail) skin.thumbnail();
+        return skin;
+    }
+
+    public static void remember(Identifier image, long revision, MinecraftFigures.Skin skin) {
+        if (image == null || skin == null) return;
+        ImageAssetRegistry current = currentAssets();
+        if (current.imageRevision(image) == revision) resident.put(image, new Resident(revision, skin));
+    }
+
+    private static ImageAssetRegistry currentAssets() {
         ImageAssetRegistry current = ScreenManager.getInstance().imageAssets();
         if (current != assets) {
             resident.clear();
             assets = current;
         }
-        long revision = current.imageRevision(image);
-        Resident cached = resident.get(image);
-        if (cached != null && cached.revision() == revision) return cached.skin();
-        PixelImage sample = current.sampleImage(image, 64);
-        if (sample == null || current.imageRevision(image) != revision) return null;
-        int width = sample.width(), height = sample.height();
-        ModelImage texture = new ModelImage(width, height, ModelImage.TYPE_INT_ARGB);
-        for (int y = 0; y < height; y++) for (int x = 0; x < width; x++) texture.setRGB(x, y, sample.argb(y * width + x));
-        MinecraftFigures.Skin skin = MinecraftFigures.Skin.fromSkin(texture);
-        resident.put(image, new Resident(revision, skin));
-        return skin;
+        return current;
     }
 
     public boolean settled() { return closed || subject.isBlank() || lease != null && lease.settled(); }

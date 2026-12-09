@@ -123,6 +123,7 @@ public final class PlayerGatheringWidget extends AnimatedWidget implements Widge
     public void setPlayers(List<UnifiedPlayer> players) {
         if (closed || this.players == players && !resetOnNextSet) return;
         this.players = players;
+        header.setName(formatCount(players.size()) + (players.size() == 1 ? " Player" : " Players"));
         if (resetOnNextSet) {
             startOnAdmission = true;
             resetOnNextSet = false;
@@ -175,8 +176,6 @@ public final class PlayerGatheringWidget extends AnimatedWidget implements Widge
                                 || layout.z(focus) != previous.z(previousFocus))) focusPending = true;
                     }
                 }
-                String count = formatCount(layout.size());
-                header.setName(count + (layout.size() == 1 ? " Player" : " Players"));
             } else if (layout == null) header.setName("Player Gathering Is Unavailable");
             invalidatePaint();
         }));

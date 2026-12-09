@@ -84,25 +84,34 @@ final class PlayerAppearance implements AutoCloseable {
     }
 
     private static Map<String, PlayerItem> items(PlayerData value) {
+        return value == null ? new LinkedHashMap<>() : items(value.armor(), value.mainHand(), value.offhand().isEmpty() ? null : value.offhand().getFirst());
+    }
+
+    private static Map<String, PlayerItem> items(List<PlayerItem> armor, PlayerItem main, PlayerItem offhand) {
         Map<String, PlayerItem> next = new LinkedHashMap<>();
-        if (value != null) {
-            int ordinal = 0;
-            for (PlayerItem item : value.armor()) {
-                int slot = item.slot();
-                int index = slot >= 100 && slot <= 103 ? slot - 100 : slot >= 0 && slot <= 3 ? slot : ordinal;
-                if (index < ARMOR.length) next.put(ARMOR[index], item);
-                ordinal++;
-            }
-            PlayerItem main = value.mainHand();
-            if (main != null) next.put("mainHand", main);
-            if (!value.offhand().isEmpty()) next.put("offHand", value.offhand().getFirst());
+        int ordinal = 0;
+        for (PlayerItem item : armor) {
+            int slot = item.slot();
+            int index = slot >= 100 && slot <= 103 ? slot - 100 : slot >= 0 && slot <= 3 ? slot : ordinal;
+            if (index < ARMOR.length) next.put(ARMOR[index], item);
+            ordinal++;
         }
+        if (main != null) next.put("mainHand", main);
+        if (offhand != null) next.put("offHand", offhand);
         return next;
     }
 
     static Map<String, MinecraftRenderItem> projectEquipment(String server, PlayerData data) {
+        return projectEquipment(server, items(data));
+    }
+
+    static Map<String, MinecraftRenderItem> projectEquipment(String server, List<PlayerItem> armor, PlayerItem main, PlayerItem offhand) {
+        return projectEquipment(server, items(armor, main, offhand));
+    }
+
+    private static Map<String, MinecraftRenderItem> projectEquipment(String server, Map<String, PlayerItem> items) {
         Map<String, MinecraftRenderItem> result = new LinkedHashMap<>();
-        items(data).forEach((slot, item) -> {
+        items.forEach((slot, item) -> {
             MinecraftRenderItem rendered = PlayerItemPreview.render(item, PlayerItemPreview.projection(server, item));
             if (rendered != null) result.put(slot, rendered);
         });

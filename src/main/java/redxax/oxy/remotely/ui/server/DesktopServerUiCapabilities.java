@@ -9,6 +9,7 @@ import restudio.rebase.backend.player.PlayerPolicies;
 import restudio.rebase.backend.player.PlayerCommand;
 import restudio.rebase.backend.player.PlayerActionResult;
 import restudio.rebase.backend.player.PlayerDetails;
+import restudio.rebase.backend.player.PlayerEquipment;
 
 import redxax.oxy.remotely.RemotelyServerApi;
 import redxax.oxy.remotely.RemotelyClient;
@@ -115,6 +116,18 @@ public interface DesktopServerUiCapabilities extends ServerUiCapabilityProvider 
         if (instance.currentBackend() != backend || !connection.equals(instance.backendStamp()) || !committed.metadata().id().equals(instance.getInstanceId())
                 || !Objects.equals(committed.metadata().path(), instance.getPath())) throw new IllegalStateException("The Registered Server Source Changed");
         return new ObservationKey(namespace, committed.metadata().id());
+    }
+
+    @Override
+    default Async<PlayerEquipment.Snapshot> playerEquipment(Object server, PlayerEquipment.Query query) {
+        if (server instanceof Instance instance) {
+            ServerBackend backend = instance.currentBackend();
+            if (backend == null) return Async.completed(null);
+            return backend.getFeature(PlayerManagementFeature.class)
+                    .map(feature -> JvmAsyncBridge.fromFuture(feature.equipment(query)).thenApply(result -> instance.currentBackend() == backend ? result : null))
+                    .orElseGet(() -> Async.completed(null));
+        }
+        return ServerUiCapabilityProvider.super.playerEquipment(server, query);
     }
 
     @Override
@@ -1353,6 +1366,7 @@ public interface DesktopServerUiCapabilities extends ServerUiCapabilityProvider 
 
         @Override public Async<PlayerRead.Result> playerRead(Object server, PlayerRead.Request request) { return DesktopServerUiCapabilities.desktop().playerRead(instance, request); }
         @Override public Async<PlayerDetails.Result> playerDetails(Object server, PlayerDetails.Request request) { return DesktopServerUiCapabilities.desktop().playerDetails(instance, request); }
+        @Override public Async<PlayerEquipment.Snapshot> playerEquipment(Object server, PlayerEquipment.Query query) { return DesktopServerUiCapabilities.desktop().playerEquipment(instance, query); }
         @Override public Async<PlayerSnapshot> playerSnapshot(Object server) { return DesktopServerUiCapabilities.desktop().playerSnapshot(instance); }
         @Override public int playerFallbackPollMillis(Object server) { return DesktopServerUiCapabilities.desktop().playerFallbackPollMillis(instance); }
         @Override public boolean residentPlayers(Object server) { return DesktopServerUiCapabilities.desktop().residentPlayers(instance); }

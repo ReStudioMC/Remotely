@@ -236,9 +236,14 @@ public class PlayersContainer extends SelectableContainer implements WidgetClean
         }
         if (viewPending || !ScreenManager.getInstance().presentationActive()) return;
         if (requestedSnapshot == snapshot && Objects.equals(requestedQuery, searchQuery)) return;
-        viewPending = true;
         requestedSnapshot = snapshot;
         requestedQuery = searchQuery;
+        if (gatheringMode && searchQuery.isEmpty()) {
+            showGathering(snapshot, controller);
+            finish(snapshot, Map.of(), List.of(), false, controller);
+            return;
+        }
+        viewPending = true;
         long ticket = ++viewToken;
         PlayerManagerController owner = controller;
         int binding = bindingToken;

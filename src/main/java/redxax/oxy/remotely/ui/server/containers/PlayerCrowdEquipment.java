@@ -5,27 +5,33 @@ import redxax.oxy.remotely.data.playerdata.PlayerDataManager;
 import redxax.oxy.remotely.ui.widgets.management.PlayerManagerController;
 import redxax.restudio.Remodel.minecraft.MinecraftRenderItem;
 import redxax.restudio.Remodel.minecraft.MinecraftScene;
+import restudio.rebase.backend.player.PlayerEquipment;
 import restudio.rescreen.platform.Async;
 import restudio.rescreen.render.FrameSchedule;
 import restudio.rescreen.ui.core.ScreenManager;
 
+import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.UUID;
 
 final class PlayerCrowdEquipment {
-    private static final int IN_FLIGHT = 3;
+    private static final int IN_FLIGHT_BATCHES = 3;
     private static final long RETRY_MILLIS = 15_000;
     private record Gear(UnifiedPlayer player, Map<String, MinecraftRenderItem> items, long retry) {}
-    private record Read(UnifiedPlayer player, Async<Map<String, MinecraftRenderItem>> result) {}
     private record View(int x0, int z0, int x1, int z1, int focusX, int focusZ, int yaw, int pitch, int distance, int width, int height, UUID focused) {}
 
     private final PlayerManagerController controller;
     private final Runnable changed;
     private final LinkedHashMap<UUID, Gear> gear = new LinkedHashMap<>(128, .75f, true);
-    private final Map<UUID, Read> reads = new LinkedHashMap<>();
+    private final Set<Async<PlayerManagerController.CrowdEquipment>> activeReads = new LinkedHashSet<>();
+    private final Set<UUID> inFlightPlayers = new HashSet<>();
+    private long requestGeneration;
     private PlayerCrowdLayout layout;
     private PlayerDataManager owner;
     private long revision;
@@ -80,34 +86,41 @@ final class PlayerCrowdEquipment {
             return;
         }
         float focal = height / (2 * (float) Math.tan(Math.toRadians(camera.fov()) * .5));
-        long deadline = System.nanoTime() + 1_500_000L;
-        for (int inspected = 0; chunk < chunks.size() && reads.size() < IN_FLIGHT && inspected < 256 && System.nanoTime() < deadline; inspected++) {
-            int[] indices = chunks.get(chunk);
-            int index = indices[member++];
-            if (member == indices.length) {
-                chunk++;
-                member = 0;
-            }
-            if (!visible(index, stage, width, height, focal)) continue;
-            UnifiedPlayer player = layout.player(index);
-            UUID id = player.getUuid();
-            Gear saved = gear.get(id);
-            if (saved != null && samePlayer(saved.player(), player)) {
-                if (saved.items() != null) {
-                    layout.rememberEquipment(index, saved.items());
-                    continue;
+        long deadline = System.nanoTime() + 2_000_000L;
+        while (activeReads.size() < IN_FLIGHT_BATCHES && chunk < chunks.size() && System.nanoTime() < deadline) {
+            List<UnifiedPlayer> batch = new ArrayList<>(PlayerEquipment.LIMIT);
+            Set<UUID> selected = new HashSet<>();
+            for (int inspected = 0; chunk < chunks.size() && batch.size() < PlayerEquipment.LIMIT && inspected < 512 && System.nanoTime() < deadline; inspected++) {
+                int[] indices = chunks.get(chunk);
+                int index = indices[member++];
+                if (member == indices.length) {
+                    chunk++;
+                    member = 0;
                 }
-                if (now < saved.retry()) {
-                    nextRetry(saved.retry());
-                    continue;
+                if (!visible(index, stage, width, height, focal)) continue;
+                UnifiedPlayer player = layout.player(index);
+                UUID id = player.getUuid();
+                if (id.equals(focused) || inFlightPlayers.contains(id)) continue;
+                Gear saved = gear.get(id);
+                if (saved != null && samePlayer(saved.player(), player)) {
+                    if (saved.items() != null) {
+                        layout.rememberEquipment(index, saved.items());
+                        continue;
+                    }
+                    if (now < saved.retry()) {
+                        nextRetry(saved.retry());
+                        continue;
+                    }
+                } else if (saved != null) {
+                    gear.remove(id);
+                    layout.rememberEquipment(index, Map.of());
                 }
-            } else if (saved != null) {
-                gear.remove(id);
-                layout.rememberEquipment(index, Map.of());
+                if (selected.add(id)) batch.add(player);
             }
-            if (!id.equals(focused) && !reads.containsKey(id)) request(player);
+            if (!batch.isEmpty()) request(List.copyOf(batch));
+            else break;
         }
-        if (reads.size() < IN_FLIGHT && (chunk < chunks.size() || rosterChanged)) FrameSchedule.animate();
+        if (activeReads.size() < IN_FLIGHT_BATCHES && (chunk < chunks.size() || rosterChanged)) FrameSchedule.animate();
         else if (retry != 0 && chunk == chunks.size()) FrameSchedule.deadline(retry);
     }
 
@@ -120,28 +133,59 @@ final class PlayerCrowdEquipment {
         return point.x() >= -horizontal && point.x() <= width + horizontal && point.y() >= -vertical && point.y() <= height + vertical;
     }
 
-    private void request(UnifiedPlayer player) {
-        UUID id = player.getUuid();
-        Async<Map<String, MinecraftRenderItem>> result = controller.readCrowdEquipment(player);
-        Read read = new Read(player, result);
-        reads.put(id, read);
-        result.whenComplete((items, failure) -> ScreenManager.getInstance().execute(() -> {
-            if (reads.remove(id, read)) {
-                int index = layout.index(id);
-                if (index >= 0 && samePlayer(layout.player(index), read.player()) && owner == controller.getPlayerDataManager()
-                        && revision == owner.identityRevision()) {
-                    long after = items == null ? System.currentTimeMillis() + RETRY_MILLIS : 0;
-                    gear.put(id, new Gear(read.player(), items, after));
-                    if (gear.size() > Math.max(1024, layout.size() + 512)) gear.pollFirstEntry();
-                    if (items != null) layout.rememberEquipment(index, items);
-                    else nextRetry(after);
-                } else rosterChanged = true;
-                changed.run();
-            }
+    private void request(List<UnifiedPlayer> players) {
+        long generation = requestGeneration;
+        List<UUID> ids = players.stream().map(UnifiedPlayer::getUuid).toList();
+        inFlightPlayers.addAll(ids);
+        Async<PlayerManagerController.CrowdEquipment> request = controller.readCrowdEquipment(players, items ->
+                ScreenManager.getInstance().execute(() -> {
+                    if (generation == requestGeneration && current()) admit(players, items, Set.of(), false);
+                }));
+        activeReads.add(request);
+        request.whenComplete((result, failure) -> ScreenManager.getInstance().execute(() -> {
+            if (!activeReads.remove(request)) return;
+            inFlightPlayers.removeAll(ids);
+            if (generation != requestGeneration || !current()) return;
+            Map<UUID, Map<String, MinecraftRenderItem>> items = failure != null || result == null ? Map.of() : result.items();
+            Set<UUID> failed = failure != null || result == null ? Set.copyOf(ids) : result.failed();
+            admit(players, items, failed, true);
         }));
     }
 
     private void nextRetry(long after) { retry = retry == 0 ? after : Math.min(retry, after); }
+
+    private boolean current() {
+        return layout != null && owner != null && owner == controller.getPlayerDataManager() && revision == owner.identityRevision();
+    }
+
+    private void admit(List<UnifiedPlayer> players, Map<UUID, Map<String, MinecraftRenderItem>> result, Set<UUID> failed, boolean complete) {
+        long after = System.currentTimeMillis() + RETRY_MILLIS;
+        for (UnifiedPlayer player : players) {
+            UUID id = player.getUuid();
+            int index = layout.index(id);
+            if (index < 0 || !samePlayer(layout.player(index), player)) {
+                rosterChanged = true;
+                continue;
+            }
+            Map<String, MinecraftRenderItem> items = result.get(id);
+            if (items == null) {
+                if (!complete) continue;
+                if (failed.contains(id)) {
+                    Gear existing = gear.get(id);
+                    if (existing == null || !samePlayer(existing.player(), player) || existing.items() == null) {
+                        gear.put(id, new Gear(player, null, after));
+                        if (gear.size() > Math.max(1024, layout.size() + 512)) gear.pollFirstEntry();
+                        nextRetry(after);
+                    }
+                } else rosterChanged = true;
+                continue;
+            }
+            gear.put(id, new Gear(player, items, 0));
+            if (gear.size() > Math.max(1024, layout.size() + 512)) gear.pollFirstEntry();
+            layout.rememberEquipment(index, items);
+        }
+        changed.run();
+    }
 
     private static boolean samePlayer(UnifiedPlayer first, UnifiedPlayer second) {
         return first == second || first.presence() == second.presence() && Objects.equals(first.getName(), second.getName());
@@ -150,9 +194,11 @@ final class PlayerCrowdEquipment {
     private static int cell(float coordinate, int size) { return (int) Math.floor(coordinate / size); }
 
     void suspend() {
-        List<Read> cancel = List.copyOf(reads.values());
-        reads.clear();
-        for (Read read : cancel) read.result().cancel();
+        requestGeneration++;
+        List<Async<PlayerManagerController.CrowdEquipment>> cancel = List.copyOf(activeReads);
+        activeReads.clear();
+        inFlightPlayers.clear();
+        for (Async<PlayerManagerController.CrowdEquipment> read : cancel) read.cancel();
         chunks = List.of();
         view = null;
         retry = 0;
