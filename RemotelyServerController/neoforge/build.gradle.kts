@@ -1,7 +1,10 @@
 plugins {
     java
-    id("net.neoforged.moddev") version "2.0.148"
+    id("net.neoforged.moddev")
 }
+
+val minecraftVersion = "1.21.10"
+val loaderVersion = "21.10.64"
 
 base {
     archivesName.set("remotely-link-neoforge")
@@ -13,11 +16,13 @@ java {
 
 sourceSets.main {
     java.srcDir(rootProject.file("mojang/src/main/java"))
+    java.srcDir(rootProject.file("mojang/src/legacy/java"))
+    java.srcDir(rootProject.file("mojang/src/commandSourceConsole/java"))
     resources.srcDir(rootProject.file("mojang/src/main/resources"))
 }
 
 neoForge {
-    version = "21.10.64"
+    version = loaderVersion
 
     mods {
         register("remotely_server_controller") {
@@ -32,9 +37,10 @@ dependencies {
 }
 
 tasks.processResources {
-    val modVersion = project.version.toString()
-    inputs.property("modVersion", modVersion)
+    val metadata = mapOf("modVersion" to project.version.toString(), "loaderRange" to "[$loaderVersion,21.11)",
+        "minecraftVersion" to minecraftVersion)
+    inputs.properties(metadata)
     filesMatching("META-INF/neoforge.mods.toml") {
-        expand("modVersion" to modVersion)
+        expand(metadata)
     }
 }

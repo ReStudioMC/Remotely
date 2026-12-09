@@ -11,9 +11,9 @@ import redxax.oxy.remotely.servercontroller.mojang.MojangHost;
 @Mixin(DedicatedServer.class)
 abstract class DedicatedConsoleMixin {
     @Inject(method = "handleConsoleInput(Ljava/lang/String;Lnet/minecraft/commands/CommandSourceStack;)V", at = @At("HEAD"), cancellable = true)
-    private void remotely$handlePairing(String command, CommandSourceStack source, CallbackInfo callback) {
+    private void remotely$handlePairingWithSource(String command, CommandSourceStack source, CallbackInfo callback) {
         DedicatedServer server = (DedicatedServer) (Object) this;
-        if (MojangHost.handleLocalInput(server, command, source)) {
+        if (source.withSource(server) == source && MojangHost.handleLocalInput(server, command)) {
             callback.cancel();
         }
     }

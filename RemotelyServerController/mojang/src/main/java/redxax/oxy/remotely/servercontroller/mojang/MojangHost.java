@@ -1,11 +1,11 @@
 package redxax.oxy.remotely.servercontroller.mojang;
 
+import net.minecraft.SharedConstants;
 import net.minecraft.commands.CommandResultCallback;
 import net.minecraft.commands.CommandSource;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.Commands;
 import net.minecraft.network.chat.Component;
-import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.Bootstrap;
 import net.minecraft.server.dedicated.DedicatedServer;
 import net.minecraft.server.commands.data.EntityDataAccessor;
@@ -13,10 +13,10 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.level.Level;
 import org.slf4j.Logger;
+import redxax.oxy.remotely.servercontroller.LinkSettings;
 import redxax.oxy.remotely.servercontroller.MinecraftHost;
 import redxax.oxy.remotely.servercontroller.ServerController;
 
-import java.net.URI;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
@@ -28,7 +28,6 @@ import java.util.function.Consumer;
 
 public final class MojangHost implements MinecraftHost, AutoCloseable {
     private static final AtomicReference<MojangHost> ACTIVE = new AtomicReference<>();
-    private static final URI DEFAULT_API = URI.create("https://restudiomc.net");
 
     private final DedicatedServer server;
     private final Path root;
@@ -43,14 +42,7 @@ public final class MojangHost implements MinecraftHost, AutoCloseable {
         this.root = server.getServerDirectory().toAbsolutePath().normalize();
         this.state = MinecraftHost.selectStateDirectory(root.resolve(".remotely-link"), root.resolve(".remotely"));
         this.loader = loader;
-        String override = System.getenv("REMOTELY_SERVER_API");
-        URI api;
-        try {
-            api = override == null || override.isBlank() ? DEFAULT_API : URI.create(override.strip());
-        } catch (IllegalArgumentException invalid) {
-            throw new IllegalArgumentException("Invalid REMOTELY_SERVER_API URL");
-        }
-        this.controller = new ServerController(this, api, logger::info);
+        this.controller = new ServerController(this, LinkSettings.apiOrigin(state), logger::info);
     }
 
     public static MojangHost start(DedicatedServer server, String loader, Logger logger) {
@@ -72,8 +64,8 @@ public final class MojangHost implements MinecraftHost, AutoCloseable {
         }
     }
 
-    public static boolean handleLocalInput(DedicatedServer server, String command, CommandSourceStack source) {
-        if (!Commands.trimOptionalPrefix(command.strip()).equals("remotely pair") || source.withSource(server) != source) {
+    public static boolean handleLocalInput(DedicatedServer server, String command) {
+        if (!Commands.trimOptionalPrefix(command.strip()).equals("remotely pair")) {
             return false;
         }
         MojangHost host = ACTIVE.get();
@@ -116,7 +108,7 @@ public final class MojangHost implements MinecraftHost, AutoCloseable {
 
     @Override
     public String minecraftVersion() {
-        return server.getServerVersion();
+        return SharedConstants.getCurrentVersion().id();
     }
 
     @Override
@@ -156,7 +148,7 @@ public final class MojangHost implements MinecraftHost, AutoCloseable {
     @Override
     public List<Player> players() {
         return server.getPlayerList().getPlayers().stream()
-                .map(player -> new Player(player.getUUID(), player.getGameProfile().name(), player.level().dimension().location().toString()))
+                .map(player -> new Player(player.getUUID(), player.getGameProfile().name(), MojangDimension.id(player.level().dimension())))
                 .toList();
     }
 
@@ -169,9 +161,9 @@ public final class MojangHost implements MinecraftHost, AutoCloseable {
     public List<World> worlds() {
         List<World> worlds = new ArrayList<>();
         for (ServerLevel level : server.getAllLevels()) {
-            ResourceLocation id = level.dimension().location();
-            String name = Level.OVERWORLD.equals(level.dimension()) ? server.getWorldData().getLevelName() : id.getPath();
-            worlds.add(new World(id.toString(), name));
+            var dimension = level.dimension();
+            String name = Level.OVERWORLD.equals(dimension) ? server.getWorldData().getLevelName() : MojangDimension.path(dimension);
+            worlds.add(new World(MojangDimension.id(dimension), name));
         }
         return List.copyOf(worlds);
     }

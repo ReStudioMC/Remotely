@@ -1,5 +1,5 @@
 plugins {
-    id("net.fabricmc.fabric-loom-remap") version "1.17.12"
+    id("net.fabricmc.fabric-loom-remap")
 }
 
 base {
@@ -18,6 +18,8 @@ loom {
 
 sourceSets.main {
     java.srcDir(rootProject.file("mojang/src/main/java"))
+    java.srcDir(rootProject.file("mojang/src/legacy/java"))
+    java.srcDir(rootProject.file("mojang/src/commandSourceConsole/java"))
     resources.srcDir(rootProject.file("mojang/src/main/resources"))
 }
 
@@ -37,9 +39,10 @@ dependencies {
 }
 
 tasks.processResources {
-    val modVersion = project.version.toString()
-    inputs.property("modVersion", modVersion)
+    val metadata = mapOf("modVersion" to project.version.toString(), "loaderVersion" to "0.18.4", "minecraftVersion" to "1.21.10",
+        "javaVersion" to "21", "lifecycleVersion" to "2.6.9")
+    inputs.properties(metadata)
     filesMatching("fabric.mod.json") {
-        expand("modVersion" to modVersion)
+        expand(metadata)
     }
 }

@@ -38,10 +38,12 @@ final class BukkitHost implements MinecraftHost {
     }
 
     private static String minecraftVersion(Server server) {
+        String version = server.getBukkitVersion().split("\\.build\\.|-R[0-9]", 2)[0];
+        if (version.matches("[0-9]+\\.[0-9]+(?:\\.[0-9]+)?(?:-(?:snapshot|pre|rc)-?[0-9]+)?")) return version;
         try {
             if (server.getClass().getMethod("getMinecraftVersion").invoke(server) instanceof String actual && !actual.isBlank()) return actual;
         } catch (ReflectiveOperationException unavailable) { }
-        return server.getBukkitVersion().split("\\.build\\.|-R[0-9]", 2)[0];
+        return version;
     }
 
     @Override

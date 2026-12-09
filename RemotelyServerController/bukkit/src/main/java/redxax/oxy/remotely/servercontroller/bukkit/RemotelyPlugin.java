@@ -12,6 +12,7 @@ import org.bukkit.event.server.ServiceUnregisterEvent;
 import org.bukkit.event.server.ServerCommandEvent;
 import org.bukkit.plugin.Plugin;
 import org.bukkit.plugin.java.JavaPlugin;
+import redxax.oxy.remotely.servercontroller.LinkSettings;
 import redxax.oxy.remotely.servercontroller.MinecraftHost;
 import redxax.oxy.remotely.servercontroller.ServerController;
 
@@ -19,7 +20,6 @@ import java.io.FileDescriptor;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.PrintStream;
-import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.List;
@@ -60,9 +60,7 @@ public final class RemotelyPlugin extends JavaPlugin implements Listener {
                 ? List.of("open") : List.of());
         getServer().getPluginManager().registerEvents(this, this);
 
-        String api = System.getenv("REMOTELY_SERVER_API");
-        URI origin = URI.create(api == null || api.isBlank() ? "https://restudiomc.net" : api.strip());
-        ServerController next = new ServerController(new BukkitHost(this, state), origin, getLogger()::info);
+        ServerController next = new ServerController(new BukkitHost(this, state), LinkSettings.apiOrigin(state), getLogger()::info);
         try {
             next.start();
         } catch (RuntimeException e) {

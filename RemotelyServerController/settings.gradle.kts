@@ -5,11 +5,16 @@ pluginManagement {
         gradlePluginPortal()
         mavenCentral()
     }
+    plugins {
+        id("net.fabricmc.fabric-loom") version "1.19.7"
+        id("net.fabricmc.fabric-loom-remap") version "1.19.7"
+        id("net.neoforged.moddev") version "2.0.148"
+    }
 }
 
 rootProject.name = "RemotelyLink"
 
-include(":core", ":bukkit", ":fabric", ":neoforge")
+include(":core", ":bukkit", ":fabric", ":fabricModern", ":neoforge", ":neoforgeModern")
 
 apply(from = file("../../Rebase/gradle/restudio-workspace.settings.gradle"))
 

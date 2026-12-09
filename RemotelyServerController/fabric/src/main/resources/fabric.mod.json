@@ -12,9 +12,9 @@
   },
   "mixins": ["remotely-link.mixins.json"],
   "depends": {
-    "fabricloader": ">=0.18.4",
-    "fabric-lifecycle-events-v1": ">=2.6.9",
-    "minecraft": "1.21.10",
-    "java": ">=21"
+    "fabricloader": ">=${loaderVersion}",
+    "fabric-lifecycle-events-v1": ">=${lifecycleVersion}",
+    "minecraft": "${minecraftVersion}",
+    "java": ">=${javaVersion}"
   }
 }

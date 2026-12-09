@@ -15,11 +15,11 @@ config="remotely-link.mixins.json"
 [[dependencies.remotely_server_controller]]
 modId="neoforge"
 type="required"
-versionRange="[21.10.64,21.11)"
+versionRange="${loaderRange}"
 side="SERVER"
 
 [[dependencies.remotely_server_controller]]
 modId="minecraft"
 type="required"
-versionRange="[1.21.10]"
+versionRange="[${minecraftVersion}]"
 side="SERVER"
