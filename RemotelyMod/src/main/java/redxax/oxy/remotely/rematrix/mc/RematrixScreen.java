@@ -103,8 +103,15 @@ public class RematrixScreen extends Screen {
 
     //#if MC >= 26.1
     @Override
+    //#if MC26_4 >= 5
+    //$$ public void extractRenderState(GuiGraphicsExtractor guiGraphics) {
+    //$$     super.extractRenderState(guiGraphics);
+    //$$     int mouseX = guiGraphics.mouseX();
+    //$$     int mouseY = guiGraphics.mouseY();
+    //#else
     public void extractRenderState(GuiGraphicsExtractor guiGraphics, int mouseX, int mouseY, float tickDelta) {
         super.extractRenderState(guiGraphics, mouseX, mouseY, tickDelta);
+    //#endif
 
         long now = System.nanoTime();
         float deltaSeconds = (float) ((now - lastFrameTime) / 1_000_000_000.0);

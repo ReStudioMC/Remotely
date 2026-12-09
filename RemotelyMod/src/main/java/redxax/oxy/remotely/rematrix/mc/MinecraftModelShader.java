@@ -1,6 +1,11 @@
 package redxax.oxy.remotely.rematrix.mc;
 
 import com.mojang.blaze3d.systems.RenderSystem;
+//#if MC >= 26.4
+//$$ import com.mojang.blaze3d.pipeline.RenderPipeline;
+//$$ import com.mojang.blaze3d.pipeline.ShaderSource;
+//$$ import com.mojang.blaze3d.vertex.VertexFormat;
+//#endif
 //#if MC >= 26.3
 import com.mojang.renderpearl.api.GpuFormat;
 import com.mojang.renderpearl.api.pipeline.BindGroupLayout;
@@ -11,11 +16,13 @@ import com.mojang.renderpearl.api.pipeline.CompareOp;
 import com.mojang.renderpearl.api.pipeline.CompiledRenderPipeline;
 import com.mojang.renderpearl.api.pipeline.DepthStencilState;
 import com.mojang.renderpearl.api.pipeline.PrimitiveTopology;
+//#if MC < 26.4
 import com.mojang.renderpearl.api.pipeline.RenderPipeline;
 import com.mojang.renderpearl.api.pipeline.ShaderSource;
+import com.mojang.renderpearl.api.vertex.VertexFormat;
+//#endif
 import com.mojang.renderpearl.api.pipeline.ShaderType;
 import com.mojang.renderpearl.api.pipeline.UniformType;
-import com.mojang.renderpearl.api.vertex.VertexFormat;
 //#elseif MC >= 26.2
 //$$ import com.mojang.blaze3d.GpuFormat;
 //$$ import com.mojang.blaze3d.PrimitiveTopology;
@@ -434,7 +441,13 @@ final class MinecraftModelShader implements AutoCloseable {
                 @Override public CachedIncludeSource getInclude(Identifier id) { throw new IllegalArgumentException("Model Shader Has No Includes: " + id); }
                 @Override public void close() { }
             };
+            //#if MC26_4 >= 6
+            //$$ pending = RenderSystem.getPipelineBuilder().compilePipeline(pipeline, MinecraftModelBackend.MODEL_PASS.subpass(0), source, Util.backgroundExecutor());
+            //#elseif MC >= 26.4
+            //$$ pending = RenderSystem.getPipelineBuilder().compilePipeline(pipeline, source, Util.backgroundExecutor());
+            //#else
             pending = RenderSystem.getDevice().compilePipeline(pipeline, source, Util.backgroundExecutor());
+            //#endif
             //#elseif MC >= 1.21.5
             //$$ if (!RenderSystem.getDevice().precompilePipeline(pipeline, (id, type) -> type.getName().equals("vertex") ? sources.vertex() : sources.fragment()).isValid()) {
             //$$     throw failure("Model Pipeline Could Not Be Compiled: " + pipeline.getLocation(), null);

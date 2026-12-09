@@ -61,6 +61,12 @@ public class ClientboundCustomPayloadPacketMixin {
     private static List remotely$addFabricGameplayBridgePayload(List codecs) {
         List updated = new ArrayList(codecs);
         updated.add(new CustomPacketPayload.TypeAndCodec<>(ReSyncVanillaPacketAdapter.BridgePayload.TYPE, ReSyncVanillaPacketAdapter.BridgePayload.REGISTRY_STREAM_CODEC));
+        //#if FABRIC && MC26_4 > 0
+        //$$ if (!ReSyncVanillaPacketAdapter.hasFabricNetworking()) {
+        //$$     updated.add(new CustomPacketPayload.TypeAndCodec<>(ReSyncVanillaPacketAdapter.ChannelAnnouncement.REGISTER, ReSyncVanillaPacketAdapter.ChannelAnnouncement.REGISTER_CODEC));
+        //$$     updated.add(new CustomPacketPayload.TypeAndCodec<>(ReSyncVanillaPacketAdapter.ChannelAnnouncement.UNREGISTER, ReSyncVanillaPacketAdapter.ChannelAnnouncement.UNREGISTER_CODEC));
+        //$$ }
+        //#endif
         return updated;
     }
     //#endif

@@ -118,7 +118,11 @@ public final class ScreenInitHelper {
 
         void place(Point position, int width) {
             if (button != null) {
+                //#if MC26_4 >= 2
+                //$$ button.setVisible(position != null);
+                //#else
                 button.visible = position != null;
+                //#endif
                 if (position == null) return;
                 //#if MC >= 1.19.4
                 button.setPosition(position.x, position.y);
@@ -204,7 +208,11 @@ public final class ScreenInitHelper {
         }
 
         private boolean obstacle(AbstractWidget widget) {
+            //#if MC26_4 >= 2
+            //$$ if (!widget.isVisible() || widget.getWidth() <= 0 || widget.getHeight() <= 0) return false;
+            //#else
             if (!widget.visible || widget.getWidth() <= 0 || widget.getHeight() <= 0) return false;
+            //#endif
             for (Control control : controls) if (control.button == widget) return false;
             return true;
         }

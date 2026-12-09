@@ -180,7 +180,12 @@ public abstract class ScreenMixin implements ICustomWidgetHolder {
     //#endif
         at = @At("TAIL")
     )
-    //#if MC >= 26.1
+    //#if MC26_4 >= 5
+    //$$ private void render(GuiGraphicsExtractor guiGraphics, CallbackInfo ci) {
+    //$$     int mouseX = guiGraphics.mouseX();
+    //$$     int mouseY = guiGraphics.mouseY();
+    //$$     float f = guiGraphics.partialTicks();
+    //#elseif MC >= 26.1
     private void render(GuiGraphicsExtractor guiGraphics, int mouseX, int mouseY, float f, CallbackInfo ci) {
     //#elseif MC >= 1.20.1
     //$$ private void render(GuiGraphics guiGraphics, int mouseX, int mouseY, float f, CallbackInfo ci) {

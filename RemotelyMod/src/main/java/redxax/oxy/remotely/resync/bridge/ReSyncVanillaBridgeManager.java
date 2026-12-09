@@ -109,11 +109,17 @@ public class ReSyncVanillaBridgeManager {
         long now = System.nanoTime();
         expireOutboundSends(now);
         Minecraft client = Minecraft.getInstance();
-        Object connection = client.getConnection();
+        var connection = client.getConnection();
         if (connection == null || client.player == null) {
             scheduleReset();
             return;
         }
+        //#if FABRIC && MC26_4 > 0
+        //$$ if (client.getSingleplayerServer() != null || !adapter.canSendBridge(connection)) {
+        //$$     if (lastConnection != null) scheduleReset();
+        //$$     return;
+        //$$ }
+        //#endif
         if (pendingReset.get() != null) {
             scheduleReset();
             return;

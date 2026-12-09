@@ -18,7 +18,7 @@ clientSideOnly=true
 [[dependencies.${mod_id}]]
 modId="neoforge"
 mandatory=true
-versionRange="[1,)"
+versionRange="${neoforge_loader_range}"
 ordering="NONE"
 side="BOTH"
 
@@ -26,7 +26,7 @@ side="BOTH"
 [[dependencies.${mod_id}]]
 modId="minecraft"
 mandatory=true
-versionRange="[${minor_mc_version},)"
+versionRange="${neoforge_mc_range}"
 ordering="NONE"
 side="BOTH"
 //#endif

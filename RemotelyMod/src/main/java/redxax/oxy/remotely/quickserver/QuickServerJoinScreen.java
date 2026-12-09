@@ -13,7 +13,13 @@ final class QuickServerJoinScreen extends Screen {
         super(Component.literal("Joining Quick Server"));
     }
 
-    //#if MC >= 26.1
+    //#if MC26_4 >= 5
+    //$$ @Override
+    //$$ public void extractRenderState(GuiGraphicsExtractor graphics) {
+    //$$     super.extractRenderState(graphics);
+    //$$     graphics.centeredText(font, title, width / 2, height / 2 - 10, 0xFFFFFF);
+    //$$ }
+    //#elseif MC >= 26.1
     @Override
     public void extractRenderState(GuiGraphicsExtractor graphics, int mouseX, int mouseY, float delta) {
         super.extractRenderState(graphics, mouseX, mouseY, delta);

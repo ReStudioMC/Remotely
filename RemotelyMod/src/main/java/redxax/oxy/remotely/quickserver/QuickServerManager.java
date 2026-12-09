@@ -16,6 +16,7 @@ import net.minecraft.client.server.IntegratedServer;
 import net.minecraft.world.level.storage.LevelResource;
 import redxax.oxy.remotely.RemotelyClient;
 import redxax.oxy.remotely.DesktopRemotelyPaths;
+import redxax.oxy.remotely.host.MinecraftNativeGameAssets;
 import redxax.oxy.remotely.mixin.accessor.MinecraftAccessor;
 import redxax.oxy.remotely.servers.QuickServerSyncManager;
 import redxax.oxy.remotely.servers.ReProxyManager;
@@ -413,6 +414,9 @@ public final class QuickServerManager {
         instance.getServerProperties().setProperty("level-name", "world");
         instance.getServerProperties().setProperty("server-port", String.valueOf(resolvePort()));
         instance.getServerProperties().setProperty("online-mode", "true");
+        //#if MC >= 26.4
+        //$$ instance.getServerProperties().setProperty("white-list", "false");
+        //#endif
         instance.getServerProperties().setProperty("enable-command-block", "true");
         instance.getServerProperties().setProperty("motd", "Remotely | Quick Server");
         instance.getServerProperties().setProperty("eula", "true");
@@ -659,7 +663,9 @@ public final class QuickServerManager {
         if (source == null) {
             source = findSourceInstanceByPath(resolveGameDirFromWorld(world.worldPath()));
         }
-        String versionId = source != null && source.getVersionId() != null && !source.getVersionId().isBlank() ? source.getVersionId() : resolveGameVersion();
+        String liveVersion = resolveGameVersion();
+        String versionId = source != null && source.getVersionId() != null && !source.getVersionId().isBlank() ? source.getVersionId() : liveVersion;
+        if (liveVersion.equals("26.4") || liveVersion.startsWith("26.4-")) versionId = liveVersion;
         ModLoader loader = source != null && source.getModLoader() != null ? source.getModLoader() : resolveLaunchedModLoader();
         String loaderVersion = source != null && source.getModLoaderVersion() != null ? source.getModLoaderVersion() : "";
         Path instancePath = source != null && source.getPath() != null && !source.getPath().isBlank() ? Path.of(source.getPath()).toAbsolutePath().normalize() : null;
@@ -1615,11 +1621,7 @@ public final class QuickServerManager {
     }
 
     private static String resolveGameVersion() {
-        //#if MC >= 1.21.6 || MC >= 26.1
-        String currentVersion = extractGameVersion(SharedConstants.getCurrentVersion().name());
-        //#else
-        //$$ String currentVersion = extractGameVersion(SharedConstants.getCurrentVersion().getName());
-        //#endif
+        String currentVersion = extractGameVersion(MinecraftNativeGameAssets.gameVersion());
         if (currentVersion != null) {
             return currentVersion;
         }

@@ -4,6 +4,10 @@ import io.netty.buffer.Unpooled;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientPacketListener;
 import net.minecraft.network.FriendlyByteBuf;
+//#if FABRIC && MC26_4 > 0
+//$$ import net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking;
+//$$ import net.fabricmc.loader.api.FabricLoader;
+//#endif
 //#if MC >= 1.21.1
 import net.minecraft.network.RegistryFriendlyByteBuf;
 import net.minecraft.network.codec.StreamCodec;
@@ -41,6 +45,52 @@ public class ReSyncVanillaPacketAdapter {
     //#endif
     //#endif
     private static final byte[] REGISTER_PAYLOAD = "resync:bridge".getBytes(StandardCharsets.UTF_8);
+
+    //#if FABRIC && MC26_4 > 0
+    //$$ private static final boolean FABRIC_NETWORKING = FabricLoader.getInstance().isModLoaded("fabric-networking-api-v1");
+    //$$
+    //$$ public static boolean hasFabricNetworking() {
+    //$$     return FABRIC_NETWORKING;
+    //$$ }
+    //$$
+    //$$ public boolean canSendBridge(ClientPacketListener connection) {
+    //$$     if (FABRIC_NETWORKING) return ClientPlayNetworking.canSend(CHANNEL);
+    //$$     return ((BridgeChannels) connection).remotely$bridgeAdvertised();
+    //$$ }
+    //$$
+    //$$ public interface BridgeChannels {
+    //$$     boolean remotely$bridgeAdvertised();
+    //$$ }
+    //$$
+    //$$ public record ChannelAnnouncement(boolean register, byte[] channels) implements CustomPacketPayload {
+    //$$     public static final Type<ChannelAnnouncement> REGISTER = new Type<>(REGISTER_CHANNEL);
+    //$$     public static final Type<ChannelAnnouncement> UNREGISTER = new Type<>(Identifier.withDefaultNamespace("unregister"));
+    //$$     public static final StreamCodec<RegistryFriendlyByteBuf, ChannelAnnouncement> REGISTER_CODEC = codec(true);
+    //$$     public static final StreamCodec<RegistryFriendlyByteBuf, ChannelAnnouncement> UNREGISTER_CODEC = codec(false);
+    //$$
+    //$$     @Override public Type<ChannelAnnouncement> type() {
+    //$$         return register ? REGISTER : UNREGISTER;
+    //$$     }
+    //$$
+    //$$     public boolean namesBridge() {
+    //$$         String ids = new String(channels, StandardCharsets.UTF_8);
+    //$$         for (String id : ids.split("\0")) {
+    //$$             if (CHANNEL.toString().equals(id)) return true;
+    //$$         }
+    //$$         return false;
+    //$$     }
+    //$$
+    //$$     private static StreamCodec<RegistryFriendlyByteBuf, ChannelAnnouncement> codec(boolean register) {
+    //$$         return CustomPacketPayload.codec((payload, buffer) -> buffer.writeBytes(payload.channels), buffer -> {
+    //$$             int length = buffer.readableBytes();
+    //$$             if (length > MAX_PAYLOAD_BYTES) throw new IllegalArgumentException("Channel announcement too large");
+    //$$             byte[] data = new byte[length];
+    //$$             buffer.readBytes(data);
+    //$$             return new ChannelAnnouncement(register, data);
+    //$$         });
+    //$$     }
+    //$$ }
+    //#endif
 
     public static boolean isBridgeChannel(Object id) {
         return CHANNEL.equals(id);

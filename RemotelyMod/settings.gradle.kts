@@ -36,22 +36,33 @@ plugins {
     id("org.gradle.toolchains.foojay-resolver-convention") version ("0.8.+")
 }
 
-val dropFabricProjectPattern = Regex("""^\d{2,}\.\d+(?:\.\d+)?(?:-(?:snapshot|pre|rc)-\d+)?-fabric$""")
+val dropProjectPattern = Regex("""^\d{2,}\.\d+(?:\.\d+)?(?:-(?:snapshot|pre|rc)-\d+)?-(fabric|neoforge)$""")
 val remotelyAppProperties = Properties().apply {
     file("../gradle.properties").inputStream().use(::load)
 }
 val remotelyVersion = providers.gradleProperty("remotely.version").orNull ?: remotelyAppProperties.getProperty("remotely.version")
     ?: throw MissingPropertyException("remotely.version has not been set.")
+val versionConfigs = file("version-config")
 
 gradle.beforeProject {
     extensions.extraProperties["remotely.version"] = remotelyVersion
     extensions.extraProperties["mod.version"] = remotelyVersion
 
-    if (dropFabricProjectPattern.matches(name)) {
-        extensions.extraProperties["fabric.loom.disableObfuscation"] = "true"
-        extensions.extraProperties["dgt.loom.mappings.use"] = "false"
-        if (findProperty("dgt.fabric.loader.version") == null && findProperty("fabric.loader.version") == null) {
-            extensions.extraProperties["dgt.fabric.loader.version"] = "0.18.4"
+    if (dropProjectPattern.matches(name)) {
+        val config = versionConfigs.resolve("$name.properties")
+        if (config.isFile) {
+            val versionProperties = Properties().apply { config.inputStream().use(::load) }
+            versionProperties.forEach { key, value ->
+                val property = key.toString()
+                if (findProperty(property) == null) extensions.extraProperties[property] = value
+            }
+        }
+        if (name.endsWith("-fabric")) {
+            extensions.extraProperties["fabric.loom.disableObfuscation"] = "true"
+            extensions.extraProperties["dgt.loom.mappings.use"] = "false"
+            if (findProperty("dgt.fabric.loader.version") == null && findProperty("fabric.loader.version") == null) {
+                extensions.extraProperties["dgt.fabric.loader.version"] = "0.18.4"
+            }
         }
     }
 }
@@ -162,6 +173,23 @@ listOf(
     "1.21.11-neoforge",
     "1.21.11-fabric",
 
+    "26.4-fabric",
+    "26.4-neoforge",
+    "26.4-rc-2-fabric",
+    "26.4-rc-1-fabric",
+    "26.4-pre-3-fabric",
+    "26.4-pre-2-fabric",
+    "26.4-pre-1-fabric",
+    "26.4-snapshot-10-fabric",
+    "26.4-snapshot-9-fabric",
+    "26.4-snapshot-8-fabric",
+    "26.4-snapshot-7-fabric",
+    "26.4-snapshot-6-fabric",
+    "26.4-snapshot-5-fabric",
+    "26.4-snapshot-4-fabric",
+    "26.4-snapshot-3-fabric",
+    "26.4-snapshot-2-fabric",
+    "26.4-snapshot-1-fabric",
     "26.3-fabric",
     "26.3-neoforge",
     "26.2-fabric",
@@ -171,7 +199,7 @@ listOf(
 ).forEach { version ->
     include(":$version")
     project(":$version").apply {
-        projectDir = file("versions/$version")
+        projectDir = file("versions/$version").apply { mkdirs() }
         buildFileName = "../../build.gradle.kts"
     }
 }

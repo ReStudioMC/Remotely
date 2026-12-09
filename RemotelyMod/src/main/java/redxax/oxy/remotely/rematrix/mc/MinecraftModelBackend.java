@@ -8,6 +8,9 @@ import com.mojang.renderpearl.api.buffers.GpuBuffer;
 import com.mojang.renderpearl.api.buffers.GpuBufferSlice;
 import com.mojang.renderpearl.api.commands.CommandEncoder;
 import com.mojang.renderpearl.api.commands.RenderPass;
+//#if MC26_4 >= 6
+//$$ import com.mojang.renderpearl.api.pipeline.RenderPassLayout;
+//#endif
 import com.mojang.renderpearl.api.textures.AddressMode;
 import com.mojang.renderpearl.api.textures.FilterMode;
 import com.mojang.renderpearl.api.textures.GpuSampler;
@@ -59,6 +62,9 @@ import net.minecraft.client.Minecraft;
 //$$ import org.joml.Matrix4f;
 //#endif
 import org.joml.Vector4f;
+//#if MC26_4 >= 2
+//$$ import org.joml.Vector4fc;
+//#endif
 import redxax.restudio.Remodel.graphics.CaptureException;
 import redxax.restudio.Remodel.graphics.GL11;
 import redxax.restudio.Remodel.graphics.ModelCommand;
@@ -77,6 +83,9 @@ import java.util.OptionalDouble;
 import java.util.OptionalInt;
 
 public final class MinecraftModelBackend implements AutoCloseable {
+    //#if MC26_4 >= 6
+    //$$ static final RenderPassLayout MODEL_PASS = RenderPassLayout.simple("Remodel", GpuFormat.RGBA8_UNORM, 1, GpuFormat.D32_FLOAT);
+    //#endif
     private static final long RESOURCE_LIMIT = 128L * 1024 * 1024;
     private static final long TARGET_LIMIT = 128L * 1024 * 1024;
     private static final long SUBMISSION_LIMIT = 32L * 1024 * 1024;
@@ -92,7 +101,7 @@ public final class MinecraftModelBackend implements AutoCloseable {
     private final List<Target> targets = new ArrayList<>();
     private final List<Lease> leases = new ArrayList<>();
     private final List<Submission> submissions = new ArrayList<>();
-    //#if MC >= 1.21.6
+    //#if MC >= 1.21.6 && MC26_4 <= 1
     private final Map<Size, Scratch> scratchTargets = new LinkedHashMap<>();
     private record Size(int width, int height) { }
     //#endif
@@ -186,7 +195,7 @@ public final class MinecraftModelBackend implements AutoCloseable {
                     snapshot = new ModelCommand.Clear(clear.mask(), clear.color(), clear.depth(), clear.depthWrite(), clear.viewport(),
                             translated(clear.scissorEnabled() ? clipped(clear.scissor(), allocation.width, allocation.height) : new ModelCommand.Rect(0, 0, allocation.width, allocation.height), allocation.x, allocation.y), true);
                     //#endif
-                    //#if MC >= 1.21.5
+                    //#if MC >= 1.21.5 && MC26_4 <= 1
                     if (snapshot.scissorEnabled()) {
                         boolean color = (snapshot.mask() & GL11.GL_COLOR_BUFFER_BIT) != 0;
                         boolean depth = (snapshot.mask() & GL11.GL_DEPTH_BUFFER_BIT) != 0 && snapshot.depthWrite();
@@ -288,8 +297,10 @@ public final class MinecraftModelBackend implements AutoCloseable {
         //$$     }
         //#else
         var encoder = RenderSystem.getDevice().createCommandEncoder();
+        //#if MC < 26.4
         Throwable failure = null;
         try {
+        //#endif
         //#if MC >= 1.21.6
         target.uploadUniforms(submission.commands, encoder);
         Allocation cell = submission.allocation;
@@ -302,6 +313,7 @@ public final class MinecraftModelBackend implements AutoCloseable {
             if (command instanceof PreparedClear clear) clear(target, clear.value(), encoder);
             else if (command instanceof PreparedDraw draw) draw(target, draw, encoder);
         }
+        //#if MC < 26.4
         } catch (RuntimeException | Error thrown) {
             failure = thrown;
             throw thrown;
@@ -310,6 +322,7 @@ public final class MinecraftModelBackend implements AutoCloseable {
             cleanup(failure, encoder::submit);
             //#endif
         }
+        //#endif
         //#endif
     }
     private Allocation acquire(int width, int height) {
@@ -358,7 +371,7 @@ public final class MinecraftModelBackend implements AutoCloseable {
             targetBytes -= target.bytes;
             target.close();
         }
-        //#if MC >= 1.21.6
+        //#if MC >= 1.21.6 && MC26_4 <= 1
         Iterator<Scratch> scratch = scratchTargets.values().iterator();
         while (targetBytes + bytes > TARGET_LIMIT && scratch.hasNext()) {
             Scratch target = scratch.next();
@@ -495,7 +508,9 @@ public final class MinecraftModelBackend implements AutoCloseable {
         //#if MC >= 1.21.6
         GpuBufferSlice uniforms = target.uniform(draw.slot());
         //#endif
-        //#if MC >= 26.2
+        //#if MC26_4 >= 6
+        //$$ try (RenderPass pass = encoder.createRenderPass(() -> "Remodel", MODEL_PASS, target.colorView, Optional.empty(), target.depthView, OptionalDouble.empty())) {
+        //#elseif MC >= 26.2
         try (RenderPass pass = encoder.createRenderPass(() -> "Remodel", target.colorView, Optional.empty(), target.depthView, OptionalDouble.empty())) {
         //#elseif MC >= 1.21.6
         //$$ try (RenderPass pass = encoder.createRenderPass(() -> "Remodel", target.colorView, OptionalInt.empty(), target.depthView, OptionalDouble.empty())) {
@@ -596,6 +611,16 @@ public final class MinecraftModelBackend implements AutoCloseable {
         int width = (int) Math.max(0, Math.min(target.width, (long) rect.x() + rect.width()) - x);
         int height = (int) Math.max(0, Math.min(target.height, (long) rect.y() + rect.height()) - y);
         if (width == 0 || height == 0) return;
+        //#if MC26_4 >= 2
+        //$$ var area = new RenderPass.RenderArea(x, y, width, height);
+        //$$ Optional<Vector4fc> colorValue = color ? Optional.of(new Vector4f(clear.color().x(), clear.color().y(), clear.color().z(), clear.color().w())) : Optional.empty();
+        //$$ OptionalDouble depthValue = depth ? OptionalDouble.of(value) : OptionalDouble.empty();
+        //#if MC26_4 >= 6
+        //$$ try (RenderPass pass = encoder.createRenderPass(() -> "Remodel Clear", MODEL_PASS, target.colorView, colorValue, target.depthView, depthValue, area)) { }
+        //#else
+        //$$ try (RenderPass pass = encoder.createRenderPass(() -> "Remodel Clear", target.colorView, colorValue, target.depthView, depthValue, area)) { }
+        //#endif
+        //#else
         if ((!color && target.scratchColor == null) || (!depth && target.scratchDepth == null)) throw new CaptureException(CaptureException.Reason.STATE, "Reserved Model Clear Attachments Are Missing");
         //#if MC >= 26.3
         encoder.clearColorAndDepthTextures(color ? target.color : target.scratchColor, new Vector4f(clear.color().x(), clear.color().y(), clear.color().z(), clear.color().w()),
@@ -616,6 +641,7 @@ public final class MinecraftModelBackend implements AutoCloseable {
         //$$     if (color) encoder.copyTextureToTexture(target.scratchColor, target.color, 0, area[0], area[1], area[0], area[1], area[2], area[3]);
         //$$     if (depth) encoder.copyTextureToTexture(target.scratchDepth, target.depth, 0, area[0], area[1], area[0], area[1], area[2], area[3]);
         //$$ }
+        //#endif
         //#endif
         //#else
         //$$ if (clear.scissorEnabled()) { var rect = clear.scissor(); RenderSystem.enableScissor(rect.x(), rect.y(), rect.width(), rect.height()); }
@@ -742,7 +768,7 @@ public final class MinecraftModelBackend implements AutoCloseable {
         //$$ resources.add(quad); quad = null;
         //#endif
         resources.addAll(targets); targets.clear();
-        //#if MC >= 1.21.6
+        //#if MC >= 1.21.6 && MC26_4 <= 1
         resources.addAll(scratchTargets.values()); scratchTargets.clear();
         //#endif
         //#if MC >= 1.21.11
@@ -792,7 +818,7 @@ public final class MinecraftModelBackend implements AutoCloseable {
         final int x, y, width, height;
         final boolean wasUsed;
         final int cursorX, cursorY, rowHeight, uniformUsed;
-        //#if MC >= 1.21.6
+        //#if MC >= 1.21.6 && MC26_4 <= 1
         private Scratch scratch;
         void scratch() {
             if (scratch == null) {
@@ -815,7 +841,9 @@ public final class MinecraftModelBackend implements AutoCloseable {
             target.used = wasUsed;
             //#if MC >= 1.21.6
             target.cursorX = cursorX; target.cursorY = cursorY; target.rowHeight = rowHeight; target.uniformUsed = uniformUsed;
+            //#if MC26_4 <= 1
             releaseScratch();
+            //#endif
             //#endif
         }
     }
@@ -848,7 +876,7 @@ public final class MinecraftModelBackend implements AutoCloseable {
             for (Geometry geometry : geometryPins) geometry.pins--;
             for (Texture texture : texturePins) texture.pins--;
             commands = List.of(); geometryPins = List.of(); texturePins = List.of();
-            //#if MC >= 1.21.6
+            //#if MC >= 1.21.6 && MC26_4 <= 1
             allocation.releaseScratch();
             //#endif
             //#if MC < 1.21.6
@@ -978,6 +1006,11 @@ public final class MinecraftModelBackend implements AutoCloseable {
                 //#if MC >= 1.21.5
                 texture = colorTexture(width, height);
                 var encoder = RenderSystem.getDevice().createCommandEncoder();
+                //#if MC26_4 >= 2
+                //$$ pixels.writeToGpuTexture(encoder, texture);
+                //#elseif MC >= 26.4
+                //$$ encoder.writeToTexture(texture, pixels);
+                //#else
                 Throwable failure = null;
                 try { encoder.writeToTexture(texture, pixels); }
                 catch (RuntimeException | Error thrown) {
@@ -988,6 +1021,7 @@ public final class MinecraftModelBackend implements AutoCloseable {
                 cleanup(failure, encoder::submit);
                 //#endif
                 }
+                //#endif
                 //#if MC >= 1.21.6
                 view = RenderSystem.getDevice().createTextureView(texture);
                 //#endif
@@ -1068,7 +1102,7 @@ public final class MinecraftModelBackend implements AutoCloseable {
     //$$     LegacyTarget() { super(true); }
     //$$ }
     //#endif
-    //#if MC >= 1.21.6
+    //#if MC >= 1.21.6 && MC26_4 <= 1
     private final class Scratch implements AutoCloseable {
         final long bytes;
         int pins;
@@ -1098,6 +1132,8 @@ public final class MinecraftModelBackend implements AutoCloseable {
         }
         return resident;
     }
+    //#endif
+    //#if MC >= 1.21.6
     private static final class UniformBlock implements AutoCloseable {
         GpuBuffer buffer;
         final int slots, stride;
@@ -1118,7 +1154,9 @@ public final class MinecraftModelBackend implements AutoCloseable {
         boolean used;
         //#if MC >= 1.21.5
         GpuTexture color, depth;
+        //#if MC26_4 <= 1
         GpuTexture scratchColor, scratchDepth;
+        //#endif
         //#if MC >= 1.21.6
         GpuTextureView colorView, depthView;
         final List<UniformBlock> uniformBlocks = new ArrayList<>();
@@ -1269,7 +1307,9 @@ public final class MinecraftModelBackend implements AutoCloseable {
             //$$ resources.add(scratchColor);
             //$$ resources.add(scratchDepth);
             //#endif
+            //#if MC26_4 <= 1
             scratchColor = scratchDepth = null;
+            //#endif
             closeAll(resources);
             //#else
             //$$ if (target != null) {

@@ -152,6 +152,17 @@ private fun Project.modGroup() = stringProperty("mod.group")
 
 private fun Project.minecraftVersion() = name.substringBeforeLast("-")
 
+private fun Project.neoForgeVersion() = findProperty("dgt.neoforge.version")?.toString()
+    ?: findProperty("neoforge.version")?.toString()
+
+fun minecraft26_4Stage(minecraft: String): Int = when {
+    minecraft == "26.4" -> 16
+    minecraft.startsWith("26.4-rc-") -> 13 + minecraft.substringAfterLast("-").toInt()
+    minecraft.startsWith("26.4-pre-") -> 10 + minecraft.substringAfterLast("-").toInt()
+    minecraft.startsWith("26.4-snapshot-") -> minecraft.substringAfterLast("-").toInt()
+    else -> 0
+}
+
 private fun Project.stringProperty(name: String): String {
     return findProperty(name)?.toString()
         ?: rootProject.findProperty(name)?.toString()
@@ -207,7 +218,7 @@ private fun Project.configureJava() {
     })
     tasks.withType(JavaExec::class.java).configureEach(action<JavaExec> { task ->
         task.javaLauncher.set(launcher)
-        if (isDropVersion() && loader() == "fabric" && task.isMinecraftClientLaunchTask()) {
+        if (isDropVersion() && compareMinecraftVersions(minecraftVersion(), "26.4") < 0 && loader() == "fabric" && task.isMinecraftClientLaunchTask()) {
             task.args("--graphicsBackend", "opengl")
         }
     })
@@ -470,7 +481,7 @@ private fun Project.configureDropLwjglRepositories() {
     })
     repositories.exclusiveContent {
         forRepository { repositories.maven(action<MavenArtifactRepository> { repository -> repository.url = uri("https://libraries.minecraft.net") }) }
-        filter { includeVersionByRegex("org\\.lwjgl", "lwjgl.*", ".*-mojang-.*") }
+        filter { includeVersionByRegex("org\\.lwjgl", "lwjgl.*", ".*-mojang(?:-.*)?") }
     }
 }
 
@@ -504,13 +515,17 @@ private fun Project.configureResources() {
         ?: findProperty("fabric.loader.version")?.toString()
         ?: "0.17.2"
     val javaVersion = if (isDropVersion()) 25 else 21
+    val minecraft = minecraftVersion()
+    val stableNeoForge = loader() == "neoforge" && minecraft == "26.4"
     val values = mapOf(
         "mod_id" to modId(),
         "mod_version" to modVersion(),
         "mod_name" to modName(),
         "mod_description" to (findProperty("mod.description")?.toString() ?: "Minecraft IDE"),
-        "fabric_mc_version" to fabricMetadataMinecraftVersion(minecraftVersion()),
-        "minor_mc_version" to minecraftVersion(),
+        "fabric_mc_version" to fabricMinecraftConstraint(minecraft),
+        "minor_mc_version" to minecraft,
+        "neoforge_mc_range" to if (stableNeoForge) "[$minecraft]" else "[$minecraft,)",
+        "neoforge_loader_range" to if (stableNeoForge) "[${requireNotNull(neoForgeVersion())},)" else "[1,)",
         "fabric_loader_version" to fabricLoaderVersion,
         "java_version" to javaVersion.toString()
     )
@@ -681,8 +696,7 @@ private fun configureFabricJar(project: Project, dropFabric: Boolean) {
 }
 
 private fun Project.configureNeoForgeModDev() {
-    val neoForgeVersion = findProperty("dgt.neoforge.version")?.toString()
-        ?: findProperty("neoforge.version")?.toString()
+    val neoForgeVersion = neoForgeVersion()
         ?: error("dgt.neoforge.version has not been set for $name")
     val embeddedRuntimeJars = listOf(
         gradle.includedBuild("RemotelyApp").task(":jar") to rootProject.file("../build/libs/Remotely-App.jar"),
@@ -708,7 +722,7 @@ private fun Project.configureNeoForgeModDev() {
         extension.runs(action { runs ->
             runs.create("client", action<RunModel> { run ->
                 run.client()
-                if (compareMinecraftVersions(minecraftVersion(), "26.3") >= 0) {
+                if (minecraftVersion() == "26.3") {
                     run.programArguments.addAll("--graphicsBackend", "opengl")
                 }
             })
@@ -879,10 +893,14 @@ private fun evaluatePreprocessTerm(term: String, minecraftVersion: String): Bool
 
 private fun evaluateMinecraftTerm(term: String, minecraftVersion: String): Boolean {
     val parts = term.split(Regex("""\s+"""))
-    if (parts.size != 3 || parts[0] != "MC") {
+    if (parts.size != 3) {
         error("Unsupported preprocess condition: $term")
     }
-    val comparison = compareMinecraftVersions(minecraftVersion, parts[2])
+    val comparison = when (parts[0]) {
+        "MC" -> compareMinecraftVersions(minecraftVersion, parts[2])
+        "MC26_4" -> minecraft26_4Stage(minecraftVersion).compareTo(parts[2].toInt())
+        else -> error("Unsupported preprocess condition: $term")
+    }
     return when (parts[1]) {
         ">=" -> comparison >= 0
         ">" -> comparison > 0
@@ -1327,11 +1345,10 @@ private fun setJavaLauncher(target: Any, launcher: Provider<JavaLauncher>) {
     setter.invoke(property, launcher)
 }
 
-private fun fabricMetadataMinecraftVersion(version: String): String {
-    if (!dropVersionPattern.matches(version)) {
-        return version
+private fun fabricMinecraftConstraint(version: String): String {
+    val normalized = Regex("""-(rc|pre|snapshot)-(\d+)$""").replace(version) {
+        val stage = if (it.groupValues[1] == "snapshot") "alpha" else it.groupValues[1]
+        "-$stage.${it.groupValues[2]}"
     }
-    return Regex("""-(rc|pre|snapshot)-(\d+)$""").replace(version) {
-        "-${it.groupValues[1]}.${it.groupValues[2]}"
-    }
+    return if (version == "26.4" || version.startsWith("26.4-")) normalized else ">=$normalized"
 }

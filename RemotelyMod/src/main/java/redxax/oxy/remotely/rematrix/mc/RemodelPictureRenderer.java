@@ -10,7 +10,13 @@ import com.mojang.renderpearl.api.textures.FilterMode;
 //#endif
 import net.minecraft.client.gui.render.TextureSetup;
 import net.minecraft.client.gui.render.pip.PictureInPictureRenderer;
+//#if MC26_4 >= 6
+//$$ import net.minecraft.client.gui.GuiPipeline;
+//#elseif MC26_4 == 5
+//$$ import net.minecraft.client.renderer.pipeline.RenderPipelines;
+//#else
 import net.minecraft.client.renderer.RenderPipelines;
+//#endif
 //#if MC >= 26.1
 import net.minecraft.client.renderer.state.gui.BlitRenderState;
 import net.minecraft.client.renderer.state.gui.GuiRenderState;
@@ -40,7 +46,11 @@ public final class RemodelPictureRenderer extends PictureInPictureRenderer<Remod
         MinecraftModelBackend.Lease lease = null;
         try {
             lease = state.backend.draw(state.submission);
+            //#if MC26_4 >= 6
+            //$$ BlitRenderState blit = new BlitRenderState(GuiPipeline.TEXTURED_PREMULTIPLIED_ALPHA,
+            //#else
             BlitRenderState blit = new BlitRenderState(RenderPipelines.GUI_TEXTURED_PREMULTIPLIED_ALPHA,
+            //#endif
                 //#if MC >= 1.21.11
                 TextureSetup.singleTexture(lease.target.colorView, RenderSystem.getSamplerCache().getClampToEdge(FilterMode.NEAREST)),
                 //#else

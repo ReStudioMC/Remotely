@@ -34,8 +34,14 @@ public final class MinecraftNativeGameAssets extends AbstractMinecraftGameAssets
     public static MinecraftGameAssets vanilla() { return new MinecraftNativeGameAssets(true); }
 
     @Override public String getMinecraftVersion() {
-        //#if MC >= 1.21.6
-        return SharedConstants.getCurrentVersion().name();
+        return gameVersion();
+    }
+
+    public static String gameVersion() {
+        //#if MC >= 26.1
+        return SharedConstants.getCurrentVersion().id();
+        //#elseif MC >= 1.21.6
+        //$$ return SharedConstants.getCurrentVersion().name();
         //#else
         //$$ return SharedConstants.getCurrentVersion().getName();
         //#endif

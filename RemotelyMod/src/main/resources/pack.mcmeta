@@ -1,6 +1,9 @@
 {
   "pack": {
     "description": "${mod_name}",
-    "pack_format": 64
+    "pack_format": 64,
+    "supported_formats": [15, 104],
+    "min_format": [15, 0],
+    "max_format": [104, 0]
   }
 }

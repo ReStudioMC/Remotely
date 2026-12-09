@@ -55,14 +55,26 @@ import net.minecraft.client.gui.GuiGraphicsExtractor;
 //#if MC < 1.21.4
 //$$ import net.minecraft.client.renderer.GameRenderer;
 //#endif
-//#if MC >= 1.21.5 || MC >= 26.1
+//#if MC26_4 >= 6
+//$$ import net.minecraft.client.gui.GuiPipeline;
+//#elseif MC26_4 == 5
+//$$ import net.minecraft.client.renderer.pipeline.RenderPipelines;
+//#elseif MC >= 1.21.5 || MC >= 26.1
 import net.minecraft.client.renderer.RenderPipelines;
 //#endif
 import net.minecraft.client.renderer.entity.EntityRenderDispatcher;
 //#if MC >= 1.21.6
 import net.minecraft.client.renderer.entity.state.EntityRenderState;
 //#endif
+//#if MC26_4 >= 3
+//$$ import com.mojang.blaze3d.systems.RenderSystem;
+//$$ import net.minecraft.client.renderer.texture.TextureResources;
+//#else
 import net.minecraft.client.renderer.texture.DynamicTexture;
+//#endif
+//#if MC26_4 >= 8
+//$$ import net.minecraft.client.renderer.texture.ExternalTextureProvider;
+//#endif
 import net.minecraft.client.renderer.texture.TextureManager;
 //#if MC >= 1.21.1
 import net.minecraft.core.registries.BuiltInRegistries;
@@ -2245,7 +2257,9 @@ public final class RematrixContext implements ReContext {
         if (handle == null) return;
         int dw = Math.max(1, (int) Math.ceil(width <= 0 ? handle.getWidth() : width));
         int dh = Math.max(1, (int) Math.ceil(height <= 0 ? handle.getHeight() : height));
-        //#if MC >= 1.21.11 || MC >= 26.1
+        //#if MC26_4 >= 6
+        //$$ graphics.blit(GuiPipeline.TEXTURED, (Identifier) handle.getId(), Math.round(x), Math.round(y), 0f, 0f, dw, dh, handle.getWidth(), handle.getHeight(), handle.getWidth(), handle.getHeight());
+        //#elseif MC >= 1.21.11 || MC >= 26.1
         graphics.blit(RenderPipelines.GUI_TEXTURED, (Identifier) handle.getId(), (int) Math.round(x), (int) Math.round(y), 0f, 0f, dw, dh, handle.getWidth(), handle.getHeight(), handle.getWidth(), handle.getHeight());
         //#endif
         //#if MC >= 1.21.9 && MC < 1.21.11
@@ -2304,7 +2318,11 @@ public final class RematrixContext implements ReContext {
                 return false;
             }
             //#endif
+            //#if MC26_4 >= 6
+            //$$ graphics.blit(GuiPipeline.TEXTURED, id, Math.round(x), Math.round(y), u, v, dw, dh, rw, rh, tw, th, color);
+            //#else
             graphics.blit(RenderPipelines.GUI_TEXTURED, id, (int) Math.round(x), (int) Math.round(y), u, v, dw, dh, rw, rh, tw, th, color);
+            //#endif
             return true;
         }
         //#endif
@@ -2645,7 +2663,7 @@ public final class RematrixContext implements ReContext {
     //$$ }
     //#endif
 
-    private record CachedTexture(ReTextureHandle handle, DynamicTexture texture, NativeImage image, Runnable release, long revision) {
+    private record CachedTexture(ReTextureHandle handle, NativeImage image, Runnable upload, Runnable release, long revision) {
     }
 
     static void resourcesReloaded() {
@@ -2691,8 +2709,8 @@ public final class RematrixContext implements ReContext {
                 if (again != null && again.revision() == revision) return again.handle();
                 if (again != null && again.image().getWidth() == image.getWidth() && again.image().getHeight() == image.getHeight()) {
                     writeNativeImage(image, again.image());
-                    again.texture().upload();
-                    CachedTexture updated = new CachedTexture(again.handle(), again.texture(), again.image(), again.release(), revision);
+                    again.upload().run();
+                    CachedTexture updated = new CachedTexture(again.handle(), again.image(), again.upload(), again.release(), revision);
                     TEXTURE_CACHE.put(image, updated);
                     return updated.handle();
                 }
@@ -2700,12 +2718,6 @@ public final class RematrixContext implements ReContext {
                 int height = image.getHeight();
                 NativeImage nativeImage = new NativeImage(width, height, true);
                 writeNativeImage(image, nativeImage);
-                //#if MC >= 1.21.5 || MC >= 26.1
-                DynamicTexture dynamicTexture = new DynamicTexture(() -> "rematrix", nativeImage);
-                //#endif
-                //#if MC < 1.21.5 && MC < 26.1
-                //$$ DynamicTexture dynamicTexture = new DynamicTexture(nativeImage);
-                //#endif
                 TextureManager textureManager = Minecraft.getInstance().getTextureManager();
                 String path = "img_" + ++nextTextureId;
                 //#if MC >= 1.21.11 || MC >= 26.1
@@ -2717,9 +2729,43 @@ public final class RematrixContext implements ReContext {
                 //#if MC < 1.21.1
                 //$$ ResourceLocation id = new ResourceLocation("rematrix", path);
                 //#endif
-                textureManager.register(id, dynamicTexture);
                 ReTextureHandle handle = new ReTextureHandle(id, width, height);
-                TEXTURE_CACHE.put(image, new CachedTexture(handle, dynamicTexture, nativeImage, () -> textureManager.release(id), revision));
+                //#if MC26_4 >= 3
+                //$$ TextureResources texture;
+                //$$ try {
+                //$$     texture = TextureResources.from2dImage(() -> "rematrix", nativeImage);
+                //$$ } catch (RuntimeException | Error failure) {
+                //$$     MinecraftModels.release(failure, nativeImage::close);
+                //$$     throw failure;
+                //$$ }
+                //$$ try {
+                //#if MC26_4 >= 8
+                //$$     textureManager.registerProvider(id, new ExternalTextureProvider(texture));
+                //#else
+                //$$     textureManager.register(id, texture);
+                //#endif
+                //$$ } catch (RuntimeException | Error failure) {
+                //$$     MinecraftModels.release(failure, texture::close);
+                //$$     MinecraftModels.release(failure, nativeImage::close);
+                //$$     throw failure;
+                //$$ }
+                //$$ Runnable upload = () -> nativeImage.writeToGpuTexture(RenderSystem.getDevice().createCommandEncoder(), texture.texture());
+                //#if MC26_4 >= 8
+                //$$ Runnable release = () -> restoreAfter(() -> textureManager.release(id), () -> restoreAfter(texture::close, nativeImage::close));
+                //#else
+                //$$ Runnable release = () -> restoreAfter(() -> textureManager.release(id), nativeImage::close);
+                //#endif
+                //#else
+                //#if MC >= 1.21.5 || MC >= 26.1
+                DynamicTexture texture = new DynamicTexture(() -> "rematrix", nativeImage);
+                //#else
+                //$$ DynamicTexture texture = new DynamicTexture(nativeImage);
+                //#endif
+                textureManager.register(id, texture);
+                Runnable upload = texture::upload;
+                Runnable release = () -> textureManager.release(id);
+                //#endif
+                TEXTURE_CACHE.put(image, new CachedTexture(handle, nativeImage, upload, release, revision));
                 if (again != null) RETIRED_TEXTURES.add(again.release());
                 return handle;
             }

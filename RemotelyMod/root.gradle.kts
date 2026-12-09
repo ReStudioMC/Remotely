@@ -69,6 +69,10 @@ preprocess {
     strictExtraMappings.set(true)
 
     "26.3-fabric"(26_03, "srg") {
+        subprojects.filter { it.name == "26.4-fabric" || it.name.startsWith("26.4-") }.forEach { target ->
+            target.name(26_04, "srg") {
+            }
+        }
         "26.3-neoforge"(26_03, "srg") {
         }
         "26.2-fabric"(26_02, "srg") {
