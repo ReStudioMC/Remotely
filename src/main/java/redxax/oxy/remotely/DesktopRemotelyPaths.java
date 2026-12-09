@@ -1,8 +1,6 @@
 package redxax.oxy.remotely;
 
-import redxax.oxy.remotely.util.AsyncTools;
-import redxax.oxy.remotely.util.BrowserSafeState;
-import redxax.oxy.remotely.util.TaskSchedulers;
+import restudio.rebase.platform.jvm.JvmAsyncBridge;
 import restudio.rebase.instance.InstanceStorageLayout;
 import restudio.rescreen.platform.Async;
 import restudio.rebase.util.ApplicationStorageMigrator;
@@ -15,15 +13,17 @@ import restudio.rescreen.logging.LogTypes;
 import restudio.rescreen.logging.ReLog;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Locale;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 
 public final class DesktopRemotelyPaths {
     private static final String LEGACY_MIGRATION_MARKER = ".storage-migration-v2-complete";
-    private static final Set<String> EXCLUDED_MIGRATION_ROOTS = Set.of("instances", "quick-servers", "java-runtimes");
-    private static final BrowserSafeState.BooleanValue MIGRATION_STARTED = new BrowserSafeState.BooleanValue();
+    private static final Set<String> EXCLUDED_MIGRATION_ROOTS = Set.of(".meta", "instances", "quick-servers", "java-runtimes");
+    private static CompletableFuture<Void> migration;
 
     private DesktopRemotelyPaths() {
     }
@@ -69,14 +69,11 @@ public final class DesktopRemotelyPaths {
         return appDir;
     }
 
-    public static Async<Void> migrateLegacyAppDataAsync() {
-        if (!MIGRATION_STARTED.compareAndSet(false, true)) {
-            return Async.completed(null);
+    public static synchronized Async<Void> migrateLegacyAppDataAsync() {
+        if (migration == null || migration.isCompletedExceptionally()) {
+            migration = CompletableFuture.runAsync(() -> migrateLegacyAppData(appDir()), Thread::startVirtualThread);
         }
-        return AsyncTools.run(TaskSchedulers.current(), () -> {
-            try { migrateLegacyAppData(appDir()); }
-            finally { MIGRATION_STARTED.set(false); }
-        });
+        return JvmAsyncBridge.fromFuture(migration.copy());
     }
 
     private static void migrateLegacyAppData(Path appDir) {
@@ -87,6 +84,11 @@ public final class DesktopRemotelyPaths {
         Path marker = AppStoragePaths.meta(appDir).resolve("migrations").resolve(LEGACY_MIGRATION_MARKER);
         if (Files.exists(marker)) {
             return;
+        }
+        Path settings = legacyDir.resolve("config.properties");
+        if (Files.isRegularFile(settings)) {
+            try { ApplicationStorageMigrator.organizeLegacyEntry(appDir, settings); }
+            catch (IOException failure) { throw new UncheckedIOException("Could Not Migrate Application Settings", failure); }
         }
         try {
             Files.createDirectories(appDir);

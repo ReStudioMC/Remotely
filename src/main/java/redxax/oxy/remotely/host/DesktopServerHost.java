@@ -56,7 +56,6 @@ import restudio.rebase.collaboration.LoadingCollaborationOwner;
 import restudio.rebase.controller.ControllerAssociation;
 import restudio.rebase.controller.ControllerProducts;
 import restudio.rebase.controller.ControllerProjection;
-import restudio.rebase.controller.ControllerTransport;
 import restudio.rebase.controller.ControllerLocalWorkspace;
 import restudio.rebase.controller.ControllerBinding;
 import restudio.rebase.controller.ControllerClients;
@@ -2523,29 +2522,36 @@ public final class DesktopServerHost implements ServerScreenHost {
     }
 
     @Override
-    public Async<ControllerTransport> recoveryTransport(HostView host) {
+    public boolean reviewLocalControllerRecovery() {
+        if (closed || impersonating() || !(Rebase.get() instanceof RemotelyManager manager)) return false;
+        manager.controller().reviewRecovery();
+        return true;
+    }
+
+    @Override
+    public Async<ControllerProjection> recoveryProjection(HostView host) {
         try {
             if (closed || impersonating() || !(Rebase.get() instanceof RemotelyManager manager)) {
                 return Async.failed(new IllegalStateException("Controller Recovery Is Unavailable In This Session"));
             }
-            if (host == null) return Async.completed(manager.controller().projection().transport());
+            if (host == null) return Async.completed(manager.controller().projection());
             RemoteHost remote = findHost(host);
             if (remote == null || !"SSH".equalsIgnoreCase(remote.getType())) return Async.failed(new IllegalStateException("The SSH Host Is Unavailable"));
             DesktopSshController connected = manager.connectedSshController(remote);
-            if (connected != null) return Async.completed(connected.projection().transport());
+            if (connected != null) return Async.completed(connected.projection());
             return connectSshHost(remote).thenCompose(ignored -> {
                 if (closed || impersonating() || findHost(host) != remote) {
                     return Async.failed(new IllegalStateException("The SSH Host Is Unavailable"));
                 }
                 DesktopSshController selected = manager.sshController(remote, progress -> { });
-                return JvmAsyncBridge.fromFuture(selected.connectProfile(null, Map.of(), Instant.now().plusSeconds(300)))
+                return JvmAsyncBridge.fromFuture(selected.recoveryProjection(Instant.now().plusSeconds(300)))
                         .exceptionallyCompose(failure -> Async.failed(failure instanceof ControllerAbsent || failure instanceof ProfileRequired
                                 ? new IOException("Choose Connect Controller In The SSH Host Settings To Finish Setup", failure) : failure))
-                        .thenApply(ready -> {
-                            if (closed || impersonating() || manager.connectedSshController(remote) != selected) {
+                        .thenApply(projection -> {
+                            if (closed || impersonating() || findHost(host) != remote) {
                                 throw new IllegalStateException("The SSH Controller Connection Changed");
                             }
-                            return selected.projection().transport();
+                            return projection;
                         });
             });
         } catch (RuntimeException failure) {

@@ -242,13 +242,20 @@ public class RemotelyInit {
             }
             StartupTiming.mark("remotely.logging.ready");
             StartupTiming.mark("remotely.config.begin");
-            RemotelyConfigManager configManager = new DesktopRemotelyConfigManager(remotelyDir);
+            RemotelyConfigManager configManager = loadConfig(remotelyDir);
             current = new Common(application, remotelyDir, configManager);
             common = current;
             Runtime.getRuntime().addShutdownHook(new Thread(RemotelyInit::closeCommon, "Remotely Common Shutdown"));
             StartupTiming.mark("remotely.config.ready");
             return current;
         }
+    }
+
+    static RemotelyConfigManager loadConfig(Path directory) {
+        if (directory.toAbsolutePath().normalize().equals(DesktopRemotelyPaths.appDir())) {
+            await(JvmAsyncBridge.toFuture(DesktopRemotelyPaths.migrateLegacyAppDataAsync()));
+        }
+        return new DesktopRemotelyConfigManager(directory);
     }
 
     public static void prepareCommon() {
@@ -567,12 +574,12 @@ public class RemotelyInit {
         Objects.requireNonNull(composition, "composition");
         Async<Void> ready = composition.capabilities().has(RemotelyComposition.Capability.REBASE_BOOTSTRAP)
                 ? initCommon(composition.application(), console) : integrationCatalogReady();
+        if (composition.capabilities().has(RemotelyComposition.Capability.STORAGE_MIGRATION)) {
+            ready = ready.thenCompose(ignored -> DesktopRemotelyPaths.migrateLegacyAppDataAsync());
+        }
         return ready.thenApply(ignored -> {
             RemotelySession session = new RemotelySession(composition);
             session.initialize();
-            if (composition.capabilities().has(RemotelyComposition.Capability.STORAGE_MIGRATION)) {
-                DesktopRemotelyPaths.migrateLegacyAppDataAsync();
-            }
             return session;
         });
     }

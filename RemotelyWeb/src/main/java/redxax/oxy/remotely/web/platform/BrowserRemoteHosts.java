@@ -49,6 +49,7 @@ import restudio.rebase.controller.ControllerClients;
 import restudio.rebase.controller.ControllerCodecs;
 import restudio.rebase.controller.ControllerInvocationResult;
 import restudio.rebase.controller.ControllerInvoke;
+import restudio.rebase.controller.ControllerNativeRecovery;
 import restudio.rebase.controller.ControllerOperation;
 import restudio.rebase.controller.ControllerRequest;
 import restudio.rebase.controller.ControllerScope;
@@ -1025,6 +1026,7 @@ final class BrowserRemoteHosts implements AutoCloseable {
 
         @Override
         public <Q, T> Async<T> post(String path, Q request, Class<T> response) {
+            if (ControllerNativeRecovery.PATH.equals(path)) return Async.failed(new ControllerNativeRecovery.Unsupported());
             if ("/controller/catalogue".equals(path) && request instanceof ControllerBinding binding) {
                 return link.request("controller.catalogue", binding.scope().workspaceId(), new JsonObject()).thenApply(value -> decode(value, "catalogue", response));
             }

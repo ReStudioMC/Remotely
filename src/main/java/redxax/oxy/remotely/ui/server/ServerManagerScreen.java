@@ -8,7 +8,7 @@ import restudio.rebase.backend.DeveloperCapabilityProviders;
 import restudio.rebase.backend.DeveloperCapabilityProvider;
 import restudio.rebase.backend.FileExplorerProviders;
 import restudio.rebase.backend.RemotePath;
-import restudio.rebase.controller.ControllerTransport;
+import restudio.rebase.controller.ControllerProjection;
 import restudio.rebase.controller.ControllerUpdateNotice;
 import restudio.rebase.developer.search.WorkspaceFileIndex;
 import restudio.rebase.developer.search.WorkspaceFileCatalog;
@@ -669,13 +669,15 @@ public class ServerManagerScreen extends DesktopShellScreen {
             ControllerPicker open = controllerPicker.get();
             if (open != null && open.popup.isVisible() && open.popup.isActive()) return;
             if (failure != null) {
+                if (serverHost.reviewLocalControllerRecovery()) return;
                 Notification.error("Controller Recovery Unavailable", failure);
                 return;
             }
             List<ServerScreenHost.HostView> hosts = remoteHosts.stream().filter(host -> !host.panel()).toList();
             if (hosts.isEmpty()) {
-                serverHost.recoveryTransport(null).whenComplete((transport, problem) -> screens.execute(() -> {
-                    if (screens.getCurrentScreen() == owner) browseRecovery("Local", transport, problem);
+                if (serverHost.reviewLocalControllerRecovery()) return;
+                serverHost.recoveryProjection(null).whenComplete((projection, problem) -> screens.execute(() -> {
+                    if (screens.getCurrentScreen() == owner) browseRecovery("Local", projection, problem);
                 }));
                 return;
             }
@@ -685,9 +687,9 @@ public class ServerManagerScreen extends DesktopShellScreen {
         }));
     }
 
-    private static void browseRecovery(String name, ControllerTransport transport, Throwable failure) {
+    private static void browseRecovery(String name, ControllerProjection projection, Throwable failure) {
         if (failure == null) {
-            ControllerRecoveryReview.browse(transport, name);
+            ControllerRecoveryReview.browse(projection.transport(), name, projection::refreshCommitted, null);
         } else if (!(failure instanceof Async.Cancellation)) {
             Notification.error(name + " · Controller Recovery Unavailable", failure);
         }
@@ -709,15 +711,19 @@ public class ServerManagerScreen extends DesktopShellScreen {
 
         private void choose(ServerScreenHost.HostView remote) {
             if (connecting) return;
+            if (remote == null && host.reviewLocalControllerRecovery()) {
+                popup.hide();
+                return;
+            }
             connecting = true;
             String name = remote == null ? "Local" : remote.name();
             if (remote != null) popup.setTitle("Connecting To " + name);
-            host.recoveryTransport(remote).whenComplete((transport, failure) -> ScreenManager.getInstance().execute(() -> {
+            host.recoveryProjection(remote).whenComplete((projection, failure) -> ScreenManager.getInstance().execute(() -> {
                 if (controllerPicker.get() != this || !popup.isVisible() || !popup.isActive()) return;
                 connecting = false;
                 if (failure == null) popup.hide();
                 else popup.setTitle("Choose Controller");
-                browseRecovery(name, transport, failure);
+                browseRecovery(name, projection, failure);
             }));
         }
     }

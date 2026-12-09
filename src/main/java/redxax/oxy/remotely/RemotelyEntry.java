@@ -154,8 +154,7 @@ public class RemotelyEntry extends ReStudioEntry {
             getRemotelyConfigManager().resumePanorama();
             active.install();
             StartupTiming.mark("remotely.session.start.ready");
-        })).thenCompose(ignored -> task.background("Migrating Saved Data", () -> task.await("Migrating Saved Data", DesktopRemotelyPaths.migrateLegacyAppDataAsync())))
-                .thenCompose(migration -> migration)
+        }))
                 .thenCompose(ignored -> {
                     lane.defer(0, "background-services", RemotelyInit::startCommon);
                     lane.defer(1, "updates", this::requestUpdates);
@@ -188,7 +187,6 @@ public class RemotelyEntry extends ReStudioEntry {
                 session.prepare();
                 session.install();
                 StartupTiming.mark("remotely.session.start.ready");
-                DesktopRemotelyPaths.migrateLegacyAppDataAsync();
                 requestUpdates();
                 finishStartup();
             });
@@ -230,6 +228,7 @@ public class RemotelyEntry extends ReStudioEntry {
 
         StartupTiming.mark("remotely.screens.begin");
         setupScreens();
+        if (Rebase.get() instanceof RemotelyManager manager) manager.controller().enableNativeRecoveryReview();
         StartupTiming.mark("remotely.screens.ready");
         StartupTiming.mark("remotely.entry.init.ready");
         DesktopStartup generation = startup;

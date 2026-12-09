@@ -386,6 +386,8 @@ public final class DesktopRemotelyComposition {
             controllerUpdates = new DesktopControllerUpdates(client.getHost()::execute, () -> {
                 if (Rebase.get() instanceof RemotelyManager manager) return manager.controller().refresh();
                 throw new IllegalStateException("The Local Controller Session Is Unavailable");
+            }, () -> {
+                if (Rebase.get() instanceof RemotelyManager manager) manager.controller().reviewRecovery();
             });
             if (client.getHost().managesPrimaryScreen()) {
                 client.observeControllerUpdateShortcut(controllerUpdates::handleCheckShortcut);

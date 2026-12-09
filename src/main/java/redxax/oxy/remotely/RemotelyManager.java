@@ -4,7 +4,6 @@ import restudio.rebase.instance.Instance;
 
 import redxax.oxy.remotely.agent.RemotelyAgentStore;
 import redxax.oxy.remotely.config.RemotelyConfigManager;
-import redxax.oxy.remotely.config.DesktopRemotelyConfigManager;
 import restudio.rebase.backend.impl.ReStudioBackend;
 import restudio.rebase.backend.impl.CalagopusBackend;
 import restudio.rebase.backend.impl.CraftyBackend;
@@ -174,7 +173,7 @@ public class RemotelyManager implements IRebaseManager, AutoCloseable {
     }
 
     public RemotelyManager(Path applicationDir) {
-        this(applicationDir, new DesktopRemotelyConfigManager(applicationDir));
+        this(applicationDir, RemotelyInit.loadConfig(applicationDir));
     }
 
     public RemotelyManager(Path applicationDir, RemotelyConfigManager configManager) {
@@ -251,6 +250,7 @@ public class RemotelyManager implements IRebaseManager, AutoCloseable {
             instanceManager.sshServerRemoval(this::removeSshServer);
             controller.serverAvailabilityChanged(this::controllerProjectionChanged);
             controller.projection().addChangeListener(controllerChanges);
+            controller.projection().addRecoveryListener(this::resumeControllerAfterRecovery);
             DesktopServerContentSyncService.reclaimScratch(applicationDir);
             if (bootstrap.start()) start();
             StartupTiming.mark("remotely.manager.ready");
@@ -593,6 +593,16 @@ public class RemotelyManager implements IRebaseManager, AutoCloseable {
 
     private void requireServicesOpen() {
         if (servicesClosed) throw new IllegalStateException("Remotely Services Are Closed");
+    }
+
+    private synchronized void resumeControllerAfterRecovery() {
+        CompletableFuture<Void> attempt = controllerStartup;
+        if (servicesClosed || servicesDraining || attempt == null) return;
+        attempt.whenCompleteAsync((ignored, failure) -> {
+            synchronized (this) {
+                if (failure != null && controllerStartup == attempt && !servicesClosed && !servicesDraining) start();
+            }
+        });
     }
 
     private void controllerProjectionChanged() {

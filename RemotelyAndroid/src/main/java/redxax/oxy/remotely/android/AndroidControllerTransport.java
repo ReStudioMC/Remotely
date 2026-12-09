@@ -10,6 +10,7 @@ import restudio.rebase.controller.ControllerCatalogue;
 import restudio.rebase.controller.ControllerCodecs;
 import restudio.rebase.controller.ControllerInvocationResult;
 import restudio.rebase.controller.ControllerInvoke;
+import restudio.rebase.controller.ControllerNativeRecovery;
 import restudio.rebase.controller.ControllerRejected;
 import restudio.rebase.controller.ControllerTransport;
 import restudio.rebase.controller.ControllerWireCodecs;
@@ -46,6 +47,7 @@ final class AndroidControllerTransport implements ControllerTransport {
     @Override public <T> Async<T> get(String path, Class<T> response) { return request(path, null, response); }
     @Override public <Q, T> Async<T> post(String path, Q body, Class<T> response) { return request(path, body, response); }
     @Override public <Q, T> Async<T> read(String path, Q body, Class<T> response) { return request(path, body, response); }
+    @Override public boolean supportsNativeRecovery() { return true; }
 
     private <T> Async<T> request(String path, Object body, Class<T> type) {
         if (!active.getAsBoolean()) return Async.failed(new Async.Cancellation());
@@ -66,6 +68,7 @@ final class AndroidControllerTransport implements ControllerTransport {
                 throw new SecurityException("The SSH Controller Identity Changed");
             }
             int status = response.statusCode();
+            if (status == 404 && ControllerNativeRecovery.PATH.equals(path)) return Async.failed(new ControllerNativeRecovery.Unsupported());
             if (status < 200 || status >= 300) return Async.failed(rejection(status, response.body()));
             return Async.completed(type == ControllerCatalogue.class || type == ControllerInvocationResult.class
                     ? CODECS.require(type).decode(JsonParser.parseString(response.body()))
