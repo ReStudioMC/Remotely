@@ -71,14 +71,41 @@ type controllerDiscovery struct {
 	Protocol   int
 }
 
+type controllerRemoteCapability struct {
+	ID    string `json:"id"`
+	Ready string `json:"ready"`
+}
+
 type controllerRemoteInfo struct {
-	ServiceID              string `json:"serviceId"`
-	Epoch                  string `json:"epoch"`
-	ProtocolVersion        int    `json:"protocolVersion"`
-	MinimumProtocolVersion int    `json:"minimumProtocolVersion"`
-	Build                  string `json:"build"`
-	Ready                  string `json:"ready"`
-	Detail                 string `json:"detail"`
+	ServiceID              string                       `json:"serviceId"`
+	Epoch                  string                       `json:"epoch"`
+	ProtocolVersion        int                          `json:"protocolVersion"`
+	MinimumProtocolVersion int                          `json:"minimumProtocolVersion"`
+	Build                  string                       `json:"build"`
+	Ready                  string                       `json:"ready"`
+	Detail                 string                       `json:"detail"`
+	Capabilities           []controllerRemoteCapability `json:"capabilities"`
+}
+
+func (info *controllerRemoteInfo) supportsNativeRecovery() bool {
+	if info == nil {
+		return false
+	}
+	for _, capability := range info.Capabilities {
+		if capability.ID == "native-execution-recovery-v1" {
+			return true
+		}
+	}
+	return false
+}
+
+func (info *controllerRemoteInfo) legacyNativeRecovery() bool {
+	if info == nil || info.Ready != "RECOVERY" || info.supportsNativeRecovery() {
+		return false
+	}
+	return strings.HasPrefix(info.Detail, "Original Native Execution Requires Recovery") ||
+		strings.HasPrefix(info.Detail, "Original Native Execution Start Requires Recovery") ||
+		info.Detail == "Original Native Execution Is Being Recovered"
 }
 
 func cmdControllerLaunch(args []string) {
@@ -492,7 +519,7 @@ func launchControllerSelectionLocked(digest, selectedJava, selectedJavaDigest st
 					}
 					ownerUnlock()
 					ownerHeld = false
-					if err := parkStoppedController(root, digest, layout, active, operation, handoffRecovery); err != nil {
+					if err := parkStoppedController(root, digest, layout, active, operation, handoffRecovery, false); err != nil {
 						return nil, err
 					}
 					ownerUnlock, err = controllerFileLockWait(lockPath, false)

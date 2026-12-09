@@ -574,31 +574,52 @@ func readExecutionProc(pid int) (executionProc, error) {
 
 func executionSessionEmpty(pid int, start string) bool {
 	_, ticks, valid := strings.Cut(start, ":")
+	if !valid || !executionProcVisible() {
+		return false
+	}
+	for pass := 0; pass < 2; pass++ {
+		leader, err := readExecutionProc(pid)
+		if err != nil || leader.session != pid || leader.start != ticks || !leader.dead() {
+			return false
+		}
+		if !executionSessionScanEmpty(pid) {
+			return false
+		}
+	}
 	leader, err := readExecutionProc(pid)
-	if !valid || err != nil || leader.session != pid || leader.start != ticks || !leader.dead() || !executionProcVisible() {
-		return false
-	}
-	forks, err := executionForkCount()
-	if err != nil {
-		return false
-	}
+	return err == nil && leader.session == pid && leader.start == ticks && leader.dead()
+}
+
+func executionSessionScanEmpty(pid int) bool {
 	proc, err := os.Open("/proc")
 	if err != nil {
 		return false
 	}
 	defer proc.Close()
+	selfUID := os.Geteuid()
 	for {
 		names, err := proc.Readdirnames(128)
 		if err != nil && err != io.EOF {
 			return false
 		}
 		for _, name := range names {
-			candidate, err := strconv.Atoi(name)
-			if err != nil || candidate < 1 || candidate == pid {
+			candidate, convErr := strconv.Atoi(name)
+			if convErr != nil || candidate < 1 || candidate == pid {
 				continue
 			}
-			member, err := readExecutionProc(candidate)
-			if err != nil || member.session == pid && !member.dead() {
+			member, statErr := readExecutionProc(candidate)
+			if statErr != nil {
+				if errors.Is(statErr, os.ErrNotExist) || errors.Is(statErr, unix.ENOENT) || errors.Is(statErr, unix.ESRCH) {
+					continue
+				}
+				if errors.Is(statErr, os.ErrPermission) || errors.Is(statErr, unix.EACCES) || errors.Is(statErr, unix.EPERM) {
+					if executionForeignProcDir(candidate, selfUID) {
+						continue
+					}
+				}
+				return false
+			}
+			if member.session == pid && !member.dead() {
 				return false
 			}
 		}
@@ -606,56 +627,86 @@ func executionSessionEmpty(pid int, start string) bool {
 			break
 		}
 	}
-	after, err := executionForkCount()
-	return err == nil && after == forks
+	return true
+}
+
+func executionForeignProcDir(pid, selfUID int) bool {
+	var stat unix.Stat_t
+	err := unix.Stat(filepath.Join("/proc", strconv.Itoa(pid)), &stat)
+	if err != nil {
+		return errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ESRCH)
+	}
+	return int(stat.Uid) != selfUID
 }
 
 func executionProcVisible() bool {
+	selfPID := os.Getpid()
 	process, err := readControllerBytes("/proc/self/status", 65536)
 	if err != nil {
-		return false
-	}
-	_, namespace, found := strings.Cut(string(process), "\nNSpid:")
-	if !found {
-		return false
-	}
-	namespace, _, _ = strings.Cut(namespace, "\n")
-	if strings.TrimSpace(namespace) != strconv.Itoa(os.Getpid()) {
 		return false
 	}
 	mounts, err := readControllerBytes("/proc/self/mountinfo", 1<<20)
 	if err != nil {
 		return false
 	}
-	proc := false
-	for _, line := range strings.Split(string(mounts), "\n") {
+	if !executionProcVisibleData(process, mounts, selfPID) {
+		return false
+	}
+	selfStat, err := readControllerBytes("/proc/self/stat", 65536)
+	if err != nil {
+		return false
+	}
+	pidStat, err := readControllerBytes(filepath.Join("/proc", strconv.Itoa(selfPID), "stat"), 65536)
+	if err != nil {
+		return false
+	}
+	return executionProcSelfMatches(selfStat, pidStat, selfPID)
+}
+
+func executionProcSelfMatches(selfStat, pidStat []byte, selfPID int) bool {
+	expected := strconv.Itoa(selfPID)
+	selfOpen, selfClose := strings.IndexByte(string(selfStat), '('), strings.LastIndexByte(string(selfStat), ')')
+	pidOpen, pidClose := strings.IndexByte(string(pidStat), '('), strings.LastIndexByte(string(pidStat), ')')
+	if selfOpen < 1 || selfClose <= selfOpen || pidOpen < 1 || pidClose <= pidOpen {
+		return false
+	}
+	if strings.TrimSpace(string(selfStat[:selfOpen])) != expected || strings.TrimSpace(string(pidStat[:pidOpen])) != expected {
+		return false
+	}
+	if string(selfStat[selfOpen:selfClose+1]) != string(pidStat[pidOpen:pidClose+1]) {
+		return false
+	}
+	selfFields := strings.Fields(string(selfStat[selfClose+1:]))
+	pidFields := strings.Fields(string(pidStat[pidClose+1:]))
+	if len(selfFields) < 20 || len(pidFields) < 20 {
+		return false
+	}
+	if _, err := strconv.ParseUint(selfFields[19], 10, 64); err != nil {
+		return false
+	}
+	return selfFields[19] == pidFields[19]
+}
+
+func executionProcVisibleData(statusBytes, mountinfoBytes []byte, selfPID int) bool {
+	_, namespace, found := strings.Cut(string(statusBytes), "\nNSpid:")
+	if !found {
+		return false
+	}
+	namespace, _, _ = strings.Cut(namespace, "\n")
+	nsFields := strings.Fields(namespace)
+	if len(nsFields) == 0 || nsFields[len(nsFields)-1] != strconv.Itoa(selfPID) {
+		return false
+	}
+	foundProc := false
+	lastProcValid := false
+	for _, line := range strings.Split(string(mountinfoBytes), "\n") {
 		left, right, valid := strings.Cut(line, " - ")
 		fields, filesystem := strings.Fields(left), strings.Fields(right)
 		if !valid || len(fields) < 6 || fields[4] != "/proc" {
 			continue
 		}
-		if proc || fields[3] != "/" || len(filesystem) != 3 || filesystem[0] != "proc" {
-			return false
-		}
-		for _, option := range strings.Split(fields[5]+","+filesystem[2], ",") {
-			if strings.HasPrefix(option, "hidepid=") && option != "hidepid=0" && option != "hidepid=off" {
-				return false
-			}
-		}
-		proc = true
+		foundProc = true
+		lastProcValid = fields[3] == "/" && len(filesystem) >= 3 && filesystem[0] == "proc"
 	}
-	return proc
-}
-
-func executionForkCount() (uint64, error) {
-	stat, err := readControllerBytes("/proc/stat", 1<<20)
-	if err != nil {
-		return 0, err
-	}
-	_, processes, valid := strings.Cut(string(stat), "\nprocesses ")
-	if !valid {
-		return 0, errors.New("Execution Kernel Fork Counter Is Unavailable")
-	}
-	processes, _, _ = strings.Cut(processes, "\n")
-	return strconv.ParseUint(processes, 10, 64)
+	return foundProc && lastProcValid
 }

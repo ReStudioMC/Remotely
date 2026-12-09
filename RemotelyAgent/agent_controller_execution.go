@@ -24,6 +24,7 @@ const executionObserve = 10 * time.Second
 const executionProvisional = "PROVISIONAL"
 const executionReleased = "RELEASED"
 const executionTerminal = "TERMINAL"
+const executionRejectedLimit = 256
 
 type executionRequest struct {
 	Action      string         `json:"action"`
@@ -65,18 +66,27 @@ type executionStatus struct {
 }
 
 type executionReply struct {
-	Host      string            `json:"host"`
-	Grant     string            `json:"grant,omitempty"`
-	Bootstrap string            `json:"bootstrap,omitempty"`
-	Error     string            `json:"error,omitempty"`
-	Process   *executionStatus  `json:"process,omitempty"`
-	Processes []executionStatus `json:"processes,omitempty"`
-	First     uint64            `json:"first,omitempty"`
-	Next      uint64            `json:"next,omitempty"`
-	Cursor    uint64            `json:"cursor,omitempty"`
-	Gap       bool              `json:"gap,omitempty"`
-	Data      []byte            `json:"data,omitempty"`
-	Revision  uint64            `json:"revision"`
+	Host             string            `json:"host"`
+	Grant            string            `json:"grant,omitempty"`
+	Bootstrap        string            `json:"bootstrap,omitempty"`
+	Error            string            `json:"error,omitempty"`
+	Rejected         bool              `json:"rejected,omitempty"`
+	Process          *executionStatus  `json:"process,omitempty"`
+	Processes        []executionStatus `json:"processes,omitempty"`
+	GenerationFloors map[string]uint64 `json:"generationFloors,omitempty"`
+	First            uint64            `json:"first,omitempty"`
+	Next             uint64            `json:"next,omitempty"`
+	Cursor           uint64            `json:"cursor,omitempty"`
+	Gap              bool              `json:"gap,omitempty"`
+	Data             []byte            `json:"data,omitempty"`
+	Revision         uint64            `json:"revision"`
+}
+
+type executionRejection struct {
+	ProcessID   string
+	Generation  uint64
+	OperationID string
+	Reason      string
 }
 
 type executionOwner struct {
@@ -119,8 +129,11 @@ type executionHost struct {
 	service    string
 	owner      *executionOwner
 	grant      string
-	process    map[string]*executionProcess
-	forgot     map[string]executionStatus
+	process        map[string]*executionProcess
+	forgot         map[string]executionStatus
+	rejectedFloors map[string]uint64
+	rejected       map[string]executionRejection
+	rejectedOrder  []string
 	prove      func(int) (*executionOwner, error)
 	start      func(executionRequest) (*executionProcess, error)
 	emptySince time.Time
@@ -137,13 +150,13 @@ func newExecutionHost(prove func(int) (*executionOwner, error), start func(execu
 		return nil, err
 	}
 	return &executionHost{id: id, prove: prove, start: start, process: make(map[string]*executionProcess),
-		forgot: make(map[string]executionStatus), changes: make(chan struct{}, 1), emptySince: time.Now()}, nil
+		forgot: make(map[string]executionStatus), rejectedFloors: make(map[string]uint64), rejected: make(map[string]executionRejection), changes: make(chan struct{}, 1), emptySince: time.Now()}, nil
 }
 
 func (host *executionHost) handle(pid int, request executionRequest) (reply executionReply) {
 	if request.Action == "grant" {
-		grant, err := host.admit(pid)
-		reply := executionReply{Host: host.id, Grant: grant, Bootstrap: host.bootstrap, Revision: host.revision.Load()}
+		grant, floors, err := host.admit(pid)
+		reply := executionReply{Host: host.id, Grant: grant, Bootstrap: host.bootstrap, GenerationFloors: floors, Revision: host.revision.Load()}
 		if err != nil {
 			reply.Error = err.Error()
 		}
@@ -173,6 +186,7 @@ func (host *executionHost) handle(pid int, request executionRequest) (reply exec
 			reply.Processes = append(reply.Processes, process.status)
 			process.mu.Unlock()
 		}
+		reply.GenerationFloors = host.generationFloors()
 		return reply
 	}
 	if request.Action == "park-empty" {
@@ -191,27 +205,74 @@ func (host *executionHost) handle(pid int, request executionRequest) (reply exec
 		reply.Process = &previous
 		return reply
 	}
+	if request.Action == "reject-absent" {
+		if !controllerActivationPattern.MatchString(request.OperationID) {
+			return fail("Original Execution Start Is Not Admitted")
+		}
+		if process != nil && process.status.Generation == request.Generation {
+			process.mu.Lock()
+			status := process.status
+			process.mu.Unlock()
+			if status.OperationID != request.OperationID {
+				return fail("Original Execution Start Identity Changed")
+			}
+			reply.Process = &status
+			reply.Revision = host.revision.Load()
+			return reply
+		}
+		if rejected, ok := host.rejected[request.OperationID]; ok {
+			if rejected.ProcessID != request.ProcessID || rejected.Generation != request.Generation {
+				return fail("Original Execution Start Is Already Used")
+			}
+			reply.Rejected = true
+			return reply
+		}
+		for _, original := range host.forgot {
+			if original.OperationID == request.OperationID {
+				return fail("Original Execution Generation Is Unavailable")
+			}
+		}
+		host.recordRejection(request, "Original Execution Generation Was Never Admitted")
+		reply.Rejected = true
+		return reply
+	}
+	rejectStart := func(reason string) executionReply {
+		host.recordRejection(request, reason)
+		reply.Rejected = true
+		return fail(reason)
+	}
 	startHash := ""
 	if request.Action == "start" {
 		if request.Start == nil || !controllerActivationPattern.MatchString(request.OperationID) {
-			return fail("Original Execution Start Is Not Admitted")
+			return rejectStart("Original Execution Start Is Not Admitted")
+		}
+		if rejected, ok := host.rejected[request.OperationID]; ok {
+			reply.Rejected = true
+			if rejected.ProcessID == request.ProcessID && rejected.Generation == request.Generation {
+				return fail(rejected.Reason)
+			}
+			return fail("Original Execution Start Is Already Used")
 		}
 		encoded, err := json.Marshal([]any{request.Start, request.Rows, request.Columns})
 		if err != nil {
-			return fail("Original Execution Start Cannot Be Identified")
+			return rejectStart("Original Execution Start Cannot Be Identified")
 		}
 		startHash = controllerBytesDigest(encoded)
 	}
 	if request.Action == "start" && process == nil {
-		if request.Generation <= previous.Generation {
-			return fail("Original Execution Start Is Not Admitted")
+		floor := previous.Generation
+		if rejectedFloor := host.rejectedFloors[request.ProcessID]; rejectedFloor > floor {
+			floor = rejectedFloor
+		}
+		if request.Generation <= floor {
+			return rejectStart("Original Execution Start Is Not Admitted")
 		}
 		if len(host.process) >= executionProcessLimit || len(host.forgot) >= executionProcessLimit && previous.Generation == 0 {
-			return fail("Execution Host Capacity Is Full")
+			return rejectStart("Execution Host Capacity Is Full")
 		}
 		for _, original := range host.forgot {
 			if original.OperationID == request.OperationID {
-				return fail("Original Execution Start Is Already Used")
+				return rejectStart("Original Execution Start Is Already Used")
 			}
 		}
 		var err error
@@ -221,7 +282,7 @@ func (host *executionHost) handle(pid int, request executionRequest) (reply exec
 		}
 		process, err = start(request)
 		if err != nil {
-			return fail(err.Error())
+			return rejectStart(err.Error())
 		}
 		host.process[request.ProcessID] = process
 		process.mu.Lock()
@@ -237,6 +298,15 @@ func (host *executionHost) handle(pid int, request executionRequest) (reply exec
 		}
 	}
 	if process == nil || process.status.Generation != request.Generation {
+		if request.Action == "start" {
+			return rejectStart("Original Execution Generation Is Unavailable")
+		}
+		if request.Action == "status" {
+			if rejected, ok := host.rejected[request.OperationID]; ok && rejected.ProcessID == request.ProcessID && rejected.Generation == request.Generation {
+				reply.Rejected = true
+				return fail(rejected.Reason)
+			}
+		}
 		return fail("Original Execution Generation Is Unavailable")
 	}
 	process.mu.Lock()
@@ -278,7 +348,9 @@ func (host *executionHost) handle(pid int, request executionRequest) (reply exec
 		if err := process.forget(); err != nil {
 			return fail(err.Error())
 		}
-		host.forgot[request.ProcessID] = process.status
+		if process.status.Generation >= host.forgot[request.ProcessID].Generation {
+			host.forgot[request.ProcessID] = process.status
+		}
 		delete(host.process, request.ProcessID)
 		host.changed()
 		if len(host.process) == 0 {
@@ -318,6 +390,10 @@ func (host *executionHost) changed() {
 }
 
 func (host *executionHost) observe(pid int, request executionRequest) executionReply {
+	return host.observeUntil(pid, request, nil)
+}
+
+func (host *executionHost) observeUntil(pid int, request executionRequest, disconnected <-chan struct{}) executionReply {
 	host.mu.Lock()
 	reply := executionReply{Host: host.id, Revision: host.revision.Load()}
 	if err := host.requireGrant(pid, request); err != nil {
@@ -336,6 +412,7 @@ func (host *executionHost) observe(pid int, request executionRequest) executionR
 			case <-host.changes:
 				continue
 			case <-timer.C:
+			case <-disconnected:
 			}
 			break
 		}
@@ -378,14 +455,83 @@ func (process *executionProcess) control(action string) error {
 	return nil
 }
 
-func (host *executionHost) admit(pid int) (string, error) {
+func (host *executionHost) generationFloors() map[string]uint64 {
+	if len(host.forgot) == 0 && len(host.process) == 0 && len(host.rejectedFloors) == 0 {
+		return nil
+	}
+	floors := make(map[string]uint64, len(host.forgot)+len(host.process)+len(host.rejectedFloors))
+	for id, previous := range host.forgot {
+		if previous.Generation > floors[id] {
+			floors[id] = previous.Generation
+		}
+	}
+	for id, floor := range host.rejectedFloors {
+		if floor > floors[id] {
+			floors[id] = floor
+		}
+	}
+	for id, active := range host.process {
+		active.mu.Lock()
+		generation := active.status.Generation
+		active.mu.Unlock()
+		if generation > floors[id] {
+			floors[id] = generation
+		}
+	}
+	if len(floors) == 0 {
+		return nil
+	}
+	return floors
+}
+
+func (host *executionHost) recordRejection(request executionRequest, reason string) {
+	if validExecutionProcessID(request.ProcessID) && request.Generation > 0 {
+		previous := host.forgot[request.ProcessID]
+		admittedSlot := previous.Generation > 0 || host.process[request.ProcessID] != nil ||
+			host.rejectedFloors[request.ProcessID] > 0 || len(host.forgot) < executionProcessLimit && len(host.rejectedFloors) < executionProcessLimit
+		if admittedSlot {
+			if host.rejectedFloors == nil {
+				host.rejectedFloors = make(map[string]uint64)
+			}
+			if request.Generation > host.rejectedFloors[request.ProcessID] {
+				host.rejectedFloors[request.ProcessID] = request.Generation
+			}
+			if host.process[request.ProcessID] == nil && request.Generation > previous.Generation &&
+				(previous.Generation > 0 || len(host.forgot) < executionProcessLimit) {
+				host.forgot[request.ProcessID] = executionStatus{Generation: request.Generation}
+			}
+		}
+	}
+	if !controllerActivationPattern.MatchString(request.OperationID) {
+		return
+	}
+	if host.rejected == nil {
+		host.rejected = make(map[string]executionRejection)
+	}
+	if _, exists := host.rejected[request.OperationID]; exists {
+		return
+	}
+	if len(host.rejectedOrder) >= executionRejectedLimit {
+		delete(host.rejected, host.rejectedOrder[0])
+		host.rejectedOrder = host.rejectedOrder[1:]
+	}
+	host.rejected[request.OperationID] = executionRejection{
+		ProcessID:   request.ProcessID,
+		Generation:  request.Generation,
+		OperationID: request.OperationID,
+		Reason:      reason,
+	}
+	host.rejectedOrder = append(host.rejectedOrder, request.OperationID)
+}
+
+func (host *executionHost) admit(pid int) (string, map[string]uint64, error) {
 	if !host.grantMu.TryLock() {
-		return "", errors.New("Execution Grant Verification Is Pending")
+		return "", nil, errors.New("Execution Grant Verification Is Pending")
 	}
 	defer host.grantMu.Unlock()
 	claimed, err := host.prove(pid)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	defer func() {
 		if claimed != nil {
@@ -395,44 +541,44 @@ func (host *executionHost) admit(pid int) (string, error) {
 	host.mu.Lock()
 	defer host.mu.Unlock()
 	if host.closing || host.parking {
-		return "", errors.New("Execution Host Is Closing")
+		return "", nil, errors.New("Execution Host Is Closing")
 	}
 	if err := claimed.watch.current(); err != nil {
-		return "", err
+		return "", nil, err
 	}
 	if claimed.scoped != nil {
 		if err := claimed.scoped.current(pid); err != nil {
-			return "", err
+			return "", nil, err
 		}
 	}
 	if host.service != "" && host.service != claimed.service {
-		return "", errors.New("Execution Service Identity Changed")
+		return "", nil, errors.New("Execution Service Identity Changed")
 	}
 	if host.owner != nil {
 		if host.owner.epoch == claimed.epoch && sameControllerProcess(host.owner.watch.identity(), claimed.watch.identity()) {
 			if host.owner.scoped != nil {
 				if err := host.owner.scoped.current(pid); err != nil {
-					return "", err
+					return "", nil, err
 				}
 			}
 			if host.bootstrap != "" && len(host.process) == 0 {
 				host.emptySince = time.Now()
 			}
-			return host.grant, nil
+			return host.grant, host.generationFloors(), nil
 		}
 		ended, err := host.owner.watch.terminal()
 		if err != nil || !ended || host.owner.epoch == claimed.epoch {
-			return "", errors.New("Original Execution Grant Is Still Owned")
+			return "", nil, errors.New("Original Execution Grant Is Still Owned")
 		}
 		if host.owner.scoped != nil || claimed.scoped != nil {
 			if err := requireScopedExecutionSuccessor(host.owner.scoped, claimed.scoped); err != nil {
-				return "", err
+				return "", nil, err
 			}
 		}
 	}
 	id, err := controllerUUID()
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	if host.owner != nil {
 		host.owner.close()
@@ -443,7 +589,13 @@ func (host *executionHost) admit(pid int) (string, error) {
 	}
 	host.changed()
 	claimed = nil
-	return id, nil
+	return id, host.generationFloors(), nil
+}
+
+func (host *executionHost) hasProcesses() bool {
+	host.mu.Lock()
+	defer host.mu.Unlock()
+	return len(host.process) != 0
 }
 
 func (host *executionHost) park() bool {

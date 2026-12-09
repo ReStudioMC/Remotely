@@ -26,7 +26,7 @@ func controllerLegacyRecoveryPending(root string) (bool, error) {
 	return header.Recovery && header.State == "RECOVERY_REQUESTED", nil
 }
 
-func recoverControllerLegacy(root, helperDigest string, original *controllerLegacyInspection, watch controllerProcessWatch, lock *controllerRuntimeLock, handoff func(func() error) error) error {
+func recoverControllerLegacy(root, helperDigest string, original *controllerLegacyInspection, watch controllerProcessWatch, lock *controllerRuntimeLock, handoff func(func() error) error, preserveHosted bool) error {
 	if original.Modern == nil {
 		return errors.New("Original Controller Has No Qualified Recovery Handoff")
 	}
@@ -49,7 +49,7 @@ func recoverControllerLegacy(root, helperDigest string, original *controllerLega
 	if err := lock.current(); err != nil {
 		return err
 	}
-	if err := parkStoppedController(root, helperDigest, &original.Layout, original.Modern, original.OperationID, handoff); err != nil {
+	if err := parkStoppedController(root, helperDigest, &original.Layout, original.Modern, original.OperationID, handoff, preserveHosted); err != nil {
 		return err
 	}
 	settled, _, err := readControllerRetirement(original.Layout.RuntimePath)
@@ -57,6 +57,117 @@ func recoverControllerLegacy(root, helperDigest string, original *controllerLega
 		return err
 	}
 	return verifyControllerModernSettlement(original, settled)
+}
+
+func retireStuckLegacyNativeRecovery(ctx context.Context, root, helperDigest string, approved *controllerLegacyInspection, discovery *controllerLegacyDiscovery, features controllerLegacyFeatures, watch controllerProcessWatch, originalLock *controllerRuntimeLock, handoff func(func() error) error, live string) (bool, error) {
+	modern := &controllerDiscovery{LaunchID: discovery.LaunchID, PID: discovery.PID, Port: discovery.Port, StreamPort: discovery.StreamPort, Token: discovery.Token, ServiceID: discovery.ServiceID, Epoch: discovery.Epoch, Build: discovery.BuildID, Protocol: 7}
+	info, err := inspectControllerOwner(modern)
+	if err != nil || !info.legacyNativeRecovery() {
+		return false, nil
+	}
+	if err := watch.current(); err != nil {
+		return true, err
+	}
+	if err := originalLock.current(); err != nil {
+		return true, err
+	}
+	hostedCount, err := legacyHostedRecoveryOnly(approved.Layout.RuntimePath)
+	if err != nil {
+		return false, nil
+	}
+	if live == "" || hostedCount == 0 {
+		if features.ActiveProcesses > 0 {
+			return false, nil
+		}
+		free, err := executionHostLockFree(root)
+		if err != nil || !free {
+			return false, nil
+		}
+	}
+	preserveHosted := hostedCount > 0
+	record := map[string]any{"schemaVersion": 1, "state": "RECOVERY_REQUESTED", "original": approved, "recovery": true}
+	if preserveHosted {
+		record["preserveHosted"] = true
+	}
+	if err := writeControllerLegacyJSON(root, "legacy-retirement.json", record); err != nil {
+		return true, err
+	}
+	if err := watch.terminate(); err != nil {
+		return true, err
+	}
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		terminal, err := watch.terminal()
+		if err != nil {
+			return true, err
+		}
+		if terminal {
+			break
+		}
+		if time.Now().After(deadline) || ctx.Err() != nil {
+			return true, errors.New("Original Legacy Controller Process Did Not Exit For Recovery")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if err := recoverControllerLegacy(root, helperDigest, approved, watch, originalLock, handoff, preserveHosted); err != nil {
+		return true, err
+	}
+	return true, nil
+}
+
+func legacyHostedRecoveryOnly(runtimeDir string) (int, error) {
+	directory := filepath.Join(runtimeDir, "controller-state", "processes")
+	if err := controllerPrivateRoot(directory); err != nil {
+		return 0, err
+	}
+	entries, err := os.ReadDir(directory)
+	if err != nil {
+		return 0, err
+	}
+	count := 0
+	for _, item := range entries {
+		if !strings.HasSuffix(item.Name(), ".json") {
+			continue
+		}
+		path := filepath.Join(directory, item.Name())
+		if err := controllerSecretPath(path); err != nil {
+			return 0, err
+		}
+		raw, err := readControllerBytes(path, 65536)
+		if err != nil {
+			return 0, err
+		}
+		var record struct {
+			Hosted json.RawMessage `json:"hosted"`
+		}
+		if err := json.Unmarshal(raw, &record); err != nil {
+			return 0, err
+		}
+		trimmed := strings.TrimSpace(string(record.Hosted))
+		if trimmed == "" || trimmed == "null" {
+			return 0, errors.New("Non-Hosted Process Requires Recovery")
+		}
+		count++
+	}
+	return count, nil
+}
+
+func executionHostLockFree(root string) (bool, error) {
+	path := filepath.Join(root, "execution.lock")
+	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+		return true, nil
+	} else if err != nil {
+		return false, err
+	}
+	unlock, err := controllerFileLockWait(path, false)
+	if err != nil {
+		if controllerFileLockBusy(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	unlock()
+	return true, nil
 }
 
 func stoppedControllerDiscovery(root string, layout *controllerAccountLayout, selected *controllerSelection) (*controllerLegacyDiscovery, error) {
@@ -135,7 +246,7 @@ func stoppedControllerDiscovery(root string, layout *controllerAccountLayout, se
 	return discovery, nil
 }
 
-func parkStoppedController(root, helperDigest string, layout *controllerAccountLayout, active *controllerRetirement, operation string, handoff func(func() error) error) error {
+func parkStoppedController(root, helperDigest string, layout *controllerAccountLayout, active *controllerRetirement, operation string, handoff func(func() error) error, preserveHosted bool) error {
 	if !controllerDigest(helperDigest) || !controllerActivationPattern.MatchString(operation) || active == nil || active.State != "ACTIVE" || !controllerRetirementChecksum(active) {
 		return errors.New("Original Controller Recovery Identity Is Invalid")
 	}
@@ -163,6 +274,9 @@ func parkStoppedController(root, helperDigest string, layout *controllerAccountL
 	if err != nil { return err }
 	arguments := controllerArguments(release, layout, manifest, launch)
 	arguments = append(arguments[:len(arguments)-1], "--park-recovery", layout.RuntimePath, active.RecordSHA256, operation)
+	if preserveHosted {
+		arguments = append(arguments, "--preserve-hosted")
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	command := exec.CommandContext(ctx, java, arguments...)

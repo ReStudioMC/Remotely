@@ -34,8 +34,9 @@ type controllerUpdate struct {
 	Pause       string                      `json:"pause,omitempty"`
 	Rollback    bool                        `json:"rollback,omitempty"`
 	Servers     *controllerUpdateServerPlan `json:"servers,omitempty"`
-	Next        *controllerSelection        `json:"next,omitempty"`
-	Live        bool                        `json:"live,omitempty"`
+	Next           *controllerSelection        `json:"next,omitempty"`
+	Live           bool                        `json:"live,omitempty"`
+	LegacyRecovery bool                        `json:"legacyRecovery,omitempty"`
 }
 
 func cmdControllerUpdate(args []string) {
@@ -138,7 +139,7 @@ func controllerUpdateAction(mode, digest, observation string, expires int64, cli
 		}
 		if previous != nil && previous.Phase == "PAUSED" && previous.Observation == update.Observation &&
 			previous.Manifest == digest && previous.Next != nil && !previous.Rollback {
-			update.Next, update.Live, update.Phase = previous.Next, previous.Live, "SWITCHING"
+			update.Next, update.Live, update.LegacyRecovery, update.Phase = previous.Next, previous.Live, previous.LegacyRecovery, "SWITCHING"
 		}
 	}
 	native, err := controllerUpdateExecutable(root, update.Manifest)
@@ -405,7 +406,7 @@ func advanceControllerUpdate(root string, update *controllerUpdate, persist func
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
-	selected, err := controllerUpdatePeer(root, update, update.Manifest, update.Build)
+	selected, err := controllerUpdatePeer(root, update, update.Manifest, update.Build, false)
 	if err != nil {
 		return err
 	}
@@ -440,7 +441,7 @@ func advanceLiveControllerUpdate(root string, update *controllerUpdate, persist 
 	if err := activateControllerUpdate(root, update, live); err != nil {
 		return err
 	}
-	if err := awaitControllerUpdateReady(update, update.Manifest, update.Build, update.Next.LaunchID); err != nil {
+	if err := awaitControllerUpdateReady(update, update.Manifest, update.Build, update.Next.LaunchID, update.LegacyRecovery && !update.Rollback); err != nil {
 		return err
 	}
 	update.Phase, update.Pause = "DONE", ""
@@ -448,7 +449,7 @@ func advanceLiveControllerUpdate(root string, update *controllerUpdate, persist 
 }
 
 func prepareLiveControllerUpdate(root string, update *controllerUpdate) error {
-	original, err := controllerUpdateOriginal(root, update)
+	original, info, err := controllerUpdateOriginalInfo(root, update)
 	if err != nil {
 		return err
 	}
@@ -526,7 +527,7 @@ func prepareLiveControllerUpdate(root string, update *controllerUpdate) error {
 	if err != nil {
 		return err
 	}
-	update.Next, update.Live = next, live
+	update.Next, update.Live, update.LegacyRecovery = next, live, info.legacyNativeRecovery()
 	return nil
 }
 
@@ -640,7 +641,7 @@ func restoreLiveControllerUpdate(root string, update *controllerUpdate, persist 
 		result["epoch"] == update.Original.Epoch {
 		return errors.New("The Original SSH Controller Could Not Reattach After Rollback")
 	}
-	if err := awaitControllerUpdateReady(update, previous.ManifestSHA256, previous.BuildID, ""); err != nil {
+	if err := awaitControllerUpdateReady(update, previous.ManifestSHA256, previous.BuildID, "", false); err != nil {
 		return err
 	}
 	update.Phase, update.Failure = "PAUSED", ""
@@ -648,9 +649,10 @@ func restoreLiveControllerUpdate(root string, update *controllerUpdate, persist 
 	return persist()
 }
 
-func awaitControllerUpdateReady(update *controllerUpdate, digest, build, launchID string) error {
+func awaitControllerUpdateReady(update *controllerUpdate, digest, build, launchID string, allowRecovery bool) error {
 	runtimeDir := update.Original.Layout.RuntimePath
-	deadline := time.Now().Add(30 * time.Second)
+	started := time.Now()
+	deadline := started.Add(30 * time.Second)
 	for {
 		discovery, err := readControllerDiscovery(runtimeDir)
 		if err != nil {
@@ -668,6 +670,12 @@ func awaitControllerUpdateReady(update *controllerUpdate, digest, build, launchI
 			return err
 		}
 		if info.Ready == "READY" {
+			return nil
+		}
+		if allowRecovery && info.Ready == "RECOVERY" && info.supportsNativeRecovery() &&
+			(strings.HasPrefix(info.Detail, "Original Native Execution Requires Recovery") ||
+				strings.HasPrefix(info.Detail, "Original Native Execution Start Requires Recovery")) &&
+			time.Since(started) >= 3*time.Second {
 			return nil
 		}
 		if time.Now().After(deadline) {
@@ -747,21 +755,26 @@ func activateControllerUpdate(root string, update *controllerUpdate, live string
 }
 
 func controllerUpdateOriginal(root string, update *controllerUpdate) (*controllerLegacyDiscovery, error) {
+	peer, _, err := controllerUpdateOriginalInfo(root, update)
+	return peer, err
+}
+
+func controllerUpdateOriginalInfo(root string, update *controllerUpdate) (*controllerLegacyDiscovery, *controllerRemoteInfo, error) {
 	prior, err := readControllerLegacyRetirement(root)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if prior != nil && prior.Original.OperationID == update.Original.OperationID && prior.State != "PREPARED" {
-		return nil, errors.New("The Original SSH Controller Has Already Started Retiring")
+		return nil, nil, errors.New("The Original SSH Controller Has Already Started Retiring")
 	}
-	peer, err := controllerUpdatePeer(root, update, update.Original.Modern.ManifestSHA256, update.Original.BuildID)
+	peer, info, err := controllerUpdatePeerInfo(root, update, update.Original.Modern.ManifestSHA256, update.Original.BuildID, true)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if peer.Epoch != update.Original.Epoch || peer.SHA256 != update.Original.DiscoverySHA256 || peer.PID != update.Original.Process.PID {
-		return nil, errors.New("The Original SSH Controller Changed Before The Update")
+		return nil, nil, errors.New("The Original SSH Controller Changed Before The Update")
 	}
-	return peer, nil
+	return peer, info, nil
 }
 
 func controllerUpdateSelectionRolledBack(root string, update *controllerUpdate) bool {
@@ -782,31 +795,36 @@ func launchOriginalControllerUpdate(root string, update *controllerUpdate) (*con
 	if err != nil || result["state"] != "READY" || result["buildId"] != previous.BuildID || result["serviceId"] != previous.ServiceID {
 		return nil, errors.New("The Original SSH Controller Could Not Resume After Rollback")
 	}
-	return controllerUpdatePeer(root, update, previous.ManifestSHA256, previous.BuildID)
+	return controllerUpdatePeer(root, update, previous.ManifestSHA256, previous.BuildID, false)
 }
 
-func controllerUpdatePeer(root string, update *controllerUpdate, digest, build string) (*controllerLegacyDiscovery, error) {
+func controllerUpdatePeer(root string, update *controllerUpdate, digest, build string, allowLegacyRecovery bool) (*controllerLegacyDiscovery, error) {
+	peer, _, err := controllerUpdatePeerInfo(root, update, digest, build, allowLegacyRecovery)
+	return peer, err
+}
+
+func controllerUpdatePeerInfo(root string, update *controllerUpdate, digest, build string, allowLegacyRecovery bool) (*controllerLegacyDiscovery, *controllerRemoteInfo, error) {
 	selected, err := readControllerSelection(root)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if selected == nil || selected.ManifestSHA256 != digest || selected.BuildID != build || selected.ServiceID != update.Original.Modern.ServiceID {
-		return nil, errors.New("The Selected SSH Controller Identity Changed")
+		return nil, nil, errors.New("The Selected SSH Controller Identity Changed")
 	}
 	peer, err := readControllerLegacyDiscovery(update.Original.Layout.RuntimePath)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if peer.BuildID != build || peer.ServiceID != selected.ServiceID || peer.Epoch != selected.Epoch || peer.LaunchID != selected.LaunchID || peer.Protocol != 7 {
-		return nil, errors.New("The SSH Controller Discovery Identity Changed")
+		return nil, nil, errors.New("The SSH Controller Discovery Identity Changed")
 	}
 	verified, err := readControllerDiscovery(update.Original.Layout.RuntimePath)
 	if err != nil || verified.PID != peer.PID || verified.Token != peer.Token || verified.Port != peer.Port {
-		return nil, errors.New("The SSH Controller Connection Identity Changed")
+		return nil, nil, errors.New("The SSH Controller Connection Identity Changed")
 	}
 	info, err := inspectControllerOwner(verified)
-	if err != nil || info.Ready != "READY" && info.Ready != "STARTING" {
-		return nil, errors.New("The SSH Controller Is Not Ready To Manage Servers")
+	if err != nil || info.Ready != "READY" && info.Ready != "STARTING" && !(allowLegacyRecovery && info.legacyNativeRecovery()) {
+		return nil, nil, errors.New("The SSH Controller Is Not Ready To Manage Servers")
 	}
-	return peer, nil
+	return peer, info, nil
 }

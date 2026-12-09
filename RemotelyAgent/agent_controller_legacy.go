@@ -74,6 +74,7 @@ type controllerLegacyRetirement struct {
 	Drain                       controllerLegacyDrain      `json:"drain"`
 	Shutdown                    *controllerLegacyShutdown  `json:"shutdown,omitempty"`
 	Recovery                    bool                       `json:"recovery,omitempty"`
+	PreserveHosted              bool                       `json:"preserveHosted,omitempty"`
 	ProcessTerminal             bool                       `json:"processTerminal"`
 	OriginalRuntimeLockAcquired bool                       `json:"originalRuntimeLockAcquired"`
 	Settlement                  *controllerRetirement      `json:"settlement,omitempty"`
@@ -508,9 +509,10 @@ func readControllerLegacyRetirement(root string) (*controllerLegacyRetirement, e
 		return nil, err
 	}
 	var header struct {
-		State    string `json:"state"`
-		Recovery bool `json:"recovery"`
-		Original struct {
+		State          string `json:"state"`
+		Recovery       bool   `json:"recovery"`
+		PreserveHosted bool   `json:"preserveHosted"`
+		Original       struct {
 			Kind string `json:"kind"`
 		} `json:"original"`
 	}
@@ -521,6 +523,9 @@ func readControllerLegacyRetirement(root string) (*controllerLegacyRetirement, e
 	idle := header.Original.Kind == "SOURCE_PROTOCOL6_IDLE"
 	if header.Recovery {
 		fields = append(fields, "recovery")
+		if header.PreserveHosted {
+			fields = append(fields, "preserveHosted")
+		}
 	} else if header.State != "PREPARED" {
 		if idle {
 			fields = append(fields, "shutdown")
@@ -685,6 +690,7 @@ func retireControllerLegacy(root, helperDigest string, account *controllerAccoun
 	var shutdown *controllerLegacyShutdown
 	idle := approved.Kind == "SOURCE_PROTOCOL6_IDLE"
 	recovery := false
+	preserveHosted := false
 	if prior != nil && prior.State != "TERMINAL" {
 		if !reflect.DeepEqual(prior.Original, *approved) {
 			return errors.New("Prepared Original Retirement Changed")
@@ -692,6 +698,7 @@ func retireControllerLegacy(root, helperDigest string, account *controllerAccoun
 		state, drain = prior.State, prior.Drain
 		shutdown = prior.Shutdown
 		recovery = prior.Recovery
+		preserveHosted = prior.PreserveHosted
 	}
 	gone, err := controllerOriginalProcessGone(approved.Process)
 	if err != nil {
@@ -746,7 +753,28 @@ func retireControllerLegacy(root, helperDigest string, account *controllerAccoun
 		}
 	}
 	if recovery {
-		if err := recoverControllerLegacy(root, helperDigest, approved, watch, originalLock, handoff); err != nil { return err }
+		resumed := false
+		if watch != nil && approved.Modern != nil && discovery != nil {
+			terminal, err := watch.terminal()
+			if err != nil {
+				return err
+			}
+			if !terminal {
+				var features controllerLegacyFeatures
+				if err := controllerLegacyRequest(ctx, discovery, http.MethodGet, "/features", nil, &features); err == nil &&
+					features.OK && features.Error == "" && features.BuildID == approved.BuildID &&
+					features.Protocol == approved.Protocol && features.MinimumProtocol == approved.MinimumProtocol {
+					handled, handleErr := retireStuckLegacyNativeRecovery(ctx, root, helperDigest, approved, discovery, features, watch, originalLock, handoff, live)
+					if handleErr != nil {
+						return handleErr
+					}
+					resumed = handled
+				}
+			}
+		}
+		if !resumed {
+			if err := recoverControllerLegacy(root, helperDigest, approved, watch, originalLock, handoff, preserveHosted); err != nil { return err }
+		}
 		state = "SHUTDOWN_REQUESTED"
 	}
 	if state == "PREPARED" {
@@ -819,6 +847,17 @@ func retireControllerLegacy(root, helperDigest string, account *controllerAccoun
 					if approved.Modern != nil && errors.As(err, &refusal) && refusal.Status == http.StatusConflict {
 						if err := watch.current(); err != nil {
 							return err
+						}
+						if refusal.Reason == "Update Is Pending. Original Native Execution Requires Recovery" ||
+							refusal.Detail == "Update Is Pending. Original Native Execution Requires Recovery" {
+							if handled, handleErr := retireStuckLegacyNativeRecovery(ctx, root, helperDigest, approved, discovery, features, watch, originalLock, handoff, live); handled || handleErr != nil {
+								if handleErr != nil {
+									return handleErr
+								}
+								recovery = true
+								state = "SHUTDOWN_REQUESTED"
+								break
+							}
 						}
 						return &controllerLegacyPending{Detail: refusal.Detail}
 					}

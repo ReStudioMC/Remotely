@@ -4,6 +4,8 @@
 build/
 
 RemotelyMod/env.properties
+/RemotelyAgent/RemotelyAgent
+/RemotelyAgent/RemotelyAgent.exe
 out/
 classes/
 

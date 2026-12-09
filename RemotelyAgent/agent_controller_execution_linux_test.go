@@ -21,6 +21,66 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+func TestExecutionObserveReplacesAnExpiredReplyDeadline(t *testing.T) {
+	watch, err := observeControllerProcess(int64(os.Getpid()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer watch.close()
+	host, err := newExecutionHost(nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	host.owner = &executionOwner{watch: watch}
+	host.grant = "fixture"
+	path := filepath.Join(t.TempDir(), "execution.sock")
+	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	client, err := net.DialUnix("unix", nil, listener.Addr().(*net.UnixAddr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	if err := client.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	server, err := listener.AcceptUnix()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	if err := server.SetWriteDeadline(time.Now().Add(-time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	active := make(chan struct{}, 1)
+	active <- struct{}{}
+	go serveExecutionConnection(server, host, active, &executionTransportLog{last: make(map[string]time.Time)})
+	if err := writeExecutionFrame(client, executionRequest{Action: "observe", Host: host.id, Grant: host.grant}); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil := time.Now().Add(time.Second)
+	for {
+		host.mu.Lock()
+		waiting := host.observing
+		host.mu.Unlock()
+		if waiting {
+			break
+		}
+		if time.Now().After(waitUntil) {
+			t.Fatal("observer did not enter the long poll")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	host.changed()
+	var reply executionReply
+	if err := readExecutionFrame(client, &reply); err != nil || reply.Error != "" || reply.Revision != 1 {
+		t.Fatalf("observation did not write after its old deadline: %+v, %v", reply, err)
+	}
+}
+
 func TestScopedExecutionAuthorityRecognizesPackagedJavaOwner(t *testing.T) {
 	rawPID := os.Getenv("RESTUDIO_TEST_SCOPED_EXECUTION_PID")
 	if rawPID == "" {
@@ -42,7 +102,7 @@ func TestScopedExecutionAuthorityRecognizesPackagedJavaOwner(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	originalGrant, err := host.admit(pid)
+	originalGrant, _, err := host.admit(pid)
 	if err != nil || originalGrant == "" {
 		t.Fatalf("packaged owner admission failed: %v", err)
 	}
@@ -54,7 +114,7 @@ func TestScopedExecutionAuthorityRecognizesPackagedJavaOwner(t *testing.T) {
 	if err := owner.scoped.current(pid); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := host.admit(os.Getpid()); err == nil {
+	if _, _, err := host.admit(os.Getpid()); err == nil {
 		t.Fatal("unrelated native peer admitted")
 	}
 	t.Logf("verified %s PID %d kernel start %s v4 artifact %s ACTIVE epoch %s", authority.scope, pid, owner.watch.identity().Start,
@@ -68,7 +128,7 @@ func TestScopedExecutionAuthorityRecognizesPackagedJavaOwner(t *testing.T) {
 		if ended, err := owner.watch.terminal(); err != nil || !ended || owner.scoped.current(pid) == nil {
 			t.Fatal("original owner was not retired and revoked")
 		}
-		nextGrant, err := host.admit(nextPID)
+		nextGrant, _, err := host.admit(nextPID)
 		if err != nil || nextGrant == "" || nextGrant == originalGrant {
 			t.Fatalf("packaged successor admission failed: %v", err)
 		}
@@ -567,5 +627,386 @@ func verifyScopedRevocation(t *testing.T, root string, host *executionHost, pid 
 		if reply := call(request); reply.Error != "Scoped Execution Authority Changed" {
 			t.Fatalf("retired live scoped owner can still %s: %s", operation, reply.Error)
 		}
+	}
+}
+
+func TestExecutionHostFencesRejectedStartAndProvesAbsentReservations(t *testing.T) {
+	var startCalls atomic.Int32
+	var allowStart atomic.Bool
+	host, err := newExecutionHost(func(pid int) (*executionOwner, error) {
+		watch, err := observeControllerProcess(int64(pid))
+		if err != nil {
+			return nil, err
+		}
+		return &executionOwner{service: "svc", epoch: "epoch-1", watch: watch}, nil
+	}, func(request executionRequest) (*executionProcess, error) {
+		startCalls.Add(1)
+		if !allowStart.Load() {
+			return nil, errors.New("Working Directory Does Not Exist")
+		}
+		return &executionProcess{
+			status: executionStatus{
+				ProcessID:   request.ProcessID,
+				Generation:  request.Generation,
+				OperationID: request.OperationID,
+				PID:         os.Getpid(),
+				Start:       "fixture-start",
+				Session:     os.Getpid(),
+				Phase:       executionReleased,
+				Released:    true,
+				NextInput:   1,
+			},
+			release: func() (bool, error) { return true, nil },
+			forget:  func() error { return nil },
+		}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if host.owner != nil {
+			host.owner.close()
+		}
+	}()
+	pid := os.Getpid()
+	grantReply := host.handle(pid, executionRequest{Action: "grant"})
+	if grantReply.Error != "" || grantReply.Grant == "" {
+		t.Fatalf("grant failed: %+v", grantReply)
+	}
+	op1, err := controllerUUID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	op2, err := controllerUUID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	op3, err := controllerUUID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := &executionSpec{Directory: t.TempDir(), Witness: "w", Command: []string{"/bin/true"}}
+	rejected := host.handle(pid, executionRequest{
+		Action: "start", Host: host.id, Grant: grantReply.Grant,
+		ProcessID: "remotely-server:alpha", Generation: 1, OperationID: op1, Start: spec,
+	})
+	if !rejected.Rejected || rejected.Error != "Working Directory Does Not Exist" || startCalls.Load() != 1 {
+		t.Fatalf("expected fenced pre-creation rejection: %+v calls=%d", rejected, startCalls.Load())
+	}
+	allowStart.Store(true)
+	duplicate := host.handle(pid, executionRequest{
+		Action: "start", Host: host.id, Grant: grantReply.Grant,
+		ProcessID: "remotely-server:alpha", Generation: 1, OperationID: op1, Start: spec,
+	})
+	if !duplicate.Rejected || duplicate.Error != "Working Directory Does Not Exist" || startCalls.Load() != 1 {
+		t.Fatalf("fenced rejected operation must not execute on retry: %+v calls=%d", duplicate, startCalls.Load())
+	}
+	status := host.handle(pid, executionRequest{
+		Action: "status", Host: host.id, Grant: grantReply.Grant,
+		ProcessID: "remotely-server:alpha", Generation: 1, OperationID: op1,
+	})
+	if !status.Rejected || status.Error != "Working Directory Does Not Exist" {
+		t.Fatalf("status did not report recorded rejection: %+v", status)
+	}
+	absent := host.handle(pid, executionRequest{
+		Action: "reject-absent", Host: host.id, Grant: grantReply.Grant,
+		ProcessID: "remotely-server:alpha", Generation: 1, OperationID: op2,
+	})
+	if absent.Error != "" || !absent.Rejected || absent.Process != nil {
+		t.Fatalf("reject-absent did not fence unadmitted operation: %+v", absent)
+	}
+	late := host.handle(pid, executionRequest{
+		Action: "start", Host: host.id, Grant: grantReply.Grant,
+		ProcessID: "remotely-server:alpha", Generation: 1, OperationID: op2, Start: spec,
+	})
+	if !late.Rejected || startCalls.Load() != 1 {
+		t.Fatalf("late start after reject-absent executed unexpectedly: %+v calls=%d", late, startCalls.Load())
+	}
+	admitted := host.handle(pid, executionRequest{
+		Action: "start", Host: host.id, Grant: grantReply.Grant,
+		ProcessID: "remotely-server:alpha", Generation: 2, OperationID: op3, Start: spec,
+	})
+	if admitted.Error != "" || admitted.Rejected || admitted.Process == nil || startCalls.Load() != 2 {
+		t.Fatalf("fresh operation above rejected floor should succeed: %+v calls=%d", admitted, startCalls.Load())
+	}
+}
+
+type fixtureProcessWatch struct {
+	info  controllerProcessIdentity
+	ended atomic.Bool
+}
+
+func (watch *fixtureProcessWatch) identity() controllerProcessIdentity { return watch.info }
+func (watch *fixtureProcessWatch) current() error {
+	if watch.ended.Load() {
+		return errors.New("Fixture Owner Exited")
+	}
+	return nil
+}
+func (watch *fixtureProcessWatch) terminal() (bool, error) { return watch.ended.Load(), nil }
+func (watch *fixtureProcessWatch) terminate() error {
+	watch.ended.Store(true)
+	return nil
+}
+func (watch *fixtureProcessWatch) close() {}
+
+func TestExecutionHostReportsGenerationFloorsAcrossOwnerHandoff(t *testing.T) {
+	firstPID := 10001
+	secondPID := 10002
+	firstWatch := &fixtureProcessWatch{info: controllerProcessIdentity{
+		Kind: "PROCESS_CONTROLLER", PID: int64(firstPID), AccountID: "uid:1000",
+		Start: "boot:1", Executable: "/usr/bin/java", ExecutableIdentity: "exec-1",
+		CommandSHA256: strings.Repeat("a", 64),
+	}}
+	secondWatch := &fixtureProcessWatch{info: controllerProcessIdentity{
+		Kind: "PROCESS_CONTROLLER", PID: int64(secondPID), AccountID: "uid:1000",
+		Start: "boot:2", Executable: "/usr/bin/java", ExecutableIdentity: "exec-2",
+		CommandSHA256: strings.Repeat("b", 64),
+	}}
+	exitZero := 0
+	host, err := newExecutionHost(func(pid int) (*executionOwner, error) {
+		if pid == firstPID {
+			return &executionOwner{service: "same-service", epoch: "epoch-1", watch: firstWatch}, nil
+		}
+		if pid == secondPID {
+			return &executionOwner{service: "same-service", epoch: "epoch-2", watch: secondWatch}, nil
+		}
+		return nil, errors.New("Unknown Fixture Peer")
+	}, func(request executionRequest) (*executionProcess, error) {
+		status := executionStatus{
+			ProcessID:   request.ProcessID,
+			Generation:  request.Generation,
+			OperationID: request.OperationID,
+			PID:         secondPID,
+			Start:       "fixture-start",
+			Session:     secondPID,
+			Phase:       executionReleased,
+			Released:    true,
+			NextInput:   1,
+		}
+		if request.ProcessID == "remotely-server:a" {
+			status.Phase = executionTerminal
+			status.Exit = &exitZero
+		}
+		return &executionProcess{
+			status:  status,
+			release: func() (bool, error) { return true, nil },
+			forget:  func() error { return nil },
+		}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if host.owner != nil {
+			host.owner.close()
+		}
+	}()
+	grant1 := host.handle(firstPID, executionRequest{Action: "grant"})
+	if grant1.Error != "" {
+		t.Fatalf("first grant failed: %+v", grant1)
+	}
+	spec := &executionSpec{Directory: t.TempDir(), Witness: "w", Command: []string{"/bin/true"}}
+	opA, _ := controllerUUID()
+	opB, _ := controllerUUID()
+	if reply := host.handle(firstPID, executionRequest{
+		Action: "start", Host: host.id, Grant: grant1.Grant,
+		ProcessID: "remotely-server:a", Generation: 2, OperationID: opA, Start: spec,
+	}); reply.Error != "" {
+		t.Fatalf("start A failed: %+v", reply)
+	}
+	if reply := host.handle(firstPID, executionRequest{
+		Action: "forget", Host: host.id, Grant: grant1.Grant,
+		ProcessID: "remotely-server:a", Generation: 2, OperationID: opA,
+	}); reply.Error != "" {
+		t.Fatalf("forget A failed: %+v", reply)
+	}
+	if reply := host.handle(firstPID, executionRequest{
+		Action: "start", Host: host.id, Grant: grant1.Grant,
+		ProcessID: "remotely-server:b", Generation: 3, OperationID: opB, Start: spec,
+	}); reply.Error != "" {
+		t.Fatalf("start B failed: %+v", reply)
+	}
+	listed := host.handle(firstPID, executionRequest{Action: "list", Host: host.id, Grant: grant1.Grant})
+	if listed.Error != "" || listed.GenerationFloors["remotely-server:a"] != 2 || listed.GenerationFloors["remotely-server:b"] != 3 {
+		t.Fatalf("list did not report both forgotten and active floors: %+v", listed)
+	}
+	firstWatch.ended.Store(true)
+	grant2 := host.handle(secondPID, executionRequest{Action: "grant"})
+	if grant2.Error != "" || grant2.GenerationFloors["remotely-server:a"] != 2 || grant2.GenerationFloors["remotely-server:b"] != 3 {
+		t.Fatalf("handoff grant lost stopped server generation floor: %+v", grant2)
+	}
+	opReused, _ := controllerUUID()
+	reused := host.handle(secondPID, executionRequest{
+		Action: "start", Host: host.id, Grant: grant2.Grant,
+		ProcessID: "remotely-server:a", Generation: 1, OperationID: opReused, Start: spec,
+	})
+	if !reused.Rejected {
+		t.Fatalf("expected reused generation 1 to be fenced-rejected: %+v", reused)
+	}
+	opNext, _ := controllerUUID()
+	next := host.handle(secondPID, executionRequest{
+		Action: "start", Host: host.id, Grant: grant2.Grant,
+		ProcessID: "remotely-server:a", Generation: 3, OperationID: opNext, Start: spec,
+	})
+	if next.Error != "" || next.Process == nil || next.Process.Generation != 3 {
+		t.Fatalf("next generation above floor should succeed: %+v", next)
+	}
+}
+
+func TestExecutionProcVisibleSupportsNamespacesHidepidAndStackedProc(t *testing.T) {
+	nestedStatus := []byte("Name:\tRemotelyAgent\nPid:\t17\nNSpid:\t42100\t17\n")
+	stackedHidepid := []byte(strings.Join([]string{
+		"25 1 0:21 / /proc rw,nosuid,nodev,noexec,relatime - proc proc rw",
+		"88 25 0:42 / /proc rw,nosuid,nodev,noexec,relatime - proc proc rw,hidepid=2",
+	}, "\n"))
+	if !executionProcVisibleData(nestedStatus, stackedHidepid, 17) {
+		t.Fatal("nested NSpid with stacked hidepid=2 /proc mount should be accepted")
+	}
+	invisibleMount := []byte("25 1 0:21 / /proc rw,relatime - proc proc rw,hidepid=invisible\n")
+	if !executionProcVisibleData(nestedStatus, invisibleMount, 17) {
+		t.Fatal("hidepid=invisible /proc mount should be accepted")
+	}
+	overriddenMount := []byte(strings.Join([]string{
+		"25 1 0:21 / /proc rw,relatime - proc proc rw",
+		"88 25 0:42 / /proc rw,relatime - tmpfs tmpfs rw",
+	}, "\n"))
+	if executionProcVisibleData(nestedStatus, overriddenMount, 17) {
+		t.Fatal("non-proc final /proc mount must be rejected")
+	}
+	if executionProcVisibleData(nestedStatus, stackedHidepid, 42100) {
+		t.Fatal("outer namespace PID must not match innermost self PID")
+	}
+	innerStat := []byte("17 (RemotelyAgent) S 1 17 17 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 4 0 98765 0 0\n")
+	outerStat := []byte("42100 (RemotelyAgent) S 1 42100 42100 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 4 0 98765 0 0\n")
+	otherStartStat := []byte("17 (RemotelyAgent) S 1 17 17 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 4 0 55555 0 0\n")
+	if !executionProcSelfMatches(innerStat, innerStat, 17) {
+		t.Fatal("matching inner /proc/self/stat and /proc/<pid>/stat should succeed")
+	}
+	if executionProcSelfMatches(outerStat, innerStat, 17) {
+		t.Fatal("ancestor-mounted /proc reporting outer PID in /proc/self/stat must be rejected")
+	}
+	if executionProcSelfMatches(innerStat, otherStartStat, 17) {
+		t.Fatal("mismatched /proc/self/stat vs /proc/<pid>/stat start ticks must be rejected")
+	}
+	if !executionProcVisible() {
+		t.Fatal("live host executionProcVisible() should succeed")
+	}
+}
+
+func TestRejectAbsentFloorSurvivesRejectionMapEviction(t *testing.T) {
+	ownerPID := 20001
+	watch := &fixtureProcessWatch{info: controllerProcessIdentity{
+		Kind: "PROCESS_CONTROLLER", PID: int64(ownerPID), AccountID: "uid:1000",
+		Start: "boot:1", Executable: "/usr/bin/java", ExecutableIdentity: "exec-1",
+		CommandSHA256: strings.Repeat("a", 64),
+	}}
+	var startCalls atomic.Int32
+	host, err := newExecutionHost(func(pid int) (*executionOwner, error) {
+		return &executionOwner{service: "svc", epoch: "epoch-1", watch: watch}, nil
+	}, func(request executionRequest) (*executionProcess, error) {
+		startCalls.Add(1)
+		return &executionProcess{
+			status: executionStatus{
+				ProcessID:   request.ProcessID,
+				Generation:  request.Generation,
+				OperationID: request.OperationID,
+				PID:         ownerPID,
+				Start:       "fixture-start",
+				Session:     ownerPID,
+				Phase:       executionReleased,
+				Released:    true,
+				NextInput:   1,
+			},
+			release: func() (bool, error) { return true, nil },
+			forget:  func() error { return nil },
+		}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	grantReply := host.handle(ownerPID, executionRequest{Action: "grant"})
+	if grantReply.Error != "" {
+		t.Fatalf("grant failed: %+v", grantReply)
+	}
+	op1, _ := controllerUUID()
+	absent := host.handle(ownerPID, executionRequest{
+		Action: "reject-absent", Host: host.id, Grant: grantReply.Grant,
+		ProcessID: "remotely-server:alpha", Generation: 1, OperationID: op1,
+	})
+	if absent.Error != "" || !absent.Rejected {
+		t.Fatalf("reject-absent failed: %+v", absent)
+	}
+	for i := 0; i < executionRejectedLimit+20; i++ {
+		floodOp, _ := controllerUUID()
+		_ = host.handle(ownerPID, executionRequest{
+			Action: "reject-absent", Host: host.id, Grant: grantReply.Grant,
+			ProcessID: "remotely-server:beta", Generation: uint64(i + 1), OperationID: floodOp,
+		})
+	}
+	spec := &executionSpec{Directory: t.TempDir(), Witness: "w", Command: []string{"/bin/true"}}
+	late := host.handle(ownerPID, executionRequest{
+		Action: "start", Host: host.id, Grant: grantReply.Grant,
+		ProcessID: "remotely-server:alpha", Generation: 1, OperationID: op1, Start: spec,
+	})
+	if !late.Rejected || startCalls.Load() != 0 {
+		t.Fatalf("delayed start for fenced generation must stay rejected after eviction: %+v calls=%d", late, startCalls.Load())
+	}
+	listed := host.handle(ownerPID, executionRequest{Action: "list", Host: host.id, Grant: grantReply.Grant})
+	if listed.GenerationFloors["remotely-server:alpha"] != 1 {
+		t.Fatalf("expected generation floor 1 for fenced process: %+v", listed.GenerationFloors)
+	}
+	op2, _ := controllerUUID()
+	next := host.handle(ownerPID, executionRequest{
+		Action: "start", Host: host.id, Grant: grantReply.Grant,
+		ProcessID: "remotely-server:alpha", Generation: 2, OperationID: op2, Start: spec,
+	})
+	if next.Error != "" || next.Process == nil || next.Process.Generation != 2 || startCalls.Load() != 1 {
+		t.Fatalf("next generation after fenced floor should succeed: %+v calls=%d", next, startCalls.Load())
+	}
+	op3, _ := controllerUUID()
+	rejectedWhileActive := host.handle(ownerPID, executionRequest{
+		Action: "start", Host: host.id, Grant: grantReply.Grant,
+		ProcessID: "remotely-server:alpha", Generation: 3, OperationID: op3, Start: spec,
+	})
+	if !rejectedWhileActive.Rejected {
+		t.Fatalf("start for gen 3 while gen 2 is active must be rejected: %+v", rejectedWhileActive)
+	}
+	for i := 0; i < executionRejectedLimit+20; i++ {
+		floodOp, _ := controllerUUID()
+		_ = host.handle(ownerPID, executionRequest{
+			Action: "reject-absent", Host: host.id, Grant: grantReply.Grant,
+			ProcessID: "remotely-server:beta", Generation: uint64(executionRejectedLimit + 50 + i), OperationID: floodOp,
+		})
+	}
+	exitZero := 0
+	host.mu.Lock()
+	host.process["remotely-server:alpha"].status.Phase = executionTerminal
+	host.process["remotely-server:alpha"].status.Exit = &exitZero
+	host.mu.Unlock()
+	if reply := host.handle(ownerPID, executionRequest{
+		Action: "forget", Host: host.id, Grant: grantReply.Grant,
+		ProcessID: "remotely-server:alpha", Generation: 2, OperationID: op2,
+	}); reply.Error != "" {
+		t.Fatalf("forget gen 2 failed: %+v", reply)
+	}
+	afterForget := host.handle(ownerPID, executionRequest{Action: "list", Host: host.id, Grant: grantReply.Grant})
+	if afterForget.GenerationFloors["remotely-server:alpha"] != 3 {
+		t.Fatalf("expected active-time rejected floor 3 to survive forget: %+v", afterForget.GenerationFloors)
+	}
+	lateGen3 := host.handle(ownerPID, executionRequest{
+		Action: "start", Host: host.id, Grant: grantReply.Grant,
+		ProcessID: "remotely-server:alpha", Generation: 3, OperationID: op3, Start: spec,
+	})
+	if !lateGen3.Rejected || startCalls.Load() != 1 {
+		t.Fatalf("delayed start for gen 3 must stay rejected after eviction and forget: %+v calls=%d", lateGen3, startCalls.Load())
+	}
+	op4, _ := controllerUUID()
+	gen4 := host.handle(ownerPID, executionRequest{
+		Action: "start", Host: host.id, Grant: grantReply.Grant,
+		ProcessID: "remotely-server:alpha", Generation: 4, OperationID: op4, Start: spec,
+	})
+	if gen4.Error != "" || gen4.Process == nil || gen4.Process.Generation != 4 || startCalls.Load() != 2 {
+		t.Fatalf("gen 4 above rejected floor 3 should succeed: %+v calls=%d", gen4, startCalls.Load())
 	}
 }
