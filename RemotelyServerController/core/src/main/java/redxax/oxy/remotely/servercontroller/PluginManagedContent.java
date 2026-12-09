@@ -43,7 +43,7 @@ import java.util.Set;
 final class PluginManagedContent extends PluginFeature {
     private static final Set<String> ROUTES = Set.of("catalog", "inventory", "directory", "icon", "install", "update", "enable", "remove",
             "install-world", "identify", "check-update", "check-updates", "dependency-version", "install-dependency", "repair-dependencies",
-            "groups", "save-groups", "update-all", "outcome");
+            "groups", "save-groups", "update-all", "outcome", "files-index");
     private final List<Route<?, ?>> routes;
     private final ControllerTrash trash;
     private final Consumer<String> diagnostics;

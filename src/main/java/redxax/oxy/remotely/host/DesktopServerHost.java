@@ -1592,7 +1592,7 @@ public final class DesktopServerHost implements ServerScreenHost {
         CollaborationGuestTarget shared = guest(value);
         if (shared != null) return shared.connectionInfo();
         Instance instance = instance(value);
-        if (controllerProxy(value)) {
+        if (controllerProxy(value, true)) {
             Async<String> address = Async.pending();
             application().execute(() -> {
                 try {
@@ -1772,18 +1772,18 @@ public final class DesktopServerHost implements ServerScreenHost {
     }
 
     @Override public boolean supportsReProxy(Object value) {
-        return controllerProxy(value) || reProxyTarget(value) != null;
+        return reProxyTarget(value) != null || controllerProxy(value, false);
     }
 
     @Override public boolean managedReProxy(Object value) {
-        return controllerProxy(value);
+        return controllerProxy(value, true);
     }
 
-    private boolean controllerProxy(Object value) {
+    private boolean controllerProxy(Object value, boolean create) {
         if (guest(value) != null) return ServerScreenHost.super.managedReProxy(value);
         Instance instance = instance(value);
         if (instance == null && value instanceof ServerModels.ClientServerView server) instance = resolve(server);
-        ServerBackend backend = instance == null ? null : instance.getBackend();
+        ServerBackend backend = instance == null ? null : create ? instance.getBackend() : instance.currentBackend();
         if (backend == null) return false;
         ControllerUiAccess access = backend.getFeature(ControllerUiAccess.class).orElse(null);
         if (access == null) return false;
@@ -2707,8 +2707,20 @@ public final class DesktopServerHost implements ServerScreenHost {
         CollaborationGuestTarget guest = guest(value);
         if (guest != null) return guest.configurationAccess();
         Instance instance = instance(value);
-        ServerBackend backend = instance == null ? null : instance.getBackend();
-        return backend == null ? ServerSettingsFeature.Access.NONE : backend.configurationAccess();
+        if (instance == null) return ServerSettingsFeature.Access.NONE;
+        ServerBackend current = instance.currentBackend();
+        if (current != null) return current.configurationAccess();
+        BackendConfig config = instance.getBackendConfig();
+        if (config == null || config.type == null || config.type.isBlank()) return ServerSettingsFeature.Access.NONE;
+        return switch (config.type.trim().toUpperCase(Locale.ROOT)) {
+            case "LOCAL", "SSH", "RESTUDIO" -> ServerSettingsFeature.Access.FILES;
+            case "CALAGOPUS", "CRAFTY" -> ServerSettingsFeature.Access.PROVIDER;
+            case "PTERO", "PTERODACTYL", "PANEL" -> ServerSettingsFeature.Access.NONE;
+            default -> {
+                ServerBackend backend = instance.getBackend();
+                yield backend == null ? ServerSettingsFeature.Access.NONE : backend.configurationAccess();
+            }
+        };
     }
 
     @Override
@@ -6672,6 +6684,13 @@ public final class DesktopServerHost implements ServerScreenHost {
         if (CollaborationComposition.isGuest(target)) return guest(target);
         Instance value = instance(target);
         return value == null ? null : value.getBackend();
+    }
+
+    @Override
+    public Object currentFileSourceOwner(Object target) {
+        if (CollaborationComposition.isGuest(target)) return guest(target);
+        Instance value = instance(target);
+        return value == null ? null : value.currentBackend();
     }
 
     @Override

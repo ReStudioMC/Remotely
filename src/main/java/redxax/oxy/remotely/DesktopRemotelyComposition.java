@@ -106,7 +106,7 @@ public final class DesktopRemotelyComposition {
         Path applicationDirectory = DesktopRemotelyPaths.appDir();
         Path flowDirectory = applicationDirectory.resolve("data").resolve("flow");
         OptionCatalogCache.install(DesktopReSyncStorage.fromKey(flowDirectory.resolve("option_catalog_cache.json")), new DesktopReSyncClock(), lane != null);
-        JvmTaskScheduler scheduler = new JvmTaskScheduler();
+        JvmTaskScheduler scheduler = new JvmTaskScheduler(Math.max(2, Math.min(4, Runtime.getRuntime().availableProcessors())));
         RemotelyComposition.Builder builder = RemotelyComposition.builder(host)
                 .startupMarker(StartupTiming::mark)
                 .application(RemotelyApplication.APP)

@@ -4,11 +4,15 @@ import restudio.rebase.collaboration.CapabilityCollaborationExecution;
 import restudio.rebase.collaboration.CollaborationWire;
 import restudio.rebase.backend.feature.ControllerUiAccess;
 import restudio.rebase.controller.ControllerBinding;
+import restudio.rebase.controller.ControllerCall;
 import restudio.rebase.controller.ControllerClient;
 import restudio.rebase.controller.ControllerClients;
 import restudio.rebase.controller.ControllerOperations;
 import restudio.rebase.controller.ControllerOwner;
+import restudio.rebase.controller.ControllerRequest;
 import restudio.rebase.controller.ControllerTransport;
+import restudio.rebase.content.ContentFileModels;
+import restudio.rebase.content.ContentFilePager;
 import restudio.rebase.content.ContentService;
 import restudio.rebase.trash.ControllerTrashView;
 
@@ -17,6 +21,7 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import restudio.rebase.backend.CapabilityDescriptor;
 import restudio.rebase.backend.CapabilityIds;
+import restudio.rebase.backend.FileIndex;
 import restudio.rebase.backend.FileSpace;
 import restudio.rebase.backend.RemoteFileSystemProvider;
 import restudio.rebase.backend.RemoteFileTransfer;
@@ -36,6 +41,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.UUID;
 import java.util.function.BiConsumer;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
@@ -57,6 +63,33 @@ public final class CollaborationFileSystem implements RemoteFileSystemProvider, 
     private final Set<Async<?>> transfers = new LinkedHashSet<>();
     private volatile boolean closed;
     private ControllerTrashView trash;
+    private final FileIndex index = new FileIndex() {
+        @Override public boolean searchAvailable() { return true; }
+
+        @Override public Async<Snapshot> snapshot(RemotePath root, int entries, int directories, boolean refresh) {
+            return Async.supply(() -> admittedIndexRoot(root)).thenCompose(selected -> {
+                ControllerBinding binding = target.controller().binding();
+                String revision = target.controller().revision(ContentService.FEATURE);
+                return ContentFilePager.snapshot(new ContentFileModels.IndexQuery(selected, entries, directories, refresh),
+                        request -> readIndex(root, binding, revision, request), () -> currentIndex(root, binding, revision));
+            });
+        }
+
+        @Override public Async<Snapshot> search(RemotePath root, String query, int limit) {
+            return Async.supply(() -> admittedIndexRoot(root)).thenCompose(selected -> {
+                ControllerBinding binding = target.controller().binding();
+                String revision = target.controller().revision(ContentService.FEATURE);
+                ContentFileModels.IndexQuery request = new ContentFileModels.IndexQuery(selected, limit, 2_048, false, "", "", query.strip());
+                return readIndex(root, binding, revision, request).thenApply(value -> {
+                    if (!request.query().equals(value.query()) || value.entries().size() > limit || !value.next().isEmpty() || !value.pages().isEmpty()) {
+                        throw new IllegalStateException("Shared File Search Result Is Invalid");
+                    }
+                    return new Snapshot(value.entries().stream().map(entry -> new Entry(entry.path(), entry.directory())).toList(),
+                            value.partial(), value.detail(), value.revision());
+                });
+            });
+        }
+    };
 
     @FunctionalInterface
     public interface DeviceDownloads {
@@ -162,6 +195,37 @@ public final class CollaborationFileSystem implements RemoteFileSystemProvider, 
     public List<RemotePath> roots() { return roots; }
     public RemoteFileSystemProvider scopeView() { return scopeView; }
     public RemotePath initialPath() { return roots.isEmpty() ? RemotePath.root() : roots.getFirst(); }
+    @Override public FileIndex fileIndex() {
+        String root = path(initialPath());
+        if (closed || !target.active() || !within("file.list", root) || !within("file.read", root)
+                || !target.controller().supports(ContentService.FEATURE)) return null;
+        return target.controllerTransport().supportsRoute(ContentService.FEATURE, "files-index") ? index : null;
+    }
+
+    private String admittedIndexRoot(RemotePath root) {
+        String selected = path(root);
+        if (closed || !target.active() || !within("file.list", selected) || !within("file.read", selected)) {
+            throw new SecurityException("File Is Outside Your Shared Scope");
+        }
+        return selected.substring(1);
+    }
+
+    private boolean currentIndex(RemotePath root, ControllerBinding binding, String revision) {
+        admittedIndexRoot(root);
+        return binding.equals(target.controller().binding()) && revision.equals(target.controller().revision(ContentService.FEATURE));
+    }
+
+    private Async<ContentFileModels.Index> readIndex(RemotePath root, ControllerBinding binding, String revision, ContentFileModels.IndexQuery request) {
+        if (!currentIndex(root, binding, revision)) return Async.failed(new SecurityException("Shared File Index Changed"));
+        ControllerRequest id = new ControllerRequest(binding.scope().requestNamespace(), UUID.randomUUID().toString());
+        return target.content().fileIndex(new ControllerCall<>(id, binding, revision, request)).thenApply(value -> {
+            if (!currentIndex(root, binding, revision) || value.entries().stream().anyMatch(entry -> !within("file.list", path(root.resolve(entry.path()))))) {
+                throw new SecurityException("Shared File Index Changed");
+            }
+            return value;
+        });
+    }
+
     @Override public String getMetadata(String key) {
         return switch (key) {
             case "type" -> "COLLABORATION";

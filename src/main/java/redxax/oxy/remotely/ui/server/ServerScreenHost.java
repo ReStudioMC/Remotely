@@ -151,6 +151,8 @@ public interface ServerScreenHost {
 
     default Object fileSourceOwner(Object target) { return application(); }
 
+    default Object currentFileSourceOwner(Object target) { return fileSourceOwner(target); }
+
     default void addFileSourceChangeListener(Runnable listener) {
     }
 
