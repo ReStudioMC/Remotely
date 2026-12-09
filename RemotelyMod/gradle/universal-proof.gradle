@@ -25,13 +25,20 @@ buildscript {
 }
 
 def loaders = ['fabric', 'neoforge']
-def targetVersions = subprojects.findAll { it.name ==~ /\d+(?:\.\d+){1,2}-(fabric|neoforge)/ }
+def targetVersions = subprojects.findAll { it.name ==~ /\d+(?:\.\d+){1,2}(?:-(?:snapshot|pre|rc)-\d+)?-(fabric|neoforge)/ }
         .sort { it.name }
-        .collectEntries { target -> [target.name, target.name.split('-', 2)] }
+        .collectEntries { target ->
+            int split = target.name.lastIndexOf('-')
+            [target.name, [target.name.substring(0, split), target.name.substring(split + 1)]]
+        }
 def targets = targetVersions.keySet()
 def versions = loaders.collectEntries { loader ->
     [loader, targetVersions.values().findAll { it[1] == loader }.collect { it[0] }.sort { version ->
-        version.tokenize('.').collect { it.padLeft(5, '0') }.join('.')
+        def parts = version.split('-')
+        def numeric = parts[0].tokenize('.')
+        String baseVersion = (0..2).collect { (it < numeric.size() ? numeric[it] : '0').padLeft(5, '0') }.join('.')
+        int stage = parts.length == 1 ? 3 : ['snapshot', 'pre', 'rc'].indexOf(parts[1])
+        baseVersion + ".${stage}." + (parts.length == 1 ? '0' : parts[2]).padLeft(5, '0')
     }]
 }
 def version = property('mod.version')
@@ -109,12 +116,17 @@ tasks.register('universalProof') {
             def fabric = zips[versions.fabric.last() + '-fabric']
             def neoForge = zips[versions.neoforge.last() + '-neoforge']
             def fabricInfo = json.parse(read(fabric, fabricMetadata), 'UTF-8')
+            def fabricVersions = versions.fabric.collectEntries { minecraft ->
+                def metadata = json.parse(read(zips[minecraft + '-fabric'], fabricMetadata), 'UTF-8')
+                [minecraft, metadata.depends.minecraft.replaceFirst(/^>=/, '')]
+            }
             def neoForgeInfo = new String(read(neoForge, neoForgeMetadata), 'UTF-8')
-            def onlyNewest = Pattern.quote("[${versions.neoforge.last()},)")
-            def versionRange = (neoForgeInfo =~ /(?m)^(versionRange[ \t]*=[ \t]*)"${onlyNewest}"[ \t]*$/)
+            def onlyNewest = Pattern.quote(versions.neoforge.last())
+            def versionRange = (neoForgeInfo =~ /(?m)^(versionRange[ \t]*=[ \t]*)"\[${onlyNewest}(?:\]|,\))"[ \t]*$/)
             if (!versionRange.find()) throw new GradleException('Missing Minecraft version range in NeoForge metadata')
             def supported = versions.neoforge.collect { "[${it}]" }.join(',')
             neoForgeInfo = versionRange.replaceFirst('$1"' + supported + '"')
+                    .replaceFirst(/(?m)^(modId="neoforge"\Rmandatory=true\RversionRange=)"[^"\r\n]+"$/, '$1"[1,)"')
                     .replace(mixinConfig, 'remotely.neoforge.mixins.json')
                     .replace('logoFile="assets/Remotely.png"', 'logoFile="assets/Remotely.png"\niconFile="assets/Remotely.png"')
             def fabricLibs = [:]
@@ -220,7 +232,8 @@ tasks.register('universalProof') {
                             int split = target.lastIndexOf('-')
                             String minecraft = target.substring(0, split)
                             String loader = target.substring(split + 1)
-                            index.append("${loader}.${minecraft}=${id}\n")
+                            String runtimeVersion = loader == 'fabric' ? fabricVersions[minecraft] : minecraft
+                            index.append("${loader}.${runtimeVersion}=${id}\n")
                             index.append("${id}.client=${variant.mixins.join(',')}\n")
                             if (loader == 'fabric') {
                                 String minimum = json.parse(read(zips[target], fabricMetadata), 'UTF-8').depends.fabricloader
@@ -272,7 +285,7 @@ tasks.register('universalProof') {
                                 fabricPaths.add(library.info)
                             }
                         }
-                        fabricInfo.depends.minecraft = versions.fabric
+                        fabricInfo.depends.minecraft = fabricVersions.values().toList()
                         fabricInfo.depends.fabricloader = json.parse(read(zips[versions.fabric.first() + '-fabric'], fabricMetadata), 'UTF-8').depends.fabricloader
                         fabricInfo.depends.java = '>=21'
                         def entrypoint = [bootstrapClass + '.FabricEntrypoint']
@@ -339,8 +352,48 @@ Map libraryEntries(byte[] bytes) {
 boolean sameLibrary(ZipFile first, String firstPath, ZipFile second, String secondPath) {
     def left = first.getEntry(firstPath)
     def right = second.getEntry(secondPath)
-    (left.size == right.size && left.crc == right.crc) ||
-            libraryEntries(read(first, firstPath)) == libraryEntries(read(second, secondPath))
+    if (left.size == right.size && left.crc == right.crc) return true
+    byte[] leftBytes = read(first, firstPath)
+    byte[] rightBytes = read(second, secondPath)
+    def leftEntries = libraryEntries(leftBytes)
+    def rightEntries = libraryEntries(rightBytes)
+    if (leftEntries == rightEntries) return true
+
+    String runtime = 'reproxy/rtc/runtime.zip'
+    if (!leftEntries.containsKey(runtime) || !rightEntries.containsKey(runtime)) return false
+    leftEntries.remove(runtime)
+    rightEntries.remove(runtime)
+    if (leftEntries != rightEntries) return false
+
+    def leftFiles = zipFiles(leftBytes)
+    def rightFiles = zipFiles(rightBytes)
+    return leftEntries.keySet().every { name -> Arrays.equals(leftFiles[name], rightFiles[name]) } &&
+            sameRtcRuntime(leftFiles[runtime], rightFiles[runtime])
+}
+
+boolean sameRtcRuntime(byte[] left, byte[] right) {
+    def leftJars = zipFiles(left, true)
+    def rightJars = zipFiles(right, true)
+    leftJars.keySet().toList() == rightJars.keySet().toList() && leftJars.every { name, bytes ->
+        if (Arrays.equals(bytes, rightJars[name])) return true
+        def leftFiles = zipFiles(bytes)
+        def rightFiles = zipFiles(rightJars[name])
+        return leftFiles.keySet() == rightFiles.keySet() && leftFiles.every { path, content -> Arrays.equals(content, rightFiles[path]) }
+    }
+}
+
+Map<String, byte[]> zipFiles(byte[] bytes, boolean filesOnly = false) {
+    def files = new LinkedHashMap<String, byte[]>()
+    new ZipInputStream(new ByteArrayInputStream(bytes)).withCloseable { input ->
+        for (def entry = input.nextEntry; entry != null; entry = input.nextEntry) {
+            if (entry.directory && !filesOnly) continue
+            if (entry.directory || files.putIfAbsent(entry.name, input.readAllBytes()) != null) {
+                throw new GradleException("Unexpected duplicate or directory archive entry: ${entry.name}")
+            }
+        }
+    }
+    if (files.isEmpty()) throw new GradleException('Nested archive contains no files')
+    files
 }
 
 void verifyEntry(List expected, long size, long crc, String path, String target) {
