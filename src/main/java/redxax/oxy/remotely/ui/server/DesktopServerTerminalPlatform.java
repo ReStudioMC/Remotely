@@ -23,6 +23,11 @@ import restudio.rebase.service.ServerJarInstallationService;
 import restudio.rebase.ui.widgets.TerminalTextDecoration;
 import restudio.rescreen.platform.input.ReMouseEvent;
 import restudio.rescreen.platform.Async;
+import restudio.rescreen.logging.LogSource;
+import restudio.rescreen.logging.LogTypes;
+import restudio.rescreen.logging.ReLog;
+import restudio.rescreen.logging.ReLogger;
+import restudio.rescreen.render.FrameSchedule;
 import restudio.rescreen.ui.core.ScreenManager;
 import restudio.rescreen.util.Notification;
 
@@ -36,12 +41,18 @@ import java.util.function.Consumer;
 public final class DesktopServerTerminalPlatform implements ServerTerminalPlatform {
     private static final long LOCAL_START_GATE_MS = 15_000;
     private static final long LOCAL_START_GATE_POLL_MS = 250;
+    private static final long LOCAL_ATTACH_MS = 15_000;
+    private static final long LOCAL_ATTACH_POLL_MS = 500;
 
     private final Instance instance;
     private ServerTerminal view;
     private volatile boolean attached;
     private volatile long attachment;
     private boolean localSessionAvailable;
+    private boolean readingLocalStatus;
+    private long localAttachDeadline;
+    private long nextLocalStatus;
+    private String localStatusFailure = "";
     private final AtomicBoolean localServerStartIssued = new AtomicBoolean();
     private final AtomicReference<String> localStartGateOperationId = new AtomicReference<>("");
     private final AtomicBoolean localLaunchAllowed = new AtomicBoolean();
@@ -115,6 +126,8 @@ public final class DesktopServerTerminalPlatform implements ServerTerminalPlatfo
         attachment++;
         attached = true;
         view = terminal;
+        readingLocalStatus = false;
+        resetLocalAttach();
         prepareGlyphs(terminal);
         long generation = attachment;
         stateListener = state -> applyState(terminal, state);
@@ -171,7 +184,24 @@ public final class DesktopServerTerminalPlatform implements ServerTerminalPlatfo
     @Override
     public void tick(ServerTerminal terminal, long now) {
         if (instance == null || !terminal.current()) return;
-        if (!isLocal()) {
+        if (isLocal()) {
+            if (terminal.isTerminalReady() || !terminal.platformDesiredRunning()) {
+                resetLocalAttach();
+                return;
+            }
+            if (localAttachDeadline == 0) localAttachDeadline = now + LOCAL_ATTACH_MS;
+            if (now >= localAttachDeadline) {
+                if (localAttachDeadline != Long.MAX_VALUE) {
+                    localAttachDeadline = Long.MAX_VALUE;
+                    localSessionAvailable = false;
+                    String detail = localStatusFailure.isEmpty() ? "The Local Server Terminal Did Not Respond" : localStatusFailure;
+                    notifyFailure(terminal, "Could Not Connect To The Local Server Terminal", detail);
+                }
+                return;
+            }
+            refreshLocalStatus(terminal);
+            FrameSchedule.deadline(Math.min(localAttachDeadline, Math.max(now + LOCAL_ATTACH_POLL_MS, nextLocalStatus)));
+        } else {
             if (!terminal.resourcesDue(now) || instance.currentBackend() == null) return;
             if (instance.getBackendConfig() != null && PteroBackend.isPanelType(instance.getBackendConfig().type)) {
                 instance.currentBackend().getFeature(ResourceUsageFeature.class).ifPresent(feature -> feature.getResources().exceptionally(failure -> null));
@@ -182,6 +212,7 @@ public final class DesktopServerTerminalPlatform implements ServerTerminalPlatfo
     @Override
     public void startRequested(ServerTerminal terminal) {
         localSessionAvailable = false;
+        resetLocalAttach();
         localServerStartIssued.set(false);
         localStartGateOperationId.set("");
         localLaunchAllowed.set(false);
@@ -310,19 +341,63 @@ public final class DesktopServerTerminalPlatform implements ServerTerminalPlatfo
     @Override
     public boolean connectionLost(ServerTerminal terminal, String reason) {
         if (instance == null || !isLocal()) return false;
-        refreshLocalStatus(terminal);
+        ScreenManager.getInstance().execute(() -> {
+            if (!attached || view != terminal || !terminal.current() || localAttachDeadline == Long.MAX_VALUE) return;
+            localSessionAvailable = false;
+            logLocalStatus(reason == null || reason.isBlank() ? "Waiting For The Local Server Terminal" : reason, null);
+            refreshLocalStatus(terminal);
+            FrameSchedule.deadline(Math.max(System.currentTimeMillis() + 1, nextLocalStatus));
+        });
         return true;
     }
 
+    private void resetLocalAttach() {
+        localAttachDeadline = 0;
+        nextLocalStatus = 0;
+        localStatusFailure = "";
+    }
+
     private void refreshLocalStatus(ServerTerminal terminal) {
+        long now = System.currentTimeMillis();
+        if (!attached || view != terminal || !terminal.current() || readingLocalStatus || now < nextLocalStatus || now >= localAttachDeadline && localAttachDeadline != 0) return;
+        readingLocalStatus = true;
+        nextLocalStatus = now + LOCAL_ATTACH_POLL_MS;
         long requestedAttachment = attachment;
-        Thread.ofVirtual().name("Remotely Local Status").start(() -> {
-            LocalServerControllerModels.StatusResponse status = LocalServerControllerClient.status(instance);
-            if (status == null || !status.ok || !status.knownSession) return;
-            ScreenManager.getInstance().execute(() -> {
-                if (attached && terminal.current() && attachment == requestedAttachment) applyLocalStatus(terminal, status);
-            });
-        });
+        Async.supplyAsync(() -> LocalServerControllerClient.status(instance)).whenComplete((status, failure) ->
+                ScreenManager.getInstance().execute(() -> {
+                    if (!attached || view != terminal || !terminal.current() || attachment != requestedAttachment) return;
+                    readingLocalStatus = false;
+                    if (localAttachDeadline == Long.MAX_VALUE) return;
+                    if (status == null || !status.ok || !status.knownSession) {
+                        if (!terminal.isTerminalReady() && terminal.platformDesiredRunning()) {
+                            logLocalStatus(status != null && status.error != null && !status.error.isBlank()
+                                    ? status.error : "Waiting For The Local Controller To Confirm The Server", status);
+                        }
+                        return;
+                    }
+                    boolean[] applied = {false};
+                    status.apply(instance, () -> {
+                        if (isStaleLocalControllerStatus(status)) return;
+                        applied[0] = true;
+                        applyAdmittedLocalStatus(terminal, status);
+                    });
+                    if (!applied[0] && !terminal.isTerminalReady() && terminal.platformDesiredRunning()) {
+                        logLocalStatus("Server Status Was Superseded Before Terminal Attachment", status);
+                    }
+                }));
+    }
+
+    private void logLocalStatus(String reason, LocalServerControllerModels.StatusResponse status) {
+        if (reason.equals(localStatusFailure)) return;
+        localStatusFailure = reason;
+        ReLogger logger = ReLog.logger(LogTypes.PROCESS_MANAGEMENT).source(LogSource.instance(instance.getInstanceId(), instance.getName()))
+                .component(DesktopServerTerminalPlatform.class).operation("Attach Local Terminal").with("reason", reason);
+        if (status != null) {
+            logger = logger.with("status", status.state).with("known", status.knownSession).with("inputAvailable", status.inputAvailable);
+            var observation = status.observation();
+            if (observation != null) logger = logger.with("epoch", observation.epoch()).with("generation", observation.generation()).with("revision", observation.revision());
+        }
+        logger.warn("Local Terminal Attachment Will Retry");
     }
 
     @Override
@@ -341,10 +416,8 @@ public final class DesktopServerTerminalPlatform implements ServerTerminalPlatfo
 
     private void applyState(ServerTerminal terminal, InstanceState state) {
         if (state == null || !terminal.current()) return;
-        if (isLocal()) {
-            refreshLocalStatus(terminal);
-        }
         terminal.acceptPlatformState(state.name());
+        if (isLocal()) ScreenManager.getInstance().execute(() -> refreshLocalStatus(terminal));
         if (state == InstanceState.RUNNING && canStartTerminalFromInstanceState(isLocal()) && !terminal.isTerminalReady()) {
             ScreenManager.getInstance().execute(() -> {
                 if (terminal.current() && !terminal.isTerminalReady()) {
@@ -583,7 +656,7 @@ public final class DesktopServerTerminalPlatform implements ServerTerminalPlatfo
 
     private static boolean hasManagedProcess(LocalServerControllerModels.StatusResponse status) {
         return status != null && status.ok && status.knownSession
-                && (status.pid > 0 || status.wrapperPid > 0 || status.serverPid > 0
+                && (status.inputAvailable || status.pid > 0 || status.wrapperPid > 0 || status.serverPid > 0
                 || status.pids != null && status.pids.stream().anyMatch(value -> value != null && value > 0));
     }
 

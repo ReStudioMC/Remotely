@@ -218,23 +218,32 @@ public final class DesktopCollaborationExecution extends CapabilityCollaboration
             Future<?> reader = Executors.STREAMS.submit(() -> {
                 long sequence = 0;
                 String epoch = null;
-                boolean replay = true;
+                long generation = 0;
+                long replayEnd = -1;
+                StringBuilder history = new StringBuilder();
                 try {
                     while (!closed.get() && !Thread.currentThread().isInterrupted()) {
                         var batch = LocalServerControllerClient.output(instance, sequence, 1000);
                         if (closed.get()) return;
                         if (!batch.status().controllerAvailable()) throw new IOException("Host Process Controller Is Unavailable");
-                        if (epoch != null && !epoch.equals(batch.status().epoch())) {
+                        if (epoch != null && (!epoch.equals(batch.status().epoch()) || history != null && generation != batch.status().generation())) {
                             sequence = 0;
                             epoch = batch.status().epoch();
-                            replay = true;
+                            generation = batch.status().generation();
+                            replayEnd = -1;
+                            history = new StringBuilder();
                             continue;
                         }
                         epoch = batch.status().epoch();
-                        StringBuilder history = replay ? new StringBuilder() : null;
+                        generation = batch.status().generation();
+                        if (history != null && replayEnd < 0) replayEnd = batch.status().nextOutputSequence() - 1;
                         for (var event : batch.events()) {
                             if (closed.get()) return;
                             if (event.sequence() <= sequence) continue;
+                            if (history != null && event.sequence() > replayEnd) {
+                                if (!history.isEmpty()) emit(output, history.toString(), closed);
+                                history = null;
+                            }
                             if (event.generation() == batch.status().generation()) {
                                 if (history == null) emit(output, event.text(), closed);
                                 else {
@@ -245,8 +254,10 @@ public final class DesktopCollaborationExecution extends CapabilityCollaboration
                             }
                             sequence = event.sequence();
                         }
-                        if (history != null && !history.isEmpty()) emit(output, history.toString(), closed);
-                        replay = false;
+                        if (history != null && (!batch.hasMore() || sequence >= replayEnd)) {
+                            if (!history.isEmpty()) emit(output, history.toString(), closed);
+                            history = null;
+                        }
                         if (batch.events().isEmpty() && !batch.status().state().isAlive()) Thread.sleep(1000);
                     }
                 } catch (Throwable problem) {
