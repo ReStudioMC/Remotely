@@ -32,11 +32,14 @@
     "jvmArgs": [
       "-Dfile.encoding=UTF-8",
       "-Djdk.nio.maxCachedBufferSize=262144",
-      "-Xms512m",
-      "-Xmx4G",
-      "-XX:MetaspaceSize=128m",
-      "-XX:CICompilerCount=3",
+      "-Xms64m",
+      "-Xmx4g",
+      "-XX:MinHeapFreeRatio=15",
+      "-XX:MaxHeapFreeRatio=30",
+      "-XX:G1PeriodicGCInterval=10000",
+      "-XX:ParallelGCThreads=4",
       "-XX:ConcGCThreads=2",
+      "-XX:CICompilerCount=2",
       "--enable-native-access=ALL-UNNAMED"
     ],
     "macosJvmArgs": [
