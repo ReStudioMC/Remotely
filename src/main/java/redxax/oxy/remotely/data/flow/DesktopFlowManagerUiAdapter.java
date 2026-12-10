@@ -1,14 +1,18 @@
 package redxax.oxy.remotely.data.flow;
 
 import com.google.gson.JsonElement;
+import redxax.oxy.remotely.RemotelyManager;
 import redxax.oxy.remotely.data.flow.world.WorldOperationResult;
 import redxax.oxy.remotely.flow.ui.DesktopGraphServerAction;
 import redxax.oxy.remotely.flow.ui.FlowEditorScreen;
 import redxax.oxy.remotely.flow.data.ReSyncResourceDragPayload;
 import redxax.oxy.remotely.host.ApplicationHost;
 import redxax.oxy.remotely.ui.server.PlayerManagementScreen;
+import restudio.rebase.Rebase;
 import restudio.rebase.capability.CapabilityPrincipal;
+import restudio.rebase.capability.WorldMapCapabilities;
 import restudio.rebase.instance.Instance;
+import restudio.rebase.localcontrol.LifecycleManager;
 import restudio.rebase.platform.jvm.JvmHttpClients;
 import restudio.rebase.platform.jvm.JvmHttpTransport;
 import restudio.rebase.restudio.ReStudio;
@@ -140,7 +144,14 @@ public final class DesktopFlowManagerUiAdapter implements FlowManagerUiAdapter {
     }
 
     private WorldMapSource worldMapSource(Object target, String worldName, WorldMapDataProvider live, String hostedId) {
-        if (hostedId.isBlank()) return new WorldMapSource(target, live);
+        if (hostedId.isBlank()) {
+            if (target instanceof Instance instance && instance.isServer() && LifecycleManager.isLocal(instance)
+                    && Rebase.get() instanceof RemotelyManager manager
+                    && manager.localOptionalFeatureAbsent(WorldMapCapabilities.FEATURE_ID)) {
+                new Notification("Saved World Map Unavailable", "Update The Local Controller To Read Saved Terrain", Notification.Type.WARN);
+            }
+            return new WorldMapSource(target, live);
+        }
         ReStudio studio = ReStudio.getInstance();
         ReStudio.ApiSession session = studio.apiSession();
         if (session == null) return new WorldMapSource(target, live);

@@ -59,6 +59,8 @@ import restudio.rebase.launcher.ControllerClientLaunches;
 import restudio.rebase.launcher.ClientLoaderQuery;
 import restudio.rebase.controller.ControllerBinding;
 import restudio.rebase.controller.ControllerCall;
+import restudio.rebase.controller.ControllerProducts;
+import restudio.rebase.controller.ControllerReady;
 import restudio.rebase.controller.ControllerRecovery;
 import restudio.rebase.controller.ControllerRequest;
 import restudio.rebase.controller.ControllerTransport;
@@ -358,6 +360,15 @@ public class RemotelyManager implements IRebaseManager, AutoCloseable {
         if (servicesClosed || servicesDraining || controllerProfile == null || controllerConnection == null
                 || !controllerConnection.isDone() || controllerConnection.isCompletedExceptionally()) return false;
         return controller.profileReady(controllerProfile);
+    }
+
+    public boolean localOptionalFeatureAbsent(String feature) {
+        try {
+            var info = controller.projection().snapshot().info();
+            return info.ready() == ControllerReady.READY && ControllerProducts.optionalFeatureAbsent(info, feature);
+        } catch (ControllerProjection.Unavailable pending) {
+            return false;
+        }
     }
 
     public CompletableFuture<DesktopControllerSession.TerminalServer> readyLocalServer(Instance instance) {

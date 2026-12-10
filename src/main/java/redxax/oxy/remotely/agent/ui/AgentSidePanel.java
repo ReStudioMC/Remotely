@@ -646,14 +646,14 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
         String connectionFailure = controls.connectionFailure(service, selectedProfile);
         boolean connecting = controls.connectionPending() || snapshot != null && snapshot.state() == AgentThread.State.CONNECTING;
         boolean savedRecovery = snapshot != null && session.recoveryAvailable();
-        String detail = !catalogReady ? catalogFailure : historyState != null && !historyReady ? historyState.detail() : !historyFailure.isBlank() ? historyFailure
+        String detail = service == null ? "The Agent Service Is Unavailable" : !catalogReady ? catalogFailure : historyState != null && !historyReady ? historyState.detail() : !historyFailure.isBlank() ? historyFailure
                 : !connectionFailure.isBlank() ? connectionFailure : snapshot != null ? snapshot.detail() : profile != null ? profile.title() : "Choose An Agent To Begin";
         boolean requires = !catalogReady || !historyReady || !historyFailure.isBlank() || !nextAttention.isEmpty() || connecting
                 || !connectionFailure.isBlank() || snapshot == null || snapshot.state() != AgentThread.State.READY;
         attention.setActive(service != null && !historyLoading && (!catalogReady ? availability.admission() == AgentServerRegistry.Admission.FAILED
                 : !connecting || savedRecovery || !nextAttention.isEmpty()));
         attention.setText(!catalogReady ? availability.admission() == AgentServerRegistry.Admission.FAILED ? "Retry Server Catalog" : "Loading Servers"
-                : service == null ? "Loading Agents" : historyLoading ? "Loading Conversations" : !historyReady ? "Retry Loading" : !historyFailure.isBlank() ? "Retry Saving"
+                : service == null ? "Agents Unavailable" : historyLoading ? "Loading Conversations" : !historyReady ? "Retry Loading" : !historyFailure.isBlank() ? "Retry Saving"
                 : savedRecovery ? "Continue With Saved Context" : !nextAttention.isEmpty() ? "Sign In" : connecting ? "Connecting"
                 : snapshot == null && selectedProfile == null ? "Choose Agent" : snapshot != null && snapshot.state() == AgentThread.State.DISCONNECTED && connectionFailure.isBlank() ? "Reconnect" : "Retry Connection");
         attention.setHint(detail);
@@ -927,6 +927,10 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
 
     private void chooseAgent() {
         if (closed || !assistant.showRegenButtons()) return;
+        if (assistant.service() == null) {
+            new Notification("Agents Unavailable", "The Agent Service Is Unavailable", Notification.Type.INFO);
+            return;
+        }
         setup("Agents");
         directory.firstOpen();
         directory.enter("Registry");
