@@ -36,7 +36,7 @@ final class AgentPackRow {
         return widget;
     }
 
-    void update(String title, String description, Mode selected, Mode effective, boolean editable, String reason) {
+    void update(String title, String description, Mode selected, Mode effective, boolean editable, String policy, String reason) {
         updating = true;
         try {
             if (choice.getSelectedItem() != selected) choice.setSelectedItem(selected);
@@ -45,9 +45,8 @@ final class AgentPackRow {
             choice.setHint(reason);
             widget.setName(title);
             widget.setMessage(title);
-            widget.setDescription(description);
-            widget.setHiddenText(effective == selected ? "" : "Works As " + label(effective));
-            widget.setHint(reason.isBlank() ? description : reason);
+            widget.setDescription(effective == selected ? description : policy);
+            widget.setHint(policy.isEmpty() ? reason : policy + ". " + reason);
         } finally {
             updating = false;
         }

@@ -691,21 +691,35 @@ public final class AgentSettingsController {
                 case PROFILE -> view.snapshot().profile().toggles();
                 case SESSION -> controls.session();
             };
-            Mode effective = controls.product().mode(pack.id()).intersect(view.snapshot().profile().toggles().mode(pack.id()))
-                    .intersect(controls.session().mode(pack.id()));
+            Mode product = controls.product().mode(pack.id());
+            Mode profile = view.snapshot().profile().toggles().mode(pack.id());
+            Mode conversation = controls.session().mode(pack.id());
+            Mode effective = product.intersect(profile).intersect(conversation);
             packRow.update(pack.title(), pack.summary(), values.mode(pack.id()), effective, true,
+                    featureScopes(effective, product, profile, conversation, null),
                     "Applies To " + scopeName(selectedScope) + ". Your Account Permissions And Agent Access Mode Still Apply");
             global.put(pack.id(), row("pack:" + pack.id(), packRow.widget()));
             if (chosenServer.isBlank()) continue;
             AgentPackRow localRow = targetPackRows.computeIfAbsent(pack.id(), id -> new AgentPackRow(pack.title(), mode -> changePack(id, mode, true)));
             Mode mode = serverPacks.mode(pack.id());
             localRow.update(pack.title(), pack.summary(), mode, effective.intersect(mode), localEditable,
+                    featureScopes(effective.intersect(mode), product, profile, conversation, mode),
                     localEditable ? "Applies Only To This Server" : "Share This Server With The Agent Before Changing Its Features");
             local.add(row("server-pack:" + pack.id(), localRow.widget()));
         }
         packList = global;
         targetPackList = List.copyOf(local);
         packStamp = stamp;
+    }
+
+    private static String featureScopes(Mode effective, Mode product, Mode profile, Mode conversation, Mode server) {
+        if (effective == Mode.ENABLED) return "";
+        List<String> scopes = new ArrayList<>();
+        if (product == effective) scopes.add("All Agents");
+        if (profile == effective) scopes.add("This Agent");
+        if (conversation == effective) scopes.add("This Conversation");
+        if (server == effective) scopes.add("This Server");
+        return AgentPackRow.label(effective) + " For " + String.join(", ", scopes);
     }
 
     private void renderCatalog() {
@@ -878,7 +892,7 @@ public final class AgentSettingsController {
             AgentContext captured = owner.context();
             List<AgentCapability> reads = view.catalog().entries().stream().filter(entry -> entry.targetId().equals(chosen.id()))
                     .map(EffectiveCapabilityCatalog.Entry::capability).filter(tool -> tool.effect() == AgentCapability.Effect.READ
-                            && Set.of(ServerAgentTools.OVERVIEW, ServerAgentTools.LOGS).contains(tool.pack()))
+                            && owner.toolEnabled(tool.id()) && Set.of(ServerAgentTools.OVERVIEW, ServerAgentTools.LOGS).contains(tool.pack()))
                     .filter(tool -> tool.requiredGrants().stream().noneMatch(grant -> view.catalog().capabilities().values().stream()
                             .anyMatch(other -> other.effect() != AgentCapability.Effect.READ && other.requiredGrants().contains(grant))))
                     .distinct().toList();
@@ -900,12 +914,12 @@ public final class AgentSettingsController {
                         List<AgentCapability> selected = reads.stream().filter(tool -> tool.pack().equals(ServerAgentTools.OVERVIEW) ? overview.getValue() : logs.getValue()).toList();
                         if (selected.isEmpty()) throw new IllegalStateException("Choose At Least One Read Capability");
                         AgentThread.Settings controls = owner.settings();
-                        AgentToggles product = controls.product();
+                        Map<String, Mode> productEdits = new LinkedHashMap<>();
                         AgentToggles profile = owner.snapshot().profile().toggles();
                         AgentToggles sessionPacks = controls.session();
                         AgentToggles local = controls.targetPacks().getOrDefault(chosen.id(), AgentToggles.ready());
                         for (String pack : selected.stream().map(AgentCapability::pack).distinct().toList()) {
-                            product = enableReviewedReads(product, pack);
+                            if (controls.product().mode(pack) == Mode.DISABLED) productEdits.put(pack, reviewedReadMode(pack));
                             profile = enableReviewedReads(profile, pack);
                             sessionPacks = enableReviewedReads(sessionPacks, pack);
                             local = enableReviewedReads(local, pack);
@@ -915,20 +929,15 @@ public final class AgentSettingsController {
                         Map<String, AgentToggles> targetPacks = new LinkedHashMap<>(controls.targetPacks());
                         targetPacks.put(chosen.id(), local);
                         closeDetails();
-                        owner.configure(owner.snapshot().profile().withToggles(profile), new AgentThread.Settings(controls.application(), controls.runtime(),
-                                product, sessionPacks, targets, targetPacks));
+                        owner.configure(owner.snapshot().profile(), new AgentThread.Settings(controls.application(), controls.runtime(),
+                                controls.product(), sessionPacks, targets, targetPacks));
                         for (String grant : selected.stream().flatMap(tool -> tool.requiredGrants().stream()).distinct().toList()) {
                             consent.grant(principal, chosen.id(), grant, true);
                         }
-                        Set<String> exact = owner.activeTools().stream().map(AgentCapability::id).collect(Collectors.toCollection(LinkedHashSet::new));
-                        exact.addAll(selected.stream().map(AgentCapability::id).toList());
-                        owner.activate(exact);
-                        saveToggles("product", product);
-                        persistPacks();
                         AgentProfile saved = service().directory().snapshot().profiles().get(owner.snapshot().profile().id());
                         if (saved == null) throw new IllegalStateException("Read Access Is Applied In This Conversation. The Saved Profile Is Unavailable");
                         AgentToggles committedProfile = profile;
-                        service().directory().save(saved.withToggles(committedProfile), service().directory().snapshot().saved().revision())
+                        service().directory().save(saved.withToggles(committedProfile), service().directory().snapshot().saved().revision(), productEdits)
                                 .whenComplete((ignored, failure) -> ScreenManager.getInstance().execute(() -> {
                                     if (!active || session != owner) return;
                                     new Notification.Builder().message(failure == null ? "Read Access Saved" : "Read Access Not Saved").description(failure == null
@@ -956,8 +965,10 @@ public final class AgentSettingsController {
 
     private static AgentToggles enableReviewedReads(AgentToggles toggles, String pack) {
         if (toggles.mode(pack) != Mode.DISABLED) return toggles;
-        return toggles.with(pack, pack.equals(ServerAgentTools.LOGS) ? Mode.ASK : Mode.ENABLED);
+        return toggles.with(pack, reviewedReadMode(pack));
     }
+
+    private static Mode reviewedReadMode(String pack) { return pack.equals(ServerAgentTools.LOGS) ? Mode.ASK : Mode.ENABLED; }
 
     private void renderApprovals() {
         List<AgentApproval> values = view == null ? List.of() : view.approvals();
@@ -1170,7 +1181,6 @@ public final class AgentSettingsController {
             AgentThread owner = requireSession();
             AgentThread.Settings current = owner.settings();
             AgentProfile profile = owner.snapshot().profile();
-            AgentToggles product = current.product();
             AgentToggles sessionPacks = current.session();
             Map<String, AgentToggles> targetPacks = new LinkedHashMap<>(current.targetPacks());
             Scope selectedScope = scope.getSelectedItem() == null ? Scope.PROFILE : scope.getSelectedItem();
@@ -1178,21 +1188,25 @@ public final class AgentSettingsController {
                 if (chosenServer.isBlank() || !current.targets().contains(chosenServer)) throw new IllegalStateException("Share This Server With The Agent First");
                 targetPacks.put(chosenServer, targetPacks.getOrDefault(chosenServer, AgentToggles.disabled()).with(pack, mode));
             } else switch (selectedScope) {
-                case PRODUCT -> product = product.with(pack, mode);
-                case PROFILE -> profile = profile.withToggles(profile.toggles().with(pack, mode));
+                case PRODUCT, PROFILE -> {
+                    var directory = service().directory();
+                    var saved = directory.snapshot();
+                    AgentProfile previous = saved.profiles().get(profile.id());
+                    if (previous == null) throw new IllegalStateException("Saved Profile Is Unavailable");
+                    AgentProfile next = selectedScope == Scope.PROFILE ? previous.withToggles(previous.toggles().with(pack, mode)) : previous;
+                    directory.save(next, saved.saved().revision(), selectedScope == Scope.PRODUCT ? Map.of(pack, mode) : Map.of())
+                            .whenComplete((ignored, failure) -> ScreenManager.getInstance().execute(() -> {
+                                if (failure != null && active) {
+                                    packStamp = null;
+                                    nextRefresh = 0;
+                                    Notification.error("Feature Access Not Saved", message(failure), failure);
+                                }
+                            }));
+                    return;
+                }
                 case SESSION -> sessionPacks = sessionPacks.with(pack, mode);
             }
-            owner.configure(profile, new AgentThread.Settings(current.application(), current.runtime(), product, sessionPacks, current.targets(), targetPacks));
-            saveToggles("product", product);
-            if (!server && selectedScope == Scope.PROFILE) {
-                AgentProfile saved = service().directory().snapshot().profiles().get(profile.id());
-                if (saved == null) throw new IllegalStateException("Saved Profile Is Unavailable");
-                service().directory().save(saved.withToggles(profile.toggles()), service().directory().snapshot().saved().revision())
-                        .whenComplete((ignored, failure) -> ScreenManager.getInstance().execute(() -> {
-                            if (failure != null && active) Notification.error("Profile Access Not Saved", message(failure), failure);
-                        }));
-            }
-            persistPacks();
+            owner.configure(profile, new AgentThread.Settings(current.application(), current.runtime(), current.product(), sessionPacks, current.targets(), targetPacks));
         });
     }
 
@@ -1210,12 +1224,6 @@ public final class AgentSettingsController {
                     current.product(), current.session(), selected, targetPacks));
         });
         serverStamp = null;
-    }
-
-    private void persistPacks() {
-        service().savePacks().whenComplete((ignored, failure) -> ScreenManager.getInstance().execute(() -> {
-            if (failure != null && active) Notification.error("Agent Preferences Not Saved", message(failure), failure);
-        }));
     }
 
     void retryFromPanel(String serverId) {
@@ -1411,10 +1419,6 @@ public final class AgentSettingsController {
 
     private AgentToggles readToggles(String scope) {
         return service().readPacks(scope);
-    }
-
-    private void saveToggles(String scope, AgentToggles values) {
-        service().writePacks(scope, values);
     }
 
     private PopupRow note(String id, String title, String detail) {
