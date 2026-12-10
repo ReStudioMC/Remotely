@@ -10,6 +10,7 @@ import static net.minecraft.resources.Identifier.fromNamespaceAndPath;
 import redxax.oxy.remotely.RemotelyClient;
 import redxax.oxy.remotely.adapters.MinecraftTextRendererAdapter;
 import redxax.oxy.remotely.adapters.ReScreenWrapper;
+import redxax.oxy.remotely.rematrix.mc.RematrixScale;
 import redxax.oxy.remotely.rematrix.mc.RematrixScreen;
 import restudio.rescreen.Main;
 import redxax.restudio.Remodel.minecraft.MinecraftRenderPlatform;
@@ -104,7 +105,14 @@ public class MinecraftApplicationHost extends ReScreenApplicationHost {
         private final ReInputState inputState = new MinecraftSdlInputState(mc, nativeInputMapper);
         //#else
         //$$ private final NativeInputMapper nativeInputMapper = new GlfwInputMapper();
+        //#if MC >= 1.21.6
+        //$$ private final ReInputState inputState = new GlfwInputState(MinecraftApplicationHost.this::windowHandle) {
+        //$$     @Override public double mouseX() { return RematrixScale.pointerX(mc); }
+        //$$     @Override public double mouseY() { return RematrixScale.pointerY(mc); }
+        //$$ };
+        //#else
         //$$ private final ReInputState inputState = new GlfwInputState(MinecraftApplicationHost.this::windowHandle);
+        //#endif
         //#endif
 
         @Override

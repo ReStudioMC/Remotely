@@ -9,6 +9,7 @@ import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import redxax.oxy.remotely.rematrix.mc.RematrixScale;
+import redxax.oxy.remotely.rematrix.mc.RematrixScreen;
 import redxax.oxy.remotely.util.InitializationManager;
 import restudio.rescreen.platform.input.ReInputEventFactory;
 import restudio.rescreen.platform.input.ReMouseEvent;
@@ -29,6 +30,10 @@ public interface GuiEventListenerMixin {
         }
         double sf = RematrixScale.managerInputScale(Minecraft.getInstance());
         ScreenManager manager = ScreenManager.getInstance();
+        if (this instanceof RematrixScreen) {
+            manager.mouseMoved(ReInputEventFactory.mouseEvent(this, manager.getCurrentScreen(), ReMouseEvent.Action.MOVED, mouseX * sf, mouseY * sf, -1, 0, 0, 0));
+            return;
+        }
         manager.mouseMovedPinnedInGame(ReInputEventFactory.mouseEvent(this, manager.getDesktopWindowsOverlay(), ReMouseEvent.Action.MOVED, mouseX * sf, mouseY * sf, -1, 0, 0, 0));
     }
 }

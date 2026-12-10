@@ -3,6 +3,7 @@ package redxax.oxy.remotely.host;
 
 import com.mojang.blaze3d.platform.InputConstants;
 import net.minecraft.client.Minecraft;
+import redxax.oxy.remotely.rematrix.mc.RematrixScale;
 import restudio.rescreen.platform.input.ReInputState;
 import restudio.rescreen.platform.input.ReKey;
 import restudio.rescreen.platform.input.ReModifierState;
@@ -40,22 +41,12 @@ public final class MinecraftSdlInputState implements ReInputState {
 
     @Override
     public double mouseX() {
-        //#if MC26_4 >= 7
-        //$$ var window = minecraft.getWindow();
-        //$$ return minecraft.mouseHandler.getScaledXPos(window) * window.getScreenWidth() / window.getGuiScaledWidth();
-        //#else
-        return minecraft.mouseHandler.xpos();
-        //#endif
+        return RematrixScale.pointerX(minecraft);
     }
 
     @Override
     public double mouseY() {
-        //#if MC26_4 >= 7
-        //$$ var window = minecraft.getWindow();
-        //$$ return minecraft.mouseHandler.getScaledYPos(window) * window.getScreenHeight() / window.getGuiScaledHeight();
-        //#else
-        return minecraft.mouseHandler.ypos();
-        //#endif
+        return RematrixScale.pointerY(minecraft);
     }
 }
 //#endif

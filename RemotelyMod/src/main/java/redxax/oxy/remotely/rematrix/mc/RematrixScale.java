@@ -2,6 +2,9 @@ package redxax.oxy.remotely.rematrix.mc;
 
 import com.mojang.blaze3d.platform.Window;
 import net.minecraft.client.Minecraft;
+//#if MC >= 1.21.6
+import net.minecraft.client.MouseHandler;
+//#endif
 import restudio.rescreen.config.Config;
 import restudio.rescreen.ui.core.ScreenManager;
 
@@ -22,6 +25,34 @@ public final class RematrixScale {
     static int viewportHeight(Window window) {
         return Math.min(window.getHeight(), (int) (window.getGuiScaledHeight() * window.getGuiScale()));
     }
+
+    public static double pointerX(Window window, double x) {
+        //#if MC >= 1.21.6
+        return MouseHandler.getScaledXPos(window, x) * window.getGuiScale();
+        //#else
+        //$$ return x;
+        //#endif
+    }
+
+    public static double pointerY(Window window, double y) {
+        //#if MC >= 1.21.6
+        return MouseHandler.getScaledYPos(window, y) * window.getGuiScale();
+        //#else
+        //$$ return y;
+        //#endif
+    }
+
+    //#if MC >= 1.21.6
+    public static double pointerX(Minecraft minecraft) {
+        Window window = minecraft.getWindow();
+        return minecraft.mouseHandler.getScaledXPos(window) * window.getGuiScale();
+    }
+
+    public static double pointerY(Minecraft minecraft) {
+        Window window = minecraft.getWindow();
+        return minecraft.mouseHandler.getScaledYPos(window) * window.getGuiScale();
+    }
+    //#endif
 
     public static void ensureConfigured(Minecraft minecraft) {
         if (initialized) {

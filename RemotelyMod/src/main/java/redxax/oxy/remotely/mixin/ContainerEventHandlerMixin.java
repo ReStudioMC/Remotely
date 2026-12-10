@@ -20,6 +20,7 @@ import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 import redxax.oxy.remotely.host.MinecraftMouseInput;
 import redxax.oxy.remotely.rematrix.mc.RematrixScale;
+import redxax.oxy.remotely.rematrix.mc.RematrixScreen;
 import redxax.oxy.remotely.util.InitializationManager;
 import restudio.rescreen.platform.input.ReInputEventFactory;
 import restudio.rescreen.platform.input.ReMouseEvent;
@@ -35,131 +36,129 @@ public interface ContainerEventHandlerMixin {
         return InitializationManager.isReady() && this instanceof Screen;
     }
 
+    @Unique
+    private boolean remotely$isNativeScreen() {
+        return remotely$isScreen() && !(this instanceof RematrixScreen);
+    }
+
     @Inject(method = "mouseClicked", at = @At("HEAD"), cancellable = true)
     //#if MC >= 1.21.9 || MC >= 26.1
     private void mouseClicked(MouseButtonEvent event, boolean bl, CallbackInfoReturnable<Boolean> cir) {
-        if (!remotely$isScreen()) {
+        if (!remotely$isNativeScreen()) {
             return;
         }
-        double sf = RematrixScale.managerInputScale(Minecraft.getInstance());
         if (remotely$mouseClickedNotification(event.x(), event.y(), event.button())) {
             cir.setReturnValue(true);
             return;
         }
-        ScreenManager manager = ScreenManager.getInstance();
-        if (manager.mouseClickedPinnedInGame(ReInputEventFactory.mouseEvent(this, manager.getDesktopWindowsOverlay(), ReMouseEvent.Action.PRESSED, event.x() * sf, event.y() * sf, MinecraftMouseInput.button(event.button()), remotely$currentModifiers(), 0, 0))) {
-            cir.setReturnValue(true);
-        }
     }
     //#else
     //$$ private void mouseClicked(double mouseX, double mouseY, int button, CallbackInfoReturnable<Boolean> cir) {
-    //$$     if (!remotely$isScreen()) {
+    //$$     if (!remotely$isNativeScreen()) {
     //$$         return;
     //$$     }
-    //$$     double sf = RematrixScale.managerInputScale(Minecraft.getInstance());
     //$$     if (remotely$mouseClickedNotification(mouseX, mouseY, button)) {
     //$$         cir.setReturnValue(true);
     //$$         return;
     //$$     }
+        //#if MC < 1.21.6
+    //$$     double sf = RematrixScale.managerInputScale(Minecraft.getInstance());
     //$$     ScreenManager manager = ScreenManager.getInstance();
     //$$     if (manager.mouseClickedPinnedInGame(ReInputEventFactory.mouseEvent(this, manager.getDesktopWindowsOverlay(), ReMouseEvent.Action.PRESSED, mouseX * sf, mouseY * sf, MinecraftMouseInput.button(button), remotely$currentModifiers(), 0, 0))) {
     //$$         cir.setReturnValue(true);
     //$$     }
+        //#endif
     //$$ }
     //#endif
 
     @Inject(method = "mouseReleased", at = @At("HEAD"), cancellable = true)
     //#if MC >= 1.21.9 || MC >= 26.1
     private void mouseReleased(MouseButtonEvent event, CallbackInfoReturnable<Boolean> cir) {
-        if (!remotely$isScreen()) {
+        if (!remotely$isNativeScreen()) {
             return;
         }
-        double sf = RematrixScale.managerInputScale(Minecraft.getInstance());
         if (remotely$mouseReleasedNotification(event.x(), event.y(), event.button())) {
             cir.setReturnValue(true);
             return;
         }
-        ScreenManager manager = ScreenManager.getInstance();
-        if (manager.mouseReleasedPinnedInGame(ReInputEventFactory.mouseEvent(this, manager.getDesktopWindowsOverlay(), ReMouseEvent.Action.RELEASED, event.x() * sf, event.y() * sf, MinecraftMouseInput.button(event.button()), remotely$currentModifiers(), 0, 0))) {
-            cir.setReturnValue(true);
-        }
     }
     //#else
     //$$ private void mouseReleased(double mouseX, double mouseY, int button, CallbackInfoReturnable<Boolean> cir) {
-    //$$     if (!remotely$isScreen()) {
+    //$$     if (!remotely$isNativeScreen()) {
     //$$         return;
     //$$     }
-    //$$     double sf = RematrixScale.managerInputScale(Minecraft.getInstance());
     //$$     if (remotely$mouseReleasedNotification(mouseX, mouseY, button)) {
     //$$         cir.setReturnValue(true);
     //$$         return;
     //$$     }
+        //#if MC < 1.21.6
+    //$$     double sf = RematrixScale.managerInputScale(Minecraft.getInstance());
     //$$     ScreenManager manager = ScreenManager.getInstance();
     //$$     if (manager.mouseReleasedPinnedInGame(ReInputEventFactory.mouseEvent(this, manager.getDesktopWindowsOverlay(), ReMouseEvent.Action.RELEASED, mouseX * sf, mouseY * sf, MinecraftMouseInput.button(button), remotely$currentModifiers(), 0, 0))) {
     //$$         cir.setReturnValue(true);
     //$$     }
+        //#endif
     //$$ }
     //#endif
 
     @Inject(method = "mouseDragged", at = @At("HEAD"), cancellable = true)
     //#if MC >= 1.21.9 || MC >= 26.1
     private void mouseDragged(MouseButtonEvent event, double deltaX, double deltaY, CallbackInfoReturnable<Boolean> cir) {
-        if (!remotely$isScreen()) {
+        if (!remotely$isNativeScreen()) {
             return;
         }
-        double sf = RematrixScale.managerInputScale(Minecraft.getInstance());
         if (remotely$mouseDraggedNotification(event.x(), event.y(), event.button(), deltaX, deltaY)) {
             cir.setReturnValue(true);
             return;
         }
-        ScreenManager manager = ScreenManager.getInstance();
-        if (manager.mouseDraggedPinnedInGame(ReInputEventFactory.mouseEvent(this, manager.getDesktopWindowsOverlay(), ReMouseEvent.Action.DRAGGED, event.x() * sf, event.y() * sf, MinecraftMouseInput.button(event.button()), remotely$currentModifiers(), deltaX * sf, deltaY * sf))) {
-            cir.setReturnValue(true);
-        }
     }
     //#else
     //$$ private void mouseDragged(double mouseX, double mouseY, int button, double deltaX, double deltaY, CallbackInfoReturnable<Boolean> cir) {
-    //$$     if (!remotely$isScreen()) {
+    //$$     if (!remotely$isNativeScreen()) {
     //$$         return;
     //$$     }
-    //$$     double sf = RematrixScale.managerInputScale(Minecraft.getInstance());
     //$$     if (remotely$mouseDraggedNotification(mouseX, mouseY, button, deltaX, deltaY)) {
     //$$         cir.setReturnValue(true);
     //$$         return;
     //$$     }
+        //#if MC < 1.21.6
+    //$$     double sf = RematrixScale.managerInputScale(Minecraft.getInstance());
     //$$     ScreenManager manager = ScreenManager.getInstance();
     //$$     if (manager.mouseDraggedPinnedInGame(ReInputEventFactory.mouseEvent(this, manager.getDesktopWindowsOverlay(), ReMouseEvent.Action.DRAGGED, mouseX * sf, mouseY * sf, MinecraftMouseInput.button(button), remotely$currentModifiers(), deltaX * sf, deltaY * sf))) {
     //$$         cir.setReturnValue(true);
     //$$     }
+        //#endif
     //$$ }
     //#endif
 
     @Inject(method = "mouseScrolled", at = @At("HEAD"), cancellable = true)
     //#if MC >= 1.20.3
     private void mouseScrolled(double mouseX, double mouseY, double horizontalAmount, double verticalAmount, CallbackInfoReturnable<Boolean> cir) {
-        if (!remotely$isScreen()) {
+        if (!remotely$isNativeScreen()) {
             return;
         }
-        double sf = RematrixScale.managerInputScale(Minecraft.getInstance());
         if (remotely$mouseScrolledNotification(mouseX, mouseY, verticalAmount)) {
             cir.setReturnValue(true);
             return;
         }
+        //#if MC < 1.21.6
+        //$$ double sf = RematrixScale.managerInputScale(Minecraft.getInstance());
         ScreenManager manager = ScreenManager.getInstance();
         if (manager.mouseScrolledPinnedInGame(ReInputEventFactory.scrollEvent(this, manager.getDesktopWindowsOverlay(), mouseX * sf, mouseY * sf, horizontalAmount, verticalAmount, remotely$currentModifiers()))) {
             cir.setReturnValue(true);
         }
+        //#endif
     }
     //#else
     //$$ private void mouseScrolled(double mouseX, double mouseY, double amount, CallbackInfoReturnable<Boolean> cir) {
-    //$$     if (!remotely$isScreen()) {
+    //$$     if (!remotely$isNativeScreen()) {
     //$$         return;
     //$$     }
-    //$$     double sf = RematrixScale.managerInputScale(Minecraft.getInstance());
     //$$     if (remotely$mouseScrolledNotification(mouseX, mouseY, amount)) {
     //$$         cir.setReturnValue(true);
     //$$         return;
     //$$     }
+    //$$     double sf = RematrixScale.managerInputScale(Minecraft.getInstance());
     //$$     ScreenManager manager = ScreenManager.getInstance();
     //$$     if (manager.mouseScrolledPinnedInGame(ReInputEventFactory.scrollEvent(this, manager.getDesktopWindowsOverlay(), mouseX * sf, mouseY * sf, 0.0, amount, remotely$currentModifiers()))) {
     //$$         cir.setReturnValue(true);
