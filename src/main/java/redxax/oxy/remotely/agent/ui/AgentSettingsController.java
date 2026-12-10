@@ -284,10 +284,9 @@ public final class AgentSettingsController {
     }
 
     List<PopupRow> approvalRows() {
-        try {
-            if (view == null || !current(view)) return List.of();
-            return approvalRows.values().stream().flatMap(value -> value.rows().stream()).toList();
-        } catch (RuntimeException unavailable) { return List.of(); }
+        if (approvalRows.isEmpty() || view == null || view.catalog() == null || !view.catalog().context().authority().current()) return List.of();
+        AgentClient owner = services.get();
+        return owner == service && owner.session() == session ? approvals.getRows() : List.of();
     }
 
 
@@ -346,6 +345,9 @@ public final class AgentSettingsController {
         activityRows.clear();
         activityStamp = null;
         approvalRows.values().forEach(AgentApprovalRow::close);
+        approvalRows.clear();
+        approvalStamp = List.of();
+        replaceRows(approvals, List.of(emptyApproval));
         taskRows.values().forEach(TaskRow::close);
     }
 
@@ -452,6 +454,7 @@ public final class AgentSettingsController {
             closeDetails();
             approvalRows.values().forEach(AgentApprovalRow::close);
             approvalRows.clear();
+            replaceRows(approvals, List.of(emptyApproval));
             taskRows.values().forEach(TaskRow::close);
             taskRows.clear();
             displayedCatalog = "";
@@ -972,23 +975,23 @@ public final class AgentSettingsController {
 
     private void renderApprovals() {
         List<AgentApproval> values = view == null ? List.of() : view.approvals();
-        if (values.equals(approvalStamp) && !approvalRows.isEmpty()) return;
-        Set<String> ids = values.stream().map(AgentApproval::id).collect(Collectors.toSet());
+        if (values.equals(approvalStamp)) return;
+        List<AgentApproval> pending = values.stream().filter(value -> value.state() == AgentApproval.State.PENDING).toList();
+        Set<String> ids = pending.stream().map(AgentApproval::id).collect(Collectors.toSet());
         approvalRows.entrySet().removeIf(entry -> {
             if (ids.contains(entry.getKey())) return false;
             entry.getValue().close();
             return true;
         });
         List<PopupRow> rows = new ArrayList<>();
-        for (AgentApproval approval : values) {
-            AgentThread owner = session;
-            AgentApprovalRow current = approvalRows.computeIfAbsent(approval.id(), ignored -> new AgentApprovalRow(approval,
-                    (id, answer) -> operate(() -> {
-                        if (requireSession() != owner || view == null || !current(view)) throw new IllegalStateException("Agent Session Changed");
-                        owner.answerApproval(id, answer);
-                    }), () -> screen, present));
-            current.update(approval);
-            if (approval.state() == AgentApproval.State.PENDING) rows.addAll(current.rows());
+        AgentThread owner = session;
+        for (AgentApproval approval : pending) {
+            AgentApprovalRow current = approvalRows.computeIfAbsent(approval.id(), ignored -> new AgentApprovalRow(approval, (id, answer) -> {
+                if (requireSession() != owner || !approval.invocation().context().authority().current()) throw new IllegalStateException("Agent Session Changed");
+                nextRefresh = 0;
+                return owner.answerApproval(id, answer);
+            }, present));
+            rows.addAll(current.rows());
         }
         replaceRows(approvals, rows.isEmpty() ? List.of(emptyApproval) : rows);
         approvalStamp = values;

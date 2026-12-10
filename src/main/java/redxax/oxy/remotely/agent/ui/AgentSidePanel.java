@@ -426,7 +426,8 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
         if (actions.getHeight() != rowHeight) actions.setHeight(rowHeight);
         int rows = 2 + (approvalsBox.isVisible() ? 1 : 0) + queuedRows.size();
         int gaps = (rows - 1) * padding;
-        int minimumApproval = approvalsBox.isVisible() ? 26 : 0;
+        int approvalContent = approvalsBox.isVisible() ? approvalsBox.calculateTotalHeight() + 2 * approvalsBox.getPadding() : 0;
+        int minimumApproval = Math.min(approvalContent, 72);
         int queueHeight = queuedRows.size() * 22;
         int minimumComposer = composer.minimumHeight();
         int budget = Math.max(available, gaps + 1 + minimumComposer + minimumApproval + queueHeight);
@@ -443,7 +444,7 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
         composer.setHeight(target);
         if (resized) composer.setAnimateLayout(true);
         int composerHeight = composer.getHeight();
-        int approvalHeight = approvalsBox.isVisible() ? Math.min(Math.min(200, budget / 3), remaining - composerHeight) : 0;
+        int approvalHeight = approvalsBox.isVisible() ? Math.min(approvalContent, Math.min(Math.max(minimumApproval, Math.min(200, budget / 3)), remaining - composerHeight)) : 0;
         if (approvalsBox.isVisible()) approvalsBox.setHeight(approvalHeight);
         int transcriptHeight = budget - gaps - composerHeight - approvalHeight - queueHeight;
         transcript.setViewportHeight(transcriptHeight);
@@ -567,7 +568,9 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
         List<PopupRow> pendingApprovals = new ArrayList<>(controls.approvalRows());
         pendingApprovals.addAll(connection.approvalRows());
         if (!pendingApprovals.equals(displayedApprovals)) {
-            boolean arrived = pendingApprovals.stream().anyMatch(row -> !displayedApprovals.contains(row));
+            boolean arrived = !screen.isSidePanelShown(panel) && pendingApprovals.stream()
+                    .filter(row -> row.id.startsWith("approval:") || row.id.startsWith("request:"))
+                    .anyMatch(row -> !displayedApprovals.contains(row));
             displayedApprovals = List.copyOf(pendingApprovals);
             approvals.bind("Approve Agent Actions", displayedApprovals);
             if (arrived) {
@@ -693,6 +696,7 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
         approvals.tick();
         if (approvals.revision() != approvalsRevision) {
             approvalsRevision = approvals.revision();
+            if (approvals.widgets().isEmpty()) approvalsBox.resetScroll();
             approvalsBox.replaceWidgetsFromIndex(0, approvals.widgets(), false);
         }
         mountWidgets();

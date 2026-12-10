@@ -3,121 +3,138 @@ package redxax.oxy.remotely.agent.ui;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import restudio.rebase.agent.AgentApproval;
+import restudio.rebase.agent.AgentCapability;
 import restudio.rebase.agent.PreparedInvocation;
 import restudio.rebase.ui.widgets.editor.CodeEditorWidget;
 import restudio.rebase.ui.widgets.editor.plugins.impl.DiffPlugin;
+import restudio.rescreen.platform.Async;
 import restudio.rescreen.render.TextRenderer;
-import restudio.rescreen.ui.core.Screen;
+import restudio.rescreen.theme.ThemeManager;
+import restudio.rescreen.ui.core.ScreenManager;
 import restudio.rescreen.ui.widgets.AnimatedButton;
 import restudio.rescreen.ui.widgets.MountableButtonWidget;
 import restudio.rescreen.ui.widgets.PopupWidget.PopupRow;
 import restudio.rescreen.ui.widgets.RowWidget;
+import restudio.rescreen.util.Notification;
 
-import java.util.List;
-import java.util.Map;
-import java.util.LinkedHashMap;
 import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
-import java.util.function.BiConsumer;
+import java.util.function.BiFunction;
 import java.util.function.Consumer;
-import java.util.function.Supplier;
 
 final class AgentApprovalRow {
-    private static final Gson JSON = new GsonBuilder().setPrettyPrinting().create();
-    private final BiConsumer<String, Boolean> decide;
-    private final MountableButtonWidget widget;
-    private final CodeEditorWidget exact = new CodeEditorWidget(0, 0, 300, 120);
-    private final CodeEditorWidget preview = new CodeEditorWidget(0, 0, 300, 160);
-    private final Map<Integer, DiffPlugin.LineType> diffLines = new LinkedHashMap<>();
-    private final PopupRow changes;
-    private final AnimatedButton deny = action("Deny", () -> answer(false));
-    private final AnimatedButton approve = action("Approve Once", () -> answer(true));
+    private static final Gson JSON = new GsonBuilder().setPrettyPrinting().disableHtmlEscaping().create();
+    private final BiFunction<String, Boolean, Async<Void>> decide;
+    private final Consumer<AgentForm> present;
+    private final MountableButtonWidget heading;
+    private final AnimatedButton primary;
+    private final AnimatedButton deny;
     private final List<PopupRow> rows;
+    private final String title;
     private AgentApproval approval;
+    private AgentForm review;
+    private boolean submitting;
 
-    AgentApprovalRow(AgentApproval approval, BiConsumer<String, Boolean> decide, Supplier<Screen> screens, Consumer<AgentForm> present) {
+    AgentApprovalRow(AgentApproval approval, BiFunction<String, Boolean, Async<Void>> decide, Consumer<AgentForm> present) {
+        this.approval = approval;
         this.decide = decide;
-        widget = new MountableButtonWidget.Builder(approval.invocation().capability().title()).build();
-        widget.setEnableHoverColors(false);
-        widget.setCursorHoverReactive(false);
-        widget.setAnimateLayout(false);
-        widget.entranceAnimationEnabled = false;
-        exact.setReadOnly(true);
-        exact.setActive(false);
-        exact.setWordWrap(true);
-        exact.setShowLineNumbers(false);
-        exact.setShowCursorLineHighlight(false);
-        exact.setAnimateLayout(false);
-        preview.setReadOnly(true);
-        preview.setMonospace(true);
-        preview.setWordWrap(false);
-        preview.setAnimateLayout(false);
-        preview.registerPlugin(new DiffPlugin(diffLines));
-        changes = new PopupRow.Builder("", preview).id("approval-diff:" + approval.id()).build();
-        RowWidget actions = new RowWidget.Builder().padding(4).addWidget(deny, approve).size(260, 18).animateLayout(false).entranceAnimation(false).build();
-        actions.setFixedWidth(deny, () -> TextRenderer.cachedWidth(deny.getMessage()) + 12);
-        actions.setFixedWidth(approve, () -> TextRenderer.cachedWidth(approve.getMessage()) + 12);
-        AnimatedButton label = new AnimatedButton.Builder().label("Exact Action").centered(false).transparent(true).enableHoverColors(false)
-                .animateElevation(false).animateLayout(false).entranceAnimation(false).size(100, 18).build();
-        label.setActive(false);
-        rows = List.of(new PopupRow.Builder("", widget).id("approval:" + approval.id()).build(),
-                new PopupRow.Builder("", label).id("approval-input-label:" + approval.id()).build(),
-                new PopupRow.Builder("", exact).id("approval-input:" + approval.id()).build(),
-                new PopupRow.Builder("", actions).id("approval-actions:" + approval.id()).build());
-        update(approval);
-    }
-
-    MountableButtonWidget widget() { return widget; }
-
-    List<PopupRow> rows() {
-        if (approval == null || approval.state() != AgentApproval.State.PENDING) return List.of();
-        if (diffLines.isEmpty()) return rows;
-        List<PopupRow> visible = new ArrayList<>(rows);
-        visible.add(1, changes);
-        return List.copyOf(visible);
-    }
-
-    void update(AgentApproval value) {
-        if (value.equals(approval)) return;
-        approval = value;
-        PreparedInvocation prepared = value.invocation();
-        AgentContent.Diff diff = AgentContent.diff(prepared.invocation().arguments());
-        diffLines.clear();
-        if (diff != null) diffLines.putAll(diff.lines());
-        preview.setText(diff == null ? "" : diff.text());
+        this.present = present;
+        PreparedInvocation prepared = approval.invocation();
         String target = prepared.target() == null ? "Application" : prepared.target().name().isBlank() ? prepared.target().id() : prepared.target().name();
-        widget.setName(prepared.capability().title());
-        widget.setDescription(target + " · " + title(prepared.capability().effect().name()) + " · " + title(prepared.capability().risk().name()) + " Risk");
-        widget.setHiddenText(prepared.approvalReason().isBlank() ? "Approve This Exact Action Once Or Deny It" : prepared.approvalReason());
+        title = prepared.capability().title() + " · " + target;
+        heading = new MountableButtonWidget.Builder(title).description(prepared.approvalReason()).onClick(this::review).build();
+        heading.setHint(prepared.capability().summary());
+        boolean needsReview = !prepared.invocation().arguments().isEmpty() || prepared.capability().effect() != AgentCapability.Effect.READ;
+        primary = action(needsReview ? "Review Action" : "Approve Once", needsReview ? this::review : () -> answer(true));
+        primary.setAccent(ThemeManager.getAccent("nice"));
+        deny = action("Deny", () -> answer(false));
+        RowWidget actions = new RowWidget.Builder().padding(4).size(240, 18).animateLayout(false).entranceAnimation(false).build();
+        actions.addWidget(primary);
+        actions.addWidget(deny);
+        actions.setFixedWidth(primary, () -> TextRenderer.cachedWidth(primary.getMessage()) + 12);
+        actions.setFixedWidth(deny, () -> TextRenderer.cachedWidth(deny.getMessage()) + 12);
+        if (!needsReview) {
+            AnimatedButton details = action("Details", this::review);
+            actions.addWidget(details);
+            actions.setFixedWidth(details, () -> TextRenderer.cachedWidth(details.getMessage()) + 12);
+        }
+        rows = List.of(new PopupRow.Builder("", heading).id("approval:" + approval.id()).build(),
+                new PopupRow.Builder("", actions).id("approval-actions:" + approval.id()).build());
+    }
+
+    List<PopupRow> rows() { return rows; }
+
+    private void review() {
+        if (approval == null || submitting) return;
+        PreparedInvocation prepared = approval.invocation();
+        AgentForm.Builder form = new AgentForm.Builder(title)
+                .addTitleAction("Approve Once", () -> answer(true), AgentForm.Role.PRIMARY)
+                .addTitleAction("Deny", () -> answer(false), AgentForm.Role.SECONDARY);
         List<String> details = new ArrayList<>();
+        details.add(title);
+        details.add(title(prepared.capability().effect().name()) + " · " + title(prepared.capability().risk().name()) + " Risk");
         details.add(prepared.capability().summary());
         if (!prepared.approvalReason().isBlank()) details.add(prepared.approvalReason());
         if (!prepared.invocation().expectedRevision().isBlank()) details.add("Expected Revision " + prepared.invocation().expectedRevision());
         if (!prepared.invocation().mutationId().isBlank()) details.add("Mutation " + prepared.invocation().mutationId());
-        if (!prepared.invocation().arguments().isEmpty()) {
-            details.add("Arguments");
-            details.add(JSON.toJson(prepared.invocation().arguments()));
+        var arguments = prepared.invocation().arguments();
+        if (!arguments.isEmpty()) details.add(JSON.toJson(arguments));
+        CodeEditorWidget exact = editor();
+        exact.setWordWrap(true);
+        exact.setText(String.join("\n\n", details));
+        form.addRow("exact", exact);
+        AgentContent.Diff diff = AgentContent.diff(arguments);
+        if (diff != null) {
+            CodeEditorWidget preview = editor();
+            preview.setMonospace(true);
+            preview.setWordWrap(false);
+            preview.registerPlugin(new DiffPlugin(diff.lines()));
+            preview.setText(diff.text());
+            form.addRow("diff", preview);
         }
-        exact.setText(String.join("\n", details));
-        exact.setHint("Accepted Actions Can Continue After Disconnect");
-        boolean pending = value.state() == AgentApproval.State.PENDING;
-        deny.setActive(pending);
-        approve.setActive(pending);
+        review = form.onClose(() -> review = null).build();
+        present.accept(review);
+    }
+
+    private static CodeEditorWidget editor() {
+        CodeEditorWidget editor = new CodeEditorWidget(0, 0, 280, 100);
+        editor.setReadOnly(true);
+        editor.setShowLineNumbers(false);
+        editor.setShowCursorLineHighlight(false);
+        return editor;
     }
 
     private void answer(boolean allowed) {
-        AgentApproval reviewed = approval;
-        if (reviewed == null || reviewed.state() != AgentApproval.State.PENDING) return;
-        decide.accept(reviewed.id(), allowed);
+        if (approval == null || submitting) return;
+        submitting = true;
+        primary.setActive(false);
+        deny.setActive(false);
+        heading.setDescription(allowed ? "Approving…" : "Denying…");
+        if (review != null) review.getTitleActions().forEach(action -> action.setActive(false));
+        Async<Void> decision;
+        try { decision = decide.apply(approval.id(), allowed); }
+        catch (RuntimeException failure) { decision = Async.failed(failure); }
+        decision.whenComplete((ignored, failure) -> ScreenManager.getInstance().execute(() -> {
+            if (approval == null) return;
+            if (failure == null) {
+                if (review != null) review.hide();
+                return;
+            }
+            submitting = false;
+            primary.setActive(true);
+            deny.setActive(true);
+            heading.setDescription(approval.invocation().approvalReason());
+            if (review != null) review.getTitleActions().forEach(action -> action.setActive(true));
+            Notification.error("Approval Decision Failed", failure);
+        }));
     }
 
     void close() {
         approval = null;
-        exact.setText("");
-        preview.setText("");
-        diffLines.clear();
+        if (review != null) review.hide();
+        primary.setActive(false);
         deny.setActive(false);
-        approve.setActive(false);
     }
 
     private static AnimatedButton action(String label, Runnable action) {

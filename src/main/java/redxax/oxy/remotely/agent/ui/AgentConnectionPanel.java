@@ -28,6 +28,7 @@ import restudio.rescreen.ui.widgets.AnimatedWidget;
 import restudio.rescreen.ui.widgets.DropDownWidget;
 import restudio.rescreen.ui.widgets.MountableButtonWidget;
 import restudio.rescreen.ui.widgets.PopupWidget.PopupRow;
+import restudio.rescreen.ui.widgets.RowWidget;
 import restudio.rescreen.ui.widgets.ToggleWidget;
 import restudio.rescreen.util.Notification;
 
@@ -588,89 +589,95 @@ final class AgentConnectionPanel {
         private Permission permission;
         private Binding binding;
         private AgentContent.Review review;
-        private boolean expanded;
+        private AgentForm form;
+        private boolean submitting;
         private final MountableButtonWidget heading = card("", "");
-        private final TextAreaWidget exact = new TextAreaWidget(0, 0, 300, 180);
-        private final CodeEditorWidget preview = new CodeEditorWidget(0, 0, 300, 180);
-        private final Map<Integer, DiffPlugin.LineType> diffLines = new LinkedHashMap<>();
-        private final PopupRow changes;
-        private final PopupRow header;
-        private final PopupRow payload;
-        private final AnimatedButton details = action("Review Action", () -> {
-            expanded = !expanded;
-            revision = -1;
-        });
-        private final PopupRow disclosure;
-        private final AnimatedButton cancel = action("Cancel", () -> answer(null, true));
-        private final PopupRow cancellation;
-        private final Map<String, AnimatedButton> buttons = new LinkedHashMap<>();
-        private final Map<String, PopupRow> options = new LinkedHashMap<>();
-        private List<PopupRow> rows = List.of();
+        private final AnimatedButton details = action("Review Action", this::open);
+        private final AnimatedButton cancel = action("Cancel", () -> answer(null));
+        private final List<PopupRow> rows;
+
         private PermissionRow(String id) {
-            exact.entranceAnimationEnabled = false;
-            exact.setAnimateLayout(false);
-            exact.setReadOnly(true);
-            exact.setWordWrap(true);
-            preview.setReadOnly(true);
-            preview.setMonospace(true);
-            preview.setWordWrap(false);
-            preview.setAnimateLayout(false);
-            preview.registerPlugin(new DiffPlugin(diffLines));
-            changes = row("diff:" + id, preview);
-            header = row("request:" + id, heading);
-            payload = row("exact:" + id, exact);
-            disclosure = row("details:" + id, details);
-            cancellation = row("cancel:" + id, cancel);
+            RowWidget actions = new RowWidget.Builder().padding(4).size(240, 18).addWidget(details, cancel).animateLayout(false).entranceAnimation(false).build();
+            actions.setFixedWidth(details, () -> TextRenderer.cachedWidth(details.getMessage()) + 12);
+            actions.setFixedWidth(cancel, () -> TextRenderer.cachedWidth(cancel.getMessage()) + 12);
+            rows = List.of(row("request:" + id, heading), row("request-actions:" + id, actions));
         }
+
         private void bind(Permission next, Binding bound, boolean connected) {
-            if (permission == null || !Objects.equals(permission.toolCall(), next.toolCall())) {
-                expanded = false;
-                review = AgentContent.review(next.toolCall());
-                exact.setText(review.text());
-                AgentContent.Diff diff = AgentContent.diff(next.toolCall());
-                diffLines.clear();
-                if (diff != null) diffLines.putAll(diff.lines());
-                preview.setText(diff == null ? "" : diff.text());
+            if (!next.equals(permission)) {
+                if (form != null) form.hide();
+                review = null;
             }
             permission = next;
             binding = bound;
             heading.setName(next.title());
             heading.setMessage(next.title());
-            heading.setDescription(next.agent().title() + " · " + next.detail() + " · " + next.reason());
-            details.setText(expanded ? "Hide Details" : "Review Action");
-            details.setWidth(TextRenderer.cachedWidth(details.getMessage()) + 10);
-            List<PopupRow> nextRows = new ArrayList<>(List.of(header, disclosure));
-            if (expanded) {
-                if (!diffLines.isEmpty()) nextRows.add(changes);
-                nextRows.add(payload);
-            }
-            for (AgentControls.Option option : next.options()) {
-                AnimatedButton button = buttons.computeIfAbsent(option.id(), ignored -> action(option.name(), () -> answer(option.id(), false)));
-                button.setText(option.name());
-                button.setWidth(TextRenderer.cachedWidth(option.name()) + 10);
-                boolean reject = option.kind().startsWith("reject");
-                boolean complete = next.complete() && review.complete();
-                button.setActive(bound.context() != null && connected && !option.kind().endsWith("_always") && (complete && expanded || reject));
-                button.setHint(!next.complete() ? next.reason() : !review.complete() ? "The Complete Action Cannot Be Displayed" : !expanded && !reject ? "Review The Action Before Approving" : option.kind());
-                nextRows.add(options.computeIfAbsent(option.id(), ignored -> row("option:" + next.id() + ":" + option.id(), button)));
-            }
-            buttons.keySet().retainAll(next.options().stream().map(AgentControls.Option::id).toList());
-            options.keySet().retainAll(buttons.keySet());
-            nextRows.add(cancellation);
-            cancel.setActive(bound.context() != null && connected);
-            rows = List.copyOf(nextRows);
+            heading.setDescription(submitting ? "Sending Decision…" : next.reason().isBlank() ? next.agent().title() : next.reason());
+            heading.setHint(next.detail());
+            details.setActive(!submitting && connected && bound.context() != null);
+            cancel.setActive(details.isActive());
         }
-        private void answer(String id, boolean cancelled) {
+
+        private void open() {
+            if (permission == null || submitting) return;
+            if (review == null) review = AgentContent.review(permission.toolCall());
+            TextAreaWidget exact = new TextAreaWidget(0, 0, 280, 100);
+            exact.setReadOnly(true);
+            exact.setWordWrap(true);
+            exact.setText(permission.detail() + (permission.reason().isBlank() ? "" : "\n\n" + permission.reason()) + "\n\n" + review.text());
+            AgentForm.Builder builder = new AgentForm.Builder(permission.title()).addRow("exact", exact);
+            AgentContent.Diff diff = AgentContent.diff(permission.toolCall());
+            if (diff != null) {
+                CodeEditorWidget preview = new CodeEditorWidget(0, 0, 280, 100);
+                preview.setReadOnly(true);
+                preview.setMonospace(true);
+                preview.setWordWrap(false);
+                preview.registerPlugin(new DiffPlugin(diff.lines()));
+                preview.setText(diff.text());
+                builder.addRow("diff", preview);
+            }
+            for (AgentControls.Option option : permission.options()) {
+                if (option.kind().endsWith("_always")) continue;
+                AnimatedButton button = action(option.name(), () -> answer(option.id()));
+                boolean allowed = option.kind().startsWith("reject") || permission.complete() && review.complete();
+                button.setActive(allowed);
+                if (!allowed) button.setHint(permission.reason().isBlank() ? "The Complete Action Cannot Be Displayed" : permission.reason());
+                builder.addRow("option:" + option.id(), button);
+            }
+            builder.addTitleAction("Cancel", () -> answer(null), AgentForm.Role.SECONDARY);
+            form = builder.onClose(() -> form = null).build();
+            present.accept(form);
+        }
+
+        private void answer(String id) {
             Binding captured = binding;
             Permission requested = permission;
-            if (captured == null || requested == null) return;
-            if (!cancelled) {
+            if (captured == null || requested == null || submitting) return;
+            if (id != null) {
                 AgentControls.Option option = requested.options().stream().filter(value -> value.id().equals(id)).findFirst().orElse(null);
-                if (option == null || option.kind().endsWith("_always") || !option.kind().startsWith("reject") && (!expanded || !requested.complete() || !review.complete())) return;
+                if (option == null || form == null || option.kind().endsWith("_always")
+                        || !option.kind().startsWith("reject") && (!requested.complete() || review == null || !review.complete())) return;
             }
-            run(captured.owner(), captured.context(), captured.generation(), captured.revision(), () -> captured.owner().answerPermission(captured.revision(), requested.id(), id));
+            submitting = true;
+            if (form != null) form.hide();
+            bind(requested, captured, true);
+            run(captured.owner(), captured.context(), captured.generation(), captured.revision(),
+                    () -> captured.owner().answerPermission(captured.revision(), requested.id(), id)).whenComplete((ignored, failure) -> {
+                if (failure != null && permission == requested) {
+                    submitting = false;
+                    revision = -1;
+                }
+            });
         }
-        private void retire() { binding = null; permission = null; review = null; exact.setText(""); preview.setText(""); diffLines.clear(); buttons.values().forEach(button -> button.setActive(false)); }
+
+        private void retire() {
+            binding = null;
+            permission = null;
+            review = null;
+            if (form != null) form.hide();
+            details.setActive(false);
+            cancel.setActive(false);
+        }
     }
 
     private void renderIntegrations(AgentThread owner, AgentControls.View controls) {

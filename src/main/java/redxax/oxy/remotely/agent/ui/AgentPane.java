@@ -18,13 +18,12 @@ import java.util.ArrayList;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.IntSupplier;
 
 final class AgentPane {
     private final Map<PopupRow, Fields> fields = new IdentityHashMap<>();
     private final Map<Widget, Boolean> admitted = new IdentityHashMap<>();
-    private final Map<PopupRow, Boolean> transientRows = new IdentityHashMap<>();
-    private final Map<Widget, Boolean> transientWidgets = new IdentityHashMap<>();
     private final IntSupplier width;
     private AgentForm form;
     private RowWidget formActions;
@@ -48,7 +47,7 @@ final class AgentPane {
         form = null;
         formRevision = Long.MIN_VALUE;
         this.title = title;
-        rows = values;
+        replaceRows(values);
         if (changed) reset = true;
         sync();
     }
@@ -67,7 +66,7 @@ final class AgentPane {
         }
         form.setVisible(true);
         title = value.getTitle();
-        rows = value.getRows();
+        replaceRows(value.getRows());
         formRevision = value.revision();
         if (changed) reset = true;
         sync();
@@ -79,27 +78,36 @@ final class AgentPane {
     void retire() {
         if (form != null) retireForm();
         form = null;
-        rows = List.of();
+        replaceRows(List.of());
         publish(List.of());
     }
 
     private void retireForm() {
         AgentForm previous = form;
         form = null;
-        forgetForm();
+        previous.getTitleActions().forEach(this::forget);
+        formActions = null;
         previous.hide();
     }
 
-    private void forgetForm() {
-        transientRows.keySet().forEach(fields::remove);
-        transientWidgets.keySet().forEach(admitted::remove);
-        transientRows.clear();
-        transientWidgets.clear();
+    private void replaceRows(List<PopupRow> next) {
+        if (rows.equals(next)) return;
+        Set<PopupRow> retained = Set.copyOf(next);
+        for (PopupRow row : rows) {
+            if (retained.contains(row)) continue;
+            fields.remove(row);
+            row.getWidgets().forEach(this::forget);
+        }
+        rows = next;
+    }
+
+    private void forget(Widget widget) {
+        admitted.remove(widget);
+        if (widget instanceof WidgetComposite composite) composite.getChildWidgets().forEach(this::forget);
     }
 
     private void admit(Widget widget) {
         if (admitted.putIfAbsent(widget, true) != null) return;
-        if (form != null) transientWidgets.put(widget, true);
         if (widget instanceof AnimatedWidget animated) {
             animated.setAnimateLayout(false);
             animated.entranceAnimationEnabled = false;
@@ -111,7 +119,6 @@ final class AgentPane {
     private void sync() {
         List<AnimatedWidget> next = new ArrayList<>();
         for (PopupRow row : rows) {
-            if (form != null) transientRows.put(row, true);
             if (!row.visible) continue;
             List<Widget> values = row.getWidgets();
             if (values.stream().noneMatch(Widget::isVisible)) continue;
@@ -175,7 +182,7 @@ final class AgentPane {
     void tick() {
         if (form != null && formRevision != form.revision()) {
             formRevision = form.revision();
-            rows = form.getRows();
+            replaceRows(form.getRows());
             title = form.getTitle();
         }
         sync();

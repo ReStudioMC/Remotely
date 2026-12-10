@@ -235,21 +235,22 @@ class AgentSessionTurnTest {
             assertEquals(JsonParser.parseString("{\"status\":\"SUCCEEDED\",\"data\":{\"revision\":\"2\"}}"), JsonParser.parseString(projected));
             var bridge = new SessionMcpBridge(session, TaskScheduler.unavailable());
             JsonObject gated = JsonParser.parseString("""
-                    {"calls":[{"name":"qa.echo","arguments":{"needsApproval":true}},{"name":"qa.echo","arguments":{}}]}
+                    {"calls":[{"name":"qa.echo","arguments":{"needsApproval":true}},{"name":"qa.echo","arguments":{"needsApproval":true,"name":"Second"}},{"name":"qa.echo","arguments":{}}]}
                     """).getAsJsonObject();
             var mixed = bridge.call("capabilities.batch", gated, new JsonObject());
+            assertFalse(mixed.isDone());
+            var approvals = session.approvals();
+            assertEquals(2, approvals.size());
+            assertEquals("Review This Read", approvals.getFirst().invocation().approvalReason());
+            session.answerApproval(approvals.getFirst().id(), true);
+            assertFalse(mixed.isDone());
+            session.answerApproval(approvals.getLast().id(), false);
             assertTrue(mixed.isDone());
             var items = JsonParser.parseString(mixed.value().value().getAsJsonArray("content").get(0).getAsJsonObject().get("text").getAsString())
                     .getAsJsonObject().getAsJsonObject("data").getAsJsonArray("results");
-            assertEquals("SUCCEEDED", items.get(1).getAsJsonObject().get("status").getAsString());
-            assertEquals("APPROVAL_REQUIRED", items.get(0).getAsJsonObject().get("status").getAsString());
-            var approval = items.get(0).getAsJsonObject().getAsJsonObject("data");
-            assertEquals("Review This Read", approval.get("reason").getAsString());
-            var resume = gated.getAsJsonArray("calls").get(0).getAsJsonObject().deepCopy();
-            resume.add("approvalId", approval.get("approvalId"));
-            session.answerApproval(approval.get("approvalId").getAsString(), true);
-            var resumed = bridge.call("capabilities.call", resume, new JsonObject()).value().value();
-            assertFalse(resumed.get("isError").getAsBoolean());
+            assertEquals("SUCCEEDED", items.get(0).getAsJsonObject().get("status").getAsString());
+            assertEquals("DENIED", items.get(1).getAsJsonObject().get("status").getAsString());
+            assertEquals("SUCCEEDED", items.get(2).getAsJsonObject().get("status").getAsString());
             Async<JsonObject> first = session.prompt("Save", "");
             assertFalse(first.isDone());
             assertTrue(transport.admissions.dispatch().current());
