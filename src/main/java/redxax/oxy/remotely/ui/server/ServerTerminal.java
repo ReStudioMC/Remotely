@@ -1,6 +1,7 @@
 package redxax.oxy.remotely.ui.server;
 
 import redxax.oxy.remotely.RemotelyServerApi;
+import redxax.oxy.remotely.config.RemotelyConfigStore;
 import redxax.oxy.remotely.session.TerminalSessionManager.ViewLease;
 import redxax.oxy.remotely.session.TerminalObservation.Status;
 import redxax.oxy.remotely.host.ApplicationHost;
@@ -114,6 +115,7 @@ public class ServerTerminal extends TerminalWidget implements ServerTerminalLife
     private boolean playersLoading;
     private long nextPlayersLoad;
     private ViewLease lease;
+    private RemotelyConfigStore config;
     private boolean disposed;
     private boolean reconnecting;
     private boolean explicitDisconnect;
@@ -210,10 +212,11 @@ public class ServerTerminal extends TerminalWidget implements ServerTerminalLife
         this(null, null, null, x, y, width, height, provider);
     }
 
-    public void bindLease(ViewLease lease) {
+    void bindLease(ViewLease lease, RemotelyConfigStore config) {
         if (this.lease == lease) return;
         if (this.lease != null) throw new IllegalStateException("Terminal View Is Already Bound");
         this.lease = lease;
+        this.config = config;
         if (!current()) return;
         platform.attach(this);
         if (platform.followsServerState()) {
@@ -225,6 +228,9 @@ public class ServerTerminal extends TerminalWidget implements ServerTerminalLife
 
     public boolean current() { return !disposed && lease != null && lease.current(); }
     public boolean resourcesDue(long now) { return current() && lease.observation().resourcesDue(now); }
+
+    @Override
+    protected boolean ptyCompletionEnabled() { return config != null && config.getTerminalCodeSuggestions(); }
 
     public static void shutdownAll() { }
 

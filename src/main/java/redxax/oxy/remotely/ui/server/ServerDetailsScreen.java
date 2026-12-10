@@ -1471,7 +1471,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
             bindImportOperation(terminal, server);
             if (terminal instanceof ServerTerminal serverTerminal) {
                 serverTerminal.ownMaintenance();
-                serverTerminal.bindLease(lease);
+                serverTerminal.bindLease(lease, remotelyClient.getComposition().configManager());
             }
             lease.observation().refreshOutput();
             terminal.start();

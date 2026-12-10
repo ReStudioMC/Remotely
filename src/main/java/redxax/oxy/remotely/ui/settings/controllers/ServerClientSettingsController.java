@@ -98,7 +98,7 @@ public class ServerClientSettingsController {
 
         Setting.Builder terminal = new Setting.Builder("Terminal");
         terminal.addOption(ConfigOption.<Boolean>builder("Terminal Code Suggestions")
-                .description("Show Code Suggestions While Typing In A Terminal.")
+                .description("Show A Command Suggestion Popup When You Press Tab In A Server Terminal.")
                 .bind(configManager::getTerminalCodeSuggestions, configManager::setTerminalCodeSuggestions)
                 .defaultValue(configManager.defaults().getTerminalCodeSuggestions())
                 .dependsOn(() -> provider.available(ServerClientSettingsProvider.TERMINAL_SUGGESTIONS))
