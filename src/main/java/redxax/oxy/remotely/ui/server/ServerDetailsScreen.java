@@ -98,6 +98,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
     private String packWindowId;
     private PackInstalls.Details<?> packDetails;
     private ServerTerminal packTerminal;
+    private PackDownloadsWidget packDownloads;
     private IconButton resumePackButton;
     private IconButton discardPackButton;
     private String lastPackText;
@@ -738,19 +739,22 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         headerSearchMode = new SearchMode(false);
         headerSearchMode.setPlaceholder("Search Logs...");
         headerSearchMode.setSearchTarget(this::getActiveTerminalWidget);
-        header().setSearchMode(headerSearchMode, true);
+        header().setSearchMode(headerSearchMode, false);
         statusBar().size(14).visible(false).build();
         tabs().builder().position(5, 35).size(width - 10, 18).allowAdd(false).allowClose(false).allowReorder(false).allowRename(false).build();
         Container terminal = terminalContainer(0);
         packTerminal = ServerTerminal.installLog(5, 60, width - 10, Math.max(1, height - 65));
+        packDownloads = new PackDownloadsWidget();
         TabContext context = new TabContext(null, pendingPack);
         context.mainContainer = terminal;
-        context.addView(packTerminal, "terminal.png", "Terminal", null);
-        registerTab(tabs().addTab(pendingPack.displayTitle(), terminal, "terminal.png"), context);
-        terminal.addWidget(packTerminal);
+        context.addView(packDownloads, "download.png", "Downloads", null);
+        context.addView(packTerminal, "terminal.png", "Install Log", null);
+        registerTab(tabs().addTab(pendingPack.displayTitle(), terminal, "download.png"), context);
+        terminal.addWidget(packDownloads);
         tabs().setActiveTab(0);
         setActiveContainer(terminal);
-        layoutView(context);
+        showViewSwitcher(context);
+        updatePositions();
         packDetails = new PackInstalls.Details<>(packInstalls, pendingPack.id(), this::packInstalled, this::close, this::updatePackDetails);
         updatePackDetails();
         header().build();
@@ -766,6 +770,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
             if (tab != null && !latest.displayTitle().equals(tab.getName())) tab.setName(latest.displayTitle());
         }
         String text = details.text();
+        packDownloads.update(text, pendingPack.resources());
         if (!Objects.equals(lastPackText, text)) {
             lastPackText = text;
             if (text != null && !text.isBlank()) appendPackText(text);
@@ -774,12 +779,14 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         boolean browser = status != null && status.browser();
         boolean resumable = status != null && status.recoverable();
         String action = browser ? "Continue Install" : "Resume Install";
-        if (!action.equals(resumePackButton.getMessage())) resumePackButton.setMessage(action);
+        boolean labelChanged = !action.equals(resumePackButton.getMessage());
+        boolean layoutChanged = labelChanged || resumePackButton.isVisible() != (browser || resumable) || discardPackButton.isVisible() != resumable;
+        if (labelChanged) resumePackButton.setMessage(action);
         resumePackButton.setVisible(browser || resumable);
         resumePackButton.setActive(browser || !details.busy());
         discardPackButton.setVisible(resumable);
         discardPackButton.setActive(!details.busy());
-        header().requestLayoutUpdate();
+        if (layoutChanged) header().requestLayoutUpdate();
     }
 
     private void appendPackText(String text) {
@@ -823,6 +830,9 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
     private void closePackDetails() {
         if (packDetails != null) packDetails.close();
         packDetails = null;
+        if (packDownloads != null) packDownloads.cleanup();
+        packDownloads = null;
+        tabContexts.values().forEach(this::removeViewSwitcher);
         if (packTerminal != null) {
             packTerminal.shutdown();
             packTerminal = null;
@@ -1706,6 +1716,11 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
 
     protected void onViewChanged(TabContext context, ViewEntry activeView){
         if (context != null && getActiveContext() != context) return;
+        if (pendingPack != null) {
+            setHeaderSearch(activeView != null && activeView.widget() == packTerminal ? headerSearchMode : null);
+            header().requestLayoutUpdate();
+            return;
+        }
         TerminalSession info = contextInfos.get(context);
         if (info != null && (!info.current() || info.getTerminalWidget() == null)) info = null;
         presentPlayers(activeView != null && activeView.widget() instanceof PlayersContainer players ? players : null);
@@ -4578,6 +4593,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
             setFocusedWidget(terminal);
         }
         updatePositions();
+        if (pendingPack != null) return;
         persistBrowserViewContext(context);
         finishCollaborationInitialView(context);
     }

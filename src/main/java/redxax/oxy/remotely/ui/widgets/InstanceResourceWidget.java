@@ -8,7 +8,9 @@ import restudio.rebase.ui.screens.resources.ResourceForwarding;
 import restudio.rebase.ui.screens.resources.ResourceEnablePopup;
 import restudio.rebase.ui.screens.resources.ResourceUpdatePopup;
 import restudio.rebase.ui.screens.resources.InstalledResourceWidget;
+import restudio.rebase.ui.widgets.DownloadProgressWidget;
 import restudio.rescreen.platform.Async;
+import restudio.rescreen.platform.assets.ImageAssetRegistry;
 import restudio.rescreen.platform.input.ReMouseEvent;
 import restudio.rescreen.ui.core.ScreenManager;
 import restudio.rescreen.ui.rescreen.ReScreen;
@@ -29,6 +31,10 @@ public class InstanceResourceWidget extends InstalledResourceWidget {
     private static final Identifier LOADING_ICON = Identifier.animatedIcon("loadingBlue");
     private final ResourceContainerProvider provider;
     private final IconButton forwardButton;
+    private final DownloadProgressWidget downloadProgress;
+    private ImageAssetRegistry downloadIcons;
+    private Identifier downloadIcon;
+    private String downloadIconUrl;
     private ResourceForwarding.State forwardState;
     private String forwardName;
     private boolean forwardBusy;
@@ -44,6 +50,10 @@ public class InstanceResourceWidget extends InstalledResourceWidget {
         this(parentScreen, provider, resource, refreshCallback, new Adapter(provider));
     }
 
+    public static InstanceResourceWidget download(ResourceContainerItem resource) {
+        return new InstanceResourceWidget(null, null, resource, null, new Adapter(null));
+    }
+
     private InstanceResourceWidget(ReScreen parentScreen, ResourceContainerProvider provider, ResourceContainerItem resource,
                                    Runnable refreshCallback, Adapter adapter) {
         super(provider, resource, adapter);
@@ -51,6 +61,17 @@ public class InstanceResourceWidget extends InstalledResourceWidget {
         this.parentScreen = parentScreen;
         this.provider = provider;
         this.refreshCallback = refreshCallback;
+        if (provider == null) {
+            forwardButton = null;
+            downloadProgress = new DownloadProgressWidget(0, 0, 160, 20, true);
+            downloadProgress.entranceAnimationEnabled = false;
+            downloadProgress.setVisible(true);
+            toggleButton.setVisible(false);
+            addMountedWidget(downloadProgress);
+            setCursorHoverReactive(false);
+            return;
+        }
+        downloadProgress = null;
         this.forwardButton = new IconButton.Builder()
                 .identifier(CONNECT_ICON)
                 .onClick(this::toggleForwarding)
@@ -60,6 +81,45 @@ public class InstanceResourceWidget extends InstalledResourceWidget {
                 .build();
         mountedWidgets.add(mountedWidgets.indexOf(toggleButton), forwardButton);
         refreshForwarding();
+    }
+
+    public void updateDownload(ResourceContainerItem item, String status, float percentage) {
+        if (downloadProgress == null) throw new IllegalStateException("Resource Card Does Not Show Downloads");
+        String iconUrl = item.getIconUrl();
+        if (!Objects.equals(downloadIconUrl, iconUrl)) {
+            releaseDownloadIcon();
+            downloadIconUrl = iconUrl;
+            if (iconUrl != null && !iconUrl.isBlank()) {
+                downloadIcons = ScreenManager.getInstance().imageAssets();
+                downloadIcon = downloadIcons.acquireRemoteImage(iconUrl);
+            }
+        }
+        if (downloadIcon != null) item.setIconId(downloadIcon);
+        setResource(item);
+        setHint(item.path());
+        downloadProgress.updateProgress(status, percentage);
+    }
+
+    @Override
+    protected void layoutMountedWidgets() {
+        if (downloadProgress != null) downloadProgress.setWidth(Math.clamp(getWidth() * 2 / 5, 1, 244));
+    }
+
+    @Override
+    protected String detailsText(ResourceContainerItem resource) {
+        return downloadProgress == null ? super.detailsText(resource) : resource.getDescription();
+    }
+
+    @Override
+    public boolean canBeFocused() {
+        return downloadProgress == null && super.canBeFocused();
+    }
+
+    private void releaseDownloadIcon() {
+        if (downloadIcon != null) downloadIcons.releaseImage(downloadIcon);
+        downloadIcon = null;
+        downloadIcons = null;
+        downloadIconUrl = null;
     }
 
     private void refreshForwarding() {
@@ -131,6 +191,7 @@ public class InstanceResourceWidget extends InstalledResourceWidget {
 
     @Override
     public boolean mouseClicked(ReMouseEvent event) {
+        if (downloadProgress != null) return false;
         if (isVisible() && (isActive() || ClickableWhenInactive) && forwardButton.isVisible()
                 && isOverHeader(event.x(), event.y()) && forwardButton.isMouseOver(event.x(), event.y())) {
             dispatchMouseClicked(forwardButton, event);
@@ -163,6 +224,7 @@ public class InstanceResourceWidget extends InstalledResourceWidget {
 
     @Override
     public void cleanup() {
+        releaseDownloadIcon();
         if (toggleRequest != null) toggleRequest.cancel();
         toggleRequest = null;
         cleanedUp = true;
@@ -202,6 +264,7 @@ public class InstanceResourceWidget extends InstalledResourceWidget {
 
     @Override
     protected void refreshFromResource() {
+        if (provider == null) return;
         super.refreshFromResource();
         refreshForwarding();
         if (getRenderingMode() == RenderingMode.UPDATE) {
