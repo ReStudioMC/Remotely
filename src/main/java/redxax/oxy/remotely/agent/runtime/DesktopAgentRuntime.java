@@ -376,8 +376,9 @@ public final class DesktopAgentRuntime {
 
             @Override public <T> Async<T> command(String id, Command request, Class<T> response) { return transport.command(id, request, response); }
         };
+        String attachmentClientId = UUID.randomUUID().toString();
         return new ControllerAgentClient(observed,
-                client.getComposition().scheduler(), owner, projection.clientId(), ports,
+                client.getComposition().scheduler(), owner, attachmentClientId, ports,
                 selected.sessionId() == null ? null : () -> selected.token(studio), () -> selected.equals(DesktopAccount.current(studio)));
     }
 
