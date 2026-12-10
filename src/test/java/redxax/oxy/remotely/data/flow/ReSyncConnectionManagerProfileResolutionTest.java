@@ -431,6 +431,31 @@ class ReSyncConnectionManagerProfileResolutionTest {
     }
 
     @Test
+    void inventoryRefreshRetainsTheLiveBridgeAcrossProfileAliases() throws Exception {
+        TestBackend backend = new TestBackend(CompletableFuture.completedFuture(true), "port=8765\napi-key=profile-key");
+        TestInstance instance = new TestInstance("profile:bridge-source", "10.0.0.14", backend);
+        TestConnectionManager manager = new TestConnectionManager(new AtomicReference<>(instance));
+        ScriptedReSyncTransport transport = new ScriptedReSyncTransport();
+        try {
+            String serverId = manager.resolveAndStoreProfile(instance.getInstanceId(), null).join().serverId();
+            ReSyncFlowClient owner = manager.activateLiveSession(new ReSyncLiveServerSession(serverId, "Server", transport));
+            assertNotNull(owner);
+            Method invalidate = ReSyncConnectionManager.class.getDeclaredMethod("invalidateProfileSources");
+            invalidate.setAccessible(true);
+            invalidate.invoke(manager);
+
+            assertSame(owner, manager.getFlowClient(serverId));
+            assertNull(manager.getFlowAvailabilityIssueAsync(serverId, null).join());
+            assertNull(manager.getFlowClient(instance.getInstanceId()));
+            assertSame(owner, manager.ensureFlowClientAsync(instance.getInstanceId(), false).join());
+            assertSame(owner, manager.getFlowClient(serverId));
+            assertTrue(transport.isOpen());
+        } finally {
+            manager.shutdownAll();
+        }
+    }
+
+    @Test
     void inventoryNotificationsRetainTheCurrentSshRouteUntilItsBindingChanges() throws Exception {
         TestBackend backend = new TestBackend(CompletableFuture.completedFuture(true), "port=8765\napi-key=ssh-key");
         TestInstance instance = new TestInstance("profile:stable-ssh", "ssh-alias", "10.0.0.14", backend);

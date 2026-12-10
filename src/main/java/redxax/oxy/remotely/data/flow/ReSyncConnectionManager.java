@@ -541,7 +541,7 @@ public class ReSyncConnectionManager {
         }
         ReSyncConnectionProfile storedProfile = getProfile(ownerKey);
         if (!staleProfile && storedProfile != null) {
-            return ensureFlowClient(ownerKey, storedProfile, showNotifications, true);
+            return ensureFlowClient(ownerKey, storedProfile, showNotifications, true, true);
         }
         Async<ProfileResolution> resolutionFuture = resolveAndStoreProfile(serverId, null);
         ProfileResolution resolution = resolutionFuture.getNow(null);
@@ -559,7 +559,7 @@ public class ReSyncConnectionManager {
                 resolutionFuture.thenAccept(resolved -> {
                     if (pendingProfileEnsures.remove(serverId, pending) && resolved.available()
                         && !connectionLifecycleClosed) {
-                        ensureFlowClient(resolved.serverId(), resolved.profile(), pending.showNotifications, true);
+                        ensureFlowClient(resolved.serverId(), resolved.profile(), pending.showNotifications, true, true);
                     }
                 });
             }
@@ -568,7 +568,7 @@ public class ReSyncConnectionManager {
         if (!resolution.available()) {
             return null;
         }
-        return ensureFlowClient(resolution.serverId(), resolution.profile(), showNotifications, true);
+        return ensureFlowClient(resolution.serverId(), resolution.profile(), showNotifications, true, true);
     }
 
     public ReSyncFlowClient ensureFlowClient(String serverId, ReSyncConnectionProfile profile) {
@@ -826,6 +826,8 @@ public class ReSyncConnectionManager {
                         owner = replacement;
                         unpublished = null;
                         removeProfileIfSame(serverId, displacedProfile);
+                        staleProfileAliases.remove(serverId);
+                        profileOwnerRefreshRequired.remove(serverId);
                         traceOwnerLifecycle(serverId, "connection_owner_published", owner, "live_session_owner_current");
                     }
                 }
@@ -870,10 +872,17 @@ public class ReSyncConnectionManager {
     }
 
     private ReSyncFlowClient ensureFlowClient(String serverId, ReSyncConnectionProfile profile, boolean showNotifications, boolean connectIfNeeded) {
+        return ensureFlowClient(serverId, profile, showNotifications, connectIfNeeded, false);
+    }
+
+    private ReSyncFlowClient ensureFlowClient(String serverId, ReSyncConnectionProfile profile, boolean showNotifications,
+                                             boolean connectIfNeeded, boolean preferLiveSession) {
         serverId = connectionKey(serverId);
-        if (serverId == null || serverId.isBlank() || connectionLifecycleClosed || !profileCurrent(profile)) {
+        if (serverId == null || serverId.isBlank() || connectionLifecycleClosed) {
             return null;
         }
+        boolean currentProfile = profileCurrent(profile);
+        if (!currentProfile && !preferLiveSession) return null;
         ProfileReplacement pendingReplacement = pendingProfileReplacements.get(serverId);
         if (pendingReplacement != null) {
             dispatchProfileReplacement(pendingReplacement);
@@ -889,6 +898,8 @@ public class ReSyncConnectionManager {
                 return null;
             }
             owner = flowClients.get(serverId);
+            if (preferLiveSession && liveRouteAvailable(owner)) profile = null;
+            else if (!currentProfile) return null;
             ErrorMode errorMode = showNotifications || owner != null && owner.errorMode == ErrorMode.NOTIFY
                 ? ErrorMode.NOTIFY : ErrorMode.SILENT;
             if (profile != null) {
@@ -975,6 +986,12 @@ public class ReSyncConnectionManager {
 
     private static boolean ownerRouteCurrent(OwnedFlowClient owner) {
         return owner.profileTransport == null || owner.profileTransport.current();
+    }
+
+    private static boolean liveRouteAvailable(OwnedFlowClient owner) {
+        if (owner == null || owner.callbackTransport == null) return false;
+        ReSyncFrameTransport.State state = owner.callbackTransport.state();
+        return state == ReSyncFrameTransport.State.NEW || state == ReSyncFrameTransport.State.CONNECTING || state == ReSyncFrameTransport.State.OPEN;
     }
 
     private OwnedFlowClient prepareOwner(String serverId, ReSyncFlowClient flowClient, ErrorMode errorMode,
@@ -1115,6 +1132,7 @@ public class ReSyncConnectionManager {
                 } else {
                     flowClients.put(replacement.serverId(), published);
                     if (replacement.apiKey() != null) networkClients.put(callbackTransport, published);
+                    if (replacement.liveSession() != null) staleProfileAliases.remove(replacement.serverId());
                     profileOwnerRefreshRequired.remove(replacement.serverId());
                     traceOwnerLifecycle(replacement.serverId(), "connection_owner_published", published,
                         replacement.liveSession() == null ? "profile_replacement_current" : "live_replacement_current");
@@ -2162,7 +2180,7 @@ public class ReSyncConnectionManager {
 
     public Async<String> getFlowAvailabilityIssueAsync(String serverId, ClientServerView server) {
         if (serverId != null && !serverId.isBlank() && !staleProfileAliases.contains(serverId)
-            && getProfile(connectionKey(serverId)) != null) {
+            && (hasLiveConnection(serverId) || getProfile(connectionKey(serverId)) != null)) {
             return Async.completed(null);
         }
         return resolveAndStoreProfile(serverId, server).thenCompose(resolution ->
@@ -2178,11 +2196,16 @@ public class ReSyncConnectionManager {
             return "ServerIdMissing";
         }
         if (!staleProfileAliases.contains(actualServerId)
-            && getProfile(connectionKey(actualServerId)) != null) {
+            && (hasLiveConnection(actualServerId) || getProfile(connectionKey(actualServerId)) != null)) {
             return null;
         }
         ProfileResolution resolution = resolveAndStoreProfile(serverId, server).getNow(null);
         return resolution != null ? resolution.issue() : "ReSyncProfileLoading";
+    }
+
+    private boolean hasLiveConnection(String serverId) {
+        OwnedFlowClient owner = flowClients.get(connectionKey(serverId));
+        return liveRouteAvailable(owner) && getFlowClient(serverId) == owner.client;
     }
 
     public void provisionReSyncForReStudioServer(String serverId, Consumer<Boolean> callback) {
@@ -2684,9 +2707,11 @@ public class ReSyncConnectionManager {
                 ReSyncFrameTransportFactory route = owner == null ? null : owner.profileTransport;
                 if (route != null && route.current() && !staleProfileAliases.contains(alias)) {
                     retained.add(alias);
+                } else if (alias.equals(serverId) && liveRouteAvailable(owner)) {
+                    staleProfileAliases.remove(alias);
                 } else {
                     staleProfileAliases.add(alias);
-                    if (owner != null) profileOwnerRefreshRequired.add(serverId);
+                    if (owner != null && owner.callbackTransport == null) profileOwnerRefreshRequired.add(serverId);
                 }
             });
             profileResolutionCache.keySet().removeIf(alias -> !retained.contains(alias));
