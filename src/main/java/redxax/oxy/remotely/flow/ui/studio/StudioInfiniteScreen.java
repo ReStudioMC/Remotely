@@ -195,12 +195,17 @@ public class StudioInfiniteScreen extends InfiniteScreen {
     private final Map<SidePanel, PanelPaint> panelPaint = new WeakHashMap<>();
 
     protected void prepareStudioPanel(SidePanel panel, IDrawContext context, int mouseX, int mouseY, float delta) {
+        prepareStudioPanel(panel, context, mouseX, mouseY, delta, null);
+    }
+
+    protected void prepareStudioPanel(SidePanel panel, IDrawContext context, int mouseX, int mouseY, float delta, Runnable layout) {
         if (panel == null) return;
         PanelPaint paint = panelPaint.computeIfAbsent(panel, ignored -> new PanelPaint());
         long frame = ScreenManager.getInstance().frameRevision();
         if (frame == 0 || paint.frame != frame) {
             paint.frame = frame;
             panel.update();
+            if (layout != null) layout.run();
             paint.revision++;
         }
         panel.container().advanceOwner(this, null, context, mouseX, mouseY, delta);

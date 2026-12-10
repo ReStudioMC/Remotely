@@ -556,15 +556,16 @@ public class ScoreboardDesignerScreen extends StudioScreen implements DesktopWin
         }
 
         int panelWidth = Math.max(90, Math.max(titleWidth, maxRowWidth) + 10);
-        int areaX = getPreviewAreaX();
+        float leftWidth = studioPreviewLeftInset(parent);
+        float rightWidth = studioPreviewRightInset(parent, inspectorPanel);
         int areaTop = getPreviewAreaTop();
-        int areaWidth = getPreviewAreaWidth();
+        int areaWidth = Math.max(120, width - Math.round(leftWidth + rightWidth) - PANEL_PADDING * 2);
         int areaHeight = getPreviewAreaHeight();
         panelWidth = Math.clamp(panelWidth, 90, areaWidth);
         int rowHeight = 11;
         int panelHeight = (maxLines + 1) * rowHeight + 6;
         panelHeight = Math.clamp(panelHeight, 10, areaHeight);
-        int x = areaX + Math.max(0, (areaWidth - panelWidth) / 2);
+        int x = studioPreviewX(leftWidth, rightWidth, panelWidth, PANEL_PADDING);
         int y = areaTop + Math.max(0, (areaHeight - panelHeight) / 2);
 
         context.fill(x, y, x + panelWidth, y + rowHeight + 2, PREVIEW_ROW_BG);
@@ -601,18 +602,8 @@ public class ScoreboardDesignerScreen extends StudioScreen implements DesktopWin
         return value.substring(0, end);
     }
 
-    private int getPreviewAreaX() {
-        return PANEL_PADDING;
-    }
-
     private int getPreviewAreaTop() {
         return header().headerSize + 5;
-    }
-
-    private int getPreviewAreaWidth() {
-        int rightWidth = inspectorPanel != null ? inspectorPanel.layoutWidth(0) : 0;
-        int availableWidth = width - rightWidth - PANEL_PADDING * 2;
-        return Math.max(120, availableWidth);
     }
 
     private int getPreviewAreaHeight() {

@@ -116,9 +116,6 @@ public class DialogDesignerScreen extends StudioScreen implements DesktopWindowB
     private int previewY;
     private int previewWidth;
     private int previewHeight;
-    private int lastWidth = -1;
-    private int lastHeight = -1;
-    private int lastInspectorWidth = -1;
     private boolean closingRequested;
     private boolean closeCompleted;
     private boolean studioCloseNotified;
@@ -351,7 +348,7 @@ public class DialogDesignerScreen extends StudioScreen implements DesktopWindowB
         }
         ensureInspector();
         rebuildInspector();
-        updateLayout(true);
+        updateLayout();
     }
 
     @Override
@@ -373,6 +370,7 @@ public class DialogDesignerScreen extends StudioScreen implements DesktopWindowB
     protected void prepareOwnerPaint(IDrawContext context, int mouseX, int mouseY, float delta) {
         historyRebase.drain();
         dialogDraft.drain();
+        updateLayout();
         super.prepareOwnerPaint(context, mouseX, mouseY, delta);
         if (inspectorStudioPanel != null && inspector != null && (inspector.isVisible() || inspector.getAnimatedWidth() > 1f)) {
             prepareStudioPanel(inspectorStudioPanel, context, mouseX, mouseY, delta);
@@ -402,7 +400,6 @@ public class DialogDesignerScreen extends StudioScreen implements DesktopWindowB
     @Override
     public void render(IDrawContext context, int mouseX, int mouseY, float delta) {
         updateTopHeaderAnimation();
-        updateLayout(false);
         updateCloseAnimation();
         super.render(context, mouseX, mouseY, delta);
     }
@@ -420,15 +417,8 @@ public class DialogDesignerScreen extends StudioScreen implements DesktopWindowB
     @Override
     public void resize(int width, int height) {
         super.resize(width, height);
-        updateLayout(true);
+        updateLayout();
     }
-
-    @Override
-    protected void onSidePanelWidthChanged() {
-        super.onSidePanelWidthChanged();
-        updateLayout(false);
-    }
-
 
     @Override
     public boolean mouseClicked(ReMouseEvent event) {
@@ -580,23 +570,13 @@ public class DialogDesignerScreen extends StudioScreen implements DesktopWindowB
         super.removed();
     }
 
-    private void updateLayout(boolean force) {
-        int inspectorWidth = getRightSidePanelLayoutWidth();
-        if (!force && width == lastWidth && height == lastHeight && inspectorWidth == lastInspectorWidth) {
-            return;
-        }
-        lastWidth = width;
-        lastHeight = height;
-        lastInspectorWidth = inspectorWidth;
-        if (inspectorStudioPanel != null) {
-            inspectorStudioPanel.layout();
-        }
+    private void updateLayout() {
+        float leftWidth = studioPreviewLeftInset(parent);
+        float rightWidth = studioPreviewRightInset(parent, inspector);
         int contentTop = header().headerSize;
-        int rightWidth = inspectorWidth;
-        int availableWidth = Math.max(160, width - rightWidth - 24);
-        previewWidth = availableWidth;
+        previewWidth = Math.max(160, width - Math.round(leftWidth + rightWidth) - 24);
         previewHeight = Math.max(120, height - contentTop - 20);
-        previewX = 12;
+        previewX = studioPreviewX(leftWidth, rightWidth, previewWidth, 12);
         previewY = contentTop;
     }
 
@@ -1186,7 +1166,7 @@ public class DialogDesignerScreen extends StudioScreen implements DesktopWindowB
         try {
             dialog = replacement;
             rebuildInspector();
-            updateLayout(true);
+            updateLayout();
         } catch (RuntimeException | Error exception) {
             dialog = currentDialog;
             throw exception;
@@ -1239,7 +1219,7 @@ public class DialogDesignerScreen extends StudioScreen implements DesktopWindowB
         }
         ensureDefaults();
         rebuildInspector();
-        updateLayout(true);
+        updateLayout();
     }
 
     private void ensureDefaults() {

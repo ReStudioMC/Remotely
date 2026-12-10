@@ -561,9 +561,10 @@ public class TabDesignerScreen extends StudioScreen implements DesktopWindowBeha
         int horizontalPadding = 1;
         int verticalPadding = 1;
         int lineHeight = 10;
-        int areaX = getPreviewAreaX();
+        float leftWidth = studioPreviewLeftInset(parent);
+        float rightWidth = studioPreviewRightInset(parent, inspectorPanel);
         int areaTop = getPreviewAreaTop();
-        int areaWidth = getPreviewAreaWidth();
+        int areaWidth = Math.max(2, width - Math.round(leftWidth + rightWidth) - PANEL_PADDING * 2);
         int areaHeight = getPreviewAreaHeight();
 
         int panelWidth = Math.max(2, maxTextWidth + horizontalPadding * 2);
@@ -571,7 +572,7 @@ public class TabDesignerScreen extends StudioScreen implements DesktopWindowBeha
         panelWidth = Math.clamp(panelWidth, 2, areaWidth);
         panelHeight = Math.clamp(panelHeight, 2, areaHeight);
 
-        int x = areaX + Math.max(0, (areaWidth - panelWidth) / 2);
+        int x = studioPreviewX(leftWidth, rightWidth, panelWidth, PANEL_PADDING);
         int y = areaTop + Math.max(0, (areaHeight - panelHeight) / 2);
         context.fill(x, y, x + panelWidth, y + panelHeight, PREVIEW_BG);
 
@@ -591,18 +592,8 @@ public class TabDesignerScreen extends StudioScreen implements DesktopWindowBeha
         }
     }
 
-    private int getPreviewAreaX() {
-        return PANEL_PADDING;
-    }
-
     private int getPreviewAreaTop() {
         return header().headerSize + 5;
-    }
-
-    private int getPreviewAreaWidth() {
-        int rightWidth = inspectorPanel != null ? inspectorPanel.layoutWidth(0) : 0;
-        int availableWidth = width - rightWidth - PANEL_PADDING * 2;
-        return Math.max(2, availableWidth);
     }
 
     private int getPreviewAreaHeight() {

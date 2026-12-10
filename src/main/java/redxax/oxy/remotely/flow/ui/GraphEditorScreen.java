@@ -16525,6 +16525,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             return;
         }
 
+        prepareStudioContentBrowser(context, mouseX, mouseY, delta);
         if (activeView != null) {
             preparedStudioView = activeView;
             activeView.resize(width, studioEditorHeight());

@@ -3473,8 +3473,9 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
     }
 
     private int advancementWindowX() {
-        int rightWidth = inspector != null ? inspector.layoutWidth(0) : 0;
-        return Math.max(6, (width - rightWidth - WINDOW_WIDTH) / 2);
+        float leftWidth = studioPreviewLeftInset(parent);
+        float rightWidth = studioPreviewRightInset(parent, inspector);
+        return studioPreviewX(leftWidth, rightWidth, WINDOW_WIDTH, 6);
     }
 
     private int advancementWindowY() {

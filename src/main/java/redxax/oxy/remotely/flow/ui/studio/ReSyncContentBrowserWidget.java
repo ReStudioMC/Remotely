@@ -720,10 +720,7 @@ public class ReSyncContentBrowserWidget extends AnimatedWidget {
     }
 
     public int visibleLayoutWidth() {
-        if (temporarilyHidden || sidePanel == null) {
-            return 0;
-        }
-        return sidePanel.layoutWidth(8);
+        return sidePanel != null ? sidePanel.layoutWidth(8) : 0;
     }
 
     public void updateShortcutFocus(ReMouseEvent event) {
@@ -3780,7 +3777,7 @@ public class ReSyncContentBrowserWidget extends AnimatedWidget {
     }
 
     public boolean isSlideOutFinished() {
-        return sidePanel == null || sidePanel.getAnimatedWidth() <= 1f;
+        return sidePanel == null || sidePanel.getAnimatedWidth() <= 0f;
     }
 
     public boolean isCollapsed() {

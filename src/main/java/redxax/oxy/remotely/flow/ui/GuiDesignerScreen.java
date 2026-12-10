@@ -197,10 +197,6 @@ public class GuiDesignerScreen extends StudioScreen implements DesktopWindowBeha
     private final SlotCollaborationAuthority slotCollaboration = new SlotCollaborationAuthority();
     private float guiScale = 1f;
     private int slotSize;
-    private int lastWidth = -1;
-    private int lastHeight = -1;
-    private int lastInspectorWidth = -1;
-    private int lastStudioLeftWidth = -1;
     private boolean closingRequested;
     private boolean closeCompleted;
     private boolean studioCloseNotified;
@@ -476,6 +472,12 @@ public class GuiDesignerScreen extends StudioScreen implements DesktopWindowBeha
 
     @Override
     protected void prepareOwnerPaint(IDrawContext context, int mouseX, int mouseY, float delta) {
+        historyRebase.drain();
+        guiDraft.drain();
+        updateLayout(false);
+        updateCloseAnimation();
+        hoveredSlotButton = null;
+        updateHoveredSlot(mouseX, mouseY);
         super.prepareOwnerPaint(context, mouseX, mouseY, delta);
         slotIcons.prepare(context, ownerRevision(), 0, 0, width, height, paint -> {
             for (SlotButton button : slotButtons.values()) {
@@ -508,18 +510,6 @@ public class GuiDesignerScreen extends StudioScreen implements DesktopWindowBeha
             renderStudioPanelHints(inspectorStudioPanel, context);
         }
         drawGuiSlotTooltip(context, mouseX, mouseY);
-    }
-
-    @Override
-    public void render(IDrawContext context, int mouseX, int mouseY, float delta) {
-        historyRebase.drain();
-        guiDraft.drain();
-        updateTopHeaderAnimation();
-        updateLayout(false);
-        updateCloseAnimation();
-        hoveredSlotButton = null;
-        updateHoveredSlot(mouseX, mouseY);
-        super.render(context, mouseX, mouseY, delta);
     }
 
     @Override
@@ -700,13 +690,6 @@ public class GuiDesignerScreen extends StudioScreen implements DesktopWindowBeha
         super.resize(width, height);
         updateLayout(true);
     }
-
-    @Override
-    protected void onSidePanelWidthChanged() {
-        super.onSidePanelWidthChanged();
-        updateLayout(false);
-    }
-
 
     @Override
     public boolean mouseClicked(ReMouseEvent event) {
@@ -2176,41 +2159,23 @@ public class GuiDesignerScreen extends StudioScreen implements DesktopWindowBeha
     }
 
     private void updateLayout(boolean force) {
-        int inspectorWidth = getRightSidePanelLayoutWidth();
-        int studioLeftWidth = parent instanceof StudioScreen studio
-            ? studio.studioContentBrowserWidth() : studioContentBrowserWidth();
-        if (!force && width == lastWidth && height == lastHeight
-            && inspectorWidth == lastInspectorWidth && studioLeftWidth == lastStudioLeftWidth) {
-            return;
-        }
-        lastWidth = width;
-        lastHeight = height;
-        lastInspectorWidth = inspectorWidth;
-        lastStudioLeftWidth = studioLeftWidth;
-
+        float leftWidth = studioPreviewLeftInset(parent);
+        float rightWidth = studioPreviewRightInset(parent, inspectorPanel);
         int contentTop = header().headerSize + 5;
         int contentHeight = Math.max(120, height - contentTop - PANEL_PADDING);
-
-        if (inspectorPanel != null) {
-            if (inspectorStudioPanel != null) {
-                inspectorStudioPanel.layout();
-            }
-        }
-
-        int rightWidth = inspectorWidth;
-        int availableWidth = width - studioLeftWidth - rightWidth - PANEL_PADDING * 2;
-        int centerWidth = Math.max(120, availableWidth);
-        slotSize = SLOT_BASE_SIZE;
-        guiScale = 1f;
-
-        guiBackgroundWidth = GUI_TEXTURE_WIDTH;
         int rows = Math.max(1, gui.getRows());
         int topHeight = GUI_TOP_MARGIN + rows * SLOT_BASE_SIZE;
-        guiBackgroundHeight = topHeight + GUI_PLAYER_INV_HEIGHT;
+        int backgroundHeight = topHeight + GUI_PLAYER_INV_HEIGHT;
+        int gridX = studioPreviewX(leftWidth, rightWidth, GUI_TEXTURE_WIDTH, PANEL_PADDING);
+        int gridY = contentTop + Math.max(0, (contentHeight - backgroundHeight) / 2) - 14;
+        if (!force && gridX == guiBackgroundX && gridY == guiBackgroundY && backgroundHeight == guiBackgroundHeight) {
+            return;
+        }
 
-        int gridX = studioLeftWidth + PANEL_PADDING + Math.max(0, (centerWidth - guiBackgroundWidth) / 2);
-        int gridY = contentTop + Math.max(0, (contentHeight - guiBackgroundHeight) / 2) - 14;
-
+        slotSize = SLOT_BASE_SIZE;
+        guiScale = 1f;
+        guiBackgroundWidth = GUI_TEXTURE_WIDTH;
+        guiBackgroundHeight = backgroundHeight;
         guiBackgroundX = gridX;
         guiBackgroundY = gridY;
         gridOriginX = guiBackgroundX + GUI_SIDE_MARGIN;

@@ -1821,6 +1821,33 @@ public class StudioScreen extends StudioInfiniteScreen {
         return studioContentBrowser != null ? studioContentBrowser.visibleLayoutWidth() : 0;
     }
 
+    protected float studioPreviewLeftInset(Object parent) {
+        StudioScreen host = parent instanceof StudioScreen studio ? studio : this;
+        return host.studioContentBrowser != null ? host.studioContentBrowser.sidePanel().getAnimatedWidth() : 0f;
+    }
+
+    protected float studioPreviewRightInset(Object parent, SidePanel inspector) {
+        if (inspector == null || inspector.isSheet()) {
+            return 0f;
+        }
+        if (parent instanceof StudioScreen studio && studio.activeStudioViewScreen() == this) {
+            return studio.rightPanelSlot().extent();
+        }
+        return inspector.getAnimatedWidth();
+    }
+
+    protected int studioPreviewX(float leftInset, float rightInset, int previewWidth, int padding) {
+        int lastX = Math.max(0, width - previewWidth);
+        int preferredX = Math.round((lastX - rightInset) / 2f);
+        int left = Math.min(lastX, (int) Math.ceil(leftInset));
+        int right = Math.max(0, lastX - (int) Math.ceil(rightInset));
+        if (left > right) {
+            return Math.clamp(preferredX, right, left);
+        }
+        int gap = Math.min(padding, (right - left) / 2);
+        return Math.clamp(preferredX, left + gap, right - gap);
+    }
+
     public int studioRightPanelWidth() {
         return getRightSidePanelLayoutWidth();
     }
@@ -5013,6 +5040,12 @@ public class StudioScreen extends StudioInfiniteScreen {
         header().build();
     }
 
+    protected void prepareStudioContentBrowser(IDrawContext context, int mouseX, int mouseY, float delta) {
+        if (studioMode && shouldRenderStudioContentBrowser()) {
+            prepareStudioPanel(studioContentBrowser.sidePanel(), context, mouseX, mouseY, delta, studioContentBrowser::layoutInScreen);
+        }
+    }
+
     protected void renderStudioOverlays(IDrawContext context, int mouseX, int mouseY, float delta) {
         prepareStudioOverlays(context, mouseX, mouseY, delta);
         paintStudioOverlays(context);
@@ -5071,8 +5104,7 @@ public class StudioScreen extends StudioInfiniteScreen {
         }
 
         if (studioMode && shouldRenderStudioContentBrowser()) {
-            studioContentBrowser.layoutInScreen();
-            renderStudioPanel(studioContentBrowser.sidePanel(), context, mouseX, mouseY, delta);
+            paintStudioPanel(studioContentBrowser.sidePanel(), context, mouseX, mouseY, delta);
         }
         renderAdditionalStudioPanels(context, mouseX, mouseY, delta);
         if (assistantPanel != null) renderStudioPanel(assistantPanel.panel(), context, mouseX, mouseY, delta);
@@ -5480,6 +5512,9 @@ public class StudioScreen extends StudioInfiniteScreen {
     }
 
     protected boolean shouldRenderStudioContentBrowser() {
+        if (shouldForceSuperScreen() && activeStudioDocument == null && !studioResourceOpenIntents.isEmpty()) {
+            return false;
+        }
         return studioContentBrowser != null && (!studioContentBrowser.isTemporarilyHidden() || !studioContentBrowser.isSlideOutFinished());
     }
 
