@@ -10,4 +10,12 @@ public record PlayerOperationResult(String operationId, boolean success, String 
     public static PlayerOperationResult failed(String operationId, String reason) {
         return new PlayerOperationResult(operationId, false, reason, 0L, null);
     }
+
+    public static PlayerOperationResult unavailable(String operationId, String reason) {
+        return new PlayerOperationResult(operationId, false, reason, 0L, null, PlayerActionResult.Outcome.UNAVAILABLE);
+    }
+
+    public static PlayerOperationResult unknown(String operationId, String reason) {
+        return new PlayerOperationResult(operationId, false, reason, 0L, null, PlayerActionResult.Outcome.UNKNOWN);
+    }
 }

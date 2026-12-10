@@ -99,7 +99,7 @@ public final class DesktopAgentEmbeds implements AgentEmbeds {
         this.screens = Objects.requireNonNull(screens);
         this.api = Objects.requireNonNull(api);
         this.servers = Objects.requireNonNull(servers);
-        handlers.put("player", (screen, binding, instance, embed) -> player(binding, instance, embed));
+        handlers.put("player", this::player);
         Handler resource = this::resource;
         for (String kind : List.of("resource", "plugin", "mod")) handlers.put(kind, resource);
         Handler server = (screen, binding, instance, embed) -> server(screen, binding, instance);
@@ -372,7 +372,7 @@ public final class DesktopAgentEmbeds implements AgentEmbeds {
         }
     }
 
-    private Slot player(Instance.Binding binding, Instance instance, AgentEmbed embed) {
+    private Slot player(ReScreen screen, Instance.Binding binding, Instance instance, AgentEmbed embed) {
         Slot slot = new Slot();
         String wanted = embed.attribute("name").isBlank() ? embed.label() : embed.attribute("name");
         String playerId = embed.attribute("uuid").isBlank() ? embed.attribute("id") : embed.attribute("uuid");
@@ -395,7 +395,7 @@ public final class DesktopAgentEmbeds implements AgentEmbeds {
                 return;
             }
             if (entry[0] == null) {
-                entry[0] = new PlayerEntryWidget(match, roster.controller);
+                entry[0] = new PlayerEntryWidget(match, roster.controller, () -> screen);
                 slot.show(entry[0]);
             } else entry[0].update(match);
         };

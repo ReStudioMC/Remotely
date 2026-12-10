@@ -322,7 +322,7 @@ public class PlayersContainer extends SelectableContainer implements WidgetClean
                 UnifiedPlayer player = plan.updates().get(i);
                 PlayerEntryWidget row = plan.rows().get(player.getUuid());
                 if (row == null) {
-                    row = new PlayerEntryWidget(player, owner);
+                    row = new PlayerEntryWidget(player, owner, () -> host);
                     plan.rows().put(player.getUuid(), row);
                     plan.created().add(row);
                 } else row.update(player);

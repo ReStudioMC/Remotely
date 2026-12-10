@@ -1014,7 +1014,7 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
     }
 
     void copyUuid() { if (!serverSelected) ScreenManager.getInstance().getClipboardHandler().setClipboard(player.getUuid().toString()); }
-    void executePlayerAction(PlayerAction action) { PlayerActionMenu.custom(this, player, controller, action); }
+    void executePlayerAction(PlayerAction action) { PlayerActionMenu.custom(this, () -> player, controller, action); }
 
     void choose(IconButton anchor, List<String> labels, IntConsumer selected) {
         ItemSelectorWidget[] menu = new ItemSelectorWidget[1];

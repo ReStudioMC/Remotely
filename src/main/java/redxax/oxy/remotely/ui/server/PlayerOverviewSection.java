@@ -9,7 +9,6 @@ import redxax.oxy.remotely.ui.widgets.management.PlayerManagerController.ActionV
 import redxax.oxy.remotely.ui.widgets.management.PlayerManagerController.Actions;
 import restudio.rescreen.ui.core.WidgetCleanup;
 import restudio.rescreen.ui.rescreen.Container;
-import restudio.rescreen.ui.widgets.IconButton;
 import restudio.rescreen.ui.widgets.TitledRowWidget;
 import restudio.rescreen.ui.widgets.MountableButtonWidget;
 import restudio.rescreen.ui.widgets.PopupWidget;
@@ -46,11 +45,10 @@ final class PlayerOverviewSection implements AutoCloseable {
     private int sessionCount;
     private final MountableButtonWidget ban = PlayerManagementScreen.line("Ban", "", "close.png");
     private final Map<String, Command> actions = new LinkedHashMap<>();
-    private final List<IconButton> controls;
+    private final PlayerActionMenu.Controls controls;
     private String stamp = "";
     private Actions actionSource;
     private boolean commandsAllowed;
-    private int controlsStamp = Integer.MIN_VALUE;
     private boolean closed;
     private UUID target;
 
@@ -67,7 +65,7 @@ final class PlayerOverviewSection implements AutoCloseable {
         mapChrome = nearby.getHeight() - map.getHeight();
         identity = new MountableButtonWidget.Builder(PlayerDetails.name(screen.player)).iconPath("steve.png").iconInset(0).build();
         identity.setHeight(34);
-        controls = PlayerActionMenu.mount(identity, screen, () -> screen.player, screen.controller);
+        controls = PlayerActionMenu.mount(identity, () -> screen, () -> screen.player, screen.controller);
         identity.setOnClick(screen::copyUuid);
         container.replaceWidgets(List.of(identity, details.widget(), nearby, ban, commands));
         ban.setVisible(false);
@@ -85,7 +83,6 @@ final class PlayerOverviewSection implements AutoCloseable {
             details.update(null);
             map.update(null);
         }
-        controlsStamp = Integer.MIN_VALUE;
         tick();
     }
 
@@ -121,11 +118,7 @@ final class PlayerOverviewSection implements AutoCloseable {
         }
         Identifier face = screen.playerFace(screen.player.getUuid());
         if (!Objects.equals(identity.getIconId(), face)) identity.setIcon(face);
-        int controlsState = PlayerActionMenu.stamp(screen.player, screen.controller);
-        if (controlsState != controlsStamp) {
-            controlsStamp = controlsState;
-            PlayerActionMenu.update(controls, screen.player, screen.controller);
-        }
+        controls.update();
         boolean allowed = screen.controller.canExecutePlayerAction("command");
         if (allowed != commandsAllowed) {
             commandsAllowed = allowed;
@@ -191,6 +184,6 @@ final class PlayerOverviewSection implements AutoCloseable {
     }
 
     void active(boolean value) { map.active(value && !nearby.isCollapsed); }
-    @Override public void close() { closed = true; map.cleanup(); }
+    @Override public void close() { closed = true; controls.close(); map.cleanup(); }
     private record Command(MountableButtonWidget widget, PopupWidget.PopupRow row) {}
 }
