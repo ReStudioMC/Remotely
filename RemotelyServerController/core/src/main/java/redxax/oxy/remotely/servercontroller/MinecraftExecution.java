@@ -215,7 +215,7 @@ final class MinecraftExecution implements CapabilityCollaborationExecution.Sourc
                         throw new IllegalArgumentException("Player State Changed. Refresh Players");
                     }
                     input = PlayerCommand.render(command.payload());
-                } else input = PlayerCommand.guarded(command, snapshot);
+                } else input = PlayerCommand.console(command, snapshot);
             } catch (IllegalArgumentException conflict) {
                 return new PlayerActionResult(command.operationId(), PlayerActionResult.Outcome.CONFLICT, conflict.getMessage(), snapshot.stamp());
             }
