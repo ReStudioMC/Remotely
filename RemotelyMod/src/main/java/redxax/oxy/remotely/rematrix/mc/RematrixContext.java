@@ -313,7 +313,7 @@ public final class RematrixContext implements ReContext {
     public ClipRect viewportBounds() {
         var window = Minecraft.getInstance().getWindow();
         double scale = window.getGuiScale() * scissorScale;
-        return scale > 0 ? new ClipRect(0, 0, window.getWidth() / scale, window.getHeight() / scale) : null;
+        return scale > 0 ? new ClipRect(0, 0, RematrixScale.viewportWidth(window) / scale, RematrixScale.viewportHeight(window) / scale) : null;
     }
 
     @Override

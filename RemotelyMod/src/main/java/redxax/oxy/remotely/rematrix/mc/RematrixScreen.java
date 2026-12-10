@@ -78,10 +78,9 @@ public class RematrixScreen extends Screen {
             f.setAccessible(true);
             f.setLong(null, handle);
         } catch (ReflectiveOperationException ignored) {}
-        int windowWidth = Minecraft.getInstance().getWindow().getWidth();
-        int windowHeight = Minecraft.getInstance().getWindow().getHeight();
-        sm.updateDimensions(windowWidth, windowHeight);
-        float mcScale = (float) Minecraft.getInstance().getWindow().getGuiScale();
+        var window = Minecraft.getInstance().getWindow();
+        RematrixScale.updateViewport(sm, window);
+        float mcScale = (float) window.getGuiScale();
         float persistedScale = Config.configManager != null ? Config.configManager.getGuiScale() : mcScale;
         sm.setGuiScale(persistedScale);
         boolean shouldSetScreen = true;
@@ -120,10 +119,9 @@ public class RematrixScreen extends Screen {
         if (deltaSeconds > 0.1f) deltaSeconds = 0.1f;
         if (deltaSeconds < 0.0f) deltaSeconds = 0.016f;
 
-        int windowWidth = Minecraft.getInstance().getWindow().getWidth();
-        int windowHeight = Minecraft.getInstance().getWindow().getHeight();
-        sm.updateDimensions(windowWidth, windowHeight);
-        float mcScale = (float) Minecraft.getInstance().getWindow().getGuiScale();
+        var window = Minecraft.getInstance().getWindow();
+        RematrixScale.updateViewport(sm, window);
+        float mcScale = (float) window.getGuiScale();
         float reScale = sm.getGuiScale();
         if (mcScale == 0 || reScale == 0) return;
         float renderScale = reScale / mcScale;
@@ -177,10 +175,9 @@ public class RematrixScreen extends Screen {
     //$$     if (deltaSeconds > 0.1f) deltaSeconds = 0.1f;
     //$$     if (deltaSeconds < 0.0f) deltaSeconds = 0.016f;
     //$$
-    //$$     int windowWidth = Minecraft.getInstance().getWindow().getWidth();
-    //$$     int windowHeight = Minecraft.getInstance().getWindow().getHeight();
-    //$$     sm.updateDimensions(windowWidth, windowHeight);
-    //$$     float mcScale = (float) Minecraft.getInstance().getWindow().getGuiScale();
+    //$$     var window = Minecraft.getInstance().getWindow();
+    //$$     RematrixScale.updateViewport(sm, window);
+    //$$     float mcScale = (float) window.getGuiScale();
     //$$     float reScale = sm.getGuiScale();
     //$$     if (mcScale == 0 || reScale == 0) return;
     //$$     float renderScale = reScale / mcScale;
@@ -228,10 +225,9 @@ public class RematrixScreen extends Screen {
     //$$     if (deltaSeconds > 0.1f) deltaSeconds = 0.1f;
     //$$     if (deltaSeconds < 0.0f) deltaSeconds = 0.016f;
     //$$
-    //$$     int windowWidth = Minecraft.getInstance().getWindow().getWidth();
-    //$$     int windowHeight = Minecraft.getInstance().getWindow().getHeight();
-    //$$     sm.updateDimensions(windowWidth, windowHeight);
-    //$$     float mcScale = (float) Minecraft.getInstance().getWindow().getGuiScale();
+    //$$     var window = Minecraft.getInstance().getWindow();
+    //$$     RematrixScale.updateViewport(sm, window);
+    //$$     float mcScale = (float) window.getGuiScale();
     //$$     float reScale = sm.getGuiScale();
     //$$     if (mcScale == 0 || reScale == 0) return;
     //$$     float renderScale = reScale / mcScale;

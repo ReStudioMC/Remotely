@@ -253,10 +253,9 @@ public abstract class ScreenMixin implements ICustomWidgetHolder {
                 ScreenManager sm = ScreenManager.getInstance();
                 Minecraft minecraft = Minecraft.getInstance();
                 RematrixScale.ensureConfigured(minecraft);
-                int windowWidth = minecraft.getWindow().getWidth();
-                int windowHeight = minecraft.getWindow().getHeight();
-                sm.updateDimensions(windowWidth, windowHeight);
-                float mcScale = (float) minecraft.getWindow().getGuiScale();
+                var window = minecraft.getWindow();
+                RematrixScale.updateViewport(sm, window);
+                float mcScale = (float) window.getGuiScale();
                 float reScale = sm.getGuiScale();
                 if (mcScale != 0 && reScale != 0) {
                     float renderScale = reScale / mcScale;
