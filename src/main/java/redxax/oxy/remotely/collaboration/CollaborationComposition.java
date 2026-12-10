@@ -913,7 +913,7 @@ public final class CollaborationComposition implements AutoCloseable {
             boolean accepted = active && participant != null && participant.state().equals("ACCEPTED");
             boolean sending = joining.containsKey(server.id());
             boolean owner = server.ownerId().equals(accountSubject.get());
-            if (active && participant != null && "REVOKED".equals(participant.state())) rejoins.remove(server.id());
+            if (active && participant != null && "DENIED".equals(participant.state())) rejoins.remove(server.id());
             Rejoin rejoin = rejoins.get(server.id());
             if (rejoin != null && active && !pending && !accepted && !sending && clock.millis() >= rejoin.next) due.add(server.id());
             String failure = joinFailures.getOrDefault(server.id(), "");
@@ -939,7 +939,11 @@ public final class CollaborationComposition implements AutoCloseable {
         rejoin.attempts++;
         ReLog.logger(LogTypes.NETWORK).component(CollaborationComposition.class).operation("Rejoin").with("server", id)
                 .with("attempt", rejoin.attempts).info("Rejoining Shared Server");
-        scheduler.execute(() -> connect(id));
+        scheduler.execute(() -> {
+            synchronized (CollaborationComposition.this) {
+                if (rejoins.get(id) == rejoin) connect(id);
+            }
+        });
     }
 
     private static boolean refused(Throwable failure) {

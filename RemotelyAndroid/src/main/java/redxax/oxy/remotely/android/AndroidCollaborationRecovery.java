@@ -211,6 +211,8 @@ public final class AndroidCollaborationRecovery implements CollaborationRecovery
     private static Entry decodeEntry(JsonObject value) {
         JsonElement settled = value.get("nativeSettled");
         if (settled == null || !settled.isJsonPrimitive() || !settled.getAsJsonPrimitive().isBoolean()) throw new IllegalArgumentException("Collaboration Recovery Native State Is Invalid");
+        JsonElement withdrawal = value.get("withdrawApproval");
+        if (withdrawal != null && (!withdrawal.isJsonPrimitive() || !withdrawal.getAsJsonPrimitive().isBoolean())) throw new IllegalArgumentException("Collaboration Recovery Approval State Is Invalid");
         Action action = null;
         if (value.has("action") && !value.get("action").isJsonNull()) {
             JsonObject item = object(value.get("action"), "Action");
@@ -219,7 +221,7 @@ public final class AndroidCollaborationRecovery implements CollaborationRecovery
         return new Entry(required(value, "id"), required(value, "account"), required(value, "subject"), required(value, "kind"),
                 required(value, "serverId"), optional(value, "requestId"), optional(value, "sessionId"), optional(value, "participantId"),
                 optional(value, "generation"), optional(value, "revision"), optional(value, "channelId"), optional(value, "proof"),
-                required(value, "nativeOwner"), settled.getAsBoolean(), action);
+                required(value, "nativeOwner"), settled.getAsBoolean(), action, withdrawal != null && withdrawal.getAsBoolean());
     }
 
     private static String encode(Map<String, Entry> entries, Map<Account, String> mappings) {
@@ -256,6 +258,7 @@ public final class AndroidCollaborationRecovery implements CollaborationRecovery
         value.addProperty("proof", entry.proof());
         value.addProperty("nativeOwner", entry.nativeOwner());
         value.addProperty("nativeSettled", entry.nativeSettled());
+        if (entry.withdrawApproval()) value.addProperty("withdrawApproval", true);
         if (entry.action() != null) {
             JsonObject action = new JsonObject();
             action.addProperty("identity", entry.action().identity());
