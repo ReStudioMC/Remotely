@@ -134,9 +134,12 @@ public final class PlayerManagementService {
         }
     }
 
-    public Async<PlayerDataContribution> statistics(UUID player, String name, boolean online, boolean force) {
+    public Async<PlayerDataContribution> statistics(UUID player, String name, boolean force) {
         if (closed) return Async.failed(new IllegalStateException("Player Management Is Closed"));
-        return localProvider.refresh(player, name, online, force ? 0L : 60000L);
+        return dataManager.statistics(player, name, force ? 0L : 60000L).thenApply(value -> {
+            if (closed) throw new IllegalStateException("Player Management Is Closed");
+            return value == null ? null : new PlayerDataContribution(value.data(), Set.of(PlayerSection.STATS), value.source(), value.readAt(), 0L, 0L);
+        });
     }
 
     public void refresh(UnifiedPlayer player, boolean force) {
@@ -538,7 +541,10 @@ public final class PlayerManagementService {
         states.put(PlayerSection.EFFECTS, dataState(merged, liveEffects ? "resync" : entry.localSource, liveEffects ? reSync.updatedAt() : entry.localUpdatedAt,
                 liveEffects ? reSync.revision() : 0L, effectsSupported, merged == null || merged.effects().isEmpty(), false, liveEffects ? null : sectionFailure(effectsSupported, entry.dataFailure)));
         boolean statsSupported = entry.localSections.contains(PlayerSection.STATS);
-        states.put(PlayerSection.STATS, dataState(merged, entry.localSource, entry.localUpdatedAt, 0L, statsSupported, merged == null || merged.flattenedStatistics().isEmpty(), false, statsSupported ? entry.dataFailure : "Saved Statistics Are Unavailable"));
+        states.put(PlayerSection.STATS, !statsSupported && entry.dataPending && entry.dataLoading
+                ? PlayerSectionState.loading(null, entry.localSource)
+                : dataState(merged, entry.localSource, entry.localUpdatedAt, 0L, statsSupported, merged == null || merged.flattenedStatistics().isEmpty(), false,
+                        statsSupported ? entry.dataFailure : "Saved Statistics Are Unavailable"));
         boolean historySupported = historyProvider != null || entry.dossier != null;
         states.put(PlayerSection.HISTORY, historySupported ? historyState(entry, updatedAt) : PlayerSectionState.unsupported());
         boolean activitySupported = historyProvider != null || entry.dossier != null;

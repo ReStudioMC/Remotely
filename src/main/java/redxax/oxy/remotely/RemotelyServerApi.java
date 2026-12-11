@@ -3,6 +3,7 @@ package redxax.oxy.remotely;
 import restudio.rebase.minecraft.PlayerRead;
 
 import restudio.rebase.backend.player.PlayerSnapshot;
+import restudio.rebase.backend.player.PlayerStatistics;
 import restudio.rebase.backend.player.PlayerHistory;
 import restudio.rebase.backend.player.PlayerCommand;
 import restudio.rebase.backend.player.PlayerDetails.Request;
@@ -156,6 +157,10 @@ public interface RemotelyServerApi {
 
     default Async<Result> readSavedPlayer(String serverId, Request request) {
         return Async.failed(new UnsupportedOperationException("Saved Player Data Is Unavailable"));
+    }
+
+    default Async<PlayerStatistics.Snapshot> readPlayerStatistics(String serverId, PlayerStatistics.Query query) {
+        return Async.completed(null);
     }
 
     default Async<PlayerHistory> getPlayerHistory(String serverId, PlayerHistory.Query query) {

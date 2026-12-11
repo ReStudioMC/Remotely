@@ -18,8 +18,12 @@ import restudio.rebase.minecraft.MinecraftWorldPaths;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
+import java.util.function.BooleanSupplier;
 import restudio.rescreen.platform.Async;
 import restudio.rebase.platform.jvm.JvmAsyncBridge;
 import java.util.stream.Stream;
@@ -30,6 +34,8 @@ public class WorldPlayerDataSource implements PlayerDataSource {
     private final Instance instance;
     private final RebaseAPI api;
     private final int priority;
+    private final Map<StatisticsKey, Async<PlayerData>> statisticsReads = new HashMap<>();
+    private record StatisticsKey(Path world, UUID player) {}
 
     public WorldPlayerDataSource(Instance instance, RebaseAPI api, int priority) {
         this.instance = instance;
@@ -57,19 +63,58 @@ public class WorldPlayerDataSource implements PlayerDataSource {
         if (uuid == null || instance == null) {
             return Async.completed(null);
         }
-        String id = uuid.toString();
-        return loadOfflinePlayer(id).thenApply(data -> data == null ? null : new PlayerDataSnapshot(uuid, data, ID, getPriority()));
+        Path worldRoot = worldRoot();
+        return loadOfflinePlayer(worldRoot, uuid.toString()).thenCompose(data -> {
+            if (data == null) return Async.completed(null);
+            return loadStatistics(worldRoot, uuid).thenApply(stats -> new PlayerDataSnapshot(uuid,
+                    new PlayerData(data.health(), data.food(), data.saturation(), data.experienceLevel(), data.experienceProgress(),
+                            data.totalExperience(), data.location(), data.gameMode(), data.flying(), data.fallFlying(), data.inventory(),
+                            data.armor(), data.offhand(), data.enderChest(), data.effects(), data.attributes(), stats.statistics(), stats.flattenedStatistics(),
+                            stats.lastModified(), data.onlineOnly(), data.selectedSlot(), data.absorption()), ID, priority));
+        });
     }
 
-    private Async<PlayerData> loadOfflinePlayer(String uuid) {
-        Path worldRoot = MinecraftWorldPaths.worldRoot(Path.of(instance.getPath()), instance.getServerProperties());
-        List<Path> dataDirectories = MinecraftWorldPaths.playerDataDirs(worldRoot);
-        List<Path> playerDataPaths = Stream.concat(dataDirectories.stream().map(dir -> dir.resolve(uuid + ".dat")), dataDirectories.stream().map(dir -> dir.resolve(uuid + ".dat_old"))).toList();
-        List<Path> statsPaths = MinecraftWorldPaths.statsDirs(worldRoot).stream().map(dir -> dir.resolve(uuid + ".json")).toList();
-        return loadFirstPlayerData(playerDataPaths, 0).thenCompose(data -> {
-            if (data == null) return Async.completed(null);
-            return readFirstText(statsPaths).thenApply(stats -> PlayerDataParser.withStatistics(data, PlayerDataParser.parseStats(stats), System.currentTimeMillis()));
+    @Override public Async<PlayerDataSnapshot> fetchStatistics(UUID uuid, String name, BooleanSupplier valid) {
+        if (uuid == null || instance == null || !valid.getAsBoolean()) return Async.completed(null);
+        return loadStatistics(worldRoot(), uuid).thenApply(stats -> valid.getAsBoolean() ? new PlayerDataSnapshot(uuid, stats, ID, priority) : null);
+    }
+
+    @Override public void invalidate(UUID player) {
+        synchronized (statisticsReads) {
+            if (player == null) statisticsReads.clear();
+            else statisticsReads.keySet().removeIf(key -> key.player().equals(player));
+        }
+    }
+
+    private Path worldRoot() {
+        return MinecraftWorldPaths.worldRoot(Path.of(instance.getPath()), instance.getServerProperties());
+    }
+
+    private Async<PlayerData> loadOfflinePlayer(Path worldRoot, String uuid) {
+        return AsyncTools.supply(TaskSchedulers.current(), () -> {
+            List<Path> dataDirectories = MinecraftWorldPaths.playerDataDirs(worldRoot);
+            return Stream.concat(dataDirectories.stream().map(dir -> dir.resolve(uuid + ".dat")), dataDirectories.stream().map(dir -> dir.resolve(uuid + ".dat_old"))).toList();
+        }).thenCompose(paths -> loadFirstPlayerData(paths, 0));
+    }
+
+    private Async<PlayerData> loadStatistics(Path world, UUID player) {
+        StatisticsKey key = new StatisticsKey(world, player);
+        Async<PlayerData> result;
+        synchronized (statisticsReads) {
+            Async<PlayerData> running = statisticsReads.get(key);
+            if (running != null) return running;
+            result = Async.pending();
+            statisticsReads.put(key, result);
+        }
+        Async<PlayerData> read = AsyncTools.supply(TaskSchedulers.current(), () -> MinecraftWorldPaths.statsDirs(world).stream().map(dir -> dir.resolve(player + ".json")).toList())
+                .thenCompose(this::readFirstText).thenCompose(text -> AsyncTools.supply(TaskSchedulers.current(), () ->
+                        PlayerDataParser.withStatistics(PlayerData.empty(), PlayerDataParser.parseStats(text), System.currentTimeMillis())));
+        Async.withTimeout(read, TaskSchedulers.current(), Duration.ofSeconds(5)).whenComplete((data, failure) -> {
+            synchronized (statisticsReads) { statisticsReads.remove(key, result); }
+            if (failure == null) result.complete(data);
+            else result.fail(failure);
         });
+        return result;
     }
 
     private Async<PlayerData> loadFirstPlayerData(List<Path> paths, int index) {

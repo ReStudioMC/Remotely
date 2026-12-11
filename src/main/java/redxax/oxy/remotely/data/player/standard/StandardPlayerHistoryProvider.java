@@ -11,8 +11,11 @@ import redxax.oxy.remotely.data.player.IPlayerHistoryProvider;
 import redxax.oxy.remotely.util.AsyncTools;
 import redxax.oxy.remotely.util.TaskSchedulers;
 import restudio.rebase.api.RebaseAPI;
+import restudio.rebase.backend.ServerBackend;
+import restudio.rebase.backend.impl.ControllerTrashFileSystem;
 import restudio.rebase.instance.Instance;
 import restudio.rebase.platform.jvm.JvmAsyncBridge;
+import restudio.rebase.platform.jvm.JvmFileAccess;
 import restudio.rebase.ui.widgets.TerminalWidget;
 import restudio.rescreen.logging.LogSource;
 import restudio.rescreen.logging.LogTypes;
@@ -20,22 +23,32 @@ import restudio.rescreen.logging.ReLog;
 import restudio.rescreen.platform.Async;
 import restudio.rescreen.ui.core.ScreenManager;
 
+import java.io.IOException;
 import java.lang.reflect.Type;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiConsumer;
 import java.util.function.Function;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 public class StandardPlayerHistoryProvider implements IPlayerHistoryProvider, IPlayerHistoryCollector {
+    private static final Type SESSIONS = new TypeToken<List<PlayerSession>>() {}.getType();
+    private static final int INVENTORY_MIN_PLAYERS = 16;
+    private static final int DOWNLOAD_MAX_FILES = 1024;
+    private static final long DOWNLOAD_MAX_BYTES = 4L * 1024 * 1024;
     private final Gson gson = new GsonBuilder().disableHtmlEscaping().create();
     private final RebaseAPI api;
     private final Instance instance;
     private final TerminalWidget terminalWidget;
     private final Path historyDir;
     private final Path metaFile;
-    private final Map<UUID, List<PlayerSession>> sessionsCache = new HashMap<>();
+    private final Map<UUID, List<PlayerSession>> sessionsCache = new ConcurrentHashMap<>();
+    private final Map<UUID, Async<List<PlayerSession>>> pendingSessions = new ConcurrentHashMap<>();
     private final Map<UUID, PlayerSession> activeSessions = new HashMap<>();
     private final List<PatternHandler> patternHandlers = new ArrayList<>();
     private final BiConsumer<Integer, String> logListener = this::onLogLine;
@@ -69,6 +82,8 @@ public class StandardPlayerHistoryProvider implements IPlayerHistoryProvider, IP
     }
 
     private record MetaValue(int lastProcessedLine) { }
+    private record HistoryFile(String name, String size, boolean directory) { }
+    private record Inventory(Set<UUID> files, Set<UUID> selected, Async<Map<UUID, List<PlayerSession>>> download) { }
 
     public StandardPlayerHistoryProvider(Instance instance, RebaseAPI api, TerminalWidget terminalWidget, Path instancePath, Function<String, UUID> nameResolver) {
         this.instance = instance;
@@ -231,12 +246,133 @@ public class StandardPlayerHistoryProvider implements IPlayerHistoryProvider, IP
 
     @Override
     public Async<List<PlayerSession>> getSessions(UUID uuid) {
+        return getSessions(uuid, null);
+    }
+
+    @Override
+    public AnalyticsReader analyticsReader(int playerCount) {
+        if (playerCount < INVENTORY_MIN_PLAYERS) return IPlayerHistoryProvider.super.analyticsReader(playerCount);
+        Async<Inventory> inventory = AsyncTools.supply(TaskSchedulers.current(), this::inventory).thenCompose(request -> request).exceptionally(failure -> null);
+        return (player, known) -> getSessions(player, inventory).thenApply(sessions -> new Snapshot(null, sessions));
+    }
+
+    private Async<Inventory> inventory() {
+        ServerBackend backend = instance == null ? null : instance.currentBackend();
+        if (backend != null && backend.getFileSystem() instanceof ControllerTrashFileSystem controller && controller.serviceOwnsFiles()) {
+            JvmFileAccess.Check current = () -> {
+                if (instance.currentBackend() != backend || backend.getFileSystem() != controller) throw new IOException("Player History Source Changed");
+            };
+            return JvmAsyncBridge.fromFuture(controller.listDownloads(historyDir, current)).thenApply(listing ->
+                    inventory(listing.entries().stream().map(entry -> new HistoryFile(entry.displayName, entry.size, entry.isDirectory)).toList(), listing));
+        }
+        return JvmAsyncBridge.fromFuture(api.listDirectory(historyDir)).thenApply(entries ->
+                inventory(entries.stream().map(entry -> new HistoryFile(entry.displayName, entry.size, entry.isDirectory)).toList(), null));
+    }
+
+    private Inventory inventory(List<HistoryFile> entries, ControllerTrashFileSystem.DownloadListing listing) {
+        Set<UUID> players = new HashSet<>();
+        Set<UUID> selected = new LinkedHashSet<>();
+        long remaining = DOWNLOAD_MAX_BYTES;
+        for (HistoryFile entry : entries) {
+            UUID player = entry.directory() ? null : playerFile(entry.name());
+            if (player == null || !players.add(player) || listing == null || selected.size() >= DOWNLOAD_MAX_FILES || sessionsCache.containsKey(player)) continue;
+            try {
+                long bytes = Long.parseLong(entry.size());
+                if (bytes >= 0 && bytes <= remaining) {
+                    remaining -= bytes;
+                    selected.add(player);
+                }
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        if (selected.size() < INVENTORY_MIN_PLAYERS) return new Inventory(players, Set.of(), Async.completed(Map.of()));
+        AtomicBoolean expired = new AtomicBoolean();
+        Async<Map<UUID, List<PlayerSession>>> transfer = JvmAsyncBridge.fromFuture(JvmFileAccess.work(() -> download(listing, selected, expired)));
+        Async<Map<UUID, List<PlayerSession>>> bounded = AsyncTools.withTimeout(transfer, TaskSchedulers.current(), Duration.ofSeconds(4))
+                .exceptionally(failure -> {
+                    expired.set(true);
+                    return Map.of();
+                });
+        return new Inventory(players, selected, bounded);
+    }
+
+    private static UUID playerFile(String filename) {
+        if (filename == null || filename.length() != 41 || !filename.endsWith(".json")) return null;
+        String name = filename.substring(0, 36);
+        try {
+            UUID player = UUID.fromString(name);
+            return player.toString().equals(name) ? player : null;
+        } catch (IllegalArgumentException ignored) {
+            return null;
+        }
+    }
+
+    private Map<UUID, List<PlayerSession>> download(ControllerTrashFileSystem.DownloadListing listing, Set<UUID> selected, AtomicBoolean expired) throws IOException {
+        List<Path> paths = selected.stream().map(this::fileFor).toList();
+        try (JvmFileAccess.Selection selection = listing.select(paths, DOWNLOAD_MAX_BYTES);
+             JvmFileAccess.Export export = selection.export(null, expired::get)) {
+            Map<UUID, List<PlayerSession>> sessions = new HashMap<>();
+            export.check();
+            for (Path path : export.paths()) {
+                if (expired.get()) throw new IOException("Player History Download Expired");
+                UUID player = playerFile(path.getFileName().toString());
+                if (player == null || !selected.contains(player)) throw new IOException("The Player History Download Changed");
+                try { sessions.put(player, decode(Files.readString(path))); }
+                catch (RuntimeException | IOException ignored) {
+                }
+            }
+            export.check();
+            return sessions;
+        }
+    }
+
+    private Async<List<PlayerSession>> getSessions(UUID uuid, Async<Inventory> inventory) {
         List<PlayerSession> cached = sessionsCache.get(uuid);
         if (cached != null) return Async.completed(cached);
-        return load(uuid).thenApply(list -> {
-            sessionsCache.put(uuid, list);
-            return list;
+        Async<List<PlayerSession>> result = Async.pending();
+        Async<List<PlayerSession>> active = pendingSessions.putIfAbsent(uuid, result);
+        if (active != null) return observe(active);
+        List<PlayerSession> loaded = sessionsCache.get(uuid);
+        if (loaded != null) {
+            pendingSessions.remove(uuid, result);
+            result.complete(loaded);
+            return observe(result);
+        }
+        Async<List<PlayerSession>> source;
+        try {
+            source = inventory == null ? load(uuid) : inventory.thenCompose(value -> {
+                if (value == null) return load(uuid);
+                if (!value.files().contains(uuid)) return Async.completed(List.of());
+                if (!value.selected().contains(uuid)) return read(fileFor(uuid));
+                return value.download().thenCompose(sessions -> {
+                    List<PlayerSession> available = sessions.get(uuid);
+                    return available == null ? read(fileFor(uuid)) : Async.completed(available);
+                });
+            });
+        } catch (RuntimeException failure) {
+            source = Async.failed(failure);
+        }
+        source.whenComplete((sessions, failure) -> {
+            List<PlayerSession> value = sessions;
+            if (failure == null) {
+                List<PlayerSession> admitted = sessions.isEmpty() ? new ArrayList<>() : sessions;
+                List<PlayerSession> previous = sessionsCache.putIfAbsent(uuid, admitted);
+                value = previous == null ? admitted : previous;
+            }
+            pendingSessions.remove(uuid, result);
+            if (failure == null) result.complete(value);
+            else result.fail(failure);
         });
+        return observe(result);
+    }
+
+    private static Async<List<PlayerSession>> observe(Async<List<PlayerSession>> source) {
+        Async<List<PlayerSession>> observed = Async.pending();
+        source.whenComplete((sessions, failure) -> {
+            if (failure == null) observed.complete(sessions);
+            else observed.fail(failure);
+        });
+        return observed;
     }
 
     private PlayerSession ensureActiveOrEphemeral(UUID uuid, String name, long timestamp) {
@@ -290,15 +426,17 @@ public class StandardPlayerHistoryProvider implements IPlayerHistoryProvider, IP
 
     private Async<List<PlayerSession>> load(UUID uuid) {
         Path f = fileFor(uuid);
-        return JvmAsyncBridge.fromFuture(api.fileExists(f)).thenCompose(exists -> {
-            if (!exists) return Async.completed(new ArrayList<>());
-            return JvmAsyncBridge.fromFuture(api.readFile(f)).thenApply(content -> {
-                if (content == null || content.isEmpty()) return new ArrayList<>();
-                Type type = new TypeToken<List<PlayerSession>>(){}.getType();
-                List<PlayerSession> result = gson.fromJson(content, type);
-                return result != null ? result : new ArrayList<>();
-            });
-        });
+        return JvmAsyncBridge.fromFuture(api.fileExists(f)).thenCompose(exists -> exists ? read(f) : Async.completed(List.of()));
+    }
+
+    private Async<List<PlayerSession>> read(Path path) {
+        return JvmAsyncBridge.fromFuture(api.readFile(path)).thenApply(this::decode);
+    }
+
+    private List<PlayerSession> decode(String content) {
+        if (content == null || content.isEmpty()) return List.of();
+        List<PlayerSession> result = gson.fromJson(content, SESSIONS);
+        return result == null ? List.of() : result;
     }
 
     private void save(UUID uuid) {

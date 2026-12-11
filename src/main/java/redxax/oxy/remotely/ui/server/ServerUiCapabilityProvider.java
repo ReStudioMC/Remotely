@@ -5,6 +5,7 @@ import restudio.rebase.minecraft.PlayerReadWire;
 
 import restudio.rebase.backend.player.PlayerHistory;
 import restudio.rebase.backend.player.PlayerSnapshot;
+import restudio.rebase.backend.player.PlayerStatistics;
 import restudio.rebase.backend.player.PlayerRosterObservation;
 import restudio.rebase.backend.player.PlayerCommand;
 import restudio.rebase.backend.player.PlayerActionResult;
@@ -27,6 +28,7 @@ import redxax.oxy.remotely.data.player.source.IPlayerSource;
 import redxax.oxy.remotely.data.playerdata.PlayerDataSource;
 import redxax.oxy.remotely.data.playerdata.PlayerDataSnapshot;
 import redxax.oxy.remotely.data.playerdata.sources.RconPlayerDataSource;
+import redxax.oxy.remotely.data.playerdata.sources.SavedPlayerDataSource;
 import restudio.rebase.backend.DeveloperCapabilityProvider;
 import restudio.rescreen.platform.Async;
 import restudio.rebase.restudio.api.models.ServerModels;
@@ -292,6 +294,10 @@ public interface ServerUiCapabilityProvider {
         return Async.completed(null);
     }
 
+    default Async<PlayerStatistics.Snapshot> playerStatistics(Object server, PlayerStatistics.Query query) {
+        return Async.completed(null);
+    }
+
     default Async<PlayerDetails.Result> playerDetails(Object server, PlayerDetails.Request request) {
         return Async.failed(new UnsupportedOperationException("Player Details Are Unavailable"));
     }
@@ -381,25 +387,7 @@ public interface ServerUiCapabilityProvider {
 
     default List<PlayerDataSource> playerDataSources(Object server, Object api, Supplier<PlayerSnapshot> current) {
         List<PlayerDataSource> sources = new ArrayList<>(playerDataSources(server, api));
-        sources.add(new PlayerDataSource() {
-            @Override public String getId() { return "controller-saved"; }
-            @Override public int getPriority() { return 20; }
-            @Override public boolean isOnlineOnly() { return false; }
-            @Override public Async<PlayerDataSnapshot> fetch(UUID playerId, String name) { return fetch(playerId, name, () -> true); }
-            @Override public Async<PlayerDataSnapshot> fetch(UUID playerId, String name, BooleanSupplier valid) {
-                PlayerSnapshot captured = current.get();
-                if (captured == null || !valid.getAsBoolean()) return Async.completed(null);
-                PlayerSnapshot.Stamp expected = captured.stamp();
-                if (expected.owner().isBlank() || expected.epoch().isBlank()) return Async.completed(null);
-                PlayerDetails.Request request = new PlayerDetails.Request(playerId, name, PlayerDetails.Mode.SAVED, expected);
-                return playerDetails(server, request).thenApply(result -> {
-                    PlayerSnapshot latest = current.get();
-                    if (!valid.getAsBoolean() || latest == null || !samePlayerOwner(latest.stamp(), expected)) return null;
-                    if (result == null || !playerId.equals(result.playerId()) || !samePlayerOwner(result.stamp(), expected) || !result.available()) return null;
-                    return new PlayerDataSnapshot(playerId, result.data(), result.source(), getPriority());
-                });
-            }
-        });
+        sources.add(new SavedPlayerDataSource(current, request -> playerDetails(server, request)));
         RconPlayerDataSource source = new RconPlayerDataSource(request -> {
             if (!currentPlayerRead(current.get(), request.expected())) return Async.completed(PlayerRead.Result.unavailable(request, "Player State Is Unavailable"));
             return playerRead(server, request).thenApply(result -> PlayerReadWire.checked(request, result));
@@ -423,10 +411,6 @@ public interface ServerUiCapabilityProvider {
     private static boolean currentPlayerRead(PlayerSnapshot snapshot, PlayerSnapshot.Stamp expected) {
         return snapshot != null && expected != null && snapshot.fresh(System.currentTimeMillis()) && snapshot.owner().equals(expected.owner())
                 && snapshot.epoch().equals(expected.epoch()) && snapshot.generation().equals(expected.generation());
-    }
-
-    private static boolean samePlayerOwner(PlayerSnapshot.Stamp actual, PlayerSnapshot.Stamp expected) {
-        return actual.owner().equals(expected.owner()) && actual.epoch().equals(expected.epoch()) && actual.generation().equals(expected.generation());
     }
 
     default Async<String> readPlayerActions(Object server) {
@@ -657,6 +641,11 @@ public interface ServerUiCapabilityProvider {
         public Async<PlayerSnapshot> playerSnapshot(Object server) {
             String id = serverId(server);
             return requiredApi().getPlayerSnapshot(id);
+        }
+
+        @Override
+        public Async<PlayerStatistics.Snapshot> playerStatistics(Object server, PlayerStatistics.Query query) {
+            return requiredApi().readPlayerStatistics(serverId(server), query);
         }
 
         @Override

@@ -6,6 +6,7 @@ import restudio.rebase.minecraft.PlayerRead;
 import restudio.rebase.minecraft.PlayerReadWire;
 
 import restudio.rebase.backend.player.PlayerSnapshot;
+import restudio.rebase.backend.player.PlayerStatistics;
 import restudio.rebase.backend.player.PlayerDetails.Mode;
 import restudio.rebase.backend.player.PlayerDetails.Request;
 import restudio.rebase.backend.player.PlayerDetails.Result;
@@ -1196,6 +1197,21 @@ public final class BrowserRemotelyServerApi implements RemotelyServerApi, Hosted
                     if (!authority.sameAuthority(session())) throw new Async.Cancellation();
                     return savedPlayers.decode(serverId, request, value.getAsJsonObject());
                 }), legacy);
+    }
+
+    @Override
+    public Async<PlayerStatistics.Snapshot> readPlayerStatistics(String serverId, PlayerStatistics.Query query) {
+        BrowserLaunchSession.Metadata authority = session();
+        if (authority.demo()) return Async.completed(null);
+        String endpoint = "/servers/" + path(serverId) + "/players/statistics";
+        JsonObject input = PlayerStatistics.json(query);
+        Supplier<Async<PlayerStatistics.Snapshot>> legacy = () -> requestOnce("POST", endpoint, input.toString(), true, null, Duration.ofSeconds(20),
+                () -> authority.sameAuthority(session()), PlayerStatistics.MAX_RESPONSE_BYTES)
+                .thenApply(body -> PlayerStatistics.checked(query, PlayerStatistics.snapshot(body)))
+                .exceptionallyCompose(failure -> missingStatus(failure) ? Async.completed(null) : Async.failed(failure));
+        var hosted = hostedManagement(serverId);
+        return hosted == null ? legacy.get() : hosted.read(HostedManagementClient.Fact.PLAYER_STATISTICS, input,
+                value -> PlayerStatistics.checked(query, PlayerStatistics.snapshot(value.getAsJsonObject())), legacy);
     }
 
     @Override

@@ -347,7 +347,7 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
             if (connected && !serverSelected && watch == null) watch = controller.watchPlayer(player.getUuid());
             boolean warmed = !serverSelected && controller.claimProfilePrewarm(player, owner);
             if (inventorySections != null) inventorySections.updateFeedback();
-            if (!warmed) owner.refresh(player, true);
+            if (!serverSelected && !warmed) owner.refresh(player, true);
             return;
         }
         long ticket = ++generation;
@@ -356,6 +356,7 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
         closeWatch();
         if (owner != nextOwner || !player.getUuid().equals(boundPlayer)) {
             snapshot = null;
+            if (dashboard != null) dashboard.playerData(null);
             pending = null;
             displayedInventory = null;
             refreshAt = 0;
@@ -782,7 +783,14 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
             controller.addPlayerListener(rosterListener);
             bind();
             if (profile != null) profile.active(overviewActive());
-            if (dashboard != null) dashboard.active(analyticsTab());
+            if (dashboard != null) {
+                boolean analyticsVisible = analyticsTab();
+                dashboard.active(analyticsVisible);
+                if (analyticsVisible) {
+                    dashboard.refresh(false);
+                    analyticsAt = System.currentTimeMillis() + 2000;
+                }
+            }
             rosterPreviews.forEach((id, preview) -> preview.setVisualsActive(previewActive(id)));
             Object scope = new Object();
             presentationScope = scope;
@@ -921,7 +929,7 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
         historySizeAt = 0;
         if (renderScopeLease != null) renderScopeLease.refresh();
         controller.refreshPlayerSnapshots();
-        if (owner != null) owner.refresh(player, true);
+        if (owner != null && !serverSelected) owner.refresh(player, true);
         if (dashboard != null && analyticsTab()) dashboard.refresh(true);
     }
 
@@ -956,7 +964,7 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
         if (dashboard != null) {
             dashboard.rangeControl().setPosition(this.width - 88, 31);
             dashboard.rangeControl().setVisible(analyticsTab());
-            dashboard.resize();
+            if (analyticsTab()) dashboard.resize();
         }
     }
 

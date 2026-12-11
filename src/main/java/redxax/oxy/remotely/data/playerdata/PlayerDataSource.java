@@ -13,4 +13,10 @@ public interface PlayerDataSource {
     default Async<PlayerDataSnapshot> fetch(UUID uuid, String name, BooleanSupplier valid) {
         return valid.getAsBoolean() ? fetch(uuid, name) : Async.completed(null);
     }
+
+    default Async<PlayerDataSnapshot> fetchStatistics(UUID uuid, String name, BooleanSupplier valid) {
+        return isOnlineOnly() ? Async.completed(null) : fetch(uuid, name, valid);
+    }
+
+    default void invalidate(UUID player) {}
 }

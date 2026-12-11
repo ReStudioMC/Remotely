@@ -30,23 +30,31 @@ import java.util.function.Function;
 public final class ReSyncPlayerHistory implements IPlayerHistoryProvider, IPlayerSource {
     private static final String DIRECTORY = "/Remotely/player-history/resync";
     private static final int MAX_SIZE = 16 * 1024 * 1024;
+    private static final long INDEX_INTERVAL = 30_000;
     private final Function<String, Async<List<ServerModels.PteroFileObjectAttributes>>> list;
     private final Function<String, Async<String>> read;
     private final Map<UUID, Entry> resident = BrowserSafeState.map();
-    private final Map<UUID, Async<Snapshot>> pending = BrowserSafeState.map();
-    private Map<UUID, Stamp> files = Map.of();
-    private Async<Map<UUID, Stamp>> listing;
+    private final Map<UUID, Fetch> pending = BrowserSafeState.map();
+    private Map<UUID, FileStamp> files = Map.of();
+    private Async<Void> listing;
     private PlayerService players;
     private long generation;
     private long checkedAt;
     private long refresh;
+    private long forced;
+    private long admittedRefresh;
+    private long admittedForce;
     private boolean closed;
     private boolean streaming;
+    private boolean archiveListed;
     private Storage storage = new Storage(-1, false);
 
-    private record Stamp(String modified, Long size, String hash, long refresh, long unstamped) {}
+    private record FileStamp(String modified, Long size, String hash, long unstamped) {}
+    private record Stamp(FileStamp file, long refresh, long forced) {}
     private record Entry(Stamp stamp, String json, String name, List<PlayerSession> sessions) {}
-    private record FileIndex(Map<UUID, Stamp> files, Storage storage) {}
+    private record Fetch(Stamp stamp, Async<Snapshot> result) {}
+    private record FileIndex(Map<UUID, FileStamp> files, Storage storage, boolean archiveListed) {}
+    private enum Missing { ARCHIVE }
 
     public ReSyncPlayerHistory(Function<String, Async<List<ServerModels.PteroFileObjectAttributes>>> list, Function<String, Async<String>> read) {
         this.list = list;
@@ -55,14 +63,26 @@ public final class ReSyncPlayerHistory implements IPlayerHistoryProvider, IPlaye
 
     @Override public void initialize() {}
     @Override public synchronized void init(PlayerService service) { players = service; }
-    @Override public void enable() { refresh(); }
+    @Override public void enable() { refreshArchive(); }
     @Override public void disable() { shutdown(); }
     @Override public int getPriority() { return 0; }
-    @Override public void refresh() { index(true).exceptionally(failure -> Map.of()); }
+    @Override public synchronized void refresh() {
+        forced++;
+        refreshArchive();
+    }
+
+    @Override public void refreshArchive() { index(true).exceptionally(failure -> null); }
     @Override public synchronized void streaming(boolean value) {
         if (streaming == value) return;
         streaming = value;
         if (!value) { refresh++; checkedAt = 0; }
+    }
+
+    @Override public synchronized boolean hasLiveArchive(UUID player) {
+        if (closed || !streaming) return false;
+        Entry entry = resident.get(player);
+        if (entry == null) return archiveListed && listing == null && admittedRefresh == refresh && admittedForce == forced && !files.containsKey(player);
+        return files.containsKey(player) && entry.stamp().refresh() == admittedRefresh && entry.stamp().forced() == admittedForce;
     }
     @Override public Async<Storage> storage() {
         return AsyncTools.supply(TaskSchedulers.current(), () -> index(false)).thenCompose(request -> request).thenApply(ignored -> {
@@ -84,11 +104,11 @@ public final class ReSyncPlayerHistory implements IPlayerHistoryProvider, IPlaye
         return list.apply(parent).thenCompose(entries -> {
             Storage own = name.equals("player-history") ? bytes(entries.stream().filter(entry -> "history-meta.json".equals(entry.name)).toList(), "")
                     : name.equals("resync") ? bytes(entries, "resync") : new Storage(0, true);
-            if (entries.stream().noneMatch(entry -> !entry.isFile && name.equals(entry.name))) return Async.completed(new FileIndex(Map.of(), own));
+            if (entries.stream().noneMatch(entry -> !entry.isFile && name.equals(entry.name))) return Async.completed(new FileIndex(Map.of(), own, false));
             Async<FileIndex> child = name.equals("resync")
-                    ? list.apply(DIRECTORY).thenCompose(values -> AsyncTools.supply(TaskSchedulers.current(), () -> new FileIndex(stamps(values), bytes(values, ""))))
+                    ? list.apply(DIRECTORY).thenCompose(values -> AsyncTools.supply(TaskSchedulers.current(), () -> new FileIndex(stamps(values), bytes(values, ""), true)))
                     : directory(parent.equals("/") ? "/" + name : parent + "/" + name, name.equals("Remotely") ? "player-history" : "resync");
-            return child.thenApply(value -> new FileIndex(value.files(), new Storage(own.bytes() + value.storage().bytes(), own.complete() && value.storage().complete())));
+            return child.thenApply(value -> new FileIndex(value.files(), new Storage(own.bytes() + value.storage().bytes(), own.complete() && value.storage().complete()), value.archiveListed()));
         });
     }
 
@@ -104,47 +124,64 @@ public final class ReSyncPlayerHistory implements IPlayerHistoryProvider, IPlaye
         return new Storage(bytes, complete);
     }
 
-    private synchronized Map<UUID, Stamp> stamps(List<ServerModels.PteroFileObjectAttributes> entries) {
+    private static Map<UUID, FileStamp> stamps(List<ServerModels.PteroFileObjectAttributes> entries) {
         if (entries.size() > 10000) throw new IllegalStateException("Too Many Archived Players");
-        Map<UUID, Stamp> result = new LinkedHashMap<>();
+        long now = System.currentTimeMillis();
+        Map<UUID, FileStamp> result = new LinkedHashMap<>();
         for (ServerModels.PteroFileObjectAttributes file : entries) {
             if (!file.isFile || file.name == null || !file.name.endsWith(".json")) continue;
             try {
                 String id = file.name.substring(0, file.name.length() - 5);
                 UUID player = UUID.fromString(id);
                 if (!player.toString().equals(id)) continue;
-                boolean unstamped = file.modifiedAt == null && file.sha1 == null;
-                result.put(player, new Stamp(file.modifiedAt, file.size, file.sha1, refresh, unstamped ? System.currentTimeMillis() : 0));
+                boolean unstamped = (file.modifiedAt == null || file.modifiedAt.isBlank()) && (file.sha1 == null || file.sha1.isBlank());
+                result.put(player, new FileStamp(file.modifiedAt, file.size, file.sha1, unstamped ? now : 0));
             } catch (IllegalArgumentException ignored) {
             }
         }
         return Map.copyOf(result);
     }
 
-    private synchronized Async<Map<UUID, Stamp>> index(boolean force) {
+    private synchronized Async<Void> index(boolean force) {
         if (closed) return Async.failed(new IllegalStateException("Player History Is Closed"));
         if (force) refresh++;
-        if (listing != null) return listing;
+        if (listing != null) {
+            long requested = refresh;
+            return force ? listing.handle((ignored, failure) -> null).thenCompose(ignored -> ensureIndex(requested)) : listing;
+        }
         long now = System.currentTimeMillis();
-        if (!force && checkedAt > 0 && now - checkedAt < 2000) return Async.completed(files);
+        if (!force && admittedRefresh == refresh && checkedAt > 0 && now - checkedAt < INDEX_INTERVAL) return Async.completed(null);
         long ticket = generation;
-        Async<Map<UUID, Stamp>> result = Async.pending();
+        long requestedRefresh = refresh;
+        long requestedForce = forced;
+        Async<Void> result = Async.pending();
         listing = result;
         Async<FileIndex> request = AsyncTools.supply(TaskSchedulers.current(), () -> directory("/", "Remotely")).thenCompose(work -> work);
         AsyncTools.withTimeout(request, TaskSchedulers.current(), Duration.ofSeconds(6)).whenComplete((values, failure) -> {
+            Set<UUID> discovered;
             synchronized (this) {
                 if (listing == result) listing = null;
                 if (closed || ticket != generation) { result.fail(new IllegalStateException("Player History Source Changed")); return; }
                 if (failure != null) { result.fail(failure); return; }
                 checkedAt = System.currentTimeMillis();
+                admittedRefresh = requestedRefresh;
+                admittedForce = requestedForce;
+                Set<UUID> additions = new HashSet<>(values.files().keySet());
+                additions.removeAll(files.keySet());
+                discovered = additions;
                 files = values.files();
                 storage = values.storage();
+                archiveListed = values.archiveListed();
                 resident.keySet().retainAll(files.keySet());
             }
-            publish(ticket, values.files().keySet());
-            result.complete(values.files());
+            if (!discovered.isEmpty()) publish(ticket, discovered);
+            result.complete(null);
         });
         return result;
+    }
+
+    private synchronized Async<Void> ensureIndex(long requested) {
+        return admittedRefresh >= requested ? Async.completed(null) : index(false);
     }
 
     private void publish(long ticket, Set<UUID> ids) {
@@ -168,45 +205,60 @@ public final class ReSyncPlayerHistory implements IPlayerHistoryProvider, IPlaye
     }
 
     @Override public Async<Snapshot> snapshot(UUID player) {
-        return AsyncTools.supply(TaskSchedulers.current(), () -> index(false)).thenCompose(request -> request).thenCompose(index -> {
+        return snapshot(player, null);
+    }
+
+    @Override public Async<Snapshot> snapshot(UUID player, Object knownStamp) {
+        return residentSnapshot(player, knownStamp).thenCompose(value -> value.sessions().isEmpty() ? Async.completed(value)
+                : AsyncTools.supply(TaskSchedulers.current(), () -> new Snapshot(value.stamp(), ControllerPlayerHistory.isolate(value.sessions()))));
+    }
+
+    Async<Snapshot> residentSnapshot(UUID player, Object knownStamp) {
+        return index(false).thenCompose(ignored -> {
             synchronized (this) {
-                Stamp stamp = index.get(player);
-                if (stamp == null) return Async.completed(new Snapshot(null, List.of()));
-                if (stamp.size() != null && (stamp.size() < 0 || stamp.size() > MAX_SIZE)) return Async.failed(new IllegalStateException("Archived Player History Is Too Large"));
+                if (closed) return Async.<Snapshot>failed(new IllegalStateException("Player History Is Closed"));
+                FileStamp file = files.get(player);
+                if (file == null) return Async.completed(new Snapshot(Missing.ARCHIVE, List.of()));
+                Stamp stamp = new Stamp(file, admittedRefresh, admittedForce);
+                Long size = file.size();
+                if (size != null && (size < 0 || size > MAX_SIZE)) return Async.failed(new IllegalStateException("Archived Player History Is Too Large"));
                 Entry entry = resident.get(player);
-                if (entry != null && (stamp.equals(entry.stamp()) || streaming && stamp.refresh() == entry.stamp().refresh())) {
-                    return Async.completed(new Snapshot(entry.json(), ControllerPlayerHistory.isolate(entry.sessions())));
+                if (entry != null) {
+                    if (stamp.forced() == entry.stamp().forced() && stamp.file().equals(entry.stamp().file())) {
+                        if (!stamp.equals(entry.stamp())) resident.put(player, new Entry(stamp, entry.json(), entry.name(), entry.sessions()));
+                        return Async.completed(new Snapshot(entry.json(), entry.sessions()));
+                    }
+                    if (streaming && stamp.refresh() == entry.stamp().refresh()) return Async.completed(new Snapshot(entry.json(), entry.sessions()));
                 }
-                Async<Snapshot> active = pending.get(player);
-                if (active != null) return active.thenApply(ReSyncPlayerHistory::isolate);
+                Fetch active = pending.get(player);
+                if (active != null && stamp.equals(active.stamp())) return active.result();
                 long ticket = generation;
                 Async<Snapshot> result = Async.pending();
-                pending.put(player, result);
+                Fetch fetch = new Fetch(stamp, result);
+                pending.put(player, fetch);
                 Async<String> content = AsyncTools.supply(TaskSchedulers.current(), () -> read.apply(DIRECTORY + "/" + player + ".json")).thenCompose(request -> request);
                 AsyncTools.withTimeout(content, TaskSchedulers.current(), Duration.ofSeconds(6))
                         .thenCompose(json -> AsyncTools.supply(TaskSchedulers.current(), () -> decode(player, stamp, json, entry)))
                         .whenComplete((admitted, failure) -> {
+                            boolean current;
                             synchronized (this) {
-                                if (pending.get(player) == result) pending.remove(player);
-                                if (closed || ticket != generation || !stamp.equals(files.get(player))) { result.fail(new IllegalStateException("Player History Source Changed")); return; }
-                                if (failure != null) { result.fail(failure); return; }
-                                resident.put(player, admitted);
+                                if (pending.get(player) == fetch) pending.remove(player);
+                                current = !closed && ticket == generation && file.equals(files.get(player)) && stamp.forced() == admittedForce;
+                                if (current && failure == null) resident.put(player, admitted);
                             }
-                            publish(ticket, Set.of(player));
+                            if (!current) { result.fail(new IllegalStateException("Player History Source Changed")); return; }
+                            if (failure != null) { result.fail(failure); return; }
+                            if (entry == null || !entry.name().equals(admitted.name())) publish(ticket, Set.of(player));
                             result.complete(new Snapshot(admitted.json(), admitted.sessions()));
                         });
-                return result.thenApply(ReSyncPlayerHistory::isolate);
+                return result;
             }
-        });
-    }
-
-    private static Snapshot isolate(Snapshot snapshot) {
-        return new Snapshot(snapshot.stamp(), ControllerPlayerHistory.isolate(snapshot.sessions()));
+        }).thenApply(value -> value.stamp().equals(knownStamp) ? new Snapshot(value.stamp(), List.of(), true) : value);
     }
 
     private static Entry decode(UUID player, Stamp stamp, String content, Entry previous) {
         if (content == null || content.length() > MAX_SIZE) throw new IllegalArgumentException("Archived Player History Is Too Large");
-        if (previous != null && previous.json().equals(content)) return new Entry(stamp, content, previous.name(), previous.sessions());
+        if (previous != null && previous.json().equals(content)) return new Entry(stamp, previous.json(), previous.name(), previous.sessions());
         JsonObject document = JsonParser.parseString(content).getAsJsonObject();
         if (!document.has("version") || !document.get("version").isJsonPrimitive() || !document.getAsJsonPrimitive("version").isNumber()
                 || document.get("version").getAsBigDecimal().intValueExact() != 1 || document.has("facets") || document.has("online")

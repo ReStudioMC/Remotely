@@ -4,11 +4,15 @@ import redxax.oxy.remotely.data.player.management.PlayerAnalytics;
 import redxax.oxy.remotely.data.player.management.PlayerManagementSnapshot;
 import redxax.oxy.remotely.data.player.management.PlayerSection;
 import redxax.oxy.remotely.data.player.management.PlayerSectionState;
+import redxax.oxy.remotely.data.player.model.UnifiedPlayer;
 import restudio.resync.player.PlayerHistoryFeed;
+import redxax.oxy.remotely.ui.server.PlayerSavedStatistics.Stat;
 import restudio.rebase.minecraft.player.PlayerData;
 import restudio.rebase.minecraft.player.PlayerStatistic;
 import redxax.oxy.remotely.ui.widgets.management.PlayerHeadButton;
 import redxax.oxy.remotely.ui.widgets.management.PlayerDetails;
+import redxax.oxy.remotely.util.AsyncTools;
+import redxax.oxy.remotely.util.TaskSchedulers;
 import restudio.rescreen.platform.Async;
 import restudio.rescreen.ui.core.ScreenManager;
 import restudio.rescreen.ui.rescreen.Container;
@@ -20,6 +24,7 @@ import restudio.rescreen.ui.widgets.MountableButtonWidget;
 import restudio.rescreen.ui.widgets.PopupWidget;
 import restudio.rescreen.ui.widgets.RowWidget;
 import restudio.rescreen.ui.widgets.TextInputWidget;
+import restudio.rescreen.ui.widgets.TimelineWidget;
 import restudio.rescreen.ui.widgets.TitledRowWidget;
 
 import restudio.rescreen.util.Identifier;
@@ -29,7 +34,6 @@ import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Comparator;
-import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -39,12 +43,12 @@ import java.util.Set;
 import java.util.UUID;
 
 final class PlayerDashboard {
+    private static final int RESIDENT_SCOPES = 6;
     private static final DateTimeFormatter DATE = DateTimeFormatter.ofPattern("EEE, MMM d").withZone(ZoneId.systemDefault());
     private static final DateTimeFormatter TIME = DateTimeFormatter.ofPattern("MMM d, HH:mm").withZone(ZoneId.systemDefault());
     private static final DateTimeFormatter DAY_LABEL = DateTimeFormatter.ofPattern("MM-dd").withZone(ZoneId.systemDefault());
     private static final DateTimeFormatter HOUR = DateTimeFormatter.ofPattern("h:mm a").withZone(ZoneId.systemDefault());
     private static final DateTimeFormatter ACTIVITY_TIME = DateTimeFormatter.ofPattern("HH:mm:ss").withZone(ZoneId.systemDefault());
-    private static final DateTimeFormatter ACTIVITY_DATE = DateTimeFormatter.ofPattern("MMM d, HH:mm:ss").withZone(ZoneId.systemDefault());
     private final PlayerManagementScreen screen;
     private final Container container;
     private final LineGraphWidget trend = new LineGraphWidget();
@@ -79,6 +83,8 @@ final class PlayerDashboard {
     private final MountableButtonWidget rankingHeader;
     private final MountableButtonWidget coverage = new MountableButtonWidget.Builder("Recorded Player Statistics").description("Loading Recorded Player Statistics").build();
     private PlayerAnalytics.Statistics serverStats = PlayerAnalytics.Statistics.empty(0);
+    private long serverStatsStamp = -1;
+    private boolean serverStatsKnown;
     private final PopupWidget statistics = section("Statistics");
     private final Map<String, IconButton> lifetime = new LinkedHashMap<>();
     private final List<PopupWidget.PopupRow> statMetrics = new ArrayList<>();
@@ -98,44 +104,36 @@ final class PlayerDashboard {
     private HistoryScope historyScope;
     private boolean active;
     private record HistoryScope(UUID player, Set<String> topics) {}
-    private PlayerAnalytics.Report report;
-    private PlayerAnalytics.Snapshot pendingSnapshot;
-    private PlayerAnalytics.Snapshot reportingSnapshot;
     private Async<PlayerAnalytics.Snapshot> refreshing;
     private List<PlayerAnalytics.Day> trendDays;
     private int trendMetricIndex = -1;
     private String trendPopulation;
     private record RhythmInput(int metric, String range, boolean server, List<Long> hours, List<List<PlayerAnalytics.TimeRank>> leaders) {}
     private RhythmInput rhythmInput;
-    private List<PlayerAnalytics.Session> timelineVisits;
-    private List<PlayerAnalytics.Event> timelineEvents;
-    private List<String> timelineEventTypes = List.of();
-    private long timelineUntil;
-    private List<Feed> timeline = List.of();
-    private long timelineDay;
-    private String timelineQuery;
-    private String timelineType;
-    private String timelineSearchStamp;
+    private TimelineData timeline;
+    private TimelineData timelinePrepared;
+    private final Map<ActivityScope, ResidentActivity> residentActivity = new LinkedHashMap<>(8, .75f, true);
+    private TimelineInput timelinePending;
+    private TimelineInput timelineWorking;
+    private long timelineRequest;
     private String activityQuery = "";
     private boolean historyFailed;
     private final Map<Long, LineGraphWidget.Breakdown> dayDetails = new LinkedHashMap<>();
     private PlayerManagementSnapshot playerData;
-    private List<PlayerStatistic> statSource;
-    private List<Stat> recordedStats = List.of();
-    private List<Stat> filteredStats = List.of();
-    private List<Stat> breakdownSource;
-    private String breakdownQuery;
+    private PlayerSavedStatistics.Request savedPending;
+    private PlayerSavedStatistics.Request savedWorking;
+    private PlayerSavedStatistics.Request savedRejected;
+    private PlayerSavedStatistics.Data savedSource;
+    private PlayerSavedStatistics.View savedView;
+    private Object lifetimeSource;
+    private List<Stat> breakdownItems;
     private String breakdownMetric;
     private boolean statisticsAvailable;
     private PopupWidget statisticPopup;
     private PopupWidget inspection;
-    private String statQuery = "";
-    private UUID statPlayer;
-    private boolean lifetimeServer;
-    private long reportStamp = -1;
     private long summaryOnline = -1;
     private long request;
-    private int days = 30;
+    private int days = PlayerAnalytics.DEFAULT_DAYS;
     private UUID viewPlayer;
     private final Map<UUID, View> views = new LinkedHashMap<>();
     private record View(int days, int metric, int rhythm, long day, String event, String leaderboard, String statistic, String query, String activity, int sessions, int leaders, int statistics, boolean detailed) {}
@@ -155,9 +153,9 @@ final class PlayerDashboard {
         activity.setIconSource(screen::playerFace);
         activity.setOnOpenPlayer(screen::selectPlayer);
         activityDetails = new IconButton.Builder().imagePath("notebook.png").size(18, 18).iconSize(16).hint("Show Activity List")
-                .animateElevation(false).onClick(() -> { detailedActivity = !detailedActivity; tables(); }).build();
+                .animateElevation(false).onClick(() -> { detailedActivity = !detailedActivity; renderTimeline(null); }).build();
         viewPlayer = screen.player.getUuid();
-        range = new DropDownWidget.Builder<>(List.of(7, 30, 90, 0)).selectedItem(30).displayFunction(value -> value == 0 ? "All Time" : value + " Days")
+        range = new DropDownWidget.Builder<>(List.of(7, 30, 90, 0)).selectedItem(days).displayFunction(value -> value == 0 ? "All Time" : value + " Days")
                 .size(84, 18).animateElevation(false).onSelectionChanged(value -> { days = value; invalidate(); }).build();
         eventFilter = new DropDownWidget.Builder<>(List.of("All Activity", "Sessions")).displayFunction(this::eventLabel).size(132, 18).animateElevation(false)
                 .onSelectionChanged(value -> { eventType = value; sessionLimit = 40; syncHistoryWatch(); tables(); }).build();
@@ -197,14 +195,14 @@ final class PlayerDashboard {
         charts = new TitledRowWidget.Builder().gap(0).fieldSpacing(4).minFieldWidth(320)
                 .addField("", trend)
                 .addField("", rhythm).width(600).autoHeight().build();
-        sessionMore = more("Load More", () -> { sessionLimit += 40; tables(); });
+        sessionMore = more("Load More", () -> { sessionLimit += 40; renderTimeline(null); });
         statistics.addTitleAction("Details", this::openStatistics, PopupWidget.TitleActionRole.SECONDARY);
         statsMore = statistics.getTitleActions().getFirst();
-        leaderMore = more("More Players", () -> { leaderLimit += 5; renderLeaderboard(); renderStats(); });
+        leaderMore = more("More Players", () -> { leaderLimit += 5; refreshStatistics(); });
         leaderboardMetric = new DropDownWidget.Builder<>(List.of("Play Time", "Sessions", "Lifetime Play Time", "Mob Kills", "Player Kills", "Deaths", "Blocks Mined", "Items Crafted", "Distance Travelled", "Jumps"))
-                .selectedItem("Lifetime Play Time").size(112, 14).animateElevation(false).onSelectionChanged(value -> { leaderLimit = 5; renderLeaderboard(); renderStats(); }).build();
+                .selectedItem("Lifetime Play Time").size(112, 14).animateElevation(false).onSelectionChanged(value -> { leaderLimit = 5; refreshStatistics(); }).build();
         statisticMetric = new DropDownWidget.Builder<>(List.of("Blocks Mined", "Items Crafted", "Mobs Killed", "Items Used"))
-                .size(112, 14).animateElevation(false).onSelectionChanged(value -> renderStats()).build();
+                .size(112, 14).animateElevation(false).onSelectionChanged(value -> refreshStatistics()).build();
         breakdown.setHeight(160);
         breakdown.setTitle("Blocks Mined");
         breakdown.setStyle(LineGraphWidget.Style.BAR);
@@ -298,15 +296,17 @@ final class PlayerDashboard {
     void selectionChanged() {
         UUID selected = screen.serverSelected() ? null : screen.player.getUuid();
         if (Objects.equals(selected, viewPlayer)) return;
+        rememberActivity();
         views.put(viewPlayer, new View(days, metricIndex, rhythmIndex, day, eventType, leaderboardMetric.getSelectedItem(), statisticMetric.getSelectedItem(), searchText, timelineSearch.getText(), sessionLimit, leaderLimit, statsLimit, detailedActivity));
-        request++;
-        report = null;
-        activity.resetSelection();
         viewPlayer = selected;
         playerData = null;
+        savedSource = null;
+        savedView = null;
+        savedPending = null;
+        savedRejected = null;
         View view = views.get(selected);
         detailedActivity = view != null && view.detailed();
-        days = view == null ? 30 : view.days();
+        days = view == null ? PlayerAnalytics.DEFAULT_DAYS : view.days();
         metricIndex = view == null ? 0 : view.metric();
         rhythmIndex = view == null ? 0 : view.rhythm();
         day = view == null ? 0 : view.day();
@@ -333,9 +333,8 @@ final class PlayerDashboard {
         PlayerManagementSnapshot previous = playerData;
         if (previous == snapshot) return;
         playerData = snapshot;
-        if (server() || sameStatistics(previous, snapshot)) return;
-        renderStats();
-        renderLayout();
+        if (!active || server() || sameStatistics(previous, snapshot)) return;
+        refreshStatistics();
     }
 
     private static boolean sameStatistics(PlayerManagementSnapshot previous, PlayerManagementSnapshot snapshot) {
@@ -356,34 +355,31 @@ final class PlayerDashboard {
         if (query.equals(normalized)) return;
         query = normalized;
         sessionLimit = 40;
-        if (report == null) { renderStats(); renderLayout(); }
-        else render();
+        tables();
+        refreshStatistics();
     }
 
     private void invalidate() {
+        rememberActivity();
         day = 0;
         clearReport(true);
-        refresh(false);
+        if (owner != null) showSnapshot(owner.snapshot());
     }
 
     private void clearReport(boolean resetLimits) {
         request++;
-        pendingSnapshot = null;
-        reportingSnapshot = null;
-        refreshing = null;
-        reportStamp = -1;
+        if (!resetLimits) refreshing = null;
         summaryOnline = -1;
         if (resetLimits) {
             sessionLimit = 40;
             leaderLimit = 5;
             statsLimit = 40;
         }
-        report = null;
-        timelineVisits = null;
-        timelineEvents = null;
-        timeline = List.of();
-        retireActivityRows(Set.of());
+        timeline = null;
+        timelinePrepared = null;
+        timelinePending = null;
         activity.resetSelection();
+        retireActivityRows();
         rankingRows = List.of();
         historyFailed = false;
         trendDays = null;
@@ -393,21 +389,52 @@ final class PlayerDashboard {
         container.resetScroll();
         trend.scrollController().snap(0);
         rhythm.scrollController().snap(0);
-        renderLeaderboard();
-        renderStats();
-        renderLayout();
+        if (active && (!resetLimits || server())) {
+            requestSavedStatistics();
+            if (server()) renderLeaderboard();
+            renderStats();
+        }
+        if (!restoreActivity()) renderLayout();
     }
 
     void refresh(boolean force) {
+        if (!active) return;
         PlayerAnalytics current = screen.controller.getPlayerAnalytics();
         bind(current);
-        showSnapshot(current.snapshot());
-        Async<PlayerAnalytics.Snapshot> work = current.refresh(screen.players(), force, viewPlayer);
+        if (force && savedRejected != null) {
+            savedRejected = null;
+            refreshStatistics();
+        }
+        PlayerAnalytics.Snapshot shown = current.snapshot();
+        showSnapshot(shown);
+        List<UnifiedPlayer> roster = screen.controller.analyticsRoster();
+        if (roster == null) {
+            switch (screen.controller.getLoadState()) {
+                case UNAVAILABLE, FAILED -> showHistoryFailure();
+                default -> { }
+            }
+            return;
+        }
+        if (viewPlayer != null && roster.stream().noneMatch(player -> viewPlayer.equals(player.getUuid()))) {
+            roster = new ArrayList<>(roster);
+            roster.add(screen.player.snapshot());
+        }
+        if (force && historyFailed) {
+            historyFailed = false;
+            renderLayout();
+        }
+        Async<PlayerAnalytics.Snapshot> work = current.refresh(roster, force, viewPlayer);
         if (work == refreshing) return;
+        if (work.isDone()) {
+            refreshing = null;
+            if (work.failure() != null) showHistoryFailure();
+            else if (shown != current.snapshot()) showSnapshot(current.snapshot());
+            return;
+        }
         refreshing = work;
-        long ticket = request;
+        UUID player = viewPlayer;
         work.whenComplete((snapshot, failure) -> ScreenManager.getInstance().executeQuiet(() -> {
-            if (!isCurrent(current, ticket) || work != refreshing) return;
+            if (!hasOwner(current) || !Objects.equals(player, viewPlayer) || work != refreshing) return;
             refreshing = null;
             if (failure != null) {
                 showHistoryFailure();
@@ -418,49 +445,29 @@ final class PlayerDashboard {
     }
 
     private boolean isCurrent(PlayerAnalytics analytics, long ticket) {
-        return !screen.disposed() && active && analytics == owner && ticket == request && analytics == screen.controller.getPlayerAnalytics();
+        return ticket == request && hasOwner(analytics);
+    }
+
+    private boolean hasOwner(PlayerAnalytics analytics) {
+        return !screen.disposed() && active && analytics == owner && analytics == screen.controller.getPlayerAnalytics();
     }
 
     private void showSnapshot(PlayerAnalytics.Snapshot snapshot) {
-        if (screen.disposed() || !active || snapshot.capturedAt() <= 0 || snapshot.revision() < reportStamp) return;
-        if (reportStamp == snapshot.revision()) {
-            if (report != null && server()) updateOnlineSummary();
-            if (historyFailed) {
-                historyFailed = false;
-                renderLayout();
-            }
-            return;
-        }
-        if (reportingSnapshot != null && snapshot.revision() <= reportingSnapshot.revision()
-                || pendingSnapshot != null && snapshot.revision() <= pendingSnapshot.revision()) return;
-        pendingSnapshot = snapshot;
-        reportNext();
+        if (screen.disposed() || !active) return;
+        admitServerStatistics(snapshot);
+        if (server()) updateOnlineSummary();
+        tables();
     }
 
-    private void reportNext() {
-        if (reportingSnapshot != null || pendingSnapshot == null) return;
-        PlayerAnalytics current = owner;
-        PlayerAnalytics.Snapshot snapshot = pendingSnapshot;
-        pendingSnapshot = null;
-        reportingSnapshot = snapshot;
-        long ticket = request;
-        current.report(snapshot, viewPlayer, days).whenComplete((value, error) -> ScreenManager.getInstance().executeQuiet(() -> {
-            if (!isCurrent(current, ticket)) return;
-            reportingSnapshot = null;
-            if (error != null) {
-                showHistoryFailure();
-                reportNext();
-                return;
-            }
-            report = value;
-            serverStats = snapshot.statistics();
-            historyFailed = false;
-            reportStamp = snapshot.revision();
-            summaryOnline = -1;
-            syncHistoryWatch();
-            render();
-            reportNext();
-        }));
+    private void admitServerStatistics(PlayerAnalytics.Snapshot snapshot) {
+        if (!server() || snapshot.revision() < serverStatsStamp) return;
+        serverStatsStamp = snapshot.revision();
+        PlayerAnalytics.Statistics next = snapshot.statistics();
+        boolean known = next.total() > 0 || next.available() || snapshot.capturedAt() > 0 && !owner.busy();
+        if (serverStats.equals(next) && serverStatsKnown == known) return;
+        serverStats = next;
+        serverStatsKnown = known;
+        refreshStatistics();
     }
 
     private void showHistoryFailure() {
@@ -472,12 +479,20 @@ final class PlayerDashboard {
     void active(boolean value) {
         if (active == value) return;
         active = value;
-        if (value) bind(screen.controller.getPlayerAnalytics());
-        else {
+        if (value) {
+            PlayerAnalytics current = screen.controller.getPlayerAnalytics();
+            boolean retained = current == owner;
+            bind(current);
+            if (retained && !server()) refreshStatistics();
+            restoreActivity();
+            tables();
+        } else {
             request++;
-            pendingSnapshot = null;
-            reportingSnapshot = null;
             refreshing = null;
+            timelinePending = null;
+            savedPending = null;
+            if (statisticPopup != null) statisticPopup.hide();
+            if (inspection != null) inspection.hide();
             closeLease(activitySubscription);
             activitySubscription = null;
             closeLease(historyWatch);
@@ -494,6 +509,10 @@ final class PlayerDashboard {
             historyWatch = null;
             historyScope = null;
             owner = current;
+            residentActivity.clear();
+            serverStats = PlayerAnalytics.Statistics.empty(0);
+            serverStatsStamp = -1;
+            serverStatsKnown = false;
             clearReport(false);
         }
         if (active && activitySubscription == null) activitySubscription = current.observe(snapshot -> {
@@ -505,11 +524,8 @@ final class PlayerDashboard {
 
     private void syncHistoryWatch() {
         if (!active || owner == null) return;
-        Set<String> known = new HashSet<>();
-        if (report != null && !"All Activity".equals(eventType) && !"Sessions".equals(eventType)) for (PlayerAnalytics.Event event : report.events()) {
-            if (eventType.equals(event.type()) && event.category() != null && !event.category().isBlank()) known.add(event.category());
-        }
-        Set<String> topics = !known.isEmpty() ? Set.copyOf(known) : switch (eventType) {
+        Set<String> known = timeline == null ? Set.of() : timeline.view().source().catalog().topics().getOrDefault(eventType, Set.of());
+        Set<String> topics = !known.isEmpty() ? known : switch (eventType) {
             case "All Activity" -> Set.of("*");
             case "Sessions" -> Set.of("sessions");
             case "CHAT" -> Set.of("chat");
@@ -534,43 +550,50 @@ final class PlayerDashboard {
         try { lease.close(); } catch (Exception ignored) { }
     }
 
-    private void render() {
-        if (report == null) return;
-        renderSummary();
-        renderTrend();
-        renderRhythm();
-        renderLeaderboard();
-        tables();
-        renderStats();
-        renderLayout();
+    private void renderActivity() {
+        summaryOnline = -1;
+        if (hasSessions()) {
+            renderSummary();
+            renderTrend();
+            renderRhythm();
+        }
+        if (server()) {
+            renderLeaderboard();
+            renderStats();
+        }
     }
 
     private void renderSummary() {
+        PlayerAnalytics.Report report = activityReport();
         if (report == null) return;
-        primary("Active Players", Integer.toString(report.active()), report.newcomers() + " New · " + report.returning() + " Returning");
-        primary("Play Time", PlayerDetails.duration(report.playTime()), "");
-        updateOnlineSummary();
-        setValue(values.get("Sessions"), Integer.toString(report.sessions()));
-        metricWidgets.get("Sessions").setName("Sessions · " + PlayerDetails.duration(report.average()) + " Average");
-        setValue(values.get("Typical Session"), PlayerDetails.duration(report.median()));
-        metricWidgets.get("Typical Session").setName("Typical Session · " + PlayerDetails.duration(report.longest()) + " Longest");
-        setValue(values.get("7 Day Retention"), report.eligible() == 0 ? "Unavailable" : Math.round(report.retained() * 100d / report.eligible()) + "%");
-        primary("player-Play Time", PlayerDetails.duration(report.playTime()), "");
-        primary("player-Sessions", Integer.toString(report.sessions()), PlayerDetails.duration(report.average()) + " Average Length");
-        primary("player-Longest Session", PlayerDetails.duration(report.longest()), "");
+        if (server()) {
+            primary("Active Players", Integer.toString(report.active()), report.newcomers() + " New · " + report.returning() + " Returning");
+            primary("Play Time", PlayerDetails.duration(report.playTime()), "");
+            updateOnlineSummary();
+            setValue(values.get("Sessions"), Integer.toString(report.sessions()));
+            metricWidgets.get("Sessions").setName("Sessions · " + PlayerDetails.duration(report.average()) + " Average");
+            setValue(values.get("Typical Session"), PlayerDetails.duration(report.median()));
+            metricWidgets.get("Typical Session").setName("Typical Session · " + PlayerDetails.duration(report.longest()) + " Longest");
+            setValue(values.get("7 Day Retention"), report.eligible() == 0 ? "Unavailable" : Math.round(report.retained() * 100d / report.eligible()) + "%");
+        } else {
+            primary("player-Play Time", PlayerDetails.duration(report.playTime()), "");
+            primary("player-Sessions", Integer.toString(report.sessions()), PlayerDetails.duration(report.average()) + " Average Length");
+            primary("player-Longest Session", PlayerDetails.duration(report.longest()), "");
+        }
     }
 
     private void updateOnlineSummary() {
-        if (!server()) return;
+        if (!server() || !hasSessions()) return;
         long online = screen.controller.getOnlinePlayerCount();
         if (online == summaryOnline) return;
         summaryOnline = online;
-        primary("Peak Online", Integer.toString(report.peak()), online + " Online Now");
+        primary("Peak Online", Integer.toString(timeline.report().peak()), online + " Online Now");
     }
 
     private String rangeLabel() { return days == 0 ? "All Time" : days + " Days"; }
 
     private void renderLeaderboard() {
+        PlayerAnalytics.Report report = activityReport();
         if (!server()) return;
         List<PopupWidget.PopupRow> entries = new ArrayList<>();
         String selected = leaderboardMetric.getSelectedItem();
@@ -631,6 +654,7 @@ final class PlayerDashboard {
     private static String timestamp(long value) { return value <= 0 ? "Unknown" : TIME.format(Instant.ofEpochMilli(value)); }
 
     private void renderTrend() {
+        PlayerAnalytics.Report report = activityReport();
         if (report == null) return;
         List<PlayerAnalytics.Day> days = report.days();
         String population = server() ? "Server" : PlayerDetails.name(screen.player);
@@ -680,6 +704,7 @@ final class PlayerDashboard {
     }
 
     private void renderRhythm() {
+        PlayerAnalytics.Report report = activityReport();
         if (report == null) return;
         List<List<PlayerAnalytics.TimeRank>> leadersByPeriod = rhythmIndex == 0 ? report.hourLeaders() : report.weekdayLeaders();
         RhythmInput input = new RhythmInput(rhythmIndex, rangeLabel(), server(), report.hours(), leadersByPeriod);
@@ -723,84 +748,150 @@ final class PlayerDashboard {
         return Math.max(step, (padded + step - 1) / step * step);
     }
 
-    private record Feed(long time, String key, String name, String title, String description, String details, UUID player, String value) {}
+    private record ActivityScope(UUID player, int days, ZoneId zone) {}
+
+    private record TimelineInput(ActivityScope scope, PlayerAnalytics.Snapshot snapshot, PlayerActivityFeed.Filter filter) {
+        boolean matches(TimelineInput other) {
+            return other != null && scope.equals(other.scope) && snapshot.revision() == other.snapshot.revision() && filter.equals(other.filter);
+        }
+    }
+
+    private record TimelineData(ActivityScope scope, long revision, boolean partial, PlayerActivityFeed.Filter filter,
+                                PlayerAnalytics.Report report, PlayerActivityFeed.View view) {
+        boolean matches(TimelineInput input) {
+            return scope.equals(input.scope()) && revision == input.snapshot().revision() && filter.equals(input.filter());
+        }
+    }
+    private record ResidentActivity(TimelineData data, String selection) {}
+    private record TimelineResult(TimelineData data, TimelineWidget.EventUpdate update, boolean reordered) {}
+    private record ActivityAnchor(PopupWidget.PopupRow row, int offset, String latest, boolean follow) {}
+
+    private ActivityScope activityScope() { return new ActivityScope(viewPlayer, days, ZoneId.systemDefault()); }
+
+    private PlayerAnalytics.Report activityReport() { return timeline == null ? null : timeline.report(); }
+
+    private PlayerActivityFeed.Filter timelineFilter() { return new PlayerActivityFeed.Filter(day, query, eventType, activityQuery); }
+
+    private void rememberActivity() {
+        if (timeline == null) return;
+        residentActivity.put(timeline.scope(), new ResidentActivity(timeline, activity.selectedId()));
+        if (residentActivity.size() > RESIDENT_SCOPES) {
+            var entries = residentActivity.entrySet().iterator();
+            entries.next();
+            entries.remove();
+        }
+    }
+
+    private boolean restoreActivity() {
+        if (!active || timeline != null) return false;
+        ResidentActivity resident = residentActivity.get(activityScope());
+        if (resident == null) return false;
+        timelinePrepared = resident.data();
+        if (!resident.data().filter().equals(timelineFilter())) return false;
+        TimelineWidget.EventUpdate update = TimelineWidget.prepareSeries(activity.eventSeries(), resident.data().view(), false);
+        showTimeline(new TimelineResult(resident.data(), update, true), null, resident.selection());
+        return true;
+    }
 
     private void tables() {
-        if (report == null) return;
-        String latest = activity.latestId();
-        boolean following = activity.followingLatest();
-        List<PlayerAnalytics.Session> visits = report.visits();
-        List<PlayerAnalytics.Event> events = report.events();
-        boolean visitsChanged = !visits.equals(timelineVisits);
-        boolean open = visitsChanged ? visits.stream().anyMatch(session -> session.end() <= 0) : timelineUntil > 0;
-        long until = open ? report.until() : 0L;
-        boolean eventsChanged = !events.equals(timelineEvents);
-        boolean sourceChanged = eventsChanged || visitsChanged || until != timelineUntil;
-        boolean filtersChanged = timelineDay != day || !query.equals(timelineQuery) || !eventType.equals(timelineType) || !activityQuery.equals(timelineSearchStamp);
-        boolean refreshed = sourceChanged && timelineVisits != null && !filtersChanged;
-        Row anchor = refreshed && detailedActivity ? visibleActivityRow() : null;
-        int anchorOffset = anchor == null ? 0 : history.rowOffset(anchor.row());
-        boolean latestVisible = anchor != null && !timeline.isEmpty() && anchor == rows.get("timeline-" + timeline.getFirst().key())
-                && Math.abs(container.scrollController().target() - container.scrollController().offset()) < 2;
-        long dayEnd = day == 0 ? 0 : Instant.ofEpochMilli(day).atZone(ZoneId.systemDefault()).plusDays(1).toInstant().toEpochMilli();
-        if (sourceChanged || filtersChanged) {
-            boolean labelsChanged = false;
-            if (eventsChanged) {
-                Map<String, String> labels = new LinkedHashMap<>();
-                for (PlayerAnalytics.Event event : events) labels.computeIfAbsent(event.type(), ignored -> eventTitle(event));
-                timelineEventTypes = labels.keySet().stream().filter(type -> !type.equals("All Activity") && !type.equals("Sessions")).sorted().toList();
-                if (!labels.containsKey(eventType) && eventLabels.containsKey(eventType)) labels.put(eventType, eventLabels.get(eventType));
-                labelsChanged = !eventLabels.equals(labels);
-                eventLabels.clear();
-                eventLabels.putAll(labels);
-            }
-            List<String> types = new ArrayList<>(List.of("All Activity", "Sessions"));
-            types.addAll(timelineEventTypes);
-            if (!types.contains(eventType)) types.add(eventType);
-            if (labelsChanged || !eventFilter.getItems().equals(types) || !Objects.equals(eventFilter.getSelectedItem(), eventType)) eventFilter.setItems(types, eventType);
-            List<Feed> feed = new ArrayList<>();
-            if (eventType.equals("All Activity") || eventType.equals("Sessions")) {
-                for (PlayerAnalytics.Session session : visits) {
-                    long end = session.end() <= 0 ? report.until() : session.end();
-                    String title = "Session";
-                    String finish = session.end() <= 0 ? "Still Online" : (session.partial() ? "Observed Until " : "Left ") + HOUR.format(Instant.ofEpochMilli(session.end()));
-                    if (!matchesActivity(session.name() + " " + session.source() + " Sessions " + (session.partial() ? "Observed On Server" : "Joined Server") + " " + finish)
-                            || day != 0 && (end <= day || session.start() >= dayEnd)) continue;
-                    long time = !session.partial() && session.end() > 0 ? session.end() : session.start();
-                    feed.add(new Feed(time, "visit-" + session.id(), session.name(), title,
-                            finish,
-                            (session.partial() ? "Observed From · " : "Started · ") + timestamp(session.start()) + "\n"
-                                    + (session.end() <= 0 ? "Still Online" : (session.partial() ? "Observed Until · " : "Ended · ") + timestamp(session.end()))
-                                    + "\nSource · " + session.source(),
-                            session.player(), PlayerDetails.duration(Math.max(0, end - session.start()))));
-                }
-            }
-            if (!eventType.equals("Sessions")) {
-                for (PlayerAnalytics.Event event : events) {
-                    if (!matchesActivity(event.name() + " " + eventTitle(event) + " " + eventLabel(event.type()) + " " + event.detail() + " " + event.source()) || !eventType.equals("All Activity") && !eventType.equals(event.type())
-                            || day != 0 && (event.time() < day || event.time() >= dayEnd)) continue;
-                    String detail = activityDetail(event.detail());
-                    feed.add(new Feed(event.time(), "event-" + event.id(), event.name(), eventTitle(event),
-                            detail,
-                            "Source · " + event.source(), event.player(), ""));
-                }
-            }
-            feed.sort(Comparator.comparingLong(Feed::time).reversed().thenComparing(Feed::key, Comparator.reverseOrder()));
-            timeline = List.copyOf(feed);
-            Set<String> retained = new HashSet<>();
-            for (Feed item : timeline) retained.add("timeline-" + item.key());
-            retireActivityRows(retained);
-            activity.setItems(timeline.stream().map(item -> new PlayerActivityTimeline.Item(item.key(), item.player(), item.name(), item.time(),
-                    activityTitle(item), activityDescription(item, ACTIVITY_DATE), item.value(), item.details())).toList());
-            timelineVisits = visits;
-            timelineEvents = events;
-            timelineUntil = until;
-            timelineDay = day;
-            timelineQuery = query;
-            timelineType = eventType;
-            timelineSearchStamp = activityQuery;
+        if (!active || owner == null) return;
+        PlayerAnalytics.Snapshot settled = owner.historySnapshot(viewPlayer);
+        if (settled == null) return;
+        TimelineInput input = new TimelineInput(activityScope(), settled, timelineFilter());
+        boolean shown = timeline != null && timeline.matches(input);
+        if (shown || timelineRequest == request && input.matches(timelineWorking)) {
+            timelinePending = null;
+            return;
         }
-        List<Feed> feed = timeline;
+        timelinePending = input;
+        projectTimeline();
+    }
+
+    private void projectTimeline() {
+        if (timelineWorking != null || timelinePending == null) return;
+        TimelineInput input = timelinePending;
+        timelinePending = null;
+        TimelineData previous = timeline;
+        TimelineData prepared = timelinePrepared == null ? previous : timelinePrepared;
+        timelineWorking = input;
+        long ticket = request;
+        timelineRequest = ticket;
+        PlayerAnalytics current = owner;
+        TimelineWidget.EventSeries series = activity.eventSeries();
+        boolean reuseReport = prepared != null && input.scope().equals(prepared.scope()) && input.snapshot().revision() == prepared.revision();
+        Async<PlayerAnalytics.Report> reportWork = reuseReport ? Async.completed(prepared.report()) : current.report(input.snapshot(), input.scope().player(), input.scope().days());
+        reportWork.thenCompose(report -> AsyncTools.supply(TaskSchedulers.current(), () -> buildTimeline(input, report, previous, prepared, series)))
+                .whenComplete((result, failure) -> ScreenManager.getInstance().executeQuiet(() -> {
+                    timelineWorking = null;
+                    if (isCurrent(current, ticket)) {
+                        if (failure == null) timelinePrepared = result.data();
+                        if (previous != timeline) tables();
+                        else if (input.filter().equals(timelineFilter())) {
+                            if (failure == null) {
+                                ResidentActivity resident = previous == null ? residentActivity.get(input.scope()) : null;
+                                showTimeline(result, previous, resident == null ? null : resident.selection());
+                            } else showHistoryFailure();
+                        }
+                    }
+                    projectTimeline();
+                }));
+    }
+
+    private static TimelineResult buildTimeline(TimelineInput input, PlayerAnalytics.Report report, TimelineData previous,
+                                                TimelineData prepared, TimelineWidget.EventSeries series) {
+        PlayerActivityFeed.View prior = previous == null ? null : previous.view();
+        PlayerActivityFeed.View reusable = prepared == null ? prior : prepared.view();
+        PlayerActivityFeed.Source source = PlayerActivityFeed.source(report, reusable == null ? null : reusable.source());
+        PlayerActivityFeed.View view = PlayerActivityFeed.view(source, input.filter(), report.until(), reusable);
+        boolean sameOrder = view.sameOrder(prior);
+        TimelineWidget.EventUpdate update = view == prior ? null : TimelineWidget.prepareSeries(series, view, sameOrder);
+        return new TimelineResult(new TimelineData(input.scope(), input.snapshot().revision(), input.snapshot().partial(), input.filter(), report, view), update, !sameOrder);
+    }
+
+    private void showTimeline(TimelineResult result, TimelineData previous, String selection) {
+        TimelineData next = result.data();
+        ActivityAnchor anchor = null;
+        if (result.reordered() && previous != null && detailedActivity && next.filter().equals(previous.filter())) {
+            Row visible = visibleActivityRow();
+            if (visible != null) {
+                boolean follow = activity.followingLatest() && previous.view().size() > 0 && visible == rows.get("timeline-" + previous.view().id(previous.view().size() - 1))
+                        && Math.abs(container.scrollController().target() - container.scrollController().offset()) < 2;
+                anchor = new ActivityAnchor(visible.row(), history.rowOffset(visible.row()), activity.latestId(), follow);
+            }
+        }
+        timeline = next;
+        boolean recovering = historyFailed;
+        historyFailed = false;
+        boolean activityChanged = previous == null || next.report() != previous.report();
+        if (activityChanged) renderActivity();
+        if (previous == null || next.view().source().catalog() != previous.view().source().catalog() || !Objects.equals(eventFilter.getSelectedItem(), eventType)) updateEventFilter();
+        if (result.update() != null) activity.setView(next.view(), result.update(), selection);
+        if (result.reordered()) retireActivityRows();
+        syncHistoryWatch();
+        if (result.update() != null) renderTimeline(anchor);
+        else {
+            updateTimelineBadge();
+            if (activityChanged || recovering) renderLayout();
+            else updateActivityBadge();
+        }
+    }
+
+    private void updateEventFilter() {
+        PlayerActivityFeed.Catalog catalog = timeline.view().source().catalog();
+        Map<String, String> labels = new LinkedHashMap<>(catalog.labels());
+        if (!labels.containsKey(eventType) && eventLabels.containsKey(eventType)) labels.put(eventType, eventLabels.get(eventType));
+        boolean labelsChanged = !eventLabels.equals(labels);
+        eventLabels.clear();
+        eventLabels.putAll(labels);
+        List<String> types = new ArrayList<>(List.of("All Activity", "Sessions"));
+        types.addAll(catalog.types());
+        if (!types.contains(eventType)) types.add(eventType);
+        if (labelsChanged || !eventFilter.getItems().equals(types) || !Objects.equals(eventFilter.getSelectedItem(), eventType)) eventFilter.setItems(types, eventType);
+    }
+
+    private void renderTimeline(ActivityAnchor anchor) {
+        if (timeline == null) return;
+        PlayerActivityFeed.View feed = timeline.view();
         List<PopupWidget.PopupRow> entries = new ArrayList<>();
         entries.add(timelineControls);
         entries.addAll(activity.rows());
@@ -808,14 +899,16 @@ final class PlayerDashboard {
         activityDetails.setHint(detailedActivity ? "Hide Activity List" : "Show Activity List");
         if (detailedActivity) {
             String previous = "";
-            for (Feed item : feed.stream().limit(sessionLimit).toList()) {
+            int earliest = Math.max(0, feed.size() - sessionLimit);
+            for (int index = feed.size() - 1; index >= earliest; index--) {
+                PlayerActivityFeed.Entry item = feed.entry(index);
                 String date = DATE.format(Instant.ofEpochMilli(item.time()));
-                String key = "timeline-" + item.key();
-                Row entry = row(key, activityTitle(item), false);
-                entry.widget().setDescription(activityDescription(item, ACTIVITY_TIME));
+                String key = "timeline-" + item.id();
+                Row entry = row(key, item.title(feed.until()), false);
+                entry.widget().setDescription(item.description(ACTIVITY_TIME));
                 entry.widget().setHint(item.details());
                 entry.widget().setHead(item.name(), item.player());
-                entry.widget().setOnClick(() -> activity.select(item.key()));
+                entry.widget().setOnClick(() -> activity.select(item.id()));
                 entry.row().setLabel(date.equals(previous) ? "" : date);
                 entries.add(entry.row());
                 previous = date;
@@ -825,14 +918,12 @@ final class PlayerDashboard {
                 entries.add(sessionMoreRow);
             }
         }
-        history.setTitle("Timeline");
-        history.setTitleBadge((day == 0 ? "" : DATE.format(Instant.ofEpochMilli(day)) + " · ") + feed.size() + " Records"
-                + (owner != null && owner.snapshot().partial() ? " · Partial History" : ""));
+        updateTimelineBadge();
         history.setRows(entries);
         renderLayout();
-        if (refreshed && anchor != null) {
-            if (following && latestVisible && !Objects.equals(latest, activity.latestId()) && !feed.isEmpty()) {
-                Row newest = rows.get("timeline-" + feed.getFirst().key());
+        if (anchor != null) {
+            if (anchor.follow() && !Objects.equals(anchor.latest(), activity.latestId()) && feed.size() > 0) {
+                Row newest = rows.get("timeline-" + feed.id(feed.size() - 1));
                 if (newest != null) {
                     float top = history.getY() + history.rowOffset(newest.row()) - container.getContentTop() + container.scrollController().offset();
                     container.scrollController().reveal(top, top + history.rowHeight(newest.row()));
@@ -840,7 +931,7 @@ final class PlayerDashboard {
             } else {
                 int offset = history.rowOffset(anchor.row());
                 if (offset >= 0) {
-                    float shift = offset - anchorOffset;
+                    float shift = offset - anchor.offset();
                     float target = container.scrollController().target() + shift;
                     container.scrollController().setOffset(container.scrollController().offset() + shift);
                     container.scrollController().setTarget(target);
@@ -849,11 +940,19 @@ final class PlayerDashboard {
         }
     }
 
+    private void updateTimelineBadge() {
+        long shownDay = timeline.filter().day();
+        history.setTitleBadge((shownDay == 0 ? "" : DATE.format(Instant.ofEpochMilli(shownDay)) + " · ") + timeline.view().size() + " Records"
+                + (timeline.partial() ? " · Partial History" : ""));
+    }
+
     private Row visibleActivityRow() {
         int top = container.getContentTop();
         int bottom = top + container.getContentHeight();
-        for (Feed item : timeline.stream().limit(sessionLimit).toList()) {
-            Row row = rows.get("timeline-" + item.key());
+        PlayerActivityFeed.View feed = timeline.view();
+        int earliest = Math.max(0, feed.size() - sessionLimit);
+        for (int index = feed.size() - 1; index >= earliest; index--) {
+            Row row = rows.get("timeline-" + feed.id(index));
             if (row == null) continue;
             int offset = history.rowOffset(row.row());
             int y = history.getY() + offset;
@@ -862,33 +961,15 @@ final class PlayerDashboard {
         return null;
     }
 
-    private static String activityDetail(String detail) {
-        if (detail == null || detail.isBlank() || Set.of("Tracked Player Event", "Observed In Server Output", "Observed In Persistent Log", "No Additional Details Recorded").contains(detail)) return "";
-        return detail;
-    }
-
-    private static String activityDescription(Feed item, DateTimeFormatter time) {
-        return item.name() + " · " + item.title() + " · " + time.format(Instant.ofEpochMilli(item.time()));
-    }
-
-    private static String activityTitle(Feed item) {
-        if (item.key().startsWith("visit-")) return "Session · " + item.value();
-        return item.description().isBlank() ? item.title() : item.description();
-    }
-
     private String eventLabel(String type) {
         String label = eventLabels.get(type);
         if (label != null) return label;
         return type.startsWith("history_type_definition:") ? "History Type" : PlayerDetails.label(type);
     }
 
-    private static String eventTitle(PlayerAnalytics.Event event) {
-        return event.title() == null || event.title().isBlank() ? PlayerDetails.label(event.type()) : event.title();
-    }
-
-    private void retireActivityRows(Set<String> retained) {
+    private void retireActivityRows() {
         rows.entrySet().removeIf(entry -> {
-            if (!entry.getKey().startsWith("timeline-") || retained.contains(entry.getKey())) return false;
+            if (!entry.getKey().startsWith("timeline-") || activity.contains(entry.getKey().substring("timeline-".length()))) return false;
             entry.getValue().widget().setHead(null, null);
             entry.getValue().widget().setOnClick(null);
             return true;
@@ -897,81 +978,113 @@ final class PlayerDashboard {
 
     private boolean matches(String text) { return query.isBlank() || text.toLowerCase(Locale.ROOT).contains(query); }
 
-    private boolean matchesActivity(String text) { return matches(text) && (activityQuery.isBlank() || text.toLowerCase(Locale.ROOT).contains(activityQuery)); }
+    private void refreshStatistics() {
+        if (!active) return;
+        if (server()) renderLeaderboard();
+        else requestSavedStatistics();
+        renderStats();
+        fit(statistics);
+        container.updateWidgetPositions();
+    }
+
+    private PlayerSavedStatistics.Request savedRequest() {
+        if (!active || server() || playerData == null || !viewPlayer.equals(playerData.player().getUuid()) || !playerData.supports(PlayerSection.STATS)) return null;
+        PlayerData data = playerData.playerData();
+        if (data == null) return null;
+        List<PlayerStatistic> values = data.flattenedStatistics();
+        var input = new PlayerSavedStatistics.Input(viewPlayer, values == null ? List.of() : values, data.statistics());
+        return new PlayerSavedStatistics.Request(input, query, statisticDetailsOpen());
+    }
+
+    private void requestSavedStatistics() {
+        PlayerSavedStatistics.Request requested = savedRequest();
+        if (requested == null || requested.matches(savedWorking) || requested.matches(savedRejected) || savedView != null && savedView.matches(requested)) {
+            savedPending = null;
+            return;
+        }
+        savedPending = requested;
+        prepareSavedStatistics();
+    }
+
+    private void prepareSavedStatistics() {
+        if (savedWorking != null || savedPending == null) return;
+        PlayerSavedStatistics.Request requested = savedPending;
+        savedPending = null;
+        savedWorking = requested;
+        PlayerSavedStatistics.Data source = savedSource;
+        PlayerSavedStatistics.View previous = savedView;
+        AsyncTools.supply(TaskSchedulers.current(), () -> PlayerSavedStatistics.project(requested, source, previous))
+                .whenComplete((prepared, failure) -> ScreenManager.getInstance().executeQuiet(() -> {
+                    savedWorking = null;
+                    PlayerSavedStatistics.Request wanted = savedRequest();
+                    if (wanted != null && wanted.input().matches(requested.input())) {
+                        if (failure == null) savedSource = prepared.data();
+                        if (wanted.matches(requested)) {
+                            if (failure == null) {
+                                savedView = prepared;
+                                savedRejected = null;
+                            } else savedRejected = requested;
+                            refreshStatistics();
+                        }
+                    }
+                    prepareSavedStatistics();
+                }));
+    }
 
     private void renderStats() {
-        statistics.setTitle("Statistics");
-        statistics.setTitleBadge("All Time");
-        statistics.setHint("");
         List<PopupWidget.PopupRow> entries = new ArrayList<>();
         if (server()) {
             renderServerStats(entries);
-        } else {
-            List<PlayerStatistic> source = playerData == null || playerData.playerData() == null ? List.of() : playerData.playerData().flattenedStatistics();
-            if (source == null) source = List.of();
-            boolean changed = statSource != source || !screen.player.getUuid().equals(statPlayer);
-            if (changed) {
-                statSource = source;
-                statPlayer = screen.player.getUuid();
-                Map<String, Stat> admitted = new LinkedHashMap<>();
-                for (PlayerStatistic value : source) {
-                    if (value == null || value.key() == null || value.value() < 0) continue;
-                    String key = statisticKey(value.key());
-                    if (key == null) continue;
-                    int separator = key.indexOf('.');
-                    admitted.put(key, new Stat(key, key.substring(0, separator), key.substring(separator + 1), value.value()));
-                }
-                if (admitted.containsKey("minecraft:custom.minecraft:play_time")) admitted.remove("minecraft:custom.minecraft:play_one_minute");
-                recordedStats = List.copyOf(admitted.values());
-                statQuery = null;
-            }
-            Map<String, Object> document = playerData == null || playerData.playerData() == null ? Map.of() : playerData.playerData().statistics();
-            statisticsAvailable = playerData != null && playerData.supports(PlayerSection.STATS) && (!recordedStats.isEmpty()
-                    || document != null && (document.get("stats") instanceof Map<?, ?> || document.keySet().stream().anyMatch(key -> key.startsWith("minecraft:"))));
-            if (statisticsAvailable) {
-                if (changed || lifetimeServer || statQuery == null) lifetime(recordedStats);
-                if (!query.equals(statQuery)) {
-                    statQuery = query;
-                    filteredStats = recordedStats.stream().filter(value -> matches(statName(value) + " " + value.key()))
-                            .sorted(Comparator.comparing(PlayerDashboard::statName)).toList();
-                }
-                entries.addAll(statMetrics);
-                renderBreakdown();
-                if (!breakdown.points().isEmpty()) entries.add(breakdownRow);
-                PlayerSectionState<?> state = playerData.section(PlayerSection.STATS);
-                statistics.setTitleBadge(updated("All Time", state.updatedAt()) + (state.status() == PlayerSectionState.Status.STALE ? " · Out Of Date" : state.status() == PlayerSectionState.Status.LOADING ? " · Refreshing" : ""));
-            } else {
-                boolean loading = playerData == null || playerData.section(PlayerSection.STATS).status() == PlayerSectionState.Status.LOADING;
-                Row notice = row("no-stats", loading ? "Loading Saved Statistics" : "Saved Statistics Unavailable", false);
-                notice.widget().setDescription(loading ? "Waiting For This Player's Saved Totals" : "This Server Has Not Provided Saved Player Statistics");
-                entries.add(notice.row());
-            }
-        }
-        if (server()) entries.addAll(rankingRows);
+            entries.addAll(rankingRows);
+        } else renderSavedStats(entries);
         statsMore.setActive(server() || statisticsAvailable);
         statistics.setRows(entries);
-        if (statisticPopup != null && statisticPopup.isVisible()) renderStatisticPopup();
-        resize();
+        if (statisticDetailsOpen()) renderStatisticPopup();
+    }
+
+    private boolean statisticDetailsOpen() {
+        return statisticPopup != null && statisticPopup.isVisible() && statisticPopup.isActive();
+    }
+
+    private void renderSavedStats(List<PopupWidget.PopupRow> entries) {
+        PlayerSavedStatistics.Request requested = savedRequest();
+        PlayerSectionState<?> state = playerData == null ? null : playerData.section(PlayerSection.STATS);
+        boolean queued = requested != null && !requested.matches(savedRejected) && (savedView == null || !requested.input().matches(savedView.data().input));
+        statisticsAvailable = requested != null && savedView != null && savedView.data().available;
+        if (!statisticsAvailable) {
+            boolean loading = state == null || state.status() == PlayerSectionState.Status.LOADING || queued;
+            statistics.setTitleBadge("All Time");
+            Row notice = row("no-stats", loading ? "Loading Saved Statistics" : "Saved Statistics Unavailable", false);
+            notice.widget().setDescription(loading ? "Waiting For This Player's Saved Totals" : "This Server Has Not Provided Saved Player Statistics");
+            entries.add(notice.row());
+            return;
+        }
+        if (lifetimeSource != savedView.data()) {
+            lifetimeSource = savedView.data();
+            lifetime(savedView.data().totals);
+        }
+        entries.addAll(statMetrics);
+        renderBreakdown();
+        if (!breakdown.points().isEmpty()) entries.add(breakdownRow);
+        statistics.setTitleBadge(updated("All Time", state.updatedAt()) + (queued || state.status() == PlayerSectionState.Status.LOADING ? " · Refreshing"
+                : state.status() == PlayerSectionState.Status.STALE ? " · Out Of Date" : ""));
     }
 
     private void renderServerStats(List<PopupWidget.PopupRow> entries) {
-        lifetimeServer = true;
-        coverage.setName(serverStats.available() ? "Saved Statistics" : "Saved Statistics Unavailable");
-        coverage.setDescription((serverStats.capturedAt() > 0 ? "Updated " + timestamp(serverStats.capturedAt()) : "Waiting For Player Statistics")
-                + (serverStats.stale() > 0 ? " · " + serverStats.stale() + " Awaiting Refresh" : "")
-                + (serverStats.failed() > 0 ? " · " + serverStats.failed() + " Could Not Be Read" : ""));
         statistics.setTitleBadge(updated("All Time", serverStats.capturedAt()) + (serverStats.partial() ? " · Partial" : ""));
         if (!serverStats.available()) {
-            coverage.setDescription("This Server Has Not Provided Saved Player Statistics");
+            coverage.setName(serverStatsKnown ? "Saved Statistics Unavailable" : "Loading Saved Statistics");
+            coverage.setDescription(serverStatsKnown ? "This Server Has Not Provided Saved Player Statistics" : "Waiting For Player Statistics");
             entries.add(coverageRow);
             return;
         }
-        for (IconButton value : lifetime.values()) setValue(value, "Unavailable");
-        for (PlayerAnalytics.Metric metric : serverStats.metrics()) {
-            String name = metric.title().equals("Play Time") ? "Time Played" : metric.title();
-            IconButton total = lifetime.get(name);
-            if (total != null) {
-                setValue(total, metricValue(metric.total(), metric.unit()));
+        if (lifetimeSource != serverStats) {
+            lifetimeSource = serverStats;
+            for (IconButton value : lifetime.values()) setValue(value, "Unavailable");
+            for (PlayerAnalytics.Metric metric : serverStats.metrics()) {
+                String name = metric.title().equals("Play Time") ? "Time Played" : metric.title();
+                IconButton total = lifetime.get(name);
+                if (total != null) setValue(total, metricValue(metric.total(), metric.unit()));
             }
         }
         entries.addAll(statMetrics);
@@ -986,39 +1099,37 @@ final class PlayerDashboard {
                     .virtualizeRows(true).padding(5).rowGap(3).build();
             statisticPopup.setOwnerScreen(screen);
         }
-        renderStatisticPopup();
-        statisticPopup.fitContentHeight(Math.max(100, screen.height - 60));
         statisticPopup.show();
+        requestSavedStatistics();
+        renderStatisticPopup();
     }
 
     private void renderStatisticPopup() {
         statisticPopup.setTitle(PlayerDetails.name(screen.player) + " · Statistics");
         statisticPopup.setTitleBadge(playerData == null ? "All Time" : updated("All Time", playerData.section(PlayerSection.STATS).updatedAt()));
         List<PopupWidget.PopupRow> entries = new ArrayList<>();
-        int position = 0;
-        for (Stat value : filteredStats.stream().limit(statsLimit).toList()) {
-            Row item = row("statistic-" + position++, statName(value), true, 18);
-            setValue(item.value(), statValue(value));
-            entries.add(item.row());
+        PlayerSavedStatistics.Request requested = savedRequest();
+        if (requested == null || savedView == null || !savedView.matches(requested) || savedView.details() == null) {
+            String title = requested == null || requested.matches(savedRejected) ? "Saved Statistics Unavailable" : "Loading Saved Statistics";
+            entries.add(row("statistics-details-status", title, false).row());
+        } else {
+            List<PlayerSavedStatistics.Detail> filtered = savedView.details();
+            int shown = Math.min(statsLimit, filtered.size());
+            for (int position = 0; position < shown; position++) {
+                PlayerSavedStatistics.Detail value = filtered.get(position);
+                Row item = row("statistic-" + position, value.name(), true, 18);
+                setValue(item.value(), statValue(value.stat()));
+                entries.add(item.row());
+            }
+            if (filtered.size() > statsLimit) {
+                Row more = row("more-statistics", "More Statistics", false);
+                more.widget().setOnClick(() -> { statsLimit += 40; renderStatisticPopup(); });
+                entries.add(more.row());
+            }
+            if (entries.isEmpty()) entries.add(row("no-stat-match", query.isBlank() ? "No Recorded Statistics" : "No Matching Statistics", false).row());
         }
-        if (filteredStats.size() > statsLimit) {
-            Row more = row("more-statistics", "More Statistics", false);
-            more.widget().setOnClick(() -> { statsLimit += 40; renderStatisticPopup(); });
-            entries.add(more.row());
-        }
-        if (entries.isEmpty()) entries.add(row("no-stat-match", query.isBlank() ? "No Recorded Statistics" : "No Matching Statistics", false).row());
         statisticPopup.setRows(entries);
         statisticPopup.fitContentHeight(Math.max(100, screen.height - 60));
-    }
-
-    private static String statisticKey(String raw) {
-        String key = raw.startsWith("stats.") ? raw.substring(6) : raw;
-        int separator = key.indexOf('.');
-        if (separator < 0 || separator == key.length() - 1) return null;
-        String category = key.substring(0, separator);
-        if (!Set.of("minecraft:custom", "minecraft:mined", "minecraft:crafted", "minecraft:used", "minecraft:broken", "minecraft:picked_up",
-                "minecraft:dropped", "minecraft:killed", "minecraft:killed_by").contains(category)) return null;
-        return key.substring(separator + 1).contains(":") ? key : null;
     }
 
     private static String metricValue(long value, PlayerAnalytics.Unit unit) {
@@ -1029,66 +1140,13 @@ final class PlayerDashboard {
         };
     }
 
-    private void lifetime(List<Stat> statistics) {
-        lifetimeServer = false;
-        Map<String, Long> custom = new LinkedHashMap<>();
-        long mined = 0;
-        long movement = 0;
-        for (Stat statistic : statistics) {
-            if (statistic.category().equals("minecraft:mined")) mined = add(mined, statistic.value());
-            if (statistic.category().equals("minecraft:custom")) {
-                custom.put(statistic.id(), statistic.value());
-                if (statistic.id().endsWith("_one_cm")) movement = add(movement, statistic.value());
-            }
-        }
-        setValue(lifetime.get("Deaths"), Long.toString(custom.getOrDefault("minecraft:deaths", 0L)));
-        setValue(lifetime.get("Player Kills"), Long.toString(custom.getOrDefault("minecraft:player_kills", 0L)));
-        setValue(lifetime.get("Mob Kills"), Long.toString(custom.getOrDefault("minecraft:mob_kills", 0L)));
-        setValue(lifetime.get("Blocks Mined"), String.format(Locale.ROOT, "%,d", mined));
-        setValue(lifetime.get("Distance Travelled"), distance(movement));
-        setValue(lifetime.get("Time Played"), metricValue(custom.getOrDefault("minecraft:play_time", custom.getOrDefault("minecraft:play_one_minute", 0L)), PlayerAnalytics.Unit.TICKS));
-    }
-
-    private static long add(long first, long second) { return second > Long.MAX_VALUE - first ? Long.MAX_VALUE : first + second; }
-
-    private static String statName(Stat stat) {
-        if (!stat.category().equals("minecraft:custom")) {
-            String category = switch (stat.category()) {
-                case "minecraft:mined" -> "Blocks Mined";
-                case "minecraft:crafted" -> "Items Crafted";
-                case "minecraft:used" -> "Items Used";
-                case "minecraft:broken" -> "Items Broken";
-                case "minecraft:picked_up" -> "Items Collected";
-                case "minecraft:dropped" -> "Items Dropped";
-                case "minecraft:killed" -> "Mobs Killed";
-                case "minecraft:killed_by" -> "Killed By";
-                default -> PlayerDetails.label(stat.category());
-            };
-            return category + " · " + PlayerDetails.label(stat.id());
-        }
-        return switch (stat.id()) {
-            case "minecraft:play_time", "minecraft:play_one_minute" -> "Time Played";
-            case "minecraft:total_world_time" -> "World Time Played";
-            case "minecraft:time_since_death" -> "Time Since Death";
-            case "minecraft:time_since_rest" -> "Time Since Rest";
-            case "minecraft:sneak_time" -> "Time Sneaking";
-            case "minecraft:walk_one_cm" -> "Walking Distance";
-            case "minecraft:sprint_one_cm" -> "Sprinting Distance";
-            case "minecraft:crouch_one_cm" -> "Sneaking Distance";
-            case "minecraft:fly_one_cm" -> "Flight Distance";
-            case "minecraft:aviate_one_cm" -> "Elytra Distance";
-            case "minecraft:swim_one_cm" -> "Swimming Distance";
-            case "minecraft:fall_one_cm" -> "Fall Distance";
-            case "minecraft:climb_one_cm" -> "Climbing Distance";
-            case "minecraft:walk_on_water_one_cm" -> "Walking On Water Distance";
-            case "minecraft:walk_under_water_one_cm" -> "Walking Underwater Distance";
-            case "minecraft:boat_one_cm" -> "Boat Distance";
-            case "minecraft:minecart_one_cm" -> "Minecart Distance";
-            case "minecraft:horse_one_cm" -> "Horse Distance";
-            case "minecraft:pig_one_cm" -> "Pig Distance";
-            case "minecraft:strider_one_cm" -> "Strider Distance";
-            default -> PlayerDetails.label(stat.id());
-        };
+    private void lifetime(PlayerSavedStatistics.Totals totals) {
+        setValue(lifetime.get("Deaths"), Long.toString(totals.deaths()));
+        setValue(lifetime.get("Player Kills"), Long.toString(totals.kills()));
+        setValue(lifetime.get("Mob Kills"), Long.toString(totals.mobs()));
+        setValue(lifetime.get("Blocks Mined"), String.format(Locale.ROOT, "%,d", totals.mined()));
+        setValue(lifetime.get("Distance Travelled"), distance(totals.distance()));
+        setValue(lifetime.get("Time Played"), metricValue(totals.played(), PlayerAnalytics.Unit.TICKS));
     }
 
     private static String statValue(Stat stat) {
@@ -1100,8 +1158,6 @@ final class PlayerDashboard {
         return String.format(Locale.ROOT, "%,d", stat.value());
     }
 
-    private record Stat(String key, String category, String id, long value) {}
-
     private static String distance(long centimeters) {
         double meters = centimeters / 100d;
         return meters >= 1000 ? String.format(Locale.ROOT, "%.2f km", meters / 1000) : String.format(Locale.ROOT, "%.1f m", meters);
@@ -1111,34 +1167,34 @@ final class PlayerDashboard {
     String searchText() { return searchText; }
 
     private void renderBreakdown() {
-        String selected = statisticMetric.getSelectedItem();
-        if (recordedStats == breakdownSource && query.equals(breakdownQuery) && Objects.equals(selected, breakdownMetric)) return;
+        Map<String, List<Stat>> groups = savedView.breakdowns();
         List<String> options = List.of("Blocks Mined", "Items Crafted", "Mobs Killed", "Items Used").stream()
-                .filter(name -> recordedStats.stream().anyMatch(value -> value.category().equals(category(name)) && value.value() > 0 && matches(statName(value) + " " + value.key()))).toList();
-        if (!options.isEmpty()) {
-            selected = options.contains(selected) ? selected : options.getFirst();
+                .filter(name -> groups.containsKey(category(name))).toList();
+        String selected = statisticMetric.getSelectedItem();
+        if (!options.isEmpty() && !options.contains(selected)) selected = options.getFirst();
+        List<Stat> items = groups.getOrDefault(category(selected), List.of());
+        if (items == breakdownItems && Objects.equals(selected, breakdownMetric) && (options.isEmpty() || statisticMetric.getItems().equals(options))) return;
+        if (!options.isEmpty() && (!statisticMetric.getItems().equals(options) || !Objects.equals(statisticMetric.getSelectedItem(), selected))) {
             statisticMetric.setItems(options, selected);
         }
         if (options.size() > 1) statisticMetric.setWidth(112);
         breakdown.setHeaderWidget(options.size() > 1 ? statisticMetric : null);
-        String category = category(selected);
-        List<Stat> items = recordedStats.stream().filter(value -> value.category().equals(category) && value.value() > 0 && matches(statName(value) + " " + value.key()))
-                .sorted(Comparator.comparingLong(Stat::value).reversed().thenComparing(Stat::key)).limit(12)
-                .sorted(Comparator.comparingLong(Stat::value).thenComparing(Stat::key)).toList();
-        String title = selected;
+        String title = selected == null ? "Blocks Mined" : selected;
         breakdown.setTitle(title);
         breakdown.setSummary("Top " + items.size() + " · All Time");
-        breakdown.setPoints(items.stream().map(value -> new LineGraphWidget.Point(value.key(), PlayerDetails.label(value.id()), value.value(),
-                PlayerDetails.label(value.id()) + "\n" + statValue(value) + " " + title,
-                new LineGraphWidget.Breakdown(PlayerDetails.label(value.id()), statValue(value), title, "All Time",
-                        "Saved Player Statistics", List.of()),
-                value.category().equals("minecraft:killed") ? LineGraphWidget.Visual.entity(value.id()) : LineGraphWidget.Visual.item(value.id()))).toList());
-        breakdownSource = recordedStats;
-        breakdownQuery = query;
+        breakdown.setPoints(items.stream().map(value -> {
+            String label = PlayerDetails.label(value.id());
+            String amount = statValue(value);
+            return new LineGraphWidget.Point(value.key(), label, value.value(), label + "\n" + amount + " " + title,
+                    new LineGraphWidget.Breakdown(label, amount, title, "All Time", "Saved Player Statistics", List.of()),
+                    value.category().equals("minecraft:killed") ? LineGraphWidget.Visual.entity(value.id()) : LineGraphWidget.Visual.item(value.id()));
+        }).toList());
+        breakdownItems = items;
         breakdownMetric = selected;
     }
 
     private static String category(String name) {
+        if (name == null) return "minecraft:mined";
         return switch (name) {
             case "Items Crafted" -> "minecraft:crafted";
             case "Mobs Killed" -> "minecraft:killed";
@@ -1147,33 +1203,52 @@ final class PlayerDashboard {
         };
     }
 
-    private boolean hasSessions() { return report != null && !report.visits().isEmpty(); }
+    private boolean hasSessions() { return timeline != null && !timeline.report().visits().isEmpty(); }
+
+    private void updateActivityBadge() {
+        PlayerAnalytics.Report report = activityReport();
+        overview.setTitleBadge(updated(rangeLabel(), report == null ? 0 : report.until()) + (timeline != null && timeline.partial() ? " · Observed Time" : ""));
+    }
 
     private void renderLayout() {
         boolean sessions = hasSessions();
+        boolean timelineVisible = timeline != null;
+        boolean needsPlacement = sessions && !overview.isVisible() || timelineVisible && !history.isVisible();
         overview.setVisible(sessions);
-        overview.setTitleBadge(updated(rangeLabel(), report == null ? 0 : report.until()) + (owner != null && owner.snapshot().partial() ? " · Observed Time" : ""));
+        updateActivityBadge();
         if (sessions) overview.setRows(server() ? serverOverviewRows : playerOverviewRows);
-        historyNotice.setVisible(historyFailed || report == null);
+        historyNotice.setVisible(historyFailed || !timelineVisible);
         historyNotice.setName(historyFailed ? "Activity History Unavailable" : "Loading Activity");
         historyNotice.setDescription(historyFailed ? "Click To Refresh Activity History" : "Recorded Sessions And Events Appear Here");
         historyNotice.setOnClick(historyFailed ? () -> refresh(true) : null);
-        history.setVisible(report != null);
+        history.setVisible(timelineVisible);
         charts.setVisible(sessions);
-        resize();
+        if (!active) return;
+        if (needsPlacement) container.updateWidgetPositions();
+        fitSections();
     }
 
     void resize() {
+        if (!active) return;
         container.updateWidgetPositions();
-        for (PopupWidget section : List.of(overview, history, statistics)) {
-            int collapsedHeight = section.getHeight();
-            section.fitContentHeight();
-            if (section.isCollapsed) {
-                section.setHeight(collapsedHeight);
-                section.snapAnimatedHeight();
-            }
+        fitSections();
+    }
+
+    private void fitSections() {
+        fit(overview);
+        fit(history);
+        fit(statistics);
+        container.updateWidgetPositions();
+    }
+
+    private static void fit(PopupWidget section) {
+        if (!section.isVisible()) return;
+        int collapsedHeight = section.getHeight();
+        section.fitContentHeight();
+        if (section.isCollapsed) {
+            section.setHeight(collapsedHeight);
+            section.snapAnimatedHeight();
         }
-        container.updateWidgetPositions();
     }
 
     void close() {
@@ -1182,6 +1257,7 @@ final class PlayerDashboard {
         if (statisticPopup != null) statisticPopup.hide();
         activity.resetSelection();
         activity.close();
+        residentActivity.clear();
         for (Row entry : rows.values()) entry.widget().setHead(null, null);
         rows.clear();
     }
@@ -1212,6 +1288,7 @@ final class PlayerDashboard {
     }
 
     private void inspectStatistics() {
+        PlayerAnalytics.Report report = activityReport();
         List<PopupWidget.PopupRow> entries = new ArrayList<>();
         entries.add(fact("statistics-updated", "Updated", timestamp(serverStats.capturedAt())));
         if (serverStats.stale() > 0) entries.add(fact("statistics-stale", "Awaiting Refresh", Integer.toString(serverStats.stale())));

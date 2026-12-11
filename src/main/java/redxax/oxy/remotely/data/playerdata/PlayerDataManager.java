@@ -18,6 +18,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.function.BooleanSupplier;
 import restudio.rescreen.platform.Async;
 import restudio.rebase.backend.player.PlayerSnapshot;
 
@@ -36,7 +37,15 @@ public class PlayerDataManager {
     private record Query(String name, boolean online) {}
     private record Failed(Async<PlayerData> result, long completedAt) {}
     public record Resident(PlayerData data, boolean queried, boolean inventory) {}
+    public record SavedStatistics(PlayerData data, String source, long readAt) {}
     private static final Resident UNQUERIED = new Resident(null, false, false);
+
+    private static final class StatisticsRead {
+        private PlayerDataSnapshot resident;
+        private Async<SavedStatistics> pending;
+        private Async<SavedStatistics> result;
+        private long checkedAt;
+    }
 
     public long identityRevision() { return identityToken; }
 
@@ -53,6 +62,8 @@ public class PlayerDataManager {
             playerTokens.clear();
             queries.clear();
             failures.clear();
+            statistics.clear();
+            savedSources.forEach(source -> source.invalidate(null));
             problems.clear();
             reasons.clear();
             return true;
@@ -66,6 +77,8 @@ public class PlayerDataManager {
 
     private final Map<UUID, PlayerAttribute<PlayerData>> dataByPlayer = BrowserSafeState.map();
     private final List<PlayerDataSource> sources = new ArrayList<>();
+    private final Map<UUID, StatisticsRead> statistics = new LinkedHashMap<>();
+    private List<PlayerDataSource> savedSources = List.of();
     private final Map<UUID, Long> lastRefreshByPlayer = BrowserSafeState.map();
     private final Map<UUID, Load> inFlight = BrowserSafeState.map();
     private final Map<UUID, Map<String, PlayerDataFailure>> problems = BrowserSafeState.map();
@@ -96,6 +109,7 @@ public class PlayerDataManager {
         synchronized (lock) {
             sources.add(source);
             sources.sort(Comparator.comparingInt(PlayerDataSource::getPriority).reversed());
+            savedSources = sources.stream().filter(value -> !value.isOnlineOnly()).toList();
         }
     }
 
@@ -112,12 +126,93 @@ public class PlayerDataManager {
         return refreshIfDue(uuid, name, online, 0L);
     }
 
+    public Async<SavedStatistics> statistics(UUID uuid, String name, long minIntervalMs) {
+        StatisticsRead read;
+        Async<SavedStatistics> result;
+        List<PlayerDataSource> chain;
+        synchronized (lock) {
+            if (uuid == null || savedSources.isEmpty()) return Async.completed(null);
+            read = statistics.computeIfAbsent(uuid, ignored -> new StatisticsRead());
+            if (read.pending != null) return read.pending;
+            if (read.result != null && System.currentTimeMillis() - read.checkedAt < minIntervalMs) return read.result;
+            read.pending = result = Async.pending();
+            chain = savedSources;
+        }
+        BooleanSupplier valid = () -> {
+            synchronized (lock) { return statistics.get(uuid) == read; }
+        };
+        readStatistics(chain, 0, uuid, name, valid, null).whenComplete((snapshot, failure) -> {
+            Async.Delivery delivery;
+            synchronized (lock) {
+                if (!valid.getAsBoolean()) delivery = result.failLater(PlayerDataFailure.from("Player Data Identity Changed"));
+                else {
+                    read.pending = null;
+                    read.checkedAt = System.currentTimeMillis();
+                    read.result = result;
+                    if (failure != null) delivery = result.failLater(failure);
+                    else if (snapshot == null) {
+                        read.resident = null;
+                        delivery = result.completeLater(null);
+                    } else delivery = result.completeLater(admitStatistics(read, snapshot, read.checkedAt));
+                }
+            }
+            delivery.run();
+        });
+        return result;
+    }
+
+    private Async<PlayerDataSnapshot> readStatistics(List<PlayerDataSource> chain, int index, UUID uuid, String name,
+                                                      BooleanSupplier valid, Throwable earlierFailure) {
+        if (!valid.getAsBoolean()) return Async.failed(PlayerDataFailure.from("Player Data Identity Changed"));
+        if (index >= chain.size()) return earlierFailure == null ? Async.completed(null) : Async.failed(earlierFailure);
+        PlayerDataSource source = chain.get(index);
+        Async<PlayerDataSnapshot> work;
+        try { work = source.fetchStatistics(uuid, name, valid); }
+        catch (RuntimeException failure) { work = Async.failed(failure); }
+        if (work == null) work = Async.completed(null);
+        return Async.withTimeout(work, TaskSchedulers.current(), Duration.ofSeconds(5)).handle((snapshot, failure) -> {
+            if (failure == null && snapshot != null && uuid.equals(snapshot.uuid()) && hasStatistics(snapshot.data())) {
+                return Async.completed(snapshot);
+            }
+            return readStatistics(chain, index + 1, uuid, name, valid, failure == null ? earlierFailure : failure);
+        }).thenCompose(next -> next);
+    }
+
+    private static boolean hasStatistics(PlayerData data) {
+        return data != null && (!data.flattenedStatistics().isEmpty() || data.statistics().get("stats") instanceof Map<?, ?>
+                || data.statistics().keySet().stream().anyMatch(key -> key.startsWith("minecraft:")));
+    }
+
+    private static SavedStatistics admitStatistics(StatisticsRead read, PlayerDataSnapshot snapshot, long now) {
+        PlayerDataSnapshot previous = read.resident;
+        PlayerData data = snapshot.data();
+        if (previous != null && Objects.equals(previous.source(), snapshot.source()) && previous.priority() == snapshot.priority()
+                && (previous.data().statistics() == data.statistics() && previous.data().flattenedStatistics() == data.flattenedStatistics()
+                || !snapshot.statisticsRevision().isEmpty()
+                && snapshot.statisticsRevision().equals(previous.statisticsRevision()))) {
+            data = previous.data();
+        } else {
+            data = new PlayerData(-1, -1, -1, -1, -1, -1, null, null, false, false, null, null, null, null, null, null,
+                    data.statistics(), data.flattenedStatistics(), data.lastModified(), false);
+        }
+        read.resident = new PlayerDataSnapshot(snapshot.uuid(), data, snapshot.source(), snapshot.priority(), snapshot.statisticsRevision());
+        return new SavedStatistics(data, snapshot.source(), now);
+    }
+
+    private void rememberStatistics(PlayerDataSnapshot snapshot) {
+        if (!hasStatistics(snapshot.data())) return;
+        StatisticsRead read = statistics.computeIfAbsent(snapshot.uuid(), ignored -> new StatisticsRead());
+        if (read.pending != null || read.resident != null && read.resident.priority() > snapshot.priority()) return;
+        read.checkedAt = System.currentTimeMillis();
+        read.result = Async.completed(admitStatistics(read, snapshot, read.checkedAt));
+    }
+
     public Async<PlayerData> refreshIfDue(UUID uuid, String name, boolean online, long minIntervalMs) {
         if (uuid == null) return Async.completed(PlayerData.empty());
         synchronized (lock) {
             Query query = new Query(name, online);
             if (!query.equals(queries.get(uuid))) {
-                clear(uuid);
+                clearProfile(uuid);
                 queries.put(uuid, query);
             }
             long now = System.currentTimeMillis();
@@ -196,9 +291,10 @@ public class PlayerDataManager {
                     error = PlayerDataFailure.from("Player Data Identity Changed");
                 }
                 if (success) {
-                    if (snapshot.source() == null) snapshot = new PlayerDataSnapshot(snapshot.uuid(), snapshot.data(), source.getId(), snapshot.priority());
+                    if (snapshot.source() == null) snapshot = new PlayerDataSnapshot(snapshot.uuid(), snapshot.data(), source.getId(), snapshot.priority(), snapshot.statisticsRevision());
                     load.results.put(index, snapshot);
                     problems.get(load.uuid).remove(source.getId());
+                    if (!source.isOnlineOnly()) rememberStatistics(snapshot);
                     publish(load);
                 } else problem(load, source, error == null ? unavailable(source) : PlayerDataFailure.from(error));
                 if (!advanced[0]) {
@@ -348,16 +444,22 @@ public class PlayerDataManager {
     public void clear(UUID uuid) {
         if (uuid != null) {
             synchronized (lock) {
-                playerTokens.put(uuid, ++nextToken);
-                dataByPlayer.remove(uuid);
-                lastRefreshByPlayer.remove(uuid);
-                inFlight.remove(uuid);
-                queries.remove(uuid);
-                failures.remove(uuid);
-                problems.remove(uuid);
-                reasons.remove(uuid);
+                clearProfile(uuid);
+                statistics.remove(uuid);
+                savedSources.forEach(source -> source.invalidate(uuid));
             }
         }
+    }
+
+    private void clearProfile(UUID uuid) {
+        playerTokens.put(uuid, ++nextToken);
+        dataByPlayer.remove(uuid);
+        lastRefreshByPlayer.remove(uuid);
+        inFlight.remove(uuid);
+        queries.remove(uuid);
+        failures.remove(uuid);
+        problems.remove(uuid);
+        reasons.remove(uuid);
     }
 
     public String getSource(UUID uuid) {

@@ -1,6 +1,7 @@
 package redxax.oxy.remotely.ui.widgets.management;
 
 import restudio.rebase.backend.player.PlayerSnapshot;
+import restudio.rebase.backend.player.PlayerStatistics;
 import restudio.rebase.backend.player.PlayerEquipment;
 import restudio.rebase.backend.player.PlayerRosterObservation;
 import restudio.rebase.backend.player.PlayerPolicies;
@@ -1440,8 +1441,31 @@ public class PlayerManagerController {
     public PlayerAnalytics getPlayerAnalytics() {
         ensureServiceInitialized();
         if (playerAnalytics == null) playerAnalytics = new PlayerAnalytics(historyProvider, this::getPlayerDossier, this::requestPlayerDossier, this::isReSyncPlayerManagementAvailable,
-                (person, force) -> getPlayerManagementService().statistics(person.id(), person.name(), person.online(), force));
+                (person, force) -> getPlayerManagementService().statistics(person.id(), person.name(), force), this::readAnalyticsStatistics);
         return playerAnalytics;
+    }
+
+    public List<UnifiedPlayer> analyticsRoster() {
+        PlayerSnapshot backend = backendPlayers;
+        if (!serviceReady || !players.full() || residentPlayers && backend == null) return null;
+        List<UnifiedPlayer> roster = players.snapshot().players();
+        if (roster.isEmpty() && (loadState != LoadState.LOADED || residentPlayers && !backend.complete() && policyProjection == null)) return null;
+        return roster;
+    }
+
+    private Async<PlayerStatistics.Snapshot> readAnalyticsStatistics(List<UUID> players) {
+        PlayerSnapshot captured = backendPlayers;
+        if (captured == null || captured.owner().isBlank() || captured.epoch().isBlank()) return Async.completed(null);
+        ServerUiCapabilityProvider provider = capabilities;
+        Object target = instance;
+        PlayerStatistics.Query query = new PlayerStatistics.Query(captured.stamp(), players);
+        return provider.playerStatistics(target, query).thenApply(result -> {
+            PlayerSnapshot latest = backendPlayers;
+            if (provider != capabilities || target != instance || latest == null || !samePlayerOwner(captured.stamp(), latest.stamp())) {
+                throw new IllegalStateException("Player Server Changed. Refresh Players");
+            }
+            return PlayerStatistics.checked(query, result);
+        });
     }
 
     public Object getInstance() {
@@ -2430,6 +2454,8 @@ public class PlayerManagerController {
 
     private void publishPlayers() {
         if (!policyDemanded() || !players.full()) return;
+        List<UnifiedPlayer> roster = analyticsRoster();
+        if (roster != null) getPlayerAnalytics().prewarmOverview(roster);
         PlayerService source = playerService;
         long generation = serviceGeneration;
         for (PlayersContainer pane : List.copyOf(playerPanes)) {

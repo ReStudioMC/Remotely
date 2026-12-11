@@ -5,6 +5,7 @@ import restudio.rebase.minecraft.PlayerReadWire;
 
 import restudio.rebase.backend.player.PlayerHistory;
 import restudio.rebase.backend.player.PlayerSnapshot;
+import restudio.rebase.backend.player.PlayerStatistics;
 import restudio.rebase.backend.player.PlayerPolicies;
 import restudio.rebase.backend.player.PlayerCommand;
 import restudio.rebase.backend.player.PlayerActionResult;
@@ -60,6 +61,7 @@ import restudio.rebase.restudio.api.models.ServerModels;
 import restudio.rebase.ui.widgets.TerminalWidget;
 
 import java.nio.file.Path;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.LinkedHashMap;
@@ -128,6 +130,20 @@ public interface DesktopServerUiCapabilities extends ServerUiCapabilityProvider 
                     .orElseGet(() -> Async.completed(null));
         }
         return ServerUiCapabilityProvider.super.playerEquipment(server, query);
+    }
+
+    @Override
+    default Async<PlayerStatistics.Snapshot> playerStatistics(Object server, PlayerStatistics.Query query) {
+        if (server instanceof Instance instance) {
+            ServerBackend backend = instance.currentBackend();
+            if (backend == null) return Async.completed(null);
+            return backend.getFeature(PlayerManagementFeature.class)
+                    .map(feature -> JvmAsyncBridge.fromFuture(feature.statistics(query)).thenApply(result -> {
+                        if (instance.currentBackend() != backend) throw new IllegalStateException("Player Server Changed. Refresh Players");
+                        return result;
+                    })).orElseGet(() -> Async.completed(null));
+        }
+        return ServerUiCapabilityProvider.super.playerStatistics(server, query);
     }
 
     @Override
@@ -965,6 +981,14 @@ public interface DesktopServerUiCapabilities extends ServerUiCapabilityProvider 
                     } catch (NumberFormatException ignored) {
                         result.size = null;
                     }
+                    if (entry.metadata != null) {
+                        result.sha1 = entry.metadata.get("sha1");
+                        String modified = entry.metadata.get("modifiedEpoch");
+                        if (modified != null) try {
+                            result.modifiedAt = Instant.ofEpochMilli(Long.parseLong(modified)).toString();
+                        } catch (NumberFormatException ignored) {
+                        }
+                    }
                 }
                 return result;
             }).toList())));
@@ -1367,6 +1391,7 @@ public interface DesktopServerUiCapabilities extends ServerUiCapabilityProvider 
         @Override public Async<PlayerRead.Result> playerRead(Object server, PlayerRead.Request request) { return DesktopServerUiCapabilities.desktop().playerRead(instance, request); }
         @Override public Async<PlayerDetails.Result> playerDetails(Object server, PlayerDetails.Request request) { return DesktopServerUiCapabilities.desktop().playerDetails(instance, request); }
         @Override public Async<PlayerEquipment.Snapshot> playerEquipment(Object server, PlayerEquipment.Query query) { return DesktopServerUiCapabilities.desktop().playerEquipment(instance, query); }
+        @Override public Async<PlayerStatistics.Snapshot> playerStatistics(Object server, PlayerStatistics.Query query) { return DesktopServerUiCapabilities.desktop().playerStatistics(instance, query); }
         @Override public Async<PlayerSnapshot> playerSnapshot(Object server) { return DesktopServerUiCapabilities.desktop().playerSnapshot(instance); }
         @Override public int playerFallbackPollMillis(Object server) { return DesktopServerUiCapabilities.desktop().playerFallbackPollMillis(instance); }
         @Override public boolean residentPlayers(Object server) { return DesktopServerUiCapabilities.desktop().residentPlayers(instance); }

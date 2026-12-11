@@ -6,30 +6,16 @@ import restudio.rescreen.ui.widgets.PopupWidget;
 import restudio.rescreen.ui.widgets.TimelineWidget;
 import restudio.rescreen.util.Identifier;
 
-import java.util.ArrayList;
-import java.util.Comparator;
-import java.util.LinkedHashMap;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
 import java.util.List;
-import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.function.Consumer;
 import java.util.function.Function;
 
 final class PlayerActivityTimeline {
-    record Item(String id, UUID player, String name, long time, String title, String description, String value, String details) {
-        Item {
-            if (id == null || id.isBlank()) throw new IllegalArgumentException("Activity ID Is Required");
-            name = name == null || name.isBlank() ? player == null ? "Unknown Player" : player.toString() : name;
-            title = title == null ? "" : title;
-            description = description == null ? "" : description;
-            value = value == null ? "" : value;
-            details = details == null ? "" : details;
-        }
-    }
-
-    private record Selection(Item item, int index) {}
-
+    private static final DateTimeFormatter DATE = DateTimeFormatter.ofPattern("MMM d, HH:mm:ss").withZone(ZoneId.systemDefault());
     private final TimelineWidget timeline = new TimelineWidget(0, 0, 400, 32);
     private final IconButton open = new IconButton.Builder().imagePath("external.png").iconSize(16).iconPadding(2).size(18, 18)
             .hint("Open Player").animateElevation(false).onClick(this::openPlayer).build();
@@ -38,24 +24,23 @@ final class PlayerActivityTimeline {
     private final PopupWidget.PopupRow timelineRow = new PopupWidget.PopupRow.Builder("", timeline).minHeight(32).build();
     private final PopupWidget.PopupRow summaryRow = new PopupWidget.PopupRow.Builder("", summary).minHeight(32).build();
     private final List<PopupWidget.PopupRow> rows = List.of(timelineRow, summaryRow);
-    private List<Item> source = List.of();
-    private List<Item> items = List.of();
-    private Map<String, Selection> selections = Map.of();
+    private PlayerActivityFeed.View view;
     private Function<UUID, Identifier> icons;
     private Consumer<UUID> onOpenPlayer;
-    private String selected;
 
     PlayerActivityTimeline() {
         summary.setHeight(32);
         summary.setClickableSurface(false);
         open.setVisible(false);
-        timeline.setOnSelect(this::select);
+        timeline.setOnSelect(ignored -> showSelection());
     }
 
     List<PopupWidget.PopupRow> rows() { return rows; }
-    String selectedId() { return selected; }
-    String latestId() { return items.isEmpty() ? null : items.getLast().id(); }
-    boolean followingLatest() { return selected == null || Objects.equals(selected, latestId()); }
+    String selectedId() { return timeline.getSelectedId(); }
+    String latestId() { return view == null || view.size() == 0 ? null : view.id(view.size() - 1); }
+    boolean followingLatest() { return timeline.getSelectedId() == null || Objects.equals(timeline.getSelectedId(), latestId()); }
+    boolean contains(String id) { return view != null && view.indexOf(id) >= 0; }
+    TimelineWidget.EventSeries eventSeries() { return timeline.eventSeries(); }
 
     void setIconSource(Function<UUID, Identifier> source) {
         icons = source;
@@ -67,63 +52,52 @@ final class PlayerActivityTimeline {
         showSelection();
     }
 
-    void setItems(List<Item> values) {
-        List<Item> next = values == null ? List.of() : values;
-        if (source.equals(next)) return;
+    void setView(PlayerActivityFeed.View next, TimelineWidget.EventUpdate update, String selection) {
         boolean follow = followingLatest();
-        source = List.copyOf(next);
-        items = source.stream().sorted(Comparator.comparingLong(Item::time).thenComparing(Item::id)).toList();
-        Map<String, Selection> admitted = new LinkedHashMap<>();
-        List<TimelineWidget.Event> events = new ArrayList<>();
-        long first = items.isEmpty() ? 0 : items.getFirst().time();
-        long last = items.isEmpty() ? 0 : items.getLast().time();
-        double span = Math.max(1d, (double) last - first);
-        for (int index = 0; index < items.size(); index++) {
-            Item item = items.get(index);
-            if (admitted.put(item.id(), new Selection(item, index)) != null) throw new IllegalArgumentException("Duplicate Activity ID: " + item.id());
-            String label = item.title();
-            events.add(new TimelineWidget.Event(item.id(), ((double) item.time() - first) / span, label,
-                    label + "\n" + item.description() + "\n" + item.details()));
-        }
-        selections = Map.copyOf(admitted);
-        if (follow || selected == null || !selections.containsKey(selected)) selected = latestId();
-        timeline.setEvents(events);
-        timeline.setSelectedId(selected);
+        view = next;
+        timeline.applyEvents(update);
+        if (selection != null && contains(selection)) timeline.setSelectedId(selection);
+        else if (follow || timeline.getSelectedId() == null) timeline.setSelectedId(latestId());
         showSelection();
     }
 
     void resetSelection() {
-        selected = null;
-        if (items.isEmpty()) {
-            timeline.setSelectedId(null);
-            showSelection();
-        } else {
-            setItems(List.of());
-        }
+        view = null;
+        timeline.setEvents(List.of());
+        timeline.setSelectedId(null);
+        showSelection();
     }
 
     void select(String id) {
-        if (id == null || !selections.containsKey(id) || Objects.equals(selected, id)) return;
-        selected = id;
+        if (id == null || Objects.equals(timeline.getSelectedId(), id) || !contains(id)) return;
         timeline.setSelectedId(id);
         showSelection();
     }
 
     void close() { summary.setGeneratedIcon(null); }
 
+    private int selectedIndex() {
+        String id = timeline.getSelectedId();
+        return view == null || id == null ? -1 : view.indexOf(id);
+    }
+
     private void showSelection() {
-        Selection current = selected == null ? null : selections.get(selected);
-        Item item = current == null ? null : current.item();
-        summary.setName(item == null ? "No Activity In This Range" : item.title());
-        summary.setDescription(item == null ? "Change The Range Or Filters To Find Recorded Activity" : item.description());
-        summary.setHint(item == null ? "" : item.title() + "\n" + item.description()
-                + "\n" + item.details() + "\nRecord " + (current.index() + 1) + " Of " + items.size());
-        summary.setGeneratedIcon(item == null || item.player() == null || icons == null ? null : icons.apply(item.player()));
-        open.setVisible(item != null && item.player() != null && onOpenPlayer != null);
+        int index = selectedIndex();
+        PlayerActivityFeed.Entry entry = index < 0 ? null : view.entry(index);
+        String title = entry == null ? "No Activity In This Range" : entry.title(view.until());
+        String description = entry == null ? "Change The Range Or Filters To Find Recorded Activity" : entry.description(DATE);
+        UUID player = entry == null ? null : entry.player();
+        summary.setName(title);
+        summary.setDescription(description);
+        summary.setHint(entry == null ? "" : title + "\n" + description + "\n" + entry.details() + "\nRecord " + (index + 1) + " Of " + view.size());
+        summary.setGeneratedIcon(player == null || icons == null ? null : icons.apply(player));
+        open.setVisible(player != null && onOpenPlayer != null);
     }
 
     private void openPlayer() {
-        Selection current = selected == null ? null : selections.get(selected);
-        if (current != null && current.item().player() != null && onOpenPlayer != null) onOpenPlayer.accept(current.item().player());
+        int index = selectedIndex();
+        if (index < 0 || onOpenPlayer == null) return;
+        UUID player = view.entry(index).player();
+        if (player != null) onOpenPlayer.accept(player);
     }
 }
