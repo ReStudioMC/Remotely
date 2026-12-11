@@ -540,7 +540,6 @@ public final class AutomationDefinitionDesignerScreen extends ReScreen implement
             .identifier(Identifier.icon(icon))
             .hint(hint)
             .onClick(action)
-            .entranceAnimation(false)
             .build();
     }
 
@@ -919,7 +918,7 @@ public final class AutomationDefinitionDesignerScreen extends ReScreen implement
         if (deleteAction != null) {
             deleteAction.setActive(!busy && !creating && activeLease != null && activeLease.isCurrent()
                 && currentMembership() && membership.contains(type, activeId));
-            deleteAction.visible = !creating;
+            header().setButtonVisible(deleteAction, !creating);
         }
         updateNavigationSelection();
         if (validationRow == null) {

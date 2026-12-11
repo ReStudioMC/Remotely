@@ -55,6 +55,7 @@ import restudio.rescreen.platform.input.ReMouseEvent;
 import restudio.rescreen.platform.input.ReMouseButton;
 import restudio.rescreen.platform.input.ReScrollEvent;
 import restudio.rescreen.platform.input.ReTextInputEvent;
+import restudio.rescreen.theme.Accent;
 import restudio.rescreen.theme.ThemeColor;
 import restudio.rescreen.theme.ThemeManager;
 import restudio.rescreen.ui.core.Screen;
@@ -87,6 +88,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -342,8 +344,6 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
     private static final int SINGLE_COLUMN_MIN_WIDTH = 100;
     private static final int DEFAULT_WIDTH = 170;
     private static final int PIN_HIT_PADDING = 4;
-    private static final long DIAGNOSTIC_PULSE_DURATION_MILLIS = 3_000L;
-    private static final long DIAGNOSTIC_PULSE_CYCLE_MILLIS = 900L;
     private static final int CLOSE_BUTTON_WIDTH = TITLE_STYLE.controlWidth();
     private static final int CLOSE_BUTTON_HEIGHT = TITLE_STYLE.controlHeight();
     private static final String FLOW_BRANCHES_KEY = "__flow_branches";
@@ -365,8 +365,8 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
     private int lastScreenX;
     private int lastScreenY;
     private boolean hasLastScreenMouse;
-    private List<EditorDiagnostic> editorDiagnostics = List.of();
-    private long diagnosticPulseUntil;
+    private Map<String, EditorDiagnostic> diagnosticFields = Map.of();
+    private final Set<String> activeDiagnosticFields = new HashSet<>();
     private boolean catalogConnectionRequested;
     private boolean pinLayoutDirty = true;
     private int inputsContentHeight;
@@ -467,8 +467,38 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
     }
 
     public void setEditorDiagnostics(List<EditorDiagnostic> diagnostics) {
-        editorDiagnostics = diagnostics != null ? List.copyOf(diagnostics) : List.of();
-        diagnosticPulseUntil = editorDiagnostics.isEmpty() ? 0L : System.currentTimeMillis() + DIAGNOSTIC_PULSE_DURATION_MILLIS;
+        if (diagnosticFields.isEmpty() && (diagnostics == null || diagnostics.isEmpty())) return;
+        Map<String, EditorDiagnostic> fields = new LinkedHashMap<>();
+        if (diagnostics != null) {
+            for (EditorDiagnostic diagnostic : diagnostics) {
+                fields.merge(diagnosticPin(diagnostic), diagnostic, (first, next) ->
+                    "REQUIRED_INPUT_MISSING".equals(first.code()) ? next : first);
+            }
+        }
+        if (diagnosticFields.equals(fields)) return;
+        diagnosticFields = Map.copyOf(fields);
+        activeDiagnosticFields.retainAll(diagnosticFields.keySet());
+        invalidatePaint();
+    }
+
+    boolean refreshDiagnosticHighlights() {
+        for (Map.Entry<String, EditorDiagnostic> entry : diagnosticFields.entrySet()) {
+            String field = entry.getKey();
+            if (isDiagnosticActive(field, entry.getValue())) activeDiagnosticFields.add(field);
+            else activeDiagnosticFields.remove(field);
+        }
+        return !activeDiagnosticFields.isEmpty();
+    }
+
+    String diagnosticPin(EditorDiagnostic diagnostic) {
+        if (!diagnostic.path().isBlank() && !diagnostic.field().isBlank()) {
+            try {
+                String view = coreViewPin(PinId.of(diagnostic.field()), RepeatableElementId.parseCanonicalText(diagnostic.path()));
+                if (view != null) return view;
+            } catch (IllegalArgumentException ignored) {
+            }
+        }
+        return diagnostic.field();
     }
 
     void setConnectedPins(Set<String> inputs, Set<String> outputs) {
@@ -509,35 +539,11 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
         invalidatePaint();
     }
 
-    private boolean hasEditorDiagnostic(String field) {
-        return editorDiagnostics.stream().anyMatch(diagnostic -> field.equals(diagnostic.field()) && !resolved(diagnostic));
-    }
-
-    private boolean resolved(EditorDiagnostic diagnostic) {
-        if (!"REQUIRED_INPUT_MISSING".equals(diagnostic.code())) {
-            return false;
-        }
-        if (isInputWired(diagnostic.field())) {
-            return true;
-        }
-        Object value = presentationInputValue(diagnostic.field());
-        return value != null && (!(value instanceof String text) || !text.isBlank());
-    }
-
-    private int diagnosticPinBorder(String field) {
-        long now = System.currentTimeMillis();
-        if (!hasEditorDiagnostic(field)) {
-            return 0;
-        }
-        int color = ThemeManager.getAccent("danger").getAccentColor() & 0x00FFFFFF;
-        if (now >= diagnosticPulseUntil) {
-            return 0xA0000000 | color;
-        }
-        long elapsed = DIAGNOSTIC_PULSE_DURATION_MILLIS - Math.max(0L, diagnosticPulseUntil - now);
-        double progress = elapsed % DIAGNOSTIC_PULSE_CYCLE_MILLIS / (double) DIAGNOSTIC_PULSE_CYCLE_MILLIS;
-        double pulse = 0.5 - 0.5 * Math.cos(progress * Math.PI * 2.0);
-        int alpha = Math.clamp((int) Math.round(48 + pulse * 207), 0, 255);
-        return alpha << 24 | color;
+    private boolean isDiagnosticActive(String field, EditorDiagnostic diagnostic) {
+        if (!"REQUIRED_INPUT_MISSING".equals(diagnostic.code())) return true;
+        if (connectedInputs.contains(field) || !visibleInputsById.containsKey(field)) return false;
+        Object value = presentationInputValue(field);
+        return value == null || value instanceof String text && text.isBlank();
     }
 
     public NodeWidget(int x, int y, FlowNode node, FlowGraph graph, String nodeId) {
@@ -4041,8 +4047,8 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
     protected void advanceContent(int mouseX, int mouseY) {
         super.advanceContent(mouseX, mouseY);
         if (!isVisible()) return;
-        advancePinHover(inputHoverColors, hoveredInput);
-        advancePinHover(outputHoverColors, hoveredOutput);
+        advancePinHover(inputHoverColors, hoveredInput, inputPinBounds);
+        advancePinHover(outputHoverColors, hoveredOutput, outputPinBounds);
         if (resourceMorph) {
             float next = animationsEnabled ? getOpacity() + (1f - getOpacity()) * Math.min(1f, globalMovementSpeed * deltaTime) : 1f;
             setOpacity(next > 0.99f ? 1f : next);
@@ -4103,7 +4109,6 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
         Render.drawLayeredInnerBorder(ctx, getX(), getY(), getWidth(), TITLE_HEIGHT, headerBg, borderColor);
         ctx.fill(getX(), getY() + TITLE_HEIGHT, getWidth() + getX(), getY() + TITLE_HEIGHT + 1, this.borderColor);
         ctx.drawText(nodeTitle(), getX() + 4, getY() + TITLE_STYLE.textYOffset(), headerText, shadow);
-
         if (paramButton != null) {
             paramButton.submitPrepared(ctx, mouseX, mouseY, 0);
         }
@@ -5034,19 +5039,25 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
         return getY() + TITLE_HEIGHT + PADDING;
     }
 
-    private void advancePinHover(Map<String, PinHover> hoverColors, String hovered) {
+    private void advancePinHover(Map<String, PinHover> hoverColors, String hovered, Map<String, PinBounds> bounds) {
         int border = ThemeManager.getColor(ThemeColor.innerBorder);
         if (hovered != null) hoverColors.computeIfAbsent(hovered, ignored -> new PinHover(border));
+        for (String field : activeDiagnosticFields) {
+            if (bounds.containsKey(field)) hoverColors.computeIfAbsent(field, ignored -> new PinHover(border));
+        }
         var entries = hoverColors.entrySet().iterator();
         while (entries.hasNext()) {
             Map.Entry<String, PinHover> entry = entries.next();
-            boolean active = entry.getKey().equals(hovered);
+            boolean hot = entry.getKey().equals(hovered);
+            boolean diagnostic = activeDiagnosticFields.contains(entry.getKey());
+            Accent accent = diagnostic ? ThemeManager.getAccent("danger") : ThemeManager.getDefaultAccent();
+            int normal = diagnostic ? accent.getAccentColor() : border;
             PinHover transition = entry.getValue();
-            int next = transition.color.update(active ? ThemeManager.getDefaultAccent().getAccentHoverColor() : border, 0.80);
+            int next = transition.color.update(hot ? accent.getAccentHoverColor() : normal, 0.80);
             if (next != transition.value) invalidatePaint();
             transition.value = next;
             if (!transition.color.settled()) FrameSchedule.animate();
-            else if (!active) entries.remove();
+            else if (!hot && !diagnostic) entries.remove();
         }
     }
 
@@ -5064,10 +5075,10 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
         });
     }
 
-    private void drawPinButton(IDrawContext ctx, int x, int y, int color, String diagnosticField, boolean connected,
+    private void drawPinButton(IDrawContext ctx, int x, int y, int color, String pin, boolean connected,
                                Map<String, PinHover> hoverColors, float alpha) {
         int background = applyAlpha(ThemeManager.getColor(ThemeColor.inClickableBackground), alpha);
-        PinHover transition = hoverColors.get(diagnosticField);
+        PinHover transition = hoverColors.get(pin);
         int border = applyAlpha(transition != null ? transition.value : ThemeManager.getColor(ThemeColor.innerBorder), alpha);
         Render.drawLayeredInnerBorder(ctx, x, y, PIN_BUTTON_SIZE, PIN_BUTTON_SIZE, background, border);
         int inset = 2;
@@ -5075,13 +5086,6 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
         if (!connected) {
             ctx.fill(x + inset + 1, y + inset + 1, x + PIN_BUTTON_SIZE - inset - 1,
                 y + PIN_BUTTON_SIZE - inset - 1, background);
-        }
-        int diagnosticBorder = applyAlpha(diagnosticPinBorder(diagnosticField), alpha);
-        if (diagnosticBorder != 0) {
-            ctx.fill(x - 2, y - 2, x + PIN_BUTTON_SIZE + 2, y - 1, diagnosticBorder);
-            ctx.fill(x - 2, y + PIN_BUTTON_SIZE + 1, x + PIN_BUTTON_SIZE + 2, y + PIN_BUTTON_SIZE + 2, diagnosticBorder);
-            ctx.fill(x - 2, y - 1, x - 1, y + PIN_BUTTON_SIZE + 1, diagnosticBorder);
-            ctx.fill(x + PIN_BUTTON_SIZE + 1, y - 1, x + PIN_BUTTON_SIZE + 2, y + PIN_BUTTON_SIZE + 1, diagnosticBorder);
         }
     }
 

@@ -44,7 +44,7 @@ public interface ReSyncStudioView extends StudioResourceRenameAware {
         return false;
     }
 
-    default boolean startsTouchDrag(double x, double y) {
+    default boolean startsTouchDrag(double x, double y, double dx, double dy) {
         return false;
     }
 

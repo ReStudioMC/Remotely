@@ -3459,7 +3459,6 @@ public abstract class FocusedJsonResourceDesignerScreen extends StudioScreen imp
             .identifier(Identifier.icon(icon))
             .hint(hint)
             .onClick(action)
-            .entranceAnimation(false)
             .build();
     }
 

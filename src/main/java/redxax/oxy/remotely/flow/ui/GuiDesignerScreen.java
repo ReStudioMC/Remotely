@@ -697,6 +697,16 @@ public class GuiDesignerScreen extends StudioScreen implements DesktopWindowBeha
     }
 
     @Override
+    protected boolean startsStudioTouchDrag(double x, double y, double dx, double dy) {
+        if (super.startsStudioTouchDrag(x, y, dx, dy)) return true;
+        if (!placeMode || isAnyPopupOpen()) return false;
+        for (SidePanel panel : sidePanelList) {
+            if (isSidePanelShown(panel) && panel.isMouseOver(x, y)) return false;
+        }
+        return getSlotAt((int) x, (int) y) >= 0;
+    }
+
+    @Override
     public boolean mouseClicked(ReMouseEvent event) {
         if (dispatchSidePanelMouseClicked(event)) {
             return true;
@@ -758,7 +768,8 @@ public class GuiDesignerScreen extends StudioScreen implements DesktopWindowBeha
         double mouseY = event.y();
         ReMouseButton button = event.button();
         if (draggingPlacement && button == ReMouseButton.LEFT) {
-            finishPlacementDrag();
+            if (event.action() == ReMouseEvent.Action.CANCELLED) setPlaceMode(placeMode);
+            else finishPlacementDrag();
             return true;
         }
         if (pendingResizeSlot >= 0 && button == ReMouseButton.LEFT) {

@@ -261,8 +261,15 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
     protected Map<String, FlowNodeWidget> widgetCache = new HashMap<>();
     private Map<FlowNodeWidget, String> widgetNodeIds = new IdentityHashMap<>();
     private final Map<String, List<EditorDiagnostic>> editorDiagnostics = new HashMap<>();
+    private final Map<GraphProblemKey, GraphProblemRow> problemRows = new HashMap<>();
     private PopupWidget problemsPopup;
+    private GraphProblemRow problemsActions;
     private long problemsValidation;
+    private String problemsStatus = "";
+    private boolean validateAfterMutation;
+    private CoreGraphUiProjection.EditorSnapshot validationSnapshot;
+    private boolean validationComplete;
+    private boolean notifySaveProblems;
     private static final float WIRE_HIT_RADIUS = 6.0f;
     private static final double FUZZY_WIRE_NODE_MARGIN = 30.0;
     private static final double FUZZY_WIRE_PIN_RADIUS = 42.0;
@@ -470,8 +477,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
     private final ReSyncWorkspaceClient.Listener workspaceListener = new ReSyncWorkspaceClient.Listener() {
         @Override
         public void onSnapshot(ReSyncWorkspaceClient.Snapshot snapshot) {
-            if (!isWorkspaceLifecycleActive() || (workspaceConflict != null && snapshot != null
-                && snapshot.document() != null && workspaceConflict.sameAuthoritative(snapshot.document()))) {
+            if (!isWorkspaceLifecycleActive()) {
                 return;
             }
             offerWorkspaceUpdate(WorkspaceUpdateKind.SNAPSHOT, () -> applyWorkspaceSnapshot(snapshot));
@@ -479,7 +485,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
 
         @Override
         public void onOperation(ReSyncWorkspaceClient.Operation operation, boolean own) {
-            if (!isWorkspaceLifecycleActive() || workspaceConflict != null) {
+            if (!isWorkspaceLifecycleActive()) {
                 return;
             }
             offerWorkspaceUpdate(WorkspaceUpdateKind.OPERATION, () -> applyWorkspaceOperation(operation, own));
@@ -618,6 +624,9 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
     private FlowGraph workspaceHistoryRestoreTarget;
     private long workspaceHistoryGeneration;
     private WorkspaceConflict workspaceConflict;
+    private WorkspaceResolution workspaceResolution;
+    private CoreGraphLiveWorkspace.Prepared displayedCoreConflict;
+    private PopupWidget workspaceConflictPopup;
     private final IdentityHashMap<FlowGraph, StableWorkspaceDocument> stableWorkspaceDocuments = new IdentityHashMap<>();
     private boolean stableWorkspaceCleanupPending;
 
@@ -637,8 +646,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
     private CatalogRefresh catalogRefresh;
     private PaletteRefresh paletteRefresh;
 
-    private IconButton headerBackground;
-    private AnimatedWidget debugToggleButton;
+    private SquareButtonWidget backButton;
     private AnimatedWidget debugResumeButton;
     private AnimatedWidget debugStepButton;
     private AnimatedWidget debugStopButton;
@@ -1784,6 +1792,14 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         RESYNC
     }
 
+    private enum ConflictAction {
+        REAPPLY, REBASE, DISCARD
+    }
+
+    private record WorkspaceResolution(WorkspaceConflict conflict, ConflictAction action, StableWorkspaceDocument current,
+                                       WorkspaceFence fence) {
+    }
+
     private record WorkspaceConflict(JsonObject base, JsonObject draft, JsonObject authoritative, long sequence, String path) {
         private WorkspaceConflict {
             base = Objects.requireNonNull(base, "Workspace conflict base is required");
@@ -1796,9 +1812,6 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             return new WorkspaceConflict(base, draft, next, nextSequence, path);
         }
 
-        private boolean sameAuthoritative(JsonObject next) {
-            return next != null && authoritative.equals(next);
-        }
     }
 
     private record OutboundBoundary(String sourceNodeId, String sourcePin, String targetNodeId, String targetPin) {
@@ -3726,14 +3739,8 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             CLOSING_LIVE_SCREENS.remove(serverId);
         }
         if (studioMode && studioChromeBuilt) {
-            headerButtons.clear();
-            debugToggleButton = null;
-            debugResumeButton = null;
-            debugStepButton = null;
-            debugStopButton = null;
-            createHeaderButtons();
-            syncDebugHeaderVisibility();
-            refreshActiveViewHeaderButtons();
+            if (fullEditorMode) header().showCloseButtonsInDesktopMode();
+            setGraphHeaderButtonVisible(backButton, shouldShowBackButton());
         }
         return this;
     }
@@ -4480,6 +4487,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
                 requestCoreProjection(activeCoreGraphSession(), true);
             }
             dispatchDeferredCoreSaves();
+            if (validateAfterMutation) validateGraphProblems(true);
         }
     }
 
@@ -8665,6 +8673,8 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
     }
 
     private void applyEditorError(EditorError error) {
+        resetGraphValidation();
+        problemsStatus = "";
         List<EditorDiagnostic> diagnostics = error.diagnostics().isEmpty()
             ? List.of(new EditorDiagnostic(EditorDiagnostic.Severity.ERROR, error.code(), "", "", "",
                 error.message(), "")) : error.diagnostics();
@@ -8672,37 +8682,83 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
     }
 
     private void applyGraphProblems(List<EditorDiagnostic> diagnostics) {
+        Set<String> changed = new HashSet<>(editorDiagnostics.keySet());
         editorDiagnostics.clear();
         for (EditorDiagnostic diagnostic : diagnostics) {
             if (diagnostic != null) {
                 editorDiagnostics.computeIfAbsent(diagnostic.nodeId(), ignored -> new ArrayList<>()).add(diagnostic);
             }
         }
-        widgetCache.forEach((nodeId, widget) -> widget.setEditorDiagnostics(editorDiagnostics.getOrDefault(nodeId, List.of())));
+        changed.addAll(editorDiagnostics.keySet());
+        for (String id : changed) {
+            FlowNodeWidget widget = widgetCache.get(id);
+            if (widget != null) widget.setEditorDiagnostics(editorDiagnosticsForNode(id));
+        }
         refreshProblems();
     }
 
-    private void clearEditorErrors() {
+    private void resetGraphValidation() {
         problemsValidation++;
+        validationSnapshot = null;
+        validationComplete = false;
+        notifySaveProblems = false;
+        validateAfterMutation = false;
+    }
+
+    private void clearEditorErrors() {
+        CoreGraphEditorSession session = activeCoreGraphSession();
+        if (session != null && validationSnapshot != null && validationSnapshot.currentFor(session)) return;
+        resetGraphValidation();
+        problemsStatus = "";
         applyGraphProblems(List.of());
+        if (session != null && problemsPopup != null) validateGraphProblems(true);
+    }
+
+    protected final void validateSavedGraph(CoreGraphEditorSession session) {
+        if (lifecycleClosed || session == null || session != activeCoreGraphSession() || hasPendingCoreMutation(session) || session.dirty()) return;
+        ReSyncFlowClient client = typedCatalogClient();
+        if (client == null || !client.resourceAuthoringAvailable()) return;
+        notifySaveProblems = true;
+        validateGraphProblems(false);
+    }
+
+    private void reportSaveProblems(CoreGraphEditorSession session) {
+        if (!notifySaveProblems) return;
+        notifySaveProblems = false;
+        EditorDiagnostic first = editorDiagnostics.values().stream().flatMap(Collection::stream).findFirst().orElse(null);
+        if (first == null) return;
+        ServerResourceLocator resource = session.resource();
+        new Notification.Builder().message("Graph Diagnostics").description(ReSyncEditorDiagnostics.friendly(first)).type(Notification.Type.WARN)
+            .action("View Issues", () -> {
+                CoreGraphEditorSession current = activeCoreGraphSession();
+                if (!lifecycleClosed && current != null && current.resource().equals(resource)) showProblems();
+            }).build();
     }
 
     private void showProblems() {
         if (problemsPopup != null && problemsPopup.isVisible()) return;
-        PopupWidget.Builder builder = new PopupWidget.Builder("Problems").size(430, 320).setMinSize(290, 130)
-            .virtualizeRows(true).onClose(this::closeProblems);
-        if (isActiveCoreStudioDocument()) {
-            builder.addTitleAction("Validate Graph", this::validateGraphProblems, PopupWidget.TitleActionRole.PRIMARY);
+        SquareButtonWidget close = new SquareButtonWidget.Builder().size(16, 16).identifier(Identifier.icon("close.png"))
+            .hint("Close Diagnostics").onClick(this::closeProblems).build();
+        MountableButtonWidget actions = new MountableButtonWidget.Builder("Validate Graph").addButton(close).build();
+        problemsActions = new GraphProblemRow(actions);
+        problemsPopup = new PopupWidget.Builder("Graph Diagnostics").width(320).setMinSize(0, 0).setHeaderVisible(false)
+            .setResizable(false).setAntiOutOfBound(true).padding(5).topPadding(5).rowGap(3).virtualizeRows(true)
+            .addRow(problemsActions.row()).onClose(this::closeProblems).build();
+        if (isActiveCoreStudioDocument()) validateGraphProblems(false);
+        else {
+            problemsStatus = "Live Validation Unavailable For This Graph";
+            refreshProblems();
         }
-        problemsPopup = builder.build();
-        refreshProblems();
         addDrawableChild(problemsPopup);
         problemsPopup.show();
     }
 
     private void closeProblems() {
+        if (!notifySaveProblems) validateAfterMutation = false;
         PopupWidget popup = problemsPopup;
         problemsPopup = null;
+        problemsActions = null;
+        problemRows.clear();
         if (popup != null) {
             popup.hide();
             remove(popup);
@@ -8714,24 +8770,48 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         List<EditorDiagnostic> diagnostics = editorDiagnostics.values().stream().flatMap(Collection::stream).distinct()
             .sorted(Comparator.comparing(EditorDiagnostic::severity).reversed().thenComparing(EditorDiagnostic::nodeId)
                 .thenComparing(EditorDiagnostic::field).thenComparing(EditorDiagnostic::code)).toList();
-        problemsPopup.clearRows();
-        if (diagnostics.isEmpty()) {
-            problemsPopup.addRow("No Reported Problems");
-            return;
-        }
-        List<PopupWidget.PopupRow> rows = new ArrayList<>(diagnostics.size());
+        MountableButtonWidget actions = problemsActions.button();
+        boolean canValidate = isActiveCoreStudioDocument();
+        actions.setName(canValidate ? "Validate Graph" : "Graph Diagnostics");
+        actions.setDescription(!problemsStatus.isBlank() ? problemsStatus : diagnostics.isEmpty() ? "No Issues Found" : "");
+        actions.setOnClick(canValidate ? () -> validateGraphProblems(true) : null);
+        actions.setCursorHoverReactive(canValidate);
+        List<PopupWidget.PopupRow> rows = new ArrayList<>(diagnostics.size() + 1);
+        rows.add(problemsActions.row());
+        Set<GraphProblemKey> shown = new HashSet<>();
         for (EditorDiagnostic diagnostic : diagnostics) {
+            GraphProblemKey key = new GraphProblemKey(diagnostic);
+            if (!shown.add(key)) continue;
             FlowNodeWidget widget = widgetCache.get(diagnostic.nodeId());
-            String label = ReSyncEditorDiagnostics.label(diagnostic.severity().name());
-            if (widget != null) label += " · " + widget.nodeTitle();
-            if (!diagnostic.field().isBlank()) label += " · " + ReSyncEditorDiagnostics.label(diagnostic.field());
             String message = ReSyncEditorDiagnostics.friendly(diagnostic);
             if (message.isBlank()) message = diagnostic.code();
-            AnimatedButton.Builder button = new AnimatedButton.Builder().label(message).size(280, 20).centered(false).hint(message);
-            if (widget != null) button.onClick(() -> focusGraphProblem(diagnostic));
-            rows.add(new PopupWidget.PopupRow.Builder(label, button.build()).build());
+            String label = widget == null ? message : widget.nodeTitle();
+            if (widget != null && !diagnostic.field().isBlank()) label += " · " + ReSyncEditorDiagnostics.label(diagnostic.field());
+            GraphProblemRow row = problemRows.computeIfAbsent(key,
+                ignored -> new GraphProblemRow(new MountableButtonWidget.Builder("").build()));
+            MountableButtonWidget button = row.button();
+            button.setName(label);
+            button.setDescription(widget == null ? "" : message);
+            button.setHint(message);
+            button.setActive(widget != null);
+            button.setOnClick(widget != null ? () -> focusGraphProblem(diagnostic) : null);
+            rows.add(row.row());
         }
-        problemsPopup.addRows(rows);
+        problemRows.keySet().retainAll(shown);
+        problemsPopup.setRows(rows);
+        problemsPopup.fitContentHeight(Math.min(240, Math.max(40, height - 60)));
+    }
+
+    private record GraphProblemKey(String code, String node, String field, String element) {
+        GraphProblemKey(EditorDiagnostic diagnostic) {
+            this(diagnostic.code(), diagnostic.nodeId(), diagnostic.field(), diagnostic.path());
+        }
+    }
+
+    private record GraphProblemRow(MountableButtonWidget button, PopupWidget.PopupRow row) {
+        GraphProblemRow(MountableButtonWidget button) {
+            this(button, new PopupWidget.PopupRow.Builder("", button).build());
+        }
     }
 
     private void focusGraphProblem(EditorDiagnostic diagnostic) {
@@ -8743,9 +8823,9 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         selectedNodeIds.add(diagnostic.nodeId());
         focusedNode = widget;
         bringToFront(widget);
-        widget.setEditorDiagnostics(editorDiagnosticsForNode(diagnostic.nodeId()));
-        double[] pin = widget.getPinBounds(diagnostic.field(), true);
-        if (pin == null) pin = widget.getPinBounds(diagnostic.field(), false);
+        String field = widget.diagnosticPin(diagnostic);
+        double[] pin = widget.getPinBounds(field, true);
+        if (pin == null) pin = widget.getPinBounds(field, false);
         double x = pin == null ? widget.getX() + widget.getWidth() / 2.0 : pin[0] + pin[2] / 2.0;
         double y = pin == null ? widget.getY() + widget.getHeight() / 2.0 : pin[1] + pin[3] / 2.0;
         double[] center = screenToWorld(viewportFitLeft() + viewportFitWidth() / 2.0,
@@ -8754,69 +8834,117 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         FrameSchedule.request();
     }
 
-    private void validateGraphProblems() {
+    protected Supplier<Map<String, Object>> graphValidationPayload(CoreGraphUiProjection.EditorSnapshot snapshot,
+                                                                    ReSyncFlowClient client, long baseline, UUID mutation) {
+        ServerResourceLocator resource = snapshot.document().resource();
+        ReSyncResourceType type = ReSyncResourceType.byTypeId(resource.resourceType().value());
+        if (type == null || !type.isGraph()) return null;
+        return () -> {
+            ResourceActivationState activation = client.coreGraphResourceCache().state(resource)
+                .map(state -> state.activationState()).orElse(ResourceActivationState.ACTIVE);
+            Object document = snapshot.functionSourceDocument() != null ? snapshot.functionSourceDocument() : snapshot.graphDocument();
+            return client.prepareCoreGraphPayload(type, document, baseline, mutation, activation);
+        };
+    }
+
+    private void validateGraphProblems(boolean force) {
         CoreGraphEditorSession session = activeCoreGraphSession();
+        validateAfterMutation = session != null && hasPendingCoreMutation(session);
+        if (!validateAfterMutation && validationSnapshot != null && validationSnapshot.currentFor(session) && (!force || !validationComplete)) {
+            refreshProblems();
+            if (validationComplete) reportSaveProblems(session);
+            return;
+        }
+        long validation = ++problemsValidation;
         ReSyncFlowClient client = typedCatalogClient();
-        if (session == null || client == null || !client.resourceAuthoringAvailable() || hasPendingCoreMutation(session)) {
-            new Notification("Validation Unavailable", "Wait For The Graph And Server To Be Ready", Notification.Type.ERROR);
+        validationSnapshot = null;
+        validationComplete = false;
+        if (session == null || validateAfterMutation) {
+            problemsStatus = validateAfterMutation ? "Waiting For Edits" : "Graph Unavailable";
+            refreshProblems();
             return;
         }
         CoreGraphUiProjection.EditorSnapshot snapshot = CoreGraphUiProjection.EditorSnapshot.capture(session);
         ServerResourceLocator resource = snapshot.document().resource();
-        ReSyncResourceType type = ReSyncResourceType.byTypeId(resource.resourceType().value());
-        if (type == null || !type.isGraph()) return;
         long baseline = session.baselineRevision();
-        long validation = ++problemsValidation;
         UUID mutation = UUID.randomUUID();
-        submitLifecycleTask(() -> {
+        Supplier<Map<String, Object>> proposal = client != null && client.resourceAuthoringAvailable()
+            ? graphValidationPayload(snapshot, client, baseline, mutation) : null;
+        if (proposal == null) {
+            notifySaveProblems = false;
+            problemsStatus = "Server Validation Unavailable";
+            refreshProblems();
+            return;
+        }
+        validationSnapshot = snapshot;
+        problemsStatus = "Checking Graph";
+        refreshProblems();
+        if (!submitLifecycleTask(() -> {
             try {
-                ResourceActivationState activation = client.coreGraphResourceCache().state(resource)
-                    .map(state -> state.activationState()).orElse(ResourceActivationState.ACTIVE);
-                Object document = snapshot.functionSourceDocument() != null ? snapshot.functionSourceDocument() : snapshot.graphDocument();
-                var payload = ResourcePayloadCodecs.json().canonicalize(
-                    client.prepareCoreGraphPayload(type, document, baseline, mutation, activation));
+                var payload = ResourcePayloadCodecs.json().canonicalize(proposal.get());
                 ResourceAuthoringQuery.Kind kind = baseline == 0 ? ResourceAuthoringQuery.Kind.CREATE : ResourceAuthoringQuery.Kind.SAVE;
                 ResourceAuthoringQuery query = new ResourceAuthoringQuery(kind, resource, baseline, mutation, payload);
                 client.requestResourceAuthoring(query, () -> snapshot.currentFor(session) && session.baselineRevision() == baseline)
-                    .thenApplyAsync(response -> response.body() instanceof ProtocolBody.ControlResponse control
-                        ? validationProblems(control.values().get("diagnostics")) : List.<EditorDiagnostic>of())
-                    .whenComplete((diagnostics, failure) ->
-                        finishGraphValidation(snapshot, baseline, validation, diagnostics, failure));
+                    .thenApplyAsync(response -> validationProblems(response.body()))
+                    .whenComplete((diagnostics, failure) -> finishGraphValidation(snapshot, baseline, validation, diagnostics, failure));
             } catch (RuntimeException failure) {
-                finishGraphValidation(snapshot, baseline, validation, List.of(), failure);
+                finishGraphValidation(snapshot, baseline, validation, null, failure);
             }
-        });
+        })) {
+            problemsStatus = "Validation Unavailable";
+            validationSnapshot = null;
+            notifySaveProblems = false;
+            refreshProblems();
+        }
     }
 
     private void finishGraphValidation(CoreGraphUiProjection.EditorSnapshot snapshot, long baseline, long validation,
                                        List<EditorDiagnostic> diagnostics, Throwable failure) {
         ScreenManager.getInstance().execute(() -> {
-            if (validation != problemsValidation || !snapshot.currentFor(activeCoreGraphSession())
-                || snapshot.owner().baselineRevision() != baseline) return;
-            if (failure == null) {
-                applyGraphProblems(diagnostics);
+            if (lifecycleClosed || validation != problemsValidation) return;
+            if (!snapshot.currentFor(activeCoreGraphSession()) || snapshot.owner().baselineRevision() != baseline) {
+                problemsStatus = "Graph Changed, Validate Again";
+            } else if (failure != null) {
+                problemsStatus = "Server Validation Failed";
+                if (problemsPopup != null) Notification.error(problemsStatus, failure);
+            } else if (diagnostics == null) {
+                problemsStatus = "Server Revision Changed, Validate Again";
             } else {
-                Notification.error("Validation Unavailable", failure);
+                problemsStatus = "";
+                validationComplete = true;
+                applyGraphProblems(diagnostics);
+                reportSaveProblems(snapshot.owner());
+                return;
             }
+            validationSnapshot = null;
+            notifySaveProblems = false;
+            refreshProblems();
         });
     }
 
-    private static List<EditorDiagnostic> validationProblems(Object value) {
-        if (!(value instanceof List<?> rows)) return List.of();
-        List<EditorDiagnostic> diagnostics = new ArrayList<>();
-        for (Object row : rows) {
-            if (row instanceof Map<?, ?> data) {
-                EditorDiagnostic.Severity severity = switch (problemText(data.get("severity")).toUpperCase(Locale.ROOT)) {
-                    case "INFO" -> EditorDiagnostic.Severity.INFO;
-                    case "WARNING" -> EditorDiagnostic.Severity.WARNING;
-                    default -> EditorDiagnostic.Severity.ERROR;
-                };
-                diagnostics.add(new EditorDiagnostic(severity, problemText(data.get("code")), problemText(data.get("nodeId")),
-                    problemText(data.get("pinId")), problemText(data.get("elementId")), problemText(data.get("message")),
-                    problemText(data.get("remediation"))));
-            }
+    private static List<EditorDiagnostic> validationProblems(ProtocolBody body) {
+        if (!(body instanceof ProtocolBody.ControlResponse control) || !(control.values().get("diagnostics") instanceof List<?> rows)
+            || !(control.values().get("valid") instanceof Boolean valid)) {
+            throw new IllegalStateException("The server returned no validation result");
         }
-        return List.copyOf(diagnostics);
+        if ("conflict".equals(control.values().get("status"))) return null;
+        if (!valid && rows.isEmpty()) throw new IllegalStateException("The server rejected the graph without an explanation");
+        Map<GraphProblemKey, EditorDiagnostic> diagnostics = new LinkedHashMap<>();
+        for (Object row : rows) {
+            if (!(row instanceof Map<?, ?> data) || problemText(data.get("code")).isBlank()) {
+                throw new IllegalStateException("The server returned an invalid diagnostic");
+            }
+            EditorDiagnostic.Severity severity = switch (problemText(data.get("severity")).toUpperCase(Locale.ROOT)) {
+                case "INFO" -> EditorDiagnostic.Severity.INFO;
+                case "WARNING" -> EditorDiagnostic.Severity.WARNING;
+                default -> EditorDiagnostic.Severity.ERROR;
+            };
+            EditorDiagnostic diagnostic = new EditorDiagnostic(severity, problemText(data.get("code")), problemText(data.get("nodeId")),
+                problemText(data.get("pinId")), problemText(data.get("elementId")), problemText(data.get("message")),
+                problemText(data.get("remediation")));
+            diagnostics.put(new GraphProblemKey(diagnostic), diagnostic);
+        }
+        return List.copyOf(diagnostics.values());
     }
 
     private static String problemText(Object value) {
@@ -8852,11 +8980,12 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         }
 
         if (!studioMode) {
-            syncDebugHeaderVisibility();
-            layoutHeaderButtons();
+            header().replaceRightButtons(headerButtons);
+            header().build();
         }
         if (studioMode) {
             if (startupState == StudioStartupState.READY) {
+                rebuildStudioHeaderButtons();
                 updateStudioLayout();
             } else {
                 updateStartupWidgets();
@@ -9924,7 +10053,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
     @Override
     protected void beforeStudioDocumentSelection() {
         closeProblems();
-        problemsValidation++;
+        resetGraphValidation();
         if (activeStudioDocument == null || activeStudioDocument.view() == null) {
             syncNodePositions();
             saveActiveStudioViewport();
@@ -10699,9 +10828,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         FlowDebugController controller = debugController();
         debugMode = controller != null && controller.isEnabled(serverId);
         syncDebugHeaderVisibility();
-        if (!studioMode) {
-            layoutHeaderButtons();
-        }
+        if (activeStudioViewScreen() instanceof GraphEditorScreen editor && editor != this) editor.refreshDebugState();
     }
 
     private boolean isContentEditor() {
@@ -10716,38 +10843,35 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
     }
 
     protected void createHeaderButtons() {
-        if (shouldShowBackButton()) {
-            SquareButtonWidget backButton = headerButton("close.png", "Back", () -> {
-                if (liveStudioFullEditorMode) {
-                    close();
-                } else if (parent != null) {
-                    client.setScreen(parent);
-                } else {
-                    close();
-                }
-            });
-            addHeaderButton(backButton);
-        }
+        backButton = headerButton("close.png", "Back", () -> {
+            if (liveStudioFullEditorMode) {
+                close();
+            } else if (parent != null) {
+                client.setScreen(parent);
+            } else {
+                close();
+            }
+        });
+        if (shouldForceSuperScreen()) header().showCloseButtonsInDesktopMode();
+        addHeaderButton(backButton);
+        setGraphHeaderButtonVisible(backButton, shouldShowBackButton());
 
         addHeaderButton(headerButton("save.png", "Save", this::onSave));
 
-        workspaceConflictButton = headerButton("report.png", "Resolve Conflict", this::showWorkspaceConflictPopup);
+        workspaceConflictButton = headerButton("merge.png", "Resolve Workspace Conflict", this::showWorkspaceConflictPopup);
         addHeaderButton(workspaceConflictButton);
-        workspaceConflictButton.visible = workspaceConflict != null;
+        setGraphHeaderButtonVisible(workspaceConflictButton, hasWorkspaceConflict());
 
-        addHeaderButton(headerButton("layout.png", "Layout", this::organizeGraph));
-        addHeaderButton(headerButton("report.png", "Problems", this::showProblems));
+        SquareButtonWidget tools = headerButton("ContextMenu.png", "Graph Tools", null);
+        tools.action = () -> showGraphTools(tools);
+        addHeaderButton(tools);
 
         if (graph != null && graph.isFunction()) {
             addHeaderButton(headerButton("start.png", "Test Function", this::showFunctionTestPopup));
         }
 
         if (showDebugControls()) {
-            debugToggleButton = headerButton("report.png", "Debug", this::toggleDebugMode);
-            addHeaderButton(debugToggleButton);
-            addHeaderButton(headerButton("history.png", "Run Inspector", this::showDebugRunInspector));
-
-            debugResumeButton = debugHeaderButton("Continue", "start.png", () -> {
+            debugResumeButton = headerButton("start.png", "Continue", () -> {
                 FlowDebugController debug = debugController();
                 if (debug != null) {
                     FlowDebugController.DebugSession session = debug.getPausedSession(serverId, graph);
@@ -10756,8 +10880,8 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
                     }
                 }
             });
-            debugStepButton = debugHeaderButton("Step", "goforward.png", this::stepDebug);
-            debugStopButton = debugHeaderButton("Stop", "stop.png", () -> {
+            debugStepButton = headerButton("goforward.png", "Step", this::stepDebug);
+            debugStopButton = headerButton("stop.png", "Stop", () -> {
                 FlowDebugController debug = debugController();
                 if (debug != null) {
                     FlowDebugController.DebugSession session = debug.getPausedSession(serverId, graph);
@@ -10771,11 +10895,20 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             addHeaderButton(debugStopButton);
         }
 
-        if (showExtractButton()) {
-            addHeaderButton(headerButton("copy.png", "Extract Function", this::showExtractFunctionPopup));
-        }
         addCustomHeaderButtons();
-        syncDebugHeaderVisibility();
+        refreshDebugState();
+    }
+
+    private void showGraphTools(SquareButtonWidget button) {
+        GraphEditorScreen host = ownerScreen instanceof GraphEditorScreen studio && studio.activeStudioViewScreen() == this ? studio : this;
+        ContextMenuWidget.Builder menu = new ContextMenuWidget.Builder(host)
+            .addIconItem("Organize Graph", "layout.png", this::organizeGraph, "Arrange Graph Nodes")
+            .addIconItem("Graph Diagnostics", "report.png", this::showProblems, "Validate The Graph And Find Issues");
+        if (showDebugControls()) {
+            menu.addIconItem(debugMode ? "Disable Graph Debugging" : "Enable Graph Debugging",
+                "terminal.png", this::toggleDebugMode, "Use Breakpoints To Pause Graph Execution");
+        }
+        host.showContextMenu(button.getX(), button.getY() + button.getHeight() + 2, menu);
     }
 
     protected boolean showDebugControls() {
@@ -10791,17 +10924,12 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         return liveStudioFullEditorMode;
     }
 
-    private SquareButtonWidget debugHeaderButton(String label, String icon, Runnable action) {
-        return headerButton(icon, label, action);
-    }
-
     protected SquareButtonWidget headerButton(String icon, String hint, Runnable action) {
         return new SquareButtonWidget.Builder()
                 .size(18, 18)
                 .identifier(Identifier.icon(icon))
                 .hint(hint)
                 .onClick(action)
-                .entranceAnimation(false)
                 .build();
     }
 
@@ -10811,126 +10939,19 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         if (debug != null) {
             debug.setEnabled(serverId, debugMode);
         }
-        syncDebugHeaderVisibility();
-        layoutHeaderButtons();
-        notifyStudioHeaderButtonsChanged();
+        if (debug == null) syncDebugHeaderVisibility();
+        else if (ownerScreen instanceof GraphEditorScreen studio && studio.activeStudioViewScreen() == this) studio.refreshDebugState();
+        else refreshDebugState();
     }
 
-    @Override
-    protected void syncDebugHeaderVisibility() {
-        boolean showControls = debugMode;
-        if (debugResumeButton != null) {
-            debugResumeButton.visible = showControls;
-        }
-        if (debugStepButton != null) {
-            debugStepButton.visible = showControls;
-        }
-        if (debugStopButton != null) {
-            debugStopButton.visible = showControls;
-        }
+    private void syncDebugHeaderVisibility() {
+        setGraphHeaderButtonVisible(debugResumeButton, debugMode);
+        setGraphHeaderButtonVisible(debugStepButton, debugMode);
+        setGraphHeaderButtonVisible(debugStopButton, debugMode);
     }
 
-    private void showDebugRunInspector() {
-        FlowDebugController debug = debugController();
-        if (debug == null || graph == null) {
-            return;
-        }
-        FlowGraph resource = graph;
-        List<FlowDebugController.DebugRecord> records = debug.getRecentRecords(serverId, resource);
-        Map<String, FlowDebugController.DebugRecord> runs = new LinkedHashMap<>();
-        for (FlowDebugController.DebugRecord record : records.reversed()) {
-            if (!record.debugSessionId().isBlank()) {
-                runs.putIfAbsent(record.debugSessionId(), record);
-            }
-        }
-        List<String> runIds = List.copyOf(runs.keySet());
-        String[] selectedRun = {runIds.isEmpty() ? "" : runIds.getFirst()};
-        TextAreaWidget details = new TextAreaWidget.Builder().size(470, 270).wordWrap(true).readOnly(true)
-            .text(debugRunDetails(records, selectedRun[0])).build();
-        PopupWidget.Builder builder = new PopupWidget.Builder("Run Inspector").width(650).setResizable(true).setMinSize(420, 350);
-        if (Set.of("flow", "command").contains(resource.getResourceType()) && resource.getResourceRevision() > 0) {
-            Set<String> connected = new HashSet<>();
-            for (FlowConnection connection : resource.getConnections()) {
-                FlowNodeWidget target = widgetCache.get(connection.getTargetNodeId());
-                if (target != null && target.getPinType(connection.getTargetPin(), true) == FlowDataType.EXECUTION) {
-                    connected.add(connection.getTargetNodeId());
-                }
-            }
-            List<String> starts = resource.getNodes().keySet().stream().filter(id -> !connected.contains(id))
-                .sorted(Comparator.comparing(this::debugEntryLabel).thenComparing(id -> id)).toList();
-            if (!starts.isEmpty()) {
-                String selected = selectedNodeIds.stream().filter(starts::contains).findFirst().orElse(starts.getFirst());
-                String[] entry = {selected};
-                builder.addDropdown("Entry", "Runs The Saved Revision Without A Minecraft Event", starts, selected,
-                    this::debugEntryLabel, id -> entry[0] = id);
-                builder.addTitleAction("Run", () -> {
-                    if (graph != resource || coreSessionDirty(activeStudioDocument, activeCoreGraphSession())) {
-                        new Notification("Run Graph", "Save The Current Graph Before Running", Notification.Type.WARN);
-                        return;
-                    }
-                    if (!debug.isEnabled(serverId)) {
-                        debug.setEnabled(serverId, true);
-                    }
-                    debug.startTestRun(serverId, resource, entry[0]);
-                }, PopupWidget.TitleActionRole.PRIMARY);
-            }
-        }
-        if (!runIds.isEmpty()) {
-            builder.addDropdown("Run", runIds, selectedRun[0], id -> {
-                FlowDebugController.DebugRecord record = runs.get(id);
-                return id.substring(0, Math.min(8, id.length())) + " · " + record.status() + " · Revision " + record.revision();
-            }, id -> {
-                selectedRun[0] = id;
-                details.setText(debugRunDetails(debug.getRecentRecords(serverId, resource), id));
-            });
-            builder.addTitleAction("Continue", () -> debug.resume(serverId, selectedRun[0]), PopupWidget.TitleActionRole.SECONDARY);
-            builder.addTitleAction("Step", () -> debug.stepInto(serverId, selectedRun[0]), PopupWidget.TitleActionRole.SECONDARY);
-            builder.addTitleAction("Stop", () -> debug.stop(serverId, selectedRun[0]), PopupWidget.TitleActionRole.SECONDARY);
-        }
-        builder.addRow("Execution", details);
-        PopupWidget[] popup = new PopupWidget[1];
-        builder.addTitleAction("Refresh", () -> {
-            popup[0].hide();
-            remove(popup[0]);
-            showDebugRunInspector();
-        }, PopupWidget.TitleActionRole.SECONDARY);
-        popup[0] = builder.build();
-        addDrawableChild(popup[0]);
-        popup[0].show();
-    }
-
-    private String debugEntryLabel(String nodeId) {
-        FlowNode node = graph.getNodes().get(nodeId);
-        NodeDefinition definition = node != null ? resolveAuthoritativeNodeDefinition(node.getType()) : null;
-        String name = definition != null ? definition.getDisplayName() : node != null ? node.getType() : "Node";
-        return name + " · " + nodeId.substring(0, Math.min(8, nodeId.length()));
-    }
-
-    private String debugRunDetails(List<FlowDebugController.DebugRecord> records, String runId) {
-        if (runId.isBlank()) {
-            return "Turn On Debug And Trigger This Graph To See Its Execution.";
-        }
-        StringBuilder text = new StringBuilder();
-        for (FlowDebugController.DebugRecord record : records) {
-            if (!runId.equals(record.debugSessionId())) {
-                continue;
-            }
-            if ("connection".equals(record.eventType())) {
-                text.append("Wire ").append(record.sourcePin()).append(" → ").append(record.targetPin()).append('\n');
-                continue;
-            }
-            text.append(record.sequence()).append("  ").append(formatSelectorOption(record.eventType()));
-            if (!record.nodeType().isBlank()) {
-                text.append("  ").append(record.nodeType());
-            }
-            text.append('\n');
-            if (!record.inputSummary().isBlank()) text.append("Inputs  ").append(record.inputSummary()).append('\n');
-            if (!record.outputSummary().isBlank()) text.append("Outputs  ").append(record.outputSummary()).append('\n');
-            if (!record.reason().isBlank()) text.append(record.reason()).append('\n');
-            if (!record.errorText().isBlank()) text.append(record.errorText()).append('\n');
-            text.append('\n');
-        }
-        return text.toString();
+    private void setGraphHeaderButtonVisible(AnimatedWidget button, boolean visible) {
+        if (button != null) header().setButtonVisible(button, visible);
     }
 
     private void stepDebug() {
@@ -10949,37 +10970,24 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             return;
         }
         headerButtons.add(button);
-        button.entranceAnimationEnabled = false;
-        if (studioMode) {
-            button.visible = false;
-        } else {
-            addDrawableChild(button);
+    }
+
+    @Override
+    protected List<AnimatedWidget> visibleStudioHeaderButtons() {
+        List<AnimatedWidget> buttons = super.visibleStudioHeaderButtons();
+        if (activeStudioView() != null && workspaceConflictButton != null) {
+            buttons.add(workspaceConflictButton);
         }
+        return buttons;
     }
 
     @Override
     public List<AnimatedWidget> getStudioHeaderButtons() {
-        List<AnimatedWidget> source = headerButtons;
-        if (ownerScreen instanceof GraphEditorScreen && !headerButtons.isEmpty() && "Back".equals(safeText(headerButtons.getFirst().hint))) {
-            source = headerButtons.subList(1, headerButtons.size());
-        }
-        return source.stream()
-            .filter(button -> button != null && shouldExposeStudioHeaderButton(button))
-            .map(button -> (AnimatedWidget) button)
-            .toList();
+        if (!(ownerScreen instanceof GraphEditorScreen)) return headerButtons;
+        return headerButtons.stream().filter(button -> button != backButton && button != workspaceConflictButton).toList();
     }
 
-    private boolean shouldExposeStudioHeaderButton(AnimatedWidget button) {
-        if (button == workspaceConflictButton) {
-            return workspaceConflict != null;
-        }
-        if (button == debugResumeButton || button == debugStepButton || button == debugStopButton) {
-            return debugMode;
-        }
-        return true;
-    }
-
-    protected boolean showExtractButton() {
+    protected boolean supportsFunctionExtraction() {
         return true;
     }
 
@@ -11958,49 +11966,6 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         return sb.toString().trim();
     }
 
-    private void layoutHeaderButtons() {
-        if (studioMode) return;
-        int padding = 5;
-        int totalWidth = 0;
-
-        for (AnimatedWidget button : headerButtons) {
-            if (button.visible) {
-                totalWidth += button.getWidth();
-            }
-        }
-        long visibleButtons = headerButtons.stream().filter(button -> button.visible).count();
-        totalWidth += Math.max(0, (int) visibleButtons - 1) * padding;
-
-        int startY = 16;
-        int currentX = width - 10;
-        int headerHeight = 18;
-        if (headerBackground != null) {
-            headerBackground.setWidth(totalWidth + (padding * 2));
-            headerBackground.setHeight(30);
-            headerBackground.setPosition(width - headerBackground.getWidth() - 10, 10);
-            startY = headerBackground.getY();
-            currentX = headerBackground.getX() + headerBackground.getWidth() - padding;
-            headerHeight = headerBackground.getHeight();
-        }
-        for (AnimatedWidget button : headerButtons) {
-            if (!button.visible) {
-                continue;
-            }
-            currentX -= button.getWidth();
-            button.setPosition(currentX, startY + (headerHeight - button.getHeight()) / 2);
-            currentX -= padding;
-        }
-    }
-
-    private void notifyStudioHeaderButtonsChanged() {
-        if (ownerScreen instanceof GraphEditorScreen studioParent) {
-            studioParent.refreshActiveViewHeaderButtons();
-        }
-        if (studioMode) {
-            refreshActiveViewHeaderButtons();
-        }
-    }
-
     @Override
     public void updatePositions() {
         super.updatePositions();
@@ -12009,10 +11974,6 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         }
         if (studioResourceStudioPanel != null && studioResourcePanel != null && studioResourcePanel.isVisible()) {
             studioResourceStudioPanel.layout();
-        }
-        if (!studioMode) {
-            syncDebugHeaderVisibility();
-            layoutHeaderButtons();
         }
         if (studioMode) {
             updateStudioLayout();
@@ -12538,6 +12499,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
 
     private void syncWorkspace(int mouseX, int mouseY, float delta) {
         if (syncCoreLiveWorkspace(mouseX, mouseY, delta)) {
+            if (displayedCoreConflict != activeCoreConflict()) updateWorkspaceConflictUi();
             return;
         }
         completeWorkspaceMutation();
@@ -12894,12 +12856,19 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         }
         if (workspaceConflict != null && result.sameConflictAuthoritative()) {
             refreshWorkspaceConflictDraft();
+            workspaceSequence = result.request().sequence();
+            workspaceConflict = workspaceConflict.withAuthoritative(workspaceConflict.authoritative(), workspaceSequence);
             return;
         }
-        workspaceConflict = new WorkspaceConflict(
-            result.conflictBase() != null ? result.conflictBase() : authoritative,
-            result.conflictDraft() != null ? result.conflictDraft() : authoritative,
-            authoritative, result.request().sequence(), result.conflictPath());
+        if (workspaceConflict == null) {
+            workspaceConflict = new WorkspaceConflict(
+                result.conflictBase() != null ? result.conflictBase() : authoritative,
+                result.conflictDraft() != null ? result.conflictDraft() : authoritative,
+                authoritative, result.request().sequence(), result.conflictPath());
+        } else {
+            refreshWorkspaceConflictDraft();
+            workspaceConflict = workspaceConflict.withAuthoritative(authoritative, result.request().sequence());
+        }
         workspaceDocument = authoritative;
         workspaceScanDocument = authoritative;
         workspaceRebaseDraft = false;
@@ -14302,7 +14271,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
 
     protected boolean workspaceSnapshotPending() {
         return workspaceSnapshotFrozen || workspaceCaptureJob != null || workspaceGraphApplyFrozen
-            || workspaceHistoryRestoreRequest != null
+            || workspaceHistoryRestoreRequest != null || workspaceResolution != null
             || workspaceInboundPreparationRequest != null || discardGraphRequest != null;
     }
 
@@ -14848,12 +14817,8 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         } catch (RuntimeException exception) {
             return null;
         }
-        List<Widget> transientWidgets = screen.getTransientWidgets();
-        for (int index = transientWidgets.size() - 1; index >= 0; index--) {
-            if (transientWidgets.get(index) instanceof ItemSelectorWidget selector && !selector.isEmbedded() && selector.isOpen()) {
-                return selector;
-            }
-        }
+        ItemSelectorWidget shownSelector = StudioSelectorView.topSelector(screen);
+        if (shownSelector != null) return shownSelector;
         PopupOverlay popupOverlay = ScreenManager.getInstance().peekPopupOverlay();
         if (popupOverlay != null) {
             List<Widget> popupTransients = popupOverlay.getTransientWidgets();
@@ -15264,7 +15229,11 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         if (isActiveCoreStudioDocument()) {
             return;
         }
-        if (!isWorkspaceLifecycleActive() || workspaceConflict != null
+        if (workspaceConflict != null) {
+            if (operation.sequence() > workspaceConflict.sequence()) workspaceResyncPending = true;
+            return;
+        }
+        if (!isWorkspaceLifecycleActive()
             || !workspaceType.equals(operation.type()) || !workspaceResourceId.equals(operation.resourceId())
             || workspaceDocument == null || workspaceScanDocument == null) {
             return;
@@ -15409,12 +15378,18 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         return client.collaboration().isOwnSession(sessionId);
     }
 
+    private CoreGraphLiveWorkspace.Prepared activeCoreConflict() {
+        return coreLiveWorkspace != null && coreLiveWorkspace.session() == activeCoreGraphSession()
+            ? coreLiveWorkspace.conflict() : null;
+    }
+
     public boolean hasWorkspaceConflict() {
-        return workspaceConflict != null;
+        return (workspaceConflict != null && activeWorkspaceTarget(workspaceType, workspaceResourceId)) || activeCoreConflict() != null;
     }
 
     public String workspaceConflictMessage() {
-        return workspaceConflict == null ? "" : "Local Draft Saved";
+        CoreGraphLiveWorkspace.Prepared core = activeCoreConflict();
+        return core != null ? core.failure() : workspaceConflict == null ? "" : "Local Draft Saved";
     }
 
     public String workspaceConflictPath() {
@@ -15426,84 +15401,140 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
     }
 
     public boolean reapplyWorkspaceConflict() {
-        return resolveWorkspaceConflict(true);
+        return resolveWorkspaceConflict(ConflictAction.REAPPLY);
     }
 
     public boolean rebaseWorkspaceConflict() {
-        return resolveWorkspaceConflict(false);
+        return resolveWorkspaceConflict(ConflictAction.REBASE);
     }
 
     public boolean discardWorkspaceConflict() {
-        if (workspaceConflict == null || !isWorkspaceLifecycleActive()) {
+        return resolveWorkspaceConflict(ConflictAction.DISCARD);
+    }
+
+    private boolean resolveWorkspaceConflict(ConflictAction action) {
+        CoreGraphLiveWorkspace.Prepared core = activeCoreConflict();
+        if (core != null) {
+            CoreGraphLiveWorkspace.Resolution choice = switch (action) {
+                case REAPPLY -> CoreGraphLiveWorkspace.Resolution.KEEP_LOCAL;
+                case REBASE -> CoreGraphLiveWorkspace.Resolution.RETRY;
+                case DISCARD -> CoreGraphLiveWorkspace.Resolution.USE_REMOTE;
+            };
+            if (!coreLiveWorkspace.resolve(core, choice)) {
+                new Notification("Workspace Changed", "Retry With The Latest Workspace Before Resolving", Notification.Type.WARN);
+                return false;
+            }
+            updateWorkspaceConflictUi();
+            return true;
+        }
+        if (!isWorkspaceLifecycleActive() || !hasWorkspaceConflict() || workspaceConflict == null) return false;
+        JsonObject current = safeCurrentWorkspaceDocument();
+        if (current == null || workspaceGraphMutationBlocked()) {
+            if (current == null) requestStableWorkspaceCapture(workspaceDocumentOwner());
+            new Notification("Workspace Busy", "Wait For Your Latest Changes And Try Again", Notification.Type.WARN);
             return false;
         }
         refreshWorkspaceConflictDraft();
-        WorkspaceConflict conflict = workspaceConflict;
-        JsonObject current = safeCurrentWorkspaceDocument();
-        JsonObject authoritative = conflict.authoritative();
-        if (current == null) {
+        StableWorkspaceDocument captured = currentWorkspaceProjection();
+        if (captured == null || captured.document() != current) {
+            new Notification("Workspace Changed", "Review Your Draft And Try Again", Notification.Type.WARN);
             return false;
         }
+        WorkspaceResolution request = new WorkspaceResolution(workspaceConflict, action, captured,
+            workspaceFence(workspacePublicationGeneration, workspaceMutationVersion));
+        workspaceResolution = request;
+        if (submitLifecycleTask(() -> prepareWorkspaceResolution(request))) return true;
+        workspaceResolution = null;
+        return false;
+    }
+
+    private void prepareWorkspaceResolution(WorkspaceResolution request) {
+        WorkspaceConflict conflict = request.conflict();
         try {
-            List<WorkspacePatch<JsonElement>> patches = FlowWorkspaceDocument.diff(current, authoritative);
-            if (!patches.isEmpty()) {
-                applyWorkspaceDocument(authoritative, patches, true);
-            }
-            JsonObject applied = safeCurrentWorkspaceDocument();
-            if (applied == null || !FlowWorkspaceDocument.editableWorkspace(authoritative)
-                .equals(FlowWorkspaceDocument.editableWorkspace(applied))) {
-                return false;
-            }
-            if (!finishWorkspaceConflict(conflict, authoritative, false)) {
-                return false;
-            }
-            new Notification("Workspace", "Local Draft Discarded", Notification.Type.INFO);
-            return true;
+            JsonObject current = request.current().document();
+            JsonObject resolved = switch (request.action()) {
+                case REAPPLY -> FlowWorkspaceDocument.reapply(current, conflict.authoritative());
+                case REBASE -> FlowWorkspaceDocument.rebase(conflict.base(), current, conflict.authoritative());
+                case DISCARD -> conflict.authoritative();
+            };
+            List<WorkspacePatch<JsonElement>> patches = FlowWorkspaceDocument.diff(current, resolved);
+            FlowGraph prepared = patches.isEmpty() || request.current().collaborationOwner() != null
+                ? null : FlowSerializer.deserialize(resolved);
+            ScreenManager.getInstance().execute(() -> applyWorkspaceResolution(request, resolved, patches, prepared));
         } catch (RuntimeException exception) {
-            return false;
+            ScreenManager.getInstance().execute(() -> failWorkspaceResolution(request, exception));
         }
     }
 
-    private boolean resolveWorkspaceConflict(boolean reapply) {
-        if (workspaceConflict == null || !isWorkspaceLifecycleActive()) {
-            return false;
-        }
-        refreshWorkspaceConflictDraft();
-        WorkspaceConflict conflict = workspaceConflict;
-        JsonObject current = safeCurrentWorkspaceDocument();
-        if (current == null) {
-            return false;
-        }
-        JsonObject resolved;
+    private void applyWorkspaceResolution(WorkspaceResolution request, JsonObject resolved,
+                                          List<WorkspacePatch<JsonElement>> patches, FlowGraph prepared) {
+        if (workspaceResolution != request) return;
         try {
-            resolved = reapply
-                ? FlowWorkspaceDocument.reapply(conflict.draft(), conflict.authoritative())
-                : FlowWorkspaceDocument.rebase(conflict.base(), conflict.draft(), conflict.authoritative());
-        } catch (FlowWorkspaceDocument.RebaseConflictException exception) {
-            enterWorkspaceConflict(conflict.base(), conflict.draft(), conflict.authoritative(), conflict.sequence(), exception.path());
-            new Notification.Builder().message("Workspace Needs Attention").description("Conflict Remains").type(Notification.Type.WARN).cause(exception).build();
-            return false;
-        } catch (RuntimeException exception) {
-            return false;
+            FlowManager manager = FlowManager.getInstance();
+            ReSyncFlowClient client = manager == null ? null : manager.existingFlowClient(serverId);
+            if (client != null && client.workspaces().sequence(workspaceType, workspaceResourceId) > request.conflict().sequence()) {
+                workspaceResyncPending = true;
+                failWorkspaceResolution(request, null);
+                return;
+            }
+            if (workspaceConflict != request.conflict() || !isWorkspaceFenceCurrent(request.fence())
+                || currentWorkspaceProjection() != request.current()) {
+                failWorkspaceResolution(request, null);
+                return;
+            }
+            ReSyncCollaborativeView view = request.current().collaborationOwner();
+            if (patches.isEmpty()) {
+                completeWorkspaceResolution(request);
+            } else if (view == null) {
+                if (applyPreparedWorkspaceGraph(resolved, patches, prepared, request.action() == ConflictAction.DISCARD)) {
+                    completeWorkspaceResolution(request);
+                } else failWorkspaceResolution(request, null);
+            } else {
+                long edit = request.current().collaborationEditVersion();
+                boolean admitted = view.applyCollaborationDocument(resolved, patches, edit, result -> {
+                    if (workspaceResolution != request) return;
+                    if (result == null || !result.successful() || result.owner() != view || workspaceCollaborativeView() != view
+                        || result.lifecycle() != view.collaborationLifecycle() || result.beforeEditVersion() != edit
+                        || result.afterEditVersion() != view.collaborationEditVersion() || !isWorkspaceFenceCurrent(request.fence())) {
+                        failWorkspaceResolution(request, result == null ? null : result.failure());
+                        return;
+                    }
+                    retainStableWorkspaceDocument(resolved);
+                    completeWorkspaceResolution(request);
+                    refreshStudioResourcePanel();
+                });
+                if (!admitted) failWorkspaceResolution(request, null);
+            }
+        } catch (RuntimeException failure) {
+            failWorkspaceResolution(request, failure);
         }
-        try {
-            List<WorkspacePatch<JsonElement>> patches = FlowWorkspaceDocument.diff(current, resolved);
-            if (!patches.isEmpty()) {
-                applyWorkspaceDocument(resolved, patches, false);
-            }
-            JsonObject applied = safeCurrentWorkspaceDocument();
-            if (applied == null || !FlowWorkspaceDocument.editableWorkspace(resolved)
-                .equals(FlowWorkspaceDocument.editableWorkspace(applied))) {
-                return false;
-            }
-            if (!finishWorkspaceConflict(conflict, conflict.authoritative(), true)) {
-                return false;
-            }
-            new Notification("Workspace", reapply ? "Local Draft Reapplied" : "Local Draft Rebased", Notification.Type.SUCCESS);
-            return true;
-        } catch (RuntimeException exception) {
-            return false;
+    }
+
+    private void failWorkspaceResolution(WorkspaceResolution request, RuntimeException failure) {
+        if (workspaceResolution != request) return;
+        workspaceResolution = null;
+        if (failure instanceof FlowWorkspaceDocument.RebaseConflictException conflict) {
+            new Notification("Conflict Remains", conflict.path(), Notification.Type.WARN);
+        } else if (failure != null) {
+            Notification.error("Workspace Resolution Failed", "Review Your Draft And Try Again", failure);
+        } else {
+            new Notification("Workspace Changed", "Review Your Draft And Try Again", Notification.Type.WARN);
         }
+    }
+
+    private void completeWorkspaceResolution(WorkspaceResolution request) {
+        if (workspaceResolution != request) return;
+        if (workspaceConflict != request.conflict() || !finishWorkspaceConflict(request.conflict(),
+            request.conflict().authoritative(), request.action() != ConflictAction.DISCARD)) {
+            failWorkspaceResolution(request, null);
+            return;
+        }
+        String message = switch (request.action()) {
+            case REAPPLY -> "Local Draft Reapplied";
+            case REBASE -> "Local Draft Rebased";
+            case DISCARD -> "Local Draft Discarded";
+        };
+        new Notification("Workspace", message, Notification.Type.INFO);
     }
 
     private boolean finishWorkspaceConflict(WorkspaceConflict conflict, JsonObject authoritative, boolean publishLocalChanges) {
@@ -15512,8 +15543,9 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             return false;
         }
         workspaceConflict = null;
-        workspaceDocument = authoritative.deepCopy();
-        workspaceScanDocument = authoritative.deepCopy();
+        workspaceResolution = null;
+        workspaceDocument = authoritative;
+        workspaceScanDocument = authoritative;
         workspaceRebaseDraft = false;
         clearWorkspacePendingOperations();
         workspacePendingRepublish = false;
@@ -15538,40 +15570,13 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         return true;
     }
 
-    private void enterWorkspaceConflict(JsonObject base, JsonObject draft, JsonObject authoritative,
-                                        long sequence, String path) {
-        if (!isWorkspaceLifecycleActive() || authoritative == null) {
-            return;
-        }
-        WorkspaceConflict previous = workspaceConflict;
-        if (previous != null && previous.sameAuthoritative(authoritative)) {
-            refreshWorkspaceConflictDraft();
-            return;
-        }
-        workspaceConflict = new WorkspaceConflict(base != null ? base : authoritative,
-            draft != null ? draft : authoritative, authoritative, sequence, path);
-        workspaceDocument = authoritative.deepCopy();
-        workspaceScanDocument = authoritative.deepCopy();
-        workspaceRebaseDraft = false;
-        clearWorkspacePendingOperations();
-        workspacePendingRepublish = false;
-        workspacePendingRepublishAwaitingSnapshot = false;
-        workspacePendingRepublishQueued = null;
-        workspacePendingRepublishInFlight = null;
-        workspaceSequence = sequence;
-        workspaceResyncPending = false;
-        clearWorkspaceUpdates();
-        updateWorkspaceConflictUi();
-        new Notification("Workspace Needs Attention", "Conflict: Local Draft Saved", Notification.Type.WARN);
-    }
-
     private void refreshWorkspaceConflictDraft() {
         if (workspaceConflict == null || applyingWorkspace) {
             return;
         }
         try {
             JsonObject current = currentWorkspaceDocument();
-            if (current != null && !current.equals(workspaceConflict.draft())) {
+            if (current != null && current != workspaceConflict.draft()) {
                 WorkspaceConflict conflict = workspaceConflict;
                 workspaceConflict = new WorkspaceConflict(conflict.base(), current, conflict.authoritative(),
                     conflict.sequence(), conflict.path());
@@ -15581,47 +15586,45 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
     }
 
     private void updateWorkspaceConflictUi() {
-        if (!isWorkspaceLifecycleActive()) {
-            return;
+        displayedCoreConflict = activeCoreConflict();
+        if (workspaceConflictPopup != null) {
+            workspaceConflictPopup.hide();
+            workspaceConflictPopup = null;
         }
+        if (!isWorkspaceLifecycleActive()) return;
         if (workspaceConflictButton != null) {
-            workspaceConflictButton.visible = workspaceConflict != null;
-        }
-        notifyStudioHeaderButtonsChanged();
-        if (!studioMode) {
-            layoutHeaderButtons();
+            setGraphHeaderButtonVisible(workspaceConflictButton, hasWorkspaceConflict());
         }
     }
 
     private void showWorkspaceConflictPopup() {
-        if (workspaceConflict == null) {
+        if (!hasWorkspaceConflict()) {
+            updateWorkspaceConflictUi();
+            new Notification("Workspace", "No Active Conflict", Notification.Type.INFO);
             return;
         }
-        WorkspaceConflict conflict = workspaceConflict;
-        PopupWidget.Builder builder = new PopupWidget.Builder("Workspace Conflict").setResizable(false).width(420);
-        builder.addRow("Status", readOnlyButton("Local Draft Saved"));
-        if (!conflict.path().isBlank()) {
-            builder.addRow("Conflict", readOnlyButton(conflict.path()));
+        CoreGraphLiveWorkspace.Prepared core = activeCoreConflict();
+        PopupWidget.Builder builder = new PopupWidget.Builder("Workspace Conflict").setResizable(false)
+            .setAntiOutOfBound(true).width(420);
+        builder.addRow("Status", readOnlyButton(core == null ? "Local Draft Retained" : "Live Updates Paused"));
+        String detail = core == null ? workspaceConflictPath() : core.failure();
+        if (!detail.isBlank()) {
+            IconButton description = readOnlyButton(detail);
+            description.setHint(detail);
+            builder.addRow("Conflict", description);
         }
-        PopupWidget[] popupRef = new PopupWidget[1];
-        builder.addTitleAction("Reapply", () -> {
-            if (reapplyWorkspaceConflict() && popupRef[0] != null) {
-                popupRef[0].hide();
-            }
-        }, PopupWidget.TitleActionRole.PRIMARY);
-        builder.addTitleAction("Rebase", () -> {
-            if (rebaseWorkspaceConflict() && popupRef[0] != null) {
-                popupRef[0].hide();
-            }
-        }, PopupWidget.TitleActionRole.SECONDARY);
-        builder.addTitleAction("Discard", () -> {
-            if (discardWorkspaceConflict() && popupRef[0] != null) {
-                popupRef[0].hide();
-            }
-        }, PopupWidget.TitleActionRole.DESTRUCTIVE);
-        popupRef[0] = builder.build();
-        addDrawableChild(popupRef[0]);
-        popupRef[0].show();
+        if (core == null || core.latest() != null) {
+            builder.addTitleAction("Reapply", this::reapplyWorkspaceConflict,
+                core == null ? "Replace Workspace Edits With Your Draft" : "Apply Your Edits Over The Workspace",
+                PopupWidget.TitleActionRole.PRIMARY);
+            builder.addTitleAction("Discard", this::discardWorkspaceConflict, "Replace Your Draft With The Workspace",
+                PopupWidget.TitleActionRole.DESTRUCTIVE);
+        }
+        builder.addTitleAction(core == null ? "Rebase" : "Retry", this::rebaseWorkspaceConflict,
+            "Merge The Latest Workspace With Your Draft", PopupWidget.TitleActionRole.SECONDARY);
+        workspaceConflictPopup = builder.build();
+        addDrawableChild(workspaceConflictPopup);
+        workspaceConflictPopup.show();
     }
 
     private void requestWorkspaceSnapshot() {
@@ -15734,6 +15737,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         workspacePendingRepublishQueued = null;
         workspacePendingRepublishInFlight = null;
         workspaceConflict = null;
+        workspaceResolution = null;
         workspaceConnectionWasConnected = false;
         workspaceSequence = -1L;
         workspaceAwareness.clear();
@@ -15790,68 +15794,6 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             return true;
         } catch (RuntimeException | Error exception) {
             return false;
-        } finally {
-            editor.applyingWorkspace = editorApplying;
-            applyingWorkspace = false;
-        }
-    }
-
-    private void applyWorkspaceDocument(JsonObject document, List<WorkspacePatch<JsonElement>> patches, boolean clearHistory) {
-        if (isActiveCoreStudioDocument()) {
-            return;
-        }
-        if (!isWorkspaceLifecycleActive()) {
-            return;
-        }
-        if (workspaceGraphMutationBlocked()) {
-            requestWorkspaceSnapshot();
-            return;
-        }
-        ReSyncCollaborativeView collaborative;
-        try {
-            collaborative = workspaceCollaborativeView();
-        } catch (RuntimeException exception) {
-            return;
-        }
-        if (collaborative == null) {
-            applyWorkspaceGraph(document, clearHistory);
-            return;
-        }
-        GraphEditorScreen editor = activeWorkspaceEditor();
-        if (editor == null || editor.activeCoreGraphSession() != null) {
-            return;
-        }
-        GraphEditorScreen owner = workspaceDocumentOwner();
-        long workspaceGeneration = owner != null ? owner.workspacePublicationGeneration : workspacePublicationGeneration;
-        long workspaceMutationVersion = owner != null ? owner.workspaceMutationVersion : this.workspaceMutationVersion;
-        WorkspaceFence workspaceFence = owner != null
-            ? owner.workspaceFence(workspaceGeneration, workspaceMutationVersion)
-            : workspaceFence(workspaceGeneration, workspaceMutationVersion);
-        boolean editorApplying = editor.applyingWorkspace;
-        try {
-            applyingWorkspace = true;
-            editor.applyingWorkspace = true;
-            boolean admitted = collaborative.applyCollaborationDocument(document, patches, result -> {
-                try {
-                    boolean committed = result != null && result.owner() == collaborative && result.successful()
-                        && result.lifecycle() == collaborative.collaborationLifecycle()
-                        && result.afterEditVersion() == collaborative.collaborationEditVersion()
-                        && owner != null && owner.isWorkspaceFenceCurrent(workspaceFence);
-                    if (!committed) {
-                        requestWorkspaceSnapshot();
-                        return;
-                    }
-                    refreshStudioResourcePanel();
-                    retainStableWorkspaceDocument(document);
-                } catch (RuntimeException | Error exception) {
-                    requestWorkspaceSnapshot();
-                }
-            });
-            if (!admitted) {
-                requestWorkspaceSnapshot();
-            }
-        } catch (RuntimeException | Error exception) {
-            requestWorkspaceSnapshot();
         } finally {
             editor.applyingWorkspace = editorApplying;
             applyingWorkspace = false;
@@ -16633,10 +16575,13 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             flowNodeWidget.setSelected(nodeId != null && selectedNodeIds.contains(nodeId));
             boolean breakpoint = debug != null && nodeId != null && debug.hasBreakpoint(serverId, graph, nodeId);
             boolean pausedHere = debug != null && nodeId != null && debug.isPausedAt(serverId, graph, nodeId);
+            boolean diagnostic = flowNodeWidget.refreshDiagnosticHighlights();
             Integer collaboratorColor = nodeId != null ? workspaceSelectionColors.get(nodeId) : null;
-            flowNodeWidget.setCollaborationAccent(collaboratorColor != null
+            flowNodeWidget.setCollaborationAccent(!diagnostic && collaboratorColor != null
                 ? workspaceAccents.computeIfAbsent(collaboratorColor, CollaborationVisuals::accent) : null);
-            if (pausedHere && breakpoint) {
+            if (diagnostic) {
+                flowNodeWidget.setAccent(ThemeManager.getAccent("danger"));
+            } else if (pausedHere && breakpoint) {
                 flowNodeWidget.setAccent(ThemeManager.getAccent("calm"));
             } else if (pausedHere) {
                 flowNodeWidget.setAccent(ThemeManager.getAccent("nice"));
@@ -18474,18 +18419,23 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
     }
 
     @Override
-    public boolean startsTouchDrag(double x, double y) {
-        if (super.startsTouchDrag(x, y)) return true;
+    protected boolean startsStudioTouchDrag(double x, double y, double dx, double dy) {
+        if (super.startsStudioTouchDrag(x, y, dx, dy)) return true;
         if (studioMode && startupState != StudioStartupState.READY) return false;
         for (SidePanel panel : sidePanelList) {
             if (isSidePanelShown(panel) && panel.isSheet() && panel.isMouseOver(x, y)) return false;
         }
         ReSyncStudioView view = activeStudioView();
-        if (view != null) return view.startsTouchDrag(x, y);
+        if (view != null) return view.startsTouchDrag(x, y, dx, dy);
         double[] point = unDistortMouse(x, y);
         double[] world = screenToWorld(point[0], point[1]);
-        for (FlowNodeWidget widget : graphPointCandidates(world[0], world[1])) {
-            if (widget.isMouseOverPin((int) world[0], (int) world[1]) && canMutateWidgetStructure(widget)) return true;
+        int wx = (int) world[0];
+        int wy = (int) world[1];
+        for (FlowNodeWidget widget : graphPointCandidates(wx, wy)) {
+            if (widget.getOutputWidgetAt(wx, wy) != null) return false;
+            if (widget.isMouseOverPin(wx, wy)) return canMutateWidgetStructure(widget);
+            if (widget.getInputWidgetAt(wx, wy) != null) return false;
+            if (widget.isMouseOver(wx, wy)) return canMoveWidget(widget);
         }
         return false;
     }
@@ -18912,6 +18862,9 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         if (handleNodeItemSelectorMouseClicked(event)) {
             return true;
         }
+        if (isStudioSelectorAt(mouseX, mouseY) && routeStudioSelectorMouseClicked(event)) {
+            return true;
+        }
         if (handlePopupWidgetMouseClicked(event)) {
             return true;
         }
@@ -18944,6 +18897,10 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         int wy = (int)worldMouse[1];
 
         if (button == ReMouseButton.RIGHT.code()) {
+            if (supportsFunctionExtraction() && selectedNodeIds.size() > 1
+                && showSelectionContextMenu(wx, wy, mouseX, mouseY)) {
+                return true;
+            }
             if (debugMode && toggleBreakpointAt(wx, wy)) {
                 return true;
             }
@@ -19023,6 +18980,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
                     return true;
                 }
                 widget.setLastScreenMouse((int) headerCoords[0], (int) headerCoords[1]);
+                long focusBeforeInput = getFocusRevision();
                 boolean childHandled = Widget.dispatchMouseClicked(inputWidget, event.retarget(inputWidget, wx, wy));
                 if (inputWidget instanceof DropDownWidget<?> dropdown) {
                     nodeDropdown = dropdown.isExpanded() ? new NodeDropdown(widget, dropdown) : null;
@@ -19036,7 +18994,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
                     focusedNodeChild = inputWidget;
                 } else {
                     clearFocusedNodeChild();
-                    setFocusedWidget(null);
+                    if (getFocusRevision() == focusBeforeInput) setFocusedWidget(null);
                 }
                 focusedNode = widget;
                 bringToFront(widget);
@@ -19136,13 +19094,10 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
     }
 
     private boolean handleHeaderButtonsClick(ReMouseEvent event, int mouseX, int mouseY) {
+        if (!header().isVisible()) return false;
         List<AnimatedWidget> buttons = new ArrayList<>();
-        if (studioMode) {
-            buttons.addAll(header().leftButtons);
-            buttons.addAll(header().rightButtons);
-        } else {
-            buttons.addAll(headerButtons);
-        }
+        buttons.addAll(header().leftButtons);
+        buttons.addAll(header().rightButtons);
         for (AnimatedWidget headerButton : buttons) {
             if (headerButton != null && headerButton.visible && headerButton.isMouseOver(mouseX, mouseY)) {
                 return Widget.dispatchMouseClicked(headerButton, event.retarget(headerButton, mouseX, mouseY));
@@ -19984,6 +19939,17 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         selectedNodeIds.removeAll(deletedNodeIds);
         selectionBase.removeAll(deletedNodeIds);
         selectedDragStartPositions.keySet().removeAll(deletedNodeIds);
+    }
+
+    private boolean showSelectionContextMenu(int wx, int wy, double screenX, double screenY) {
+        FlowNodeWidget widget = findNodeAt(wx, wy);
+        if (widget == null || widget.isMouseOverPin(wx, wy) || !selectedNodeIds.contains(findNodeId(widget))) {
+            return false;
+        }
+        showContextMenu(screenX, screenY, new ContextMenuWidget.Builder(this)
+            .addIconItem("Extract Into Function", "copy.png", this::showExtractFunctionPopup,
+                "Create A Function From The Selected Nodes"));
+        return true;
     }
 
     private boolean handleRightClick(int wx, int wy, int screenX, int screenY, boolean additiveSelection) {
@@ -21899,6 +21865,18 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         String resourceId = save.resourceId();
         DesignerSaveNotifications.SaveTicket ticket = save.ticket();
         FlowManager manager = FlowManager.getInstance();
+        if (type.isGraph()) {
+            ticket.whenFinished((saved, current) -> {
+                if (!saved || !current) return;
+                ScreenManager.getInstance().execute(() -> {
+                    if (lifecycleClosed || activeCoreGraphSession() != session) return;
+                    ReSyncFlowClient client = typedCatalogClient();
+                    var head = client == null ? null : client.resourceRevisionReconciler().graphState(session.resource()).orElse(null);
+                    if (head != null && !head.deleted() && head.revision() == session.baselineRevision()
+                        && head.mutationId().toString().equals(ticket.mutationId())) validateSavedGraph(session);
+                });
+            });
+        }
         try {
             if (manager != null && !manager.coreGraphCreationStatus(session).isBlank()) {
                 manager.saveCoreGraph(serverId, type, session, ticket);
@@ -22963,6 +22941,9 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         if (nodeItemSelector != null && nodeItemSelector.visible && nodeItemSelector.mouseScrolled(event.retarget(nodeItemSelector, mouseX, mouseY))) {
             return true;
         }
+        if (isStudioSelectorAt(mouseX, mouseY) && handleActiveStudioSelectorMouseScrolled(event)) {
+            return true;
+        }
         if (handlePopupWidgetMouseScrolled(event)) {
             return true;
         }
@@ -23009,9 +22990,6 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
     @Override
     public void resize(int width, int height) {
         super.resize(width, height);
-        if (!studioMode) {
-            layoutHeaderButtons();
-        }
         layoutStudioHeaderButtons();
         for (StudioDocument document : studioDocuments) {
             if (document.view() != null) {

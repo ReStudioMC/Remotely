@@ -336,6 +336,8 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
 
     public void attachToggle() { attachToggle(assistant.showRegenButtons()); }
 
+    public IconButton headerToggle() { return toggle; }
+
     private void attachToggle(boolean visible) {
         if (closed) return;
         var header = screen.header();

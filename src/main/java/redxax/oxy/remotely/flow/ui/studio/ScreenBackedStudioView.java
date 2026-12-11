@@ -30,7 +30,6 @@ public class ScreenBackedStudioView implements ReSyncStudioView, ReSyncCollabora
     private boolean initialized;
     private boolean initializing;
     private boolean exposingHeaderButtons;
-    private List<AnimatedWidget> preparedHeaders = List.of();
     private int appliedWidth = Integer.MIN_VALUE;
     private int appliedHeight = Integer.MIN_VALUE;
 
@@ -186,7 +185,6 @@ public class ScreenBackedStudioView implements ReSyncStudioView, ReSyncCollabora
             return provider.getStudioHeaderButtons();
         }
         if (screen instanceof ReScreen reScreen) {
-            reScreen.header().build();
             List<AnimatedWidget> buttons = new ArrayList<>();
             buttons.addAll(reScreen.header().leftButtons);
             buttons.addAll(reScreen.header().rightButtons);
@@ -225,7 +223,8 @@ public class ScreenBackedStudioView implements ReSyncStudioView, ReSyncCollabora
             resizeScreen(host.width, host.height);
             screen.init();
             if (screen instanceof ReScreen reScreen) {
-                reScreen.header().visible(false);
+                if (host instanceof ReScreen owner) reScreen.header().delegateButtons(owner.header());
+                else reScreen.header().visible(false);
             }
             initialized = true;
         } finally {
@@ -238,6 +237,7 @@ public class ScreenBackedStudioView implements ReSyncStudioView, ReSyncCollabora
         init();
         resizeScreen(host.width, host.height);
         if (screen != host && screen instanceof ReScreen child) child.sidePanelContext(true);
+        if (screen instanceof GraphEditorScreen editor) editor.refreshDebugState();
         if (screen instanceof StudioDocumentLifecycleScreen lifecycleScreen) {
             lifecycleScreen.studioDocumentSelected();
         }
@@ -277,7 +277,6 @@ public class ScreenBackedStudioView implements ReSyncStudioView, ReSyncCollabora
             editor.retainStudioViewport();
         }
         host.unlinkPaint(this);
-        preparedHeaders = List.of();
         clearFocus();
         if (screen instanceof StudioDocumentLifecycleScreen lifecycleScreen) {
             lifecycleScreen.studioDocumentClosed();
@@ -365,13 +364,11 @@ public class ScreenBackedStudioView implements ReSyncStudioView, ReSyncCollabora
     }
 
     public void advanceOwner(IDrawContext context, int mouseX, int mouseY, float delta) {
-        host.linkPaint(this, screen, context.visibleBounds(), preparedHeaders, true);
+        host.linkPaint(this, screen, context.visibleBounds(), List.of(), true);
         try {
-            withScreenScope(() -> {
+            withPresentation(() -> {
                 init();
-                preparedHeaders = exposingHeaderButtons ? headerButtons() : List.of();
-                host.linkPaint(this, screen, context.visibleBounds(), preparedHeaders, true);
-                withPresentation(() -> screen.advanceOwner(context, mouseX, mouseY, delta, true));
+                screen.advanceOwner(context, mouseX, mouseY, delta, true);
             });
         } catch (RuntimeException | Error failure) {
             host.unlinkPaint(this);
@@ -393,21 +390,12 @@ public class ScreenBackedStudioView implements ReSyncStudioView, ReSyncCollabora
     }
 
     private void withPresentation(Runnable action) {
-        List<AnimatedWidget> exposedHeaders = preparedHeaders;
-        List<Boolean> visibility = new ArrayList<>();
-        for (AnimatedWidget widget : exposedHeaders) {
-            visibility.add(widget.visible);
-            widget.visible = false;
-        }
         boolean deferred = screen.isOverlayPassDeferred();
         screen.setOverlayPassDeferred(true);
         try {
             withScreenScope(action);
         } finally {
             screen.setOverlayPassDeferred(deferred);
-            for (int i = 0; i < exposedHeaders.size(); i++) {
-                exposedHeaders.get(i).visible = visibility.get(i);
-            }
         }
     }
 
@@ -418,7 +406,7 @@ public class ScreenBackedStudioView implements ReSyncStudioView, ReSyncCollabora
         });
     }
 
-    private boolean withInputScope(BooleanSupplier action) {
+    boolean withInputScope(BooleanSupplier action) {
         Screen previous = ScreenManager.currentScreen;
         ScreenManager.currentScreen = screen;
         try {
@@ -431,7 +419,7 @@ public class ScreenBackedStudioView implements ReSyncStudioView, ReSyncCollabora
     @Override
     public boolean mouseClicked(ReMouseEvent event) {
         init();
-        if (exposingHeaderButtons) {
+        if (exposingHeaderButtons && !overActiveSelector(event.x(), event.y())) {
             for (AnimatedWidget headerButton : headerButtons()) {
                 if (headerButton != null && headerButton.visible && headerButton.isMouseOver(event.x(), event.y())) {
                     return false;
@@ -439,6 +427,11 @@ public class ScreenBackedStudioView implements ReSyncStudioView, ReSyncCollabora
             }
         }
         return withInputScope(() -> Screen.dispatchMouseClicked(screen, event.retarget(screen, event.x(), event.y())));
+    }
+
+    private boolean overActiveSelector(double x, double y) {
+        ItemSelectorWidget selector = activeStudioSelector();
+        return selector != null && selector.isMouseOver(x, y);
     }
 
     @Override
@@ -452,8 +445,8 @@ public class ScreenBackedStudioView implements ReSyncStudioView, ReSyncCollabora
     }
 
     @Override
-    public boolean startsTouchDrag(double x, double y) {
-        return initialized && withInputScope(() -> screen.startsTouchDrag(x, y));
+    public boolean startsTouchDrag(double x, double y, double dx, double dy) {
+        return initialized && withInputScope(() -> screen.startsTouchDrag(x, y, dx, dy));
     }
 
     @Override
@@ -492,11 +485,14 @@ public class ScreenBackedStudioView implements ReSyncStudioView, ReSyncCollabora
 
     @Override
     public boolean hasActiveStudioSelector() {
-        return screen instanceof StudioSelectorView view && view.hasActiveStudioSelector();
+        return activeStudioSelector() != null || screen instanceof StudioSelectorView view && view.hasActiveStudioSelector();
     }
 
     @Override
     public ItemSelectorWidget activeStudioSelector() {
+        if (!initialized) return null;
+        ItemSelectorWidget selector = StudioSelectorView.topSelector(screen);
+        if (selector != null) return selector;
         return screen instanceof StudioSelectorView view ? view.activeStudioSelector() : null;
     }
 

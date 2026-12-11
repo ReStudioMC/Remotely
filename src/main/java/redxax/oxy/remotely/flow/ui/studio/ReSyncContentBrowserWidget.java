@@ -726,6 +726,16 @@ public class ReSyncContentBrowserWidget extends AnimatedWidget {
         shortcutFocused = !temporarilyHidden && sidePanel != null && sidePanel.isVisible() && sidePanel.isMouseOver(event.x(), event.y());
     }
 
+    boolean startsTouchDrag(double x, double y, double dx, double dy) {
+        if (temporarilyHidden || Math.abs(dx) <= Math.abs(dy) || sidePanel == null || !sidePanel.isVisible()
+            || !sidePanel.isMouseOver(x, y) || !treeContainer.isVisible() || !treeContainer.isMouseOver(x, y)) return false;
+        for (AnimatedWidget widget : treeContainer.getWidgets()) {
+            if (widget instanceof FileEntryWidget entry && entry.isVisible() && entry.isActive()
+                && !entry.getFileEntry().isDirectory() && entry.isMouseOver(x, y)) return true;
+        }
+        return false;
+    }
+
     @Override
     public boolean mouseClicked(ReMouseEvent event) {
         if (temporarilyHidden) {

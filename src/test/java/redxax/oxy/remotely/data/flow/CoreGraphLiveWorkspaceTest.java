@@ -19,6 +19,7 @@ import restudio.resync.flow.identity.OwnerId;
 import restudio.resync.flow.identity.ResourceTypeId;
 import restudio.resync.flow.identity.ServerId;
 import restudio.resync.flow.identity.ServerResourceLocator;
+import restudio.resync.flow.protocol.ProtocolEditability;
 import restudio.resync.flow.workspace.LiveDocumentChannel;
 import restudio.resync.flow.workspace.WorkspacePatch;
 import restudio.resync.flow.workspace.WorkspaceTarget;
@@ -246,6 +247,39 @@ class CoreGraphLiveWorkspaceTest {
                 live.close();
                 client.shutdown();
             }
+        }
+    }
+
+    @Test
+    void resolvingAConflictRequiresTheSameDraftAndPreservesIndependentRemoteEdits() {
+        ServerId server = ServerId.deterministic("workspace-resolution");
+        ReSyncFlowClient client = new ReSyncFlowClient(server.canonicalText(), new ScriptedReSyncTransport(), null);
+        CoreGraphEditorSession session = new CoreGraphEditorSession(graph(server));
+        CoreGraphEditorSession remote = new CoreGraphEditorSession(session.graphDocument());
+        CoreGraphLiveWorkspace live = new CoreGraphLiveWorkspace(client, session, ignored -> { });
+        try {
+            NodeInstanceId node = session.graphDocument().nodes().getFirst().instanceId();
+            session.setNodePosition(node, 10, 0);
+            remote.setNodePosition(node, 20, 30);
+            live.onSnapshot(new ReSyncWorkspaceClient.Snapshot("flow", "main", 1,
+                JsonParser.parseString(remote.graphDocument().canonicalJson()).getAsJsonObject(), List.of(), ProtocolEditability.EDITABLE, null));
+            live.accept(live.prepare(live.capture(CoreGraphUiProjection.EditorSnapshot.capture(session))));
+            assertNotNull(live.conflict());
+            assertTrue(live.resolve(live.conflict(), CoreGraphLiveWorkspace.Resolution.KEEP_LOCAL));
+            apply(live, session);
+            assertEquals(10, session.graphDocument().nodes().getFirst().x());
+            assertEquals(30, session.graphDocument().nodes().getFirst().y());
+            remote.setNodePosition(node, 40, 30);
+            live.onSnapshot(new ReSyncWorkspaceClient.Snapshot("flow", "main", 2,
+                JsonParser.parseString(remote.graphDocument().canonicalJson()).getAsJsonObject(), List.of(), ProtocolEditability.EDITABLE, null));
+            live.accept(live.prepare(live.capture(CoreGraphUiProjection.EditorSnapshot.capture(session))));
+            assertNotNull(live.conflict());
+            session.setNodePosition(node, 50, 30);
+            assertFalse(live.resolve(live.conflict(), CoreGraphLiveWorkspace.Resolution.USE_REMOTE));
+            assertEquals(50, session.graphDocument().nodes().getFirst().x());
+        } finally {
+            live.close();
+            client.shutdown();
         }
     }
 

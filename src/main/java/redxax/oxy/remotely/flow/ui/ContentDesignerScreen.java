@@ -86,6 +86,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Queue;
 import java.util.Set;
+import java.util.UUID;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -618,21 +619,47 @@ public class ContentDesignerScreen extends GraphEditorScreen implements StudioSe
         contentCoreAuthority = result.definition();
         contentAuthorityToken = result.authority();
         contentCorePublication = result.publication();
-        if (pendingContentSave != null && result.authority() != null
-            && acknowledgedContentSave(pendingContentSave, result.authority())) {
-            pendingContentSave = null;
-        }
+        boolean saved = pendingContentSave != null && result.authority() != null
+            && acknowledgedContentSave(pendingContentSave, result.authority());
+        if (saved) pendingContentSave = null;
         if (!sameAuthority) {
             contentCoreSession = result.session();
             setCoreGraphEditorSession(contentCoreSession);
             contentPanelKey = "";
             contentPanelRefreshPending = true;
         }
+        if (saved) validateSavedGraph(contentCoreSession);
     }
 
     private static boolean acknowledgedContentSave(ContentSave save, FlowManager.CustomContentAuthority authority) {
         return Objects.equals(save.ticket().mutationId(), authority.result().mutationId())
             || save.acknowledged() && authority.result().revision() > save.document().revision();
+    }
+
+    @Override
+    protected Supplier<Map<String, Object>> graphValidationPayload(CoreGraphUiProjection.EditorSnapshot snapshot,
+                                                                    ReSyncFlowClient client, long baseline, UUID mutation) {
+        CoreGraphEditorSession session = snapshot.owner();
+        FlowManager.CustomContentAuthority authority = contentAuthorityToken;
+        CatalogAuthoringPublication publication = contentCorePublication;
+        ReSyncCatalogPublicationProjection.Snapshot catalog = client.catalogPublicationProjection().active().orElse(null);
+        if (!ownsCoreGraphSession(session) || quickEditMode || authority == null || authority.source() != client
+            || authority.result().revision() != baseline || publication == null || catalog == null || !contentCoreIssue.isBlank()) return null;
+        CustomContentDefinition acknowledged = contentCoreAuthority;
+        boolean dirty = session.dirty();
+        return () -> {
+            CustomContentDefinition draft = null;
+            if (dirty) {
+                CoreGraphEditorSession frozen = new CoreGraphEditorSession(snapshot.document(), session.activeAuthoringChecksum(),
+                    session.authoringCapabilities(), session.editCapabilities());
+                draft = CustomContentCoreEditor.materialize(frozen, acknowledged, publication, catalog.entries().values());
+            }
+            if (!flowManager.isCurrentCustomContentAuthority(authority) || client.activeCatalogAuthoringPublication().orElse(null) != publication
+                || client.catalogPublicationProjection().active().orElse(null) != catalog) {
+                throw new IllegalStateException("Content Changed Before Validation");
+            }
+            return authority.authoringPayload(draft);
+        };
     }
 
     private boolean saveContentCore(CoreGraphEditorSession session, DesignerSaveNotifications.SaveTicket ticket) {

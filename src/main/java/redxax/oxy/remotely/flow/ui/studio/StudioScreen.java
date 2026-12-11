@@ -61,6 +61,7 @@ import restudio.rescreen.platform.IDrawContext;
 import restudio.rescreen.render.FrameSchedule;
 import restudio.rescreen.config.Config;
 import restudio.rescreen.render.PaintFragment;
+import restudio.rescreen.render.TextRenderer;
 import restudio.rescreen.platform.input.ReKey;
 import restudio.rescreen.platform.input.ReKeyEvent;
 import restudio.rescreen.platform.input.ReMouseButton;
@@ -116,6 +117,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
@@ -130,6 +132,11 @@ public class StudioScreen extends StudioInfiniteScreen implements MinecraftPrevi
     private final Map<String, CursorPosition> studioCursorPositions = new HashMap<>();
     private final Set<String> studioCursorSessions = new HashSet<>();
     private String studioCursorDocumentKey;
+    private List<HeaderCollaborator> headerCollaborators = List.of();
+    private HeaderCollaboratorLayout headerCollaboratorLayout;
+
+    private record HeaderCollaborator(String sessionId, String slot, IconButton badge) {}
+    private record HeaderCollaboratorLayout(ReSyncCollaborationClient collaboration, long activity, long metrics, int available) {}
 
     private static final class CursorPosition extends CollaborationPointer {
         private double normalizedX;
@@ -197,6 +204,7 @@ public class StudioScreen extends StudioInfiniteScreen implements MinecraftPrevi
     private TextInputWidget collaborationChatInput;
     private String collaborationChatDraft = "";
     private ContextMenuWidget studioContextMenuPointerTarget;
+    private StudioSelectorPress studioSelectorPress;
     private final Set<String> pendingStudioResourceRequests = BrowserSafeState.set();
     private static final long CORE_STUDIO_REBIND_TIMEOUT_MILLIS = 15_000L;
     private static final long LUCKPERMS_PREPARE_TIMEOUT_SECONDS = 15L;
@@ -288,7 +296,8 @@ public class StudioScreen extends StudioInfiniteScreen implements MinecraftPrevi
     protected ToggleWidget commandStructuredToggle;
     private boolean syncingCommandPanel;
     protected final List<AnimatedWidget> headerButtons = new ArrayList<>();
-    protected final List<AnimatedWidget> activeViewHeaderButtons = new ArrayList<>();
+    private List<AnimatedWidget> activeViewHeaderButtons = List.of();
+    private ReSyncStudioView headerView;
     protected ItemSelectorWidget activeStudioSelector;
     protected boolean fullEditorHeaderCloseRequested;
     protected ReSyncResourceDragPayload studioResourceDrag;
@@ -340,6 +349,104 @@ public class StudioScreen extends StudioInfiniteScreen implements MinecraftPrevi
         }
         return super.textInput(event);
     }
+
+    @Override
+    public Widget getFocusedDescendant() {
+        Widget focused = super.getFocusedDescendant();
+        if (focused != null) return focused;
+        Screen child = activeStudioViewScreen();
+        return child != null && child != this ? child.getFocusedDescendant() : null;
+    }
+
+    @Override
+    public EditableHit editableHitAt(double x, double y) {
+        Screen child = activeStudioViewScreen();
+        if (child != null && child != this && childStudioSelectorAt(x, y)) return child.editableHitAt(x, y);
+        EditableHit hit = super.editableHitAt(x, y);
+        return hit.covered() || child == null || child == this ? hit : child.editableHitAt(x, y);
+    }
+
+    @Override
+    public final boolean startsTouchDrag(double x, double y, double dx, double dy) {
+        return topmostOpenStudioContextMenu() == null && !isStudioSelectorAt(x, y)
+            && startsStudioTouchDrag(x, y, dx, dy);
+    }
+
+    protected boolean startsStudioTouchDrag(double x, double y, double dx, double dy) {
+        return super.startsTouchDrag(x, y, dx, dy)
+            || studioTabsManager != null && studioTabsManager.startsTouchDrag(x, y, dx, dy)
+            || studioMode && studioContentBrowser != null && studioContentBrowser.startsTouchDrag(x, y, dx, dy);
+    }
+
+    protected final boolean isStudioSelectorAt(double x, double y) {
+        return selectorAt(StudioSelectorView.topSelector(this), x, y) || childStudioSelectorAt(x, y);
+    }
+
+    private boolean childStudioSelectorAt(double x, double y) {
+        return selectorAt(studioSelector(activeStudioView()), x, y);
+    }
+
+    private static ItemSelectorWidget studioSelector(ReSyncStudioView view) {
+        return view instanceof StudioSelectorView selectorView ? selectorView.activeStudioSelector() : null;
+    }
+
+    private static boolean selectorAt(ItemSelectorWidget selector, double x, double y) {
+        return selector != null && selector.isMouseOver(x, y);
+    }
+
+    @Override
+    protected boolean dispatchPanelOverlayMouseClicked(ReMouseEvent event) {
+        ReSyncStudioView view = activeStudioView();
+        ItemSelectorWidget selector = studioSelector(view);
+        if (selectorAt(selector, event.x(), event.y())) {
+            long focusRevision = getFocusRevision();
+            if (inStudioView(view, () -> Widget.dispatchMouseClicked(selector, event))) {
+                studioSelectorPress = new StudioSelectorPress(view, selector, event.button());
+                if (getFocusRevision() == focusRevision && getFocusedWidget() != null) setFocusedWidget(null);
+                return true;
+            }
+        }
+        return super.dispatchPanelOverlayMouseClicked(event);
+    }
+
+    @Override
+    protected boolean dispatchOverlayMouseDragged(ReMouseEvent event) {
+        StudioSelectorPress press = studioSelectorPress;
+        if (press == null || press.button() != event.button()) return super.dispatchOverlayMouseDragged(event);
+        if (press.selector() == studioSelector(activeStudioView())) {
+            inStudioView(press.view(), () -> Widget.dispatchMouseDragged(press.selector(), event));
+        }
+        return true;
+    }
+
+    @Override
+    protected boolean dispatchOverlayMouseReleased(ReMouseEvent event) {
+        StudioSelectorPress press = studioSelectorPress;
+        if (press == null || press.button() != event.button()) return super.dispatchOverlayMouseReleased(event);
+        studioSelectorPress = null;
+        if (press.selector() == studioSelector(activeStudioView())) {
+            inStudioView(press.view(), () -> Widget.dispatchMouseReleased(press.selector(), event));
+        }
+        return true;
+    }
+
+    @Override
+    protected boolean dispatchPanelOverlayMouseScrolled(ReScrollEvent event) {
+        if (selectorAt(StudioSelectorView.topSelector(this), event.x(), event.y())) return true;
+        ReSyncStudioView view = activeStudioView();
+        ItemSelectorWidget selector = studioSelector(view);
+        if (selectorAt(selector, event.x(), event.y())) {
+            inStudioView(view, () -> Widget.dispatchMouseScrolled(selector, event));
+            return true;
+        }
+        return super.dispatchPanelOverlayMouseScrolled(event);
+    }
+
+    private static boolean inStudioView(ReSyncStudioView view, BooleanSupplier dispatch) {
+        return view instanceof ScreenBackedStudioView screenView ? screenView.withInputScope(dispatch) : dispatch.getAsBoolean();
+    }
+
+    private record StudioSelectorPress(ReSyncStudioView view, ItemSelectorWidget selector, ReMouseButton button) {}
 
     @Override
     public boolean mouseClicked(ReMouseEvent event) {
@@ -1737,9 +1844,7 @@ public class StudioScreen extends StudioInfiniteScreen implements MinecraftPrevi
     }
 
     protected void updateStudioLayout() {
-        if (studioTabsManager != null) {
-            studioTabsManager.layoutBounds(10, 5, Math.max(80, width - studioHeaderRightReserve() - 20), 18);
-        }
+        layoutStudioTabs();
         if (studioContentBrowser != null) {
             studioContentBrowser.clampHeight();
             studioContentBrowser.layoutInScreen();
@@ -1764,17 +1869,25 @@ public class StudioScreen extends StudioInfiniteScreen implements MinecraftPrevi
     protected void handleStudioResourcePanelRowWidthChanged(int previousRowWidth, int currentRowWidth) {
     }
 
-    protected int studioHeaderRightReserve() {
-        int reserve = 0;
-        List<AnimatedWidget> buttons = header().rightButtons;
-        int visibleCount = 0;
-        for (AnimatedWidget button : buttons) {
-            if (button != null && button.visible) {
-                reserve += button.getWidth();
-                visibleCount++;
+    private int studioHeaderRightReserve(boolean includeCollaborators) {
+        int presence = presenceWidth();
+        int reserve = presence == 0 ? 0 : presence + 5;
+        for (AnimatedWidget button : header().rightButtons) {
+            if (button != null && button.visible && (includeCollaborators || headerCollaborators.stream().noneMatch(entry -> entry.badge() == button))) {
+                reserve += button.getWidth() + 5;
             }
         }
-        return reserve + visibleCount * 5;
+        return reserve;
+    }
+
+    private void layoutStudioTabs() {
+        if (studioTabsManager == null) return;
+        int available = Math.max(0, width - studioHeaderRightReserve(true) - 20);
+        int x = 10 + header().getOffsetX();
+        int y = 5 + header().getOffsetY();
+        if (studioTabsManager.getWidth() != available || studioTabsManager.getX() != x || studioTabsManager.getY() != y) {
+            studioTabsManager.layoutBounds(x, y, available, 18);
+        }
     }
 
     protected int studioEditorHeight() {
@@ -3135,24 +3248,11 @@ public class StudioScreen extends StudioInfiniteScreen implements MinecraftPrevi
     }
 
     protected void refreshActiveViewHeaderButtons() {
-        List<AnimatedWidget> nextButtons = new ArrayList<>();
         ReSyncStudioView view = activeStudioView();
-        if (view != null) {
-            nextButtons.addAll(view.headerButtons());
-        }
-        for (AnimatedWidget button : activeViewHeaderButtons) {
-            if (button != null) {
-                button.visible = false;
-            }
-        }
-        activeViewHeaderButtons.clear();
-        activeViewHeaderButtons.addAll(nextButtons);
-        for (AnimatedWidget button : activeViewHeaderButtons) {
-            if (button != null) {
-                button.entranceAnimationEnabled = false;
-            }
-        }
+        activeViewHeaderButtons = view == null ? List.of() : List.copyOf(view.headerButtons());
         rebuildStudioHeaderButtons();
+        if (headerView == view) return;
+        headerView = view;
         if (shouldAnimateActiveStudioHeader(view)) {
             fullEditorHeaderCloseRequested = false;
             startTopHeaderOpeningAnimation();
@@ -4369,8 +4469,7 @@ public class StudioScreen extends StudioInfiniteScreen implements MinecraftPrevi
         if (studioMode && studioContentBrowser != null) {
             studioContentBrowser.updateShortcutFocus(event);
         }
-        if (handleActiveStudioSelectorMouseClicked(event)) {
-            setFocusedWidget(null);
+        if (routeStudioSelectorMouseClicked(event)) {
             return true;
         }
         if (dispatchOverlayMouseClicked(event.retarget(this, event.x(), event.y()))) {
@@ -4416,7 +4515,7 @@ public class StudioScreen extends StudioInfiniteScreen implements MinecraftPrevi
             }
             ReSyncResourceDragPayload payload = studioResourceDrag;
             studioResourceDrag = null;
-            boolean accepted = dropStudioResource(payload, event);
+            boolean accepted = event.action() != ReMouseEvent.Action.CANCELLED && dropStudioResource(payload, event);
             if (studioResourceDragWidget != null && studioResourceDragDestination == null && !studioResourceDropPending) {
                 if (accepted) {
                     completeStudioResourceDragTo((int) event.x() - 4, (int) event.y() - 4, 8, 8, true);
@@ -4607,10 +4706,10 @@ public class StudioScreen extends StudioInfiniteScreen implements MinecraftPrevi
     }
 
     protected boolean handleStudioWorkspaceMouseScrolled(ReScrollEvent event) {
-        if (studioTabsManager != null && Widget.dispatchMouseScrolled(studioTabsManager, event)) {
+        if (handleActiveStudioSelectorMouseScrolled(event)) {
             return true;
         }
-        if (handleActiveStudioSelectorMouseScrolled(event)) {
+        if (studioTabsManager != null && Widget.dispatchMouseScrolled(studioTabsManager, event)) {
             return true;
         }
         if (dispatchOverlayMouseScrolled(event.retarget(this, event.x(), event.y()))) {
@@ -4650,6 +4749,13 @@ public class StudioScreen extends StudioInfiniteScreen implements MinecraftPrevi
     protected boolean handleActiveStudioSelectorMouseClicked(double mouseX, double mouseY, int button) {
         ReMouseEvent event = studioMouseEvent(ReMouseEvent.Action.PRESSED, mouseX, mouseY, button, 0, 0);
         return event.finish(handleActiveStudioSelectorMouseClicked(event));
+    }
+
+    protected final boolean routeStudioSelectorMouseClicked(ReMouseEvent event) {
+        long focusBeforeSelector = getFocusRevision();
+        if (!handleActiveStudioSelectorMouseClicked(event)) return false;
+        if (getFocusRevision() == focusBeforeSelector && getFocusedWidget() != activeStudioSelector) setFocusedWidget(null);
+        return true;
     }
 
     protected boolean handleActiveStudioSelectorMouseClicked(ReMouseEvent event) {
@@ -4915,18 +5021,17 @@ public class StudioScreen extends StudioInfiniteScreen implements MinecraftPrevi
     }
 
     protected void layoutStudioHeaderButtons() {
-        if (!studioMode) {
-            return;
-        }
+        ReSyncCollaborationClient collaboration = isOverlayPassDeferred() ? null : studioCollaboration();
+        layoutStudioHeaderButtons(collaboration);
+    }
+
+    private void layoutStudioHeaderButtons(ReSyncCollaborationClient collaboration) {
+        if (!studioMode) return;
         updateStudioCatalogStatus();
         reconcileFullEditorHeaderButtons();
+        layoutHeaderCollaborators(collaboration);
         header().build();
-        if (studioTabsManager != null) {
-            int available = Math.max(80, width - studioHeaderRightReserve() - 20);
-            if (studioTabsManager.getWidth() != available) {
-                studioTabsManager.layoutBounds(10, 5, available, 18);
-            }
-        }
+        layoutStudioTabs();
     }
 
     public void refreshStudioCatalogStatus() {
@@ -4945,7 +5050,7 @@ public class StudioScreen extends StudioInfiniteScreen implements MinecraftPrevi
         if (studioCatalogState == state) return;
         studioCatalogState = state;
         if (state == ReSyncFlowClient.CatalogLoadState.READY) {
-            if (studioCatalogStatus != null) studioCatalogStatus.visible = false;
+            if (studioCatalogStatus != null) header().setButtonVisible(studioCatalogStatus, false);
         } else {
             String label = switch (state) {
                 case DISCONNECTED -> "Server Disconnected";
@@ -4963,7 +5068,7 @@ public class StudioScreen extends StudioInfiniteScreen implements MinecraftPrevi
                 case READY -> "";
             };
             if (studioCatalogStatus == null) {
-                studioCatalogStatus = new AnimatedButton.Builder().entranceAnimation(false).onClick(() -> {
+                studioCatalogStatus = new AnimatedButton.Builder().onClick(() -> {
                     FlowManager currentManager = FlowManager.getInstance();
                     String serverId = studioServerId();
                     ReSyncFlowClient current = currentManager == null ? null : currentManager.existingFlowClient(serverId);
@@ -4976,7 +5081,7 @@ public class StudioScreen extends StudioInfiniteScreen implements MinecraftPrevi
             studioCatalogStatus.setWidth(tr.getWidth(label) + 6);
             studioCatalogStatus.hint = hint;
             studioCatalogStatus.active = state == ReSyncFlowClient.CatalogLoadState.FAILED;
-            studioCatalogStatus.visible = true;
+            header().setButtonVisible(studioCatalogStatus, true);
         }
         rebuildStudioHeaderButtons();
     }
@@ -4988,8 +5093,7 @@ public class StudioScreen extends StudioInfiniteScreen implements MinecraftPrevi
         }
         List<AnimatedWidget> buttons = screenView.headerButtons();
         if (!sameHeaderButtons(activeViewHeaderButtons, buttons)) {
-            activeViewHeaderButtons.clear();
-            activeViewHeaderButtons.addAll(buttons);
+            activeViewHeaderButtons = List.copyOf(buttons);
             rebuildStudioHeaderButtons();
             return;
         }
@@ -5023,30 +5127,15 @@ public class StudioScreen extends StudioInfiniteScreen implements MinecraftPrevi
         if (!studioMode) {
             return;
         }
-        header().reset();
-        if (assistantPanel != null) assistantPanel.attachToggle();
-        if (studioCatalogStatus != null && studioCatalogStatus.visible) header().addRight(studioCatalogStatus);
-        for (AnimatedWidget button : headerButtons) {
-            if (button != null) {
-                button.visible = false;
-            }
+        List<AnimatedWidget> buttons = new ArrayList<>();
+        if (assistantPanel != null) {
+            assistantPanel.attachToggle();
+            buttons.add(assistantPanel.headerToggle());
         }
-        for (AnimatedWidget button : activeViewHeaderButtons) {
-            if (button != null) {
-                button.visible = false;
-            }
-        }
-        List<AnimatedWidget> buttons = visibleStudioHeaderButtons();
-        for (AnimatedWidget button : buttons) {
-            if (button != null) {
-                button.visible = true;
-                button.entranceAnimationEnabled = false;
-                header().addRight(button);
-            }
-        }
-        if (activeStudioView() == null) {
-            syncDebugHeaderVisibility();
-        }
+        if (studioCatalogStatus != null) buttons.add(studioCatalogStatus);
+        buttons.addAll(visibleStudioHeaderButtons());
+        for (HeaderCollaborator entry : headerCollaborators) buttons.add(entry.badge());
+        header().replaceRightButtons(buttons);
         header().build();
     }
 
@@ -5064,16 +5153,33 @@ public class StudioScreen extends StudioInfiniteScreen implements MinecraftPrevi
 
     protected void prepareStudioOverlays(IDrawContext context, int mouseX, int mouseY, float delta) {
         updateStudioPresence(mouseX, mouseY);
+        ReSyncCollaborationClient collaboration = isOverlayPassDeferred() ? null : studioCollaboration();
+        if (collaboration != null) {
+            collaborationOverlay.bind(collaboration, this::receiveCollaborationMessage);
+        }
+        if (!isOverlayPassDeferred()) collaborationOverlay.tick();
         studioOverlayPaint.prepare(context, ownerRevision(), 0, 0, width, height,
-            paint -> prepareStudioOverlayOwner(paint, mouseX, mouseY, delta));
+            paint -> prepareStudioOverlayOwner(paint, mouseX, mouseY, delta, collaboration));
         if (!isOverlayPassDeferred()) {
             studioLivePaint.prepare(context, ScreenManager.getInstance().frameRevision(), 0, 0, width, height, paint -> {
                 paint.pushScissorState();
                 paint.clearScissor();
                 try {
                     studioCursorSessions.clear();
-                    collaborationOverlay.tick();
-                    renderStudioCollaboration(paint);
+                    if (collaboration != null) {
+                        if (studioMode && header().isVisible() && header().getOffsetY() > -header().headerSize) {
+                            paint.getMatrices().push();
+                            try {
+                                header().translateOffset(paint);
+                                renderRemoteResourceChange(paint, collaboration);
+                                paint.getMatrices().translate(-header().getOffsetX(), -header().getOffsetY(), 0f);
+                                renderHeaderCollaboratorActivity(paint, collaboration);
+                            } finally {
+                                paint.getMatrices().pop();
+                            }
+                        }
+                        renderRemoteCursors(paint, collaboration, collaboration.snapshot());
+                    }
                     renderStudioCollaborationOverlay(paint);
                     collaborationOverlay.retainCursors(studioCursorSessions);
                 } finally {
@@ -5087,27 +5193,22 @@ public class StudioScreen extends StudioInfiniteScreen implements MinecraftPrevi
         context.drawFragment(studioOverlayPaint, 0, 0);
     }
 
-    private void prepareStudioOverlayOwner(IDrawContext context, int mouseX, int mouseY, float delta) {
+    private void prepareStudioOverlayOwner(IDrawContext context, int mouseX, int mouseY, float delta, ReSyncCollaborationClient collaboration) {
         if (studioMode) {
             updateStudioTabStates();
             renderDesktopChromeBackground(context, mouseX, mouseY, delta);
             updateFullEditorHeaderClose();
-            layoutStudioHeaderButtons();
+            layoutStudioHeaderButtons(collaboration);
+        }
+        if (header().isVisible()) {
             for (AnimatedWidget button : header().leftButtons) {
-                if (button != null && button.visible) {
-                    button.render(context, mouseX, mouseY, delta);
-                }
+                button.render(context, mouseX, mouseY, delta);
             }
             for (AnimatedWidget button : header().rightButtons) {
-                if (button != null && button.visible) {
-                    button.render(context, mouseX, mouseY, delta);
-                }
-            }
-            if (studioTabsManager != null) {
-                studioTabsManager.setPosition(10, 5 + header().getOffsetY());
-                studioTabsManager.render(context, mouseX, mouseY, delta);
+                button.render(context, mouseX, mouseY, delta);
             }
         }
+        if (studioMode && studioTabsManager != null) studioTabsManager.render(context, mouseX, mouseY, delta);
 
         for (Widget widget : hudWidgets) {
             widget.render(context, mouseX, mouseY, delta);
@@ -5210,25 +5311,13 @@ public class StudioScreen extends StudioInfiniteScreen implements MinecraftPrevi
         if (active) FrameSchedule.deadline(now + 1000L);
     }
 
-    private void renderStudioCollaboration(IDrawContext context) {
+    private ReSyncCollaborationClient studioCollaboration() {
         FlowManager manager = FlowManager.getInstance();
         if (!studioMode || manager == null) {
-            return;
+            return null;
         }
         ReSyncFlowClient client = manager.existingFlowClient(studioServerId());
-        if (client == null) {
-            return;
-        }
-        ensureCollaborationChat(client.collaboration());
-        ReSyncCollaborationClient collaboration = client.collaboration();
-        List<ReSyncCollaborationClient.Presence> collaborators = collaboration.snapshot();
-        renderStudioCollaborators(context, collaboration, collaborators);
-        renderRemoteCursors(context, collaboration, collaborators);
-        renderRemoteResourceChange(context, collaboration);
-    }
-
-    private void ensureCollaborationChat(ReSyncCollaborationClient collaboration) {
-        collaborationOverlay.bind(collaboration, this::receiveCollaborationMessage);
+        return client == null ? null : client.collaboration();
     }
 
     private void receiveCollaborationMessage(ReSyncCollaborationClient.Message message) {
@@ -5261,30 +5350,37 @@ public class StudioScreen extends StudioInfiniteScreen implements MinecraftPrevi
         collaborationChatInput.render(context, mouseX, mouseY, delta);
     }
 
-    private void renderStudioCollaborators(IDrawContext context, ReSyncCollaborationClient collaboration,
-                                           List<ReSyncCollaborationClient.Presence> collaborators) {
-        int x = width - studioHeaderRightReserve() - 10;
-        int shown = 0;
-        for (int i = collaborators.size() - 1; i >= 0; i--) {
+    private void layoutHeaderCollaborators(ReSyncCollaborationClient collaboration) {
+        int available = Math.min(width / 2, width - studioHeaderRightReserve(false) - 100);
+        HeaderCollaboratorLayout layout = new HeaderCollaboratorLayout(collaboration, collaboration == null ? 0 : collaboration.activityRevision(),
+            TextRenderer.metricsRevision(), available);
+        if (layout.equals(headerCollaboratorLayout)) return;
+        headerCollaboratorLayout = layout;
+        List<ReSyncCollaborationClient.Presence> collaborators = collaboration == null ? List.of() : collaboration.snapshot();
+        List<HeaderCollaborator> next = new ArrayList<>(5);
+        for (int i = collaborators.size() - 1; i >= 0 && available > 0 && next.size() < 5; i--) {
             ReSyncCollaborationClient.Presence presence = collaborators.get(i);
-            if (collaboration.isSelf(presence) || presence.identity() == null) {
-                continue;
-            }
+            if (collaboration.isSelf(presence) || presence.identity() == null) continue;
             String slot = "header:" + presence.sessionId();
             IconButton badge = collaborationBadge(slot, presence, presence.identity(), collaborationColor(presence), 92);
-            x -= badge.getWidth();
-            if (x < Math.max(width / 2, 200)) {
-                break;
-            }
-            badge.setPosition(x, 5);
-            badge.render(context, 0, 0, 0);
-            renderCollaborationMessages(context, slot, presence, badge, true, 160);
-            renderCollaborationTyping(context, slot, presence, badge, 160);
-            x -= 4;
-            shown++;
-            if (shown == 5) {
-                break;
-            }
+            int occupied = badge.getWidth() + 5;
+            if (occupied > available) continue;
+            available -= occupied;
+            badge.entranceAnimationEnabled = false;
+            next.add(new HeaderCollaborator(presence.sessionId(), slot, badge));
+        }
+        if (!headerCollaborators.equals(next)) {
+            headerCollaborators = List.copyOf(next);
+            rebuildStudioHeaderButtons();
+        }
+    }
+
+    private void renderHeaderCollaboratorActivity(IDrawContext context, ReSyncCollaborationClient collaboration) {
+        for (HeaderCollaborator entry : headerCollaborators) {
+            ReSyncCollaborationClient.Presence presence = collaboration.presence(entry.sessionId());
+            if (presence == null) continue;
+            renderCollaborationMessages(context, entry.slot(), presence, entry.badge(), true, 160);
+            renderCollaborationTyping(context, entry.slot(), presence, entry.badge(), 160);
         }
     }
 
@@ -5431,6 +5527,8 @@ public class StudioScreen extends StudioInfiniteScreen implements MinecraftPrevi
         studioAgentFocus = AgentFocus.empty();
         studioOverlayPaint.clear();
         studioLivePaint.clear();
+        headerCollaborators = List.of();
+        headerCollaboratorLayout = null;
         setMinecraftRenderScope(null);
         if (renderScopeLease != null) renderScopeLease.close();
         renderScopeLease = null;
@@ -5532,9 +5630,7 @@ public class StudioScreen extends StudioInfiniteScreen implements MinecraftPrevi
     }
 
     protected void renderHeaderHintOverlays(IDrawContext context) {
-        if (!studioMode) {
-            return;
-        }
+        if (!header().isVisible()) return;
         for (AnimatedWidget button : header().leftButtons) {
             if (button != null && button.visible) {
                 button.renderHintOverlay(context);
@@ -5577,9 +5673,6 @@ public class StudioScreen extends StudioInfiniteScreen implements MinecraftPrevi
         if (view instanceof StudioOverlayView overlayView) {
             overlayView.renderStudioOverlay(context, mouseX, mouseY, delta);
         }
-    }
-
-    protected void syncDebugHeaderVisibility() {
     }
 
     protected void refreshStudioCatalogDocuments(String sourceId) {

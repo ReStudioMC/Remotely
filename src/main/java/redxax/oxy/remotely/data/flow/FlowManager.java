@@ -11340,10 +11340,7 @@ public class FlowManager {
             failSaveTicket(ticket, "Content Changed Before Save");
             return false;
         }
-        JsonObject preservedPayload = authority.result().payload().deepCopy();
-        JsonObject updatedPayload = JsonParser.parseString(lease.serialize(FlowSerializer::serializeCustomContent)).getAsJsonObject();
-        updatedPayload.entrySet().forEach(entry -> preservedPayload.add(entry.getKey(), entry.getValue()));
-        String payload = preservedPayload.toString();
+        String payload = authority.mergePayload(lease.serialize(FlowSerializer::serializeCustomContent));
         ContentHash hash = creationPayloadHash(payload);
         if (hash == null) {
             failSave(serverId, ReSyncResourceType.CUSTOM_CONTENT, content.getId(), ticket, "Save Snapshot Rejected");
@@ -14090,6 +14087,18 @@ public class FlowManager {
 
         public CustomContentDefinition materialize() {
             return FlowSerializer.deserializeCustomContent(result.payload().toString());
+        }
+
+        private String mergePayload(String serialized) {
+            JsonObject preserved = result.payload().deepCopy();
+            JsonObject updated = JsonParser.parseString(serialized).getAsJsonObject();
+            updated.entrySet().forEach(entry -> preserved.add(entry.getKey(), entry.getValue()));
+            return preserved.toString();
+        }
+
+        public Map<String, Object> authoringPayload(CustomContentDefinition draft) {
+            return ReSyncFlowClient.jsonObjectPayload(draft == null ? result.payload().toString()
+                : mergePayload(FlowSerializer.serializeCustomContent(draft)));
         }
     }
 

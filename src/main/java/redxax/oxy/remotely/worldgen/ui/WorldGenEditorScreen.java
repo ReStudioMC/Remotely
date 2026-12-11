@@ -703,7 +703,7 @@ public class WorldGenEditorScreen extends FlowGraphDesignerScreen implements ReS
     }
 
     @Override
-    protected boolean showExtractButton() {
+    protected boolean supportsFunctionExtraction() {
         return false;
     }
 
