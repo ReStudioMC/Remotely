@@ -22,7 +22,6 @@ import java.util.Objects;
 import java.util.function.Supplier;
 
 final class AgentThreads implements AutoCloseable {
-    private static final int MAX_THREADS = 32;
     private static final int MAX_TITLE_UPDATES = 64;
     private static final int MAX_TITLE = 72;
     private final Supplier<AgentClient> source;
@@ -33,6 +32,7 @@ final class AgentThreads implements AutoCloseable {
     private AgentClient service;
     private List<PopupRow> rows;
     private long revision;
+    private long listing;
     private boolean deleteLocked;
     private int deleteLeft;
     private int deleteTop;
@@ -61,11 +61,13 @@ final class AgentThreads implements AutoCloseable {
         }
         List<AgentThread> sessions = service == null ? List.of() : service.sessions();
         AgentThread current = service == null ? null : service.session();
-        List<Entry> visible = new ArrayList<>();
+        String scope = server.get();
+        listing++;
+        List<PopupRow> visible = new ArrayList<>(sessions.size());
         for (int index = sessions.size() - 1; index >= 0; index--) {
             AgentThread owner = sessions.get(index);
-            if (!ReSyncAgentScope.matches(server.get(), owner.settings())) continue;
-            if (current != owner && (visible.size() >= MAX_THREADS || !owner.started())) continue;
+            if (current != owner && !owner.started()) continue;
+            if (!ReSyncAgentScope.matches(scope, owner.settings())) continue;
             AgentThread.Snapshot snapshot = owner.snapshot();
             Entry entry = entries.get(snapshot.id());
             if (entry == null || entry.owner != owner) {
@@ -73,17 +75,18 @@ final class AgentThreads implements AutoCloseable {
                 entry = new Entry(service, owner, snapshot.id());
                 entries.put(snapshot.id(), entry);
             }
+            entry.listed = listing;
             entry.update(snapshot, current == owner, index + 1);
-            visible.add(entry);
+            visible.add(entry.row);
         }
         entries.values().removeIf(entry -> {
-            if (visible.contains(entry)) return false;
+            if (entry.listed == listing) return false;
             entry.retire();
             return true;
         });
-        List<PopupRow> nextRows = visible.isEmpty() ? empty : visible.stream().map(entry -> entry.row).toList();
+        List<PopupRow> nextRows = visible.isEmpty() ? empty : visible;
         if (!rows.equals(nextRows)) {
-            rows = nextRows;
+            rows = List.copyOf(nextRows);
             revision++;
         }
     }
@@ -103,7 +106,10 @@ final class AgentThreads implements AutoCloseable {
         private final AgentClient host;
         private final AgentThread owner;
         private final String id;
+        private long listed;
         private int ordinal;
+        private AgentThread.State state;
+        private int queued;
         private final ThreadButton button;
         private final PopupRow row;
         private AgentThread.Transcript admitted;
@@ -127,15 +133,20 @@ final class AgentThreads implements AutoCloseable {
         }
 
         private void update(AgentThread.Snapshot snapshot, boolean selected, int number) {
+            AgentThread.Transcript projection = owner.transcript();
+            boolean readable = owner.transcriptCurrent(projection);
+            int count = readable ? owner.queuedCount() : 0;
+            if (readable && admitted == projection && profile == snapshot.profile() && ordinal == number && current == selected
+                    && running == snapshot.turn().pending() && state == snapshot.state() && queued == count) return;
             current = selected;
             running = snapshot.turn().pending();
+            state = snapshot.state();
+            queued = count;
             if (profile != snapshot.profile() || ordinal != number) {
                 profile = snapshot.profile();
                 ordinal = number;
                 fallback = shortText(profile.title()) + " Conversation " + ordinal;
             }
-            AgentThread.Transcript projection = owner.transcript();
-            boolean readable = owner.transcriptCurrent(projection);
             if (!readable) clearTitle();
             else {
                 if (!projection.name().isBlank()) title = projection.name();
@@ -143,8 +154,7 @@ final class AgentThreads implements AutoCloseable {
                 admitted = projection;
                 history = projection.updates();
             }
-            int queued = readable ? owner.queuedCount() : 0;
-            String activity = running ? "Running" : switch (snapshot.state()) {
+            String activity = running ? "Running" : switch (state) {
                 case CONNECTING -> "Connecting";
                 case READY -> "Ready";
                 case NEW -> "Not Connected";
@@ -176,19 +186,21 @@ final class AgentThreads implements AutoCloseable {
         }
 
         private boolean current() {
-            if (retired || closed || service != host || source.get() != host || !host.sessions().contains(owner) || entries.get(id) != this) return false;
-            return admitted != null && owner.transcriptCurrent(admitted);
+            return !retired && !closed && service == host && source.get() == host && entries.get(id) == this
+                    && admitted != null && host.conversationOwner() != null && owner.transcriptCurrent(admitted);
+        }
+
+        private boolean available() {
+            return current() && host.sessions().contains(owner) && ReSyncAgentScope.matches(server.get(), owner.settings());
         }
 
         private void select() {
-            if (retired || closed || service != host || source.get() != host || !host.sessions().contains(owner)) return;
-            if (history != null && !current()) {
-                clearTitle();
-                label();
-                return;
-            }
             try {
-                if (!current()) return;
+                if (!available()) {
+                    clearTitle();
+                    label();
+                    return;
+                }
                 if (host.selectSession(id) == owner) selected.run();
             } catch (RuntimeException unavailable) {
                 clearTitle();
@@ -197,7 +209,7 @@ final class AgentThreads implements AutoCloseable {
         }
 
         private void delete() {
-            if (deleteLocked || deleting || retired || closed || service != host || source.get() != host || !host.sessions().contains(owner)) return;
+            if (deleteLocked || deleting || !available()) return;
             deleteLocked = true;
             deleteLeft = button.delete.getX() - 2;
             deleteTop = button.delete.getY() - 2;
