@@ -1,5 +1,6 @@
 package redxax.oxy.remotely.agent.ui;
 
+import redxax.oxy.remotely.agent.resync.ReSyncAgentScope;
 import restudio.rebase.agent.AgentProfile;
 import restudio.rebase.agent.AgentPrompt;
 import restudio.rebase.agent.AgentThreadStore;
@@ -133,6 +134,7 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
     private AgentFocus focus = AgentFocus.empty();
     private AgentFocus rawFocus = AgentFocus.empty();
     private long focusCatalog = -1;
+    private String focusTargets = "";
     private String sessionId = "";
     private String displayedUser;
     private AgentThreadStore.Owner displayedOwner;
@@ -199,10 +201,15 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
             combined.addAll(values);
             sections.put(id, List.copyOf(combined));
         });
-        threads = new AgentThreads(assistant::service, this::sessionSelected);
+        threads = new AgentThreads(assistant::service, () -> focus.serverId(), this::sessionSelected);
         transcript = new AgentTranscript(screen, this::reviewLink, this::projectionCurrent);
         transcript.capabilities(this::capabilityTitle);
-        transcript.embeds(assistant.embeds());
+        transcript.embeds((host, embed) -> {
+            if (ReSyncAgentScope.restricted(focus.serverId()) && (!focus.serverId().equals(embed.server()) || !AgentEmbeds.reSync(embed.kind()))) {
+                return AgentEmbeds.CARDS.create(host, embed);
+            }
+            return assistant.embeds().create(host, embed);
+        });
         emptyMessage = new IconMessage(0, 0, 260, 110, "Regen", "Regen.png");
         emptyMessage.iconSize = 48;
         emptyMessage.entranceAnimationEnabled = false;
@@ -534,10 +541,12 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
         AgentFocus sourceFocus = Objects.requireNonNullElse(focusSource.get(), AgentFocus.empty());
         long catalogRevision = assistant.catalog().snapshot().revision();
         AgentFocus next = focus;
-        boolean catalogChanged = focusCatalog != catalogRevision;
+        String targetsRevision = pollingService == null ? "" : pollingService.targets().snapshot().revision();
+        boolean catalogChanged = focusCatalog != catalogRevision || !focusTargets.equals(targetsRevision);
         if (!sourceFocus.equals(rawFocus) || catalogChanged) {
             rawFocus = sourceFocus;
             focusCatalog = catalogRevision;
+            focusTargets = targetsRevision;
             next = assistant.focus(sourceFocus);
         }
         if (!next.equals(focus) || catalogChanged) {
@@ -555,7 +564,8 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
         if (screen.isSidePanelShown(panel)) controls.backgroundFromPanel(focus.serverId());
         else controls.panelHidden();
         AgentClient service = assistant.service();
-        AgentThread session = service == null ? null : service.session();
+        AgentThread activeSession = service == null ? null : service.session();
+        AgentThread session = activeSession != null && ReSyncAgentScope.matches(focus.serverId(), activeSession.settings()) ? activeSession : null;
         AgentClient.History historyState = service == null ? null : service.historyState();
         boolean historyLoading = historyState != null && historyState.state() == AgentClient.HistoryState.LOADING;
         boolean historyReady = historyState == null || historyState.state() == AgentClient.HistoryState.READY;
@@ -565,8 +575,11 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
         if (service == null || !historyReady || !service.historyFailure().isBlank()) savingUntil = 0;
         else if (service.historyPending()) savingUntil = now + 500_000_000L;
         saving.setOpacity(now < savingUntil ? 1f : 0f);
-        List<PopupRow> pendingApprovals = new ArrayList<>(controls.approvalRows());
-        pendingApprovals.addAll(connection.approvalRows());
+        List<PopupRow> pendingApprovals = new ArrayList<>();
+        if (session == activeSession) {
+            pendingApprovals.addAll(controls.approvalRows());
+            pendingApprovals.addAll(connection.approvalRows());
+        }
         if (!pendingApprovals.equals(displayedApprovals)) {
             boolean arrived = !screen.isSidePanelShown(panel) && pendingApprovals.stream()
                     .filter(row -> row.id.startsWith("approval:") || row.id.startsWith("request:"))
@@ -585,10 +598,12 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
         agent.setHint(profile == null ? "Choose Agent" : "Choose Agent\n" + profile.title());
         String nextId = snapshot == null ? "" : snapshot.id();
         if (mentionAuthority != null && (!mentionAuthority.current() || service != mentionService || !nextId.equals(mentionSession))) clearMentions();
-        assistant.selected(nextId);
+        boolean restricted = ReSyncAgentScope.restricted(focus.serverId());
+        if (!restricted) assistant.selected(nextId);
         composer.contextIdentity(new DraftContext(displayedOwner, nextId));
-        composer.setActive(historyReady);
-        AgentPrompt nextDraft = assistant.promptDraft(nextId);
+        boolean available = session == activeSession && (!restricted || session != null && service.targets().snapshot().server(focus.serverId()) != null);
+        composer.setActive(historyReady && available);
+        AgentPrompt nextDraft = available ? assistant.promptDraft(nextId) : AgentPrompt.EMPTY;
         if (!nextId.equals(sessionId) || !displayedDraft.equals(nextDraft)) {
             sessionId = nextId;
             syncing = true;
@@ -602,7 +617,7 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
             composer.refreshTags();
         }
         if (catalogReady && composer.queryPrefix() != 0 && (completionCatalog != assistant.catalog().snapshot().revision()
-                || !fileScopeReferences.equals(references) || !fileScopeServer.equals(focus.serverId())
+                || !mentionRevision.equals(targetsRevision) || !fileScopeReferences.equals(references) || !fileScopeServer.equals(focus.serverId())
                 || completionControls != (session == null ? -1 : session.controls().revision())
                 || composer.queryPrefix() == '@' && completionResources != assistant.resourceReferences(fileServers, focus))) queryMentions(completionQuery);
         bindQueue(session);
@@ -631,7 +646,7 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
         String action = pending ? snapshot.turn().state() == AgentThread.TurnState.CANCELLING ? "Stopping" : snapshot.turn().cancellable() ? "Stop" : "Starting"
                 : confirming ? "Retry Original Send" : "Send";
         send.setHint(action + "\n" + shortcuts);
-        send.setActive(historyReady && catalogReady && snapshot != null && (snapshot.state() == AgentThread.State.READY || snapshot.state() == AgentThread.State.CONNECTING)
+        send.setActive(available && historyReady && catalogReady && snapshot != null && (snapshot.state() == AgentThread.State.READY || snapshot.state() == AgentThread.State.CONNECTING)
                 && (pending ? snapshot.turn().cancellable() : confirming || !composer.prompt().isBlank() && !composer.busy()));
         AgentConnectionPanel.FastMode fastMode = connection.fastMode();
         fast.setVisible(fastMode != AgentConnectionPanel.FastMode.UNAVAILABLE);
@@ -798,7 +813,11 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
         catch (RuntimeException unavailable) { return; }
         if (!origin.userId().equals(displayedUser) || session.snapshot().state() != AgentThread.State.READY
                 && session.snapshot().state() != AgentThread.State.CONNECTING) return;
-        AgentFocus captured = Objects.requireNonNullElse(focusSource.get(), AgentFocus.empty());
+        AgentFocus captured = assistant.focus(focusSource.get());
+        if (!captured.serverId().equals(focus.serverId()) || !ReSyncAgentScope.matches(captured.serverId(), session.settings())) return;
+        if (ReSyncAgentScope.restricted(captured.serverId()) && (origin.targets().size() != 1 || origin.target(captured.serverId()) == null
+                || service.targets().snapshot().server(captured.serverId()) == null
+                || assistant.references(sessionId).values().stream().anyMatch(item -> !item.kind().equals("resync") || !captured.serverId().equals(item.serverId())))) return;
         AgentThread.SendMode mode = connection.defaultSendMode();
         if (alternate) mode = mode == AgentThread.SendMode.STEER ? AgentThread.SendMode.QUEUE : AgentThread.SendMode.STEER;
         String threadId = sessionId;
@@ -810,7 +829,7 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
         AgentPrompt remaining = kept.isEmpty() ? AgentPrompt.EMPTY : AgentPrompt.text(kept.toString());
         try {
             AgentThread.Submission submission = session.submit(value, assistant.reference(sessionId, captured, origin), session.submissionContext(origin), mode,
-                    assistant.focus(captured).serverId());
+                    captured.serverId());
             submitting.add(session);
             submission.admission().whenComplete((ignored, rejection) -> ScreenManager.getInstance().execute(() -> {
                 submitting.remove(session);
@@ -1167,11 +1186,12 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
             ContextQuery requested = contextQuery(query);
             StartCatalog catalog = assistant.catalog();
             List<String> scopes = fileScopes();
-            catalog.requestSearch(new StartMenuWidget.Search(requested.query(), List.of(), requested.category(), requested.provider(), true, scopes));
+            boolean restricted = ReSyncAgentScope.restricted(focus.serverId());
+            if (!restricted) catalog.requestSearch(new StartMenuWidget.Search(requested.query(), List.of(), requested.category(), requested.provider(), true, scopes));
             completionResources = assistant.resourceReferences(fileServers, focus);
             List<AgentFocus> local = new ArrayList<>();
-            local.add(Objects.requireNonNullElse(focusSource.get(), AgentFocus.empty()));
-            local.addAll(referencesSource.get());
+            local.add(focus);
+            if (!restricted) local.addAll(referencesSource.get());
             local.addAll(completionResources);
             String filter = requested.query().toLowerCase(Locale.ROOT);
             for (AgentFocus value : local) {
@@ -1187,7 +1207,7 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
                 suggestions.add(new AgentComposer.Suggestion(id, value.label(), value.detail(), value.icon() == null ? Identifier.icon(focusIcon(value.kind())) : value.icon()));
                 if (suggestions.size() == 8) break;
             }
-            if (suggestions.size() < 8) {
+            if (!restricted && suggestions.size() < 8) {
                 for (StartEntry entry : catalog.search(requested.query(), requested.category() == null ? Set.of() : Set.of(requested.category()), List.of(), true, scopes, 16)) {
                     try {
                         AgentFocus value = AgentFocus.from(entry);
@@ -1214,7 +1234,7 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
         if (fileScopeCatalog == catalog.revision() && fileScopeServer.equals(focus.serverId()) && fileScopeReferences.equals(references)) return fileScopes;
         Set<String> servers = new LinkedHashSet<>();
         if (!focus.serverId().isBlank()) servers.add(focus.serverId());
-        references.values().stream().map(AgentFocus::serverId).filter(value -> !value.isBlank()).forEach(servers::add);
+        if (!ReSyncAgentScope.restricted(focus.serverId())) references.values().stream().map(AgentFocus::serverId).filter(value -> !value.isBlank()).forEach(servers::add);
         Set<String> scopes = new LinkedHashSet<>();
         for (StartEntry entry : catalog.entries()) {
             if (entry.selection() != null && servers.contains(entry.selection().facts().get("serverId")) && !entry.scopeId().isBlank()) scopes.add(entry.scopeId());
@@ -1251,7 +1271,7 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
             List<String> scopes = fileScopes();
             if (value.kind().equals("resync") && (service.targets().snapshot().server(value.serverId()) == null
                     || completionResources != assistant.resourceReferences(fileServers, focus)
-                    || !fileServers.contains(value.serverId()) || !value.key().equals(Objects.requireNonNullElse(focusSource.get(), AgentFocus.empty()).key())
+                    || !fileServers.contains(value.serverId()) || !value.key().equals(assistant.focus(focusSource.get()).key())
                     && completionResources.stream().noneMatch(resource -> resource.key().equals(value.key())))) { queryMentions(completionQuery); return; }
             if ((value.kind().equals("file") || value.kind().equals("folder"))
                     && (selected == null ? !fileServers.contains(value.serverId()) : !scopes.contains(selected.scopeId()))) { queryMentions(completionQuery); return; }

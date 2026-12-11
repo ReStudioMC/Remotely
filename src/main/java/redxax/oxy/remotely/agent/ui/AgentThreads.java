@@ -1,5 +1,6 @@
 package redxax.oxy.remotely.agent.ui;
 
+import redxax.oxy.remotely.agent.resync.ReSyncAgentScope;
 import restudio.rebase.agent.AgentProfile;
 import restudio.rebase.agent.AgentClient;
 import restudio.rebase.agent.AgentThread;
@@ -26,6 +27,7 @@ final class AgentThreads implements AutoCloseable {
     private static final int MAX_TITLE = 72;
     private final Supplier<AgentClient> source;
     private final Runnable selected;
+    private final Supplier<String> server;
     private final Map<String, Entry> entries = new LinkedHashMap<>();
     private final List<PopupRow> empty = List.of(new PopupRow.Builder("No Conversations Yet").id("no-conversations").build());
     private AgentClient service;
@@ -38,7 +40,8 @@ final class AgentThreads implements AutoCloseable {
     private int deleteBottom;
     private boolean closed;
 
-    AgentThreads(Supplier<AgentClient> source, Runnable selected) {
+    AgentThreads(Supplier<AgentClient> source, Supplier<String> server, Runnable selected) {
+        this.server = server;
         this.source = Objects.requireNonNull(source, "source");
         this.selected = Objects.requireNonNull(selected, "selected");
         rows = empty;
@@ -61,6 +64,7 @@ final class AgentThreads implements AutoCloseable {
         List<Entry> visible = new ArrayList<>();
         for (int index = sessions.size() - 1; index >= 0; index--) {
             AgentThread owner = sessions.get(index);
+            if (!ReSyncAgentScope.matches(server.get(), owner.settings())) continue;
             if (current != owner && (visible.size() >= MAX_THREADS || !owner.started())) continue;
             AgentThread.Snapshot snapshot = owner.snapshot();
             Entry entry = entries.get(snapshot.id());

@@ -1,5 +1,8 @@
 package redxax.oxy.remotely.agent.runtime;
 
+import redxax.oxy.remotely.agent.resync.ReSyncAgentScope;
+import redxax.oxy.remotely.data.flow.FlowManager;
+import redxax.oxy.remotely.data.flow.ReSyncConnectionManager.LiveBridge;
 import restudio.rebase.agent.runtime.AgentWorkspace;
 import restudio.rebase.agent.AgentAuthority.TaskOwner;
 import restudio.rebase.agent.AgentContext;
@@ -57,6 +60,7 @@ import restudio.resync.contract.canonical.CanonicalDigests;
 import java.nio.file.Path;
 import java.nio.charset.StandardCharsets;
 import java.util.Collections;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.IdentityHashMap;
 import java.util.HashSet;
@@ -94,6 +98,17 @@ public final class DesktopAgentRegistry implements AgentServerRegistry, AgentFil
     private Async<Void> admissionReady = Async.pending();
     private Async<Void> admissionRefresh = Async.completed(null);
     private AgentWorkspace workspaces;
+    private volatile BridgeView bridgeView;
+
+    private record BridgeView(Snapshot base, LiveBridge bridge, String name, Snapshot snapshot, Target target) {}
+
+    private record BridgeTarget(Server server) implements Target {
+        @Override public boolean connected() { return true; }
+        @Override public CapabilityDescriptor statusAvailability() { return CapabilityDescriptor.unavailable("server.status", "ReSync Only"); }
+        @Override public CapabilityDescriptor healthAvailability() { return CapabilityDescriptor.unavailable("server.health", "ReSync Only"); }
+        @Override public Async<ExecutionStatus> status() { return Async.failed(new IllegalStateException("ReSync Only")); }
+        @Override public Async<ServerHealth> health() { return Async.failed(new IllegalStateException("ReSync Only")); }
+    }
     private final Map<String, ControllerObservation> controllerObservations = new LinkedHashMap<>();
 
     public DesktopAgentRegistry(InstanceManager instances) {
@@ -111,7 +126,38 @@ public final class DesktopAgentRegistry implements AgentServerRegistry, AgentFil
     @Override
     public Snapshot snapshot() {
         refresh();
-        return resident.snapshot();
+        Snapshot base = resident.snapshot();
+        BridgeView view = bridgeView(base);
+        return view == null ? base : view.snapshot();
+    }
+
+    private BridgeView bridgeView(Snapshot base) {
+        FlowManager flows = FlowManager.getInstance();
+        LiveBridge bridge = closed || flows == null ? null : flows.liveBridge();
+        if (bridge == null || bridge.resolving() || !flows.isFlowClientConnected(bridge.serverId())
+            || !bridge.targetId().isBlank() && base.server(bridge.targetId()) != null && ownedEntry(bridge.targetId())) return null;
+        Server known = base.server(bridge.targetId());
+        String name = known == null ? flows.studioServerName(bridge.serverId()) : known.name();
+        if (name.isBlank() || name.equals(bridge.serverId()) || name.length() > 256 || name.chars().anyMatch(Character::isISOControl)) name = "Live Server";
+        BridgeView prior = bridgeView;
+        if (prior != null && prior.base() == base && prior.bridge() == bridge && prior.name().equals(name)) return prior;
+        String id = ReSyncAgentScope.liveId(bridge.serverId());
+        if (base.server(id) != null) return null;
+        String generation = "bridge:" + bridge.generation() + ":" + bridge.serverId();
+        Server server = new Server(id, name, "ReSync Only", generation, generation, new Software("", "", "", "", ""));
+        List<Server> servers = new ArrayList<>();
+        servers.add(server);
+        servers.addAll(base.servers());
+        String revision = CanonicalDigests.hex(CanonicalDigests.sha256((base.revision() + server).getBytes(StandardCharsets.UTF_8)));
+        BridgeView next = new BridgeView(base, bridge, name, new Snapshot(revision, servers), new BridgeTarget(server));
+        bridgeView = next;
+        return next;
+    }
+
+    private Target bridgeTarget(String id) {
+        if (!ReSyncAgentScope.restricted(id)) return null;
+        BridgeView view = bridgeView(resident.snapshot());
+        return view != null && view.target().server().id().equals(id) ? view.target() : null;
     }
 
     private Catalog catalog() {
@@ -145,6 +191,10 @@ public final class DesktopAgentRegistry implements AgentServerRegistry, AgentFil
             ambiguous.forEach(hostedBindings::remove);
             selectedCatalog = new Catalog(local, hosted, members, revision, local.revision() + ":hosted:" + revision,
                     List.copyOf(bindings.values()), Map.copyOf(bindings), Map.copyOf(hostedBindings));
+            if (previous == null ? !hosted.isEmpty() : previous.hostedRevision() != revision) {
+                FlowManager flows = FlowManager.getInstance();
+                if (flows != null) flows.refreshLiveBridge();
+            }
             return selectedCatalog;
         }
     }
@@ -602,7 +652,7 @@ public final class DesktopAgentRegistry implements AgentServerRegistry, AgentFil
 
     @Override
     public Target resolve(String serverId) {
-        return current(serverId);
+        return ReSyncAgentScope.restricted(serverId) ? bridgeTarget(serverId) : current(serverId);
     }
 
     @Override
@@ -646,6 +696,10 @@ public final class DesktopAgentRegistry implements AgentServerRegistry, AgentFil
     }
 
     public boolean owned(String targetId) {
+        return ReSyncAgentScope.restricted(targetId) ? bridgeTarget(targetId) != null : ownedEntry(targetId);
+    }
+
+    private boolean ownedEntry(String targetId) {
         Entry entry = current(targetId);
         return entry != null && entry.ownedBinding() && (local(entry.binding.metadata()) || entry.connected());
     }
@@ -656,11 +710,13 @@ public final class DesktopAgentRegistry implements AgentServerRegistry, AgentFil
 
     @Override
     public TaskOwner taskOwner(String targetId) {
+        if (ReSyncAgentScope.restricted(targetId)) return AgentServerRegistry.super.taskOwner(targetId);
         return owner(targetId, true, null);
     }
 
     @Override
     public TaskOwner turnOwner(AgentTarget target) {
+        if (ReSyncAgentScope.restricted(target.id())) return AgentServerRegistry.super.turnOwner(target);
         Entry entry = current(target.id());
         if (entry != null && hosted(entry.binding) && entry.server.generation().equals(target.connectionGeneration())) return entry::ownedBinding;
         return owner(target.id(), false, target.connectionGeneration());

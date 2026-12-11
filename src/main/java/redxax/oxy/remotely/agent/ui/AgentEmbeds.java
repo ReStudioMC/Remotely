@@ -31,6 +31,11 @@ public interface AgentEmbeds {
 
     Slot create(ReScreen screen, AgentEmbed embed);
 
+    static boolean reSync(String kind) {
+        ReSyncResourceType type = ReSyncResourceType.byTypeId(kind.replace('-', '_'));
+        return kind.equals("resync") || type != null && type.enabled() && type != ReSyncResourceType.PROJECT_METADATA;
+    }
+
     static String icon(String kind) {
         if (ReSyncResourceType.byTypeId(kind.replace('-', '_')) != null || kind.equals("resync")) return "ReSync.png";
         return switch (kind) {

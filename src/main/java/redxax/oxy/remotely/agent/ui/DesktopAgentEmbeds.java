@@ -1,5 +1,6 @@
 package redxax.oxy.remotely.agent.ui;
 
+import redxax.oxy.remotely.agent.resync.ReSyncAgentScope;
 import redxax.oxy.remotely.RemotelyServerApi;
 import redxax.oxy.remotely.data.flow.FlowManager;
 import redxax.oxy.remotely.data.flow.ReSyncFlowClient.ReadinessState;
@@ -230,10 +231,15 @@ public final class DesktopAgentEmbeds implements AgentEmbeds {
         if (target != null && binding == null) indexDirty = true;
         ControllerBinding controller = binding == null ? null : target.controller;
         Feature feature = target == null ? null : target.features.get(feature(embed));
-        boolean synced = AgentDomainEmbeds.reSync(embed.kind()) || embed.kind().equals("world") || embed.kind().equals("worldgen");
+        boolean synced = AgentEmbeds.reSync(embed.kind()) || embed.kind().equals("world") || embed.kind().equals("worldgen");
         FlowManager flows = synced ? FlowManager.getInstance() : null;
         String server = binding == null ? embed.server() : binding.metadata().id();
-        FlowManager.ServerConnectionToken connection = flows == null ? null : flows.currentServerConnectionToken(embed.server());
+        if (ReSyncAgentScope.restricted(embed.server())) {
+            AgentServerRegistry registry = servers.get();
+            if (registry == null || registry.snapshot().server(embed.server()) == null) flows = null;
+            server = ReSyncAgentScope.source(embed.server());
+        }
+        FlowManager.ServerConnectionToken connection = flows == null ? null : flows.currentServerConnectionToken(ReSyncAgentScope.source(embed.server()));
         if (flows != null && connection.source() == null && binding != null) {
             connection = flows.currentServerConnectionToken(binding.metadata().id());
         }
@@ -271,7 +277,7 @@ public final class DesktopAgentEmbeds implements AgentEmbeds {
             waiting = AgentEmbeds.card(title, AgentEmbeds.icon(embed.kind()), "Waiting For Server");
             connect = AgentDomainEmbeds.button("start.png", "Connect ReSync", this::connect);
             refresh = AgentDomainEmbeds.button("reload.png", "Refresh Widget", this::refresh);
-            if (AgentDomainEmbeds.reSync(embed.kind())) waiting.addMountedWidget(connect);
+            if (AgentEmbeds.reSync(embed.kind()) && !ReSyncAgentScope.restricted(embed.server())) waiting.addMountedWidget(connect);
             waiting.addMountedWidget(refresh);
             slot.show(waiting);
             slot.ticker(this::update);
@@ -294,9 +300,9 @@ public final class DesktopAgentEmbeds implements AgentEmbeds {
                 state = next;
                 failure = "";
                 slot.show(waiting);
-                if (!state.ambiguous() && (AgentDomainEmbeds.reSync(embed.kind()) ? state.connected() : state.binding() != null)) {
+                if (!state.ambiguous() && (AgentEmbeds.reSync(embed.kind()) ? state.connected() : state.binding() != null)) {
                     try {
-                        inner = AgentDomainEmbeds.reSync(embed.kind())
+                        inner = AgentEmbeds.reSync(embed.kind())
                                 ? domains.connectedReSync(screen, state.binding(), embed, state.connection())
                                 : handlers.get(embed.kind()).create(screen, state.binding(), state.binding().owner(), embed);
                         if (state.binding() != null) inner.current(state.binding()::current);

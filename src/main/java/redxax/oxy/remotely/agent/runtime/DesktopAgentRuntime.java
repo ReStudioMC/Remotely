@@ -10,6 +10,7 @@ import redxax.oxy.remotely.RemotelyManager;
 import redxax.oxy.remotely.agent.RemotelyAgentStore;
 import redxax.oxy.remotely.agent.resync.ReSyncAgentContributions;
 import redxax.oxy.remotely.agent.resync.DesktopReSyncTools;
+import redxax.oxy.remotely.agent.resync.ReSyncAgentScope;
 import redxax.oxy.remotely.host.DesktopServerHost;
 import restudio.rebase.Rebase;
 import restudio.rebase.agent.AgentService;
@@ -462,6 +463,12 @@ public final class DesktopAgentRuntime {
                 if (flow == null) return Async.failed(new ReSyncAccess.AcquisitionFailure(
                     ReSyncAccess.AcquisitionFailure.Kind.UNAVAILABLE, "ReSync is unavailable."));
                 BooleanSupplier current = () -> admission.getAsBoolean() && registry.owned(id) && client.getFlowManager() == flow;
+                if (ReSyncAgentScope.restricted(id)) {
+                    var live = flow.existingFlowClient(ReSyncAgentScope.source(id));
+                    if (live == null || !current.getAsBoolean()) return Async.failed(new ReSyncAccess.AcquisitionFailure(
+                        ReSyncAccess.AcquisitionFailure.Kind.UNAVAILABLE, "The In-Game ReSync Connection Changed"));
+                    return Async.completed(live);
+                }
                 return flow.acquireReSyncClientAsync(id, current).thenApply(value -> {
                     if (!admission.getAsBoolean() || !registry.owned(id)) throw new ReSyncAccess.AcquisitionFailure(
                         ReSyncAccess.AcquisitionFailure.Kind.AUTHORITY_CHANGED, "The original ReSync target authority changed. Start a new request for the current target.");
@@ -476,6 +483,6 @@ public final class DesktopAgentRuntime {
     private static ReSyncFlowClient resync(RemotelyClient client, DesktopAgentRegistry registry, String id) {
         if (!registry.owned(id)) return null;
         FlowManager flow = client.getFlowManager();
-        return flow == null ? null : flow.ensureReSyncFlowClient(id);
+        return flow == null ? null : flow.ensureReSyncFlowClient(ReSyncAgentScope.source(id));
     }
 }

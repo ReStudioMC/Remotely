@@ -1,5 +1,6 @@
 package redxax.oxy.remotely.agent.ui;
 
+import redxax.oxy.remotely.agent.resync.ReSyncAgentScope;
 import com.google.gson.GsonBuilder;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
@@ -199,9 +200,18 @@ public final class AgentSettingsController {
     }
 
     void backgroundFromPanel(String serverId) {
-        panelServer = serverId;
+        if (!panelServer.equals(serverId)) {
+            if (ReSyncAgentScope.restricted(panelServer) || ReSyncAgentScope.restricted(serverId)) {
+                pendingOpen = null;
+                automaticOpen = null;
+                backgroundOpened = null;
+                openOperation++;
+            }
+            panelServer = serverId;
+        }
         AgentClient owner = services.get();
         if (!active || owner == null) return;
+        if (ReSyncAgentScope.restricted(serverId) && owner.targets().snapshot().server(serverId) == null) return;
         resumeOpen();
         AgentProfile selected = owner.directory().snapshot().selectedProfile();
         boolean selectedHere = matches(requestedProfile, owner, selected);
@@ -209,6 +219,22 @@ public final class AgentSettingsController {
         if (pendingOpen != null || owner.historyState().state() != AgentClient.HistoryState.READY
                 || owner.targets().admission() != AgentServerRegistry.Admission.READY) return;
         AgentThread current = owner.session();
+        if (current != null && !ReSyncAgentScope.matches(serverId, current.settings())) {
+            if (!selectedHere) {
+                for (AgentThread candidate : owner.sessions().reversed()) {
+                    if (candidate.snapshot().state() != AgentThread.State.CLOSED && sameLaunch(candidate.snapshot().profile(), selected)
+                            && ReSyncAgentScope.matches(serverId, candidate.settings())) {
+                        operate(() -> owner.selectSession(candidate.snapshot().id()), false);
+                        return;
+                    }
+                }
+            }
+            if (selected == null || owner.conversationOwner() == null || matches(automaticOpen, owner, selected)) return;
+            requestedProfile = null;
+            automaticOpen = new OpenChoice(owner, selected);
+            startOpen(owner, serverId, current, selected, false);
+            return;
+        }
         if (current == null && !selectedHere && backgroundOpened != owner) {
             BackgroundSelection previous = backgroundSelection;
             if (previous != null && previous.owner().equals(owner.conversationOwner()) && previous.server().equals(serverId)) {
@@ -245,6 +271,7 @@ public final class AgentSettingsController {
                 || !captured.id().equals(previous.id()) || !saved.equals(previous.profile()) || !settings.equals(previous.settings()))) {
             backgroundSelection = new BackgroundSelection(currentOwner, serverId, captured.id(), saved, settings);
         }
+        automaticOpen = null;
         if (backgroundService == owner && backgroundSession == current && sameLaunch(saved, backgroundProfile)) return;
         if (owner.availability(saved).state() != AgentAvailability.State.READY) return;
         backgroundService = owner;
@@ -588,12 +615,14 @@ public final class AgentSettingsController {
         if (view == null) return;
         Set<String> selected = view.controls() == null ? Set.of() : view.controls().targets();
         String query = query();
-        boolean editable = session != null && view.controls() != null;
+        boolean restricted = selected.stream().anyMatch(ReSyncAgentScope::restricted);
+        boolean editable = session != null && view.controls() != null && !restricted;
         List<Object> stamp = List.of(view.servers().revision(), selected, query, editable, session == null ? "" : session.snapshot().id());
         if (stamp.equals(serverStamp)) return;
         Set<String> ids = new LinkedHashSet<>();
         List<PopupRow> rows = new ArrayList<>();
         for (AgentServerRegistry.Server server : view.servers().servers()) {
+            if (restricted ? !selected.contains(server.id()) : ReSyncAgentScope.restricted(server.id())) continue;
             ids.add(server.id());
             ServerRow item = serverRows.computeIfAbsent(server.id(), ServerRow::new);
             item.bind(server, selected.contains(server.id()), editable);
@@ -664,7 +693,7 @@ public final class AgentSettingsController {
         serverSyncing = true;
         try { if (serverToggle.getValue() != selected) serverToggle.setValue(selected); }
         finally { serverSyncing = false; }
-        serverToggle.setActive(session != null);
+        serverToggle.setActive(session != null && !ReSyncAgentScope.restricted(chosenServer));
         serverUse.setDescription(server.backend() + " · " + (selected ? "The Agent Can Use This Server" : "The Agent Cannot Use This Server"));
         readAccess.setActive(session != null);
         List<PopupRow> rows = new ArrayList<>();
@@ -673,7 +702,7 @@ public final class AgentSettingsController {
         rows.addAll(targetPackList);
         rows.add(note("server-permissions", "Permissions On This Server", "Permissions Last For Your Current Session"));
         rows.addAll(localGrantList);
-        rows.add(row("server-read", readAccess));
+        if (!ReSyncAgentScope.restricted(chosenServer)) rows.add(row("server-read", readAccess));
         form.setRows(rows);
     }
 
@@ -688,6 +717,7 @@ public final class AgentSettingsController {
         boolean localEditable = !chosenServer.isBlank() && controls.targets().contains(chosenServer);
         AgentToggles serverPacks = controls.targetPacks().getOrDefault(chosenServer, AgentToggles.disabled());
         for (AgentPack pack : view.catalog().packs()) {
+            if (controls.targets().stream().anyMatch(ReSyncAgentScope::restricted) && !ReSyncAgentScope.PACKS.packs().containsKey(pack.id())) continue;
             AgentPackRow packRow = packRows.computeIfAbsent(pack.id(), id -> new AgentPackRow(pack.title(), mode -> changePack(id, mode, false)));
             AgentToggles values = switch (selectedScope) {
                 case PRODUCT -> controls.product();
@@ -765,12 +795,15 @@ public final class AgentSettingsController {
         String query = query();
         List<PopupRow> rows = new ArrayList<>();
         rows.add(row("search", toolSearch));
+        boolean restricted = view.controls().targets().stream().anyMatch(ReSyncAgentScope::restricted);
+        if (restricted) rows.add(note("resync-only", "ReSync Only", "This Conversation Can Only Use ReSync On The Connected Minecraft Server"));
         rows.add(note("features-header", "Features And Tools", "Each Feature Groups Related Tools. Off Hides Them, Ask Waits For Your Approval And On Lets The Agent Use Them"));
         rows.add(scopeRow);
         rows.add(row("tool-summary", toolSummary));
         Set<String> listed = new LinkedHashSet<>();
         for (AgentPack pack : view.catalog().packs()) {
             listed.add(pack.id());
+            if (restricted && !ReSyncAgentScope.PACKS.packs().containsKey(pack.id())) continue;
             List<ToolRow> tools = toolsByPack.getOrDefault(pack.id(), List.of());
             boolean packMatch = query.isBlank() || (pack.title() + " " + pack.summary()).toLowerCase(Locale.ROOT).contains(query);
             List<ToolRow> matched = packMatch ? tools : tools.stream().filter(tool -> tool.matches(query)).toList();
@@ -781,13 +814,15 @@ public final class AgentSettingsController {
         }
         List<ToolRow> other = toolsByPack.entrySet().stream().filter(entry -> !listed.contains(entry.getKey()))
                 .flatMap(entry -> entry.getValue().stream()).filter(tool -> query.isBlank() || tool.matches(query)).toList();
-        if (!other.isEmpty()) {
+        if (!restricted && !other.isEmpty()) {
             rows.add(note("other-tools", "Other Tools", ""));
             other.forEach(tool -> rows.add(tool.row));
         }
-        rows.add(note("permissions-header", "Application Permissions", "Permissions Last For Your Current Session. Feature Choices And Approvals Still Apply"));
-        rows.addAll(globalGrantList);
-        rows.add(note("servers-header", "Servers", "Choose Which Servers The Agent Can Use. Open A Server To Review Its Features And Permissions"));
+        if (!restricted) {
+            rows.add(note("permissions-header", "Application Permissions", "Permissions Last For Your Current Session. Feature Choices And Approvals Still Apply"));
+            rows.addAll(globalGrantList);
+            rows.add(note("servers-header", "Servers", "Choose Which Servers The Agent Can Use. Open A Server To Review Its Features And Permissions"));
+        }
         if (serverList.isEmpty()) rows.add(note("servers-empty", query.isBlank() ? "No Servers Available" : "No Matching Servers", ""));
         else rows.addAll(serverList);
         replaceRows(access, rows);
@@ -1017,6 +1052,7 @@ public final class AgentSettingsController {
         List<PopupRow> local = new ArrayList<>();
         Set<String> keys = new LinkedHashSet<>();
         for (AgentConsent.Grant grant : consent.choices()) {
+            if (ReSyncAgentScope.restricted(chosenServer) && !grant.id().startsWith("resync.")) continue;
             if (!grant.global() && !localReady) continue;
             String targetId = grant.global() ? "" : chosenServer;
             String key = (grant.global() ? "application:" : "target:" + targetId + ":") + grant.id();
@@ -1183,6 +1219,7 @@ public final class AgentSettingsController {
         operate(() -> {
             AgentThread owner = requireSession();
             AgentThread.Settings current = owner.settings();
+            if (current.targets().stream().anyMatch(ReSyncAgentScope::restricted) && !ReSyncAgentScope.PACKS.packs().containsKey(pack)) return;
             AgentProfile profile = owner.snapshot().profile();
             AgentToggles sessionPacks = current.session();
             Map<String, AgentToggles> targetPacks = new LinkedHashMap<>(current.targetPacks());
@@ -1218,6 +1255,7 @@ public final class AgentSettingsController {
             AgentThread owner = requireSession();
             if (id.isBlank()) throw new IllegalStateException("Choose A Server");
             AgentThread.Settings current = owner.settings();
+            if (ReSyncAgentScope.restricted(id) || current.targets().stream().anyMatch(ReSyncAgentScope::restricted)) return;
             Set<String> selected = new LinkedHashSet<>(current.targets());
             Map<String, AgentToggles> targetPacks = new LinkedHashMap<>(current.targetPacks());
             if (enabled) {
@@ -1329,19 +1367,23 @@ public final class AgentSettingsController {
 
     private void openAdmitted(AgentClient owner, String serverId, AuthorityFence.Stamp origin) {
         AgentServerRegistry.Snapshot snapshot = owner.targets().snapshot();
+        boolean restricted = ReSyncAgentScope.restricted(serverId);
         Set<String> selected = snapshot.servers().stream().map(AgentServerRegistry.Server::id)
+                .filter(id -> restricted ? serverId.equals(id) : !ReSyncAgentScope.restricted(id))
                 .filter(id -> !(owner.access() instanceof AgentConsent consent) || consent.owns(id))
                 .collect(Collectors.toCollection(LinkedHashSet::new));
+        if (restricted && !selected.contains(serverId)) throw new IllegalStateException("Reconnect To The In-Game ReSync Server");
         if (selected.size() > 128) {
             if (!selected.contains(serverId)) throw new IllegalStateException("Open A Server Before Starting This Conversation");
             selected = Set.of(serverId);
         }
-        Map<String, AgentToggles> targetPacks = selected.stream().collect(Collectors.toUnmodifiableMap(id -> id, id -> AgentToggles.ready()));
+        AgentToggles packs = restricted ? ReSyncAgentScope.PACKS : AgentToggles.ready();
+        Map<String, AgentToggles> targetPacks = selected.stream().collect(Collectors.toUnmodifiableMap(id -> id, id -> packs));
         if (owner.targets().admission() != AgentServerRegistry.Admission.READY || !snapshot.revision().equals(owner.targets().snapshot().revision())) throw new IllegalStateException("Server Access Changed. Try Connecting Again");
         origin.requireCurrent();
         String id = "remotely-agent-" + UUID.randomUUID();
         AgentToggles product = readToggles("product");
-        AgentThread thread = owner.openSelected(id, product, AgentToggles.ready(), selected, targetPacks, serverId);
+        AgentThread thread = owner.openSelected(id, product, packs, selected, targetPacks, serverId);
         connectionAttempt = new ConnectionAttempt(owner, thread, -1);
     }
 

@@ -1,5 +1,6 @@
 package redxax.oxy.remotely.agent.ui;
 
+import redxax.oxy.remotely.agent.resync.ReSyncAgentScope;
 import redxax.oxy.remotely.data.flow.FlowManager;
 import redxax.oxy.remotely.data.flow.ReSyncResourceType;
 import restudio.resync.flow.resource.ResourceNames;
@@ -104,11 +105,6 @@ final class AgentDomainEmbeds {
     }
 
     Set<String> kinds() { return Set.copyOf(handlers.keySet()); }
-
-    static boolean reSync(String kind) {
-        ReSyncResourceType type = ReSyncResourceType.byTypeId(kind.replace('-', '_'));
-        return kind.equals("resync") || type != null && type.enabled() && type != ReSyncResourceType.PROJECT_METADATA;
-    }
 
     AgentEmbeds.Slot create(ReScreen screen, Instance.Binding binding, Instance instance, AgentEmbed embed) {
         Handler handler = handlers.get(embed.kind());
@@ -767,13 +763,13 @@ final class AgentDomainEmbeds {
     }
 
     static String reference(AgentEmbed embed, String status) {
-        if (!reSync(embed.kind())) return status;
+        if (!AgentEmbeds.reSync(embed.kind())) return status;
         String typeId = embed.kind().equals("resync") ? embed.attribute("type") : embed.kind().replace('-', '_');
         ReSyncResourceType type = ReSyncResourceType.byTypeId(typeId);
         FlowManager manager = FlowManager.getInstance();
         String id = embed.attribute("id");
         String name = id.isBlank() || typeId.isBlank() ? embed.label() : manager == null || embed.server().isBlank()
-            ? ResourceNames.empty().label(typeId, id) : manager.resourceName(embed.server(), typeId, id);
+            ? ResourceNames.empty().label(typeId, id) : manager.resourceName(ReSyncAgentScope.source(embed.server()), typeId, id);
         String reference = (type == null ? typeId : type.displayName()) + " · " + name;
         return reference + " · " + status;
     }
