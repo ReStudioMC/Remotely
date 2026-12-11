@@ -64,6 +64,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -158,9 +159,11 @@ public class GuiDesignerScreen extends StudioScreen implements DesktopWindowBeha
     private final Map<String, MinecraftAssetReference> materialTextureReferences = new HashMap<>();
     private MinecraftGameAssets materialTextureAssets;
     private long materialTextureRevision = Long.MIN_VALUE;
-    private final Map<Visual, MinecraftRenderItem> renderItems = new IdentityHashMap<>();
+    private final Map<Visual, SlotRenderItem> renderItems = new IdentityHashMap<>();
     private long renderItemsVersion = -1L;
     private final Set<Integer> dragPreviewSlots = new HashSet<>();
+
+    private record SlotRenderItem(ItemIconPreview.Stamp stamp, MinecraftRenderItem item) {}
 
     private ToggleWidget placeToggle;
     private ToggleWidget extendInventoryToggle;
@@ -2579,8 +2582,33 @@ public class GuiDesignerScreen extends StudioScreen implements DesktopWindowBeha
             renderItems.clear();
             renderItemsVersion = version;
         }
-        return renderItems.computeIfAbsent(visual, item ->
-            MinecraftGameItems.fromVisual(item.getMaterial(), 1, item.getName(), item.getLore(), item.getModelData()));
+        String material = visual.getMaterial().trim();
+        ItemIconPreview.Stamp stamp = ItemIconPreview.stamp(serverId, material);
+        SlotRenderItem resident = renderItems.get(visual);
+        if (resident != null && resident.stamp().equals(stamp)) return resident.item();
+        MinecraftRenderItem item = slotRenderItem(visual, ItemIconPreview.project(serverId, material));
+        renderItems.put(visual, new SlotRenderItem(stamp, item));
+        return item;
+    }
+
+    private static MinecraftRenderItem slotRenderItem(Visual visual, ItemIconPreview.Projection projection) {
+        MinecraftRenderItem base = projection.toRenderItem();
+        if (base == null) return null;
+        Integer modelData = visual.getModelData();
+        Map<String, Object> tag = base.tag();
+        Map<String, Double> predicates = base.predicates();
+        if (modelData != null) {
+            Map<String, Object> components = new LinkedHashMap<>(projection.preview().components());
+            components.remove("custom_model_data");
+            components.put("minecraft:custom_model_data", modelData);
+            tag = new LinkedHashMap<>(tag);
+            tag.put("components", components);
+            predicates = new LinkedHashMap<>(predicates);
+            predicates.putAll(MinecraftGameItems.readPredicates(tag));
+        }
+        List<String> lore = visual.getLore();
+        return new MinecraftRenderItem(base.id(), base.count(), visual.getName() == null ? base.name() : visual.getName(),
+            lore == null || lore.isEmpty() ? base.lore() : lore, modelData == null ? base.modelData() : modelData, tag, predicates);
     }
 
     private boolean shouldRenderAsTexture(Visual visual) {
@@ -2592,6 +2620,7 @@ public class GuiDesignerScreen extends StudioScreen implements DesktopWindowBeha
             return true;
         }
         String path = material.trim().replace('\\', '/');
+        if (path.startsWith("provider:") || path.startsWith("content:")) return false;
         if (path.contains(":")) {
             String[] parts = path.split(":", 2);
             path = parts.length > 1 ? parts[1] : "";
