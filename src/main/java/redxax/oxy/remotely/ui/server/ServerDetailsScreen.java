@@ -1094,6 +1094,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
             .onTabClosed(this::onTabClosed)
             .onTabsReordered(this::onTabsReordered)
             .onTabRenamed(this::onTabRenamed)
+            .onTabContextMenu(this::showTabContextMenu)
             .build();
 
         NewTerminalTargetProvider targetProvider = screenHost().newTerminalTargetProvider();
@@ -2170,6 +2171,15 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         });
         context.capabilityListener = listener;
         provider.addCapabilityListener(listener);
+    }
+
+    private void showTabContextMenu(TabsManager.Tab tab, ReMouseEvent event) {
+        tabs().menu(tab)
+            .closeActions()
+            .action("Close All Tabs", "close.png", () -> tabs().closeTabs(tabs().getTabView()), "Close All Tabs")
+            .separator()
+            .renameAction("Rename Tab", "edit.png", "Rename Tab")
+            .show(event.x(), event.y());
     }
 
     private void onTabRenamed(TabsManager.Tab tab){

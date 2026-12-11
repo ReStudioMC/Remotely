@@ -34,6 +34,7 @@ public final class RemotelyActivity extends Activity {
     private Async<List<Uri>> documentSelection;
     private FrameLayout content;
     private boolean immersiveWindow;
+    private int keyboardOverlap;
     private boolean resumed;
     private final OnBackInvokedCallback back = () -> {
         if (screen != null && application().acceptsInput(this)) {
@@ -55,8 +56,9 @@ public final class RemotelyActivity extends Activity {
         content.setOnApplyWindowInsetsListener((view, insets) -> {
             Insets keyboard = insets.getInsets(WindowInsets.Type.ime());
             Insets safe = immersiveWindow ? Insets.NONE : insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
-            view.setPadding(safe.left, safe.top, safe.right, Math.max(safe.bottom, keyboard.bottom));
-            if (screen != null) screen.setWallpaperTopInset(safe.top);
+            keyboardOverlap = Math.max(0, keyboard.bottom - safe.bottom);
+            view.setPadding(safe.left, safe.top, safe.right, safe.bottom + keyboardOverlap);
+            if (screen != null) screen.setViewportInsets(safe.top, keyboardOverlap);
             return WindowInsets.CONSUMED;
         });
         setContentView(content);
@@ -141,7 +143,7 @@ public final class RemotelyActivity extends Activity {
 
     void showScreen(AndroidReScreenView view) {
         screen = view;
-        view.setWallpaperTopInset(content.getPaddingTop());
+        view.setViewportInsets(content.getPaddingTop(), keyboardOverlap);
         content.removeAllViews();
         content.addView(view, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
         if (resumed) application().resume(this);
