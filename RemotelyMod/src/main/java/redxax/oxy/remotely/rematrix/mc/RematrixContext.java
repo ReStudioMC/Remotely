@@ -155,16 +155,19 @@ import redxax.oxy.remotely.rematrix.mc.MinecraftModelBackend.Submission;
 import redxax.restudio.Remodel.graphics.CaptureException;
 //#if MC >= 1.21.6
 import net.minecraft.client.renderer.entity.EntityRenderer;
-import net.minecraft.client.gui.navigation.ScreenRectangle;
 import org.joml.Matrix3x2f;
 import redxax.oxy.remotely.mixin.accessor.ModelGuiAccessor;
 //#else
 //$$ import redxax.oxy.remotely.mixin.accessor.ModelEntityAccessor;
 //$$ import com.mojang.blaze3d.platform.Lighting;
 //$$ import com.mojang.blaze3d.systems.RenderSystem;
+//$$ import org.joml.Matrix3x2f;
 //#if MC < 1.21.5
 //$$ import redxax.oxy.remotely.mixin.accessor.ModelLightAccessor;
 //#endif
+//#endif
+//#if MC >= 1.21.6
+import net.minecraft.client.gui.navigation.ScreenRectangle;
 //#endif
 import restudio.rescreen.game.MinecraftGameAssets;
 import restudio.rescreen.debug.DebugDrawStats;
@@ -180,6 +183,7 @@ import restudio.rescreen.game.tooltip.MinecraftTooltipLine;
 import restudio.rescreen.ui.core.ScreenManager;
 import redxax.restudio.Remodel.minecraft.MinecraftRenderItem;
 import restudio.rescreen.platform.ClipRect;
+import restudio.rescreen.platform.FadeMask;
 import restudio.rescreen.text.StyledText;
 import restudio.rescreen.render.TextRenderer;
 import restudio.rescreen.util.ResourceManager;
@@ -331,6 +335,42 @@ public final class RematrixContext implements ReContext {
         return graphics;
     }
 
+    public boolean supportsFadeLayer() {
+        //#if MC >= 1.20.1
+        return true;
+        //#else
+        //$$ return false;
+        //#endif
+    }
+
+    public void renderFaded(FadeMask mask, Runnable content) {
+        //#if MC >= 1.21.6
+        ScreenRectangle clip = guiClip();
+        if (clip == null || clip.width() == 0 || clip.height() == 0) {
+            content.run();
+            return;
+        }
+        var state = ((ModelGuiAccessor) graphics).remotely$modelState();
+        var fade = new MinecraftGuiFade(mask, new Matrix3x2f(graphics.pose()), clip);
+        fade.submit(state, true);
+        state.nextStratum();
+        restoreAfter(content, () -> {
+            state.nextStratum();
+            fade.submit(state, false);
+        });
+        //#elseif MC >= 1.20.1
+        //$$ var minecraft = Minecraft.getInstance();
+        //$$ var target = minecraft.getMainRenderTarget();
+        //$$ float scale = (float) minecraft.getWindow().getGuiScale();
+        //$$ var pose = graphics.pose().last().pose();
+        //$$ Matrix3x2f pixels = new Matrix3x2f().set(pose.m00() * scale, pose.m01() * scale, pose.m10() * scale,
+        //$$     pose.m11() * scale, pose.m30() * scale, pose.m31() * scale);
+        //$$ MinecraftLegacyFade.render(target, pixels, mask, graphics::flush, content);
+        //#else
+        //$$ content.run();
+        //#endif
+    }
+
     @Override public ModelStatus modelStatus() { return modelStatus; }
 
     @Override public void drawModel(ModelView view) { modelStatus = MinecraftModels.model(this, view).status(); }
@@ -356,19 +396,22 @@ public final class RematrixContext implements ReContext {
         //#endif
     }
 
+    //#if MC >= 1.21.6
+    private ScreenRectangle guiClip() {
+        ClipEntry entry = ((McScissorStack) scissors).clip;
+        if (entry == null) return null;
+        float[] scissor = entry.bounds;
+        int left = (int) Math.floor(alignedScissorEdge(scissor[0] * scissorScale));
+        int top = (int) Math.floor(alignedScissorEdge(scissor[1] * scissorScale));
+        int right = (int) Math.ceil(alignedScissorEdge((scissor[0] + scissor[2]) * scissorScale));
+        int bottom = (int) Math.ceil(alignedScissorEdge((scissor[1] + scissor[3]) * scissorScale));
+        return new ScreenRectangle(left, top, Math.max(0, right - left), Math.max(0, bottom - top));
+    }
+    //#endif
+
     void submitModel(MinecraftModelBackend backend, Submission submission, int x, int y, int z, int width, int height) {
         //#if MC >= 1.21.6
-        ScreenRectangle clip = null;
-        ClipEntry entry = ((McScissorStack) scissors).clip;
-        float[] scissor = entry == null ? null : entry.bounds;
-        if (scissor != null) {
-            int left = (int) Math.floor(alignedScissorEdge(scissor[0] * scissorScale));
-            int top = (int) Math.floor(alignedScissorEdge(scissor[1] * scissorScale));
-            int right = (int) Math.ceil(alignedScissorEdge((scissor[0] + scissor[2]) * scissorScale));
-            int bottom = (int) Math.ceil(alignedScissorEdge((scissor[1] + scissor[3]) * scissorScale));
-            clip = new ScreenRectangle(left, top, Math.max(0, right - left), Math.max(0, bottom - top));
-        }
-        RemodelRenderState state = new RemodelRenderState(backend, submission, new Matrix3x2f(graphics.pose()), clip, x, y, width, height);
+        RemodelRenderState state = new RemodelRenderState(backend, submission, new Matrix3x2f(graphics.pose()), guiClip(), x, y, width, height);
         //#if MC >= 26.1
         ((ModelGuiAccessor) graphics).remotely$modelState().addPicturesInPictureState(state);
         //#else

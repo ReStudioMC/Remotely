@@ -15,7 +15,7 @@ public final class ModelMixinPlugin implements IMixinConfigPlugin {
     @Override public List<String> getMixins() {
         if (MixinEnvironment.getCurrentEnvironment().getSide() != MixinEnvironment.Side.CLIENT) return List.of();
         //#if MC >= 1.21.6
-        return List.of("ModelGuiFrameMixin", "ModelGuiRendererMixin", "ModelGuiStateMixin", "accessor.ModelGuiAccessor");
+        return List.of("ModelGuiFrameMixin", "ModelGuiRendererMixin", "ModelGuiStateMixin", "accessor.ModelGuiAccessor", "GuiFadeRendererMixin");
         //#elseif MC < 1.21.5
         //$$ return List.of("ModelGuiFrameMixin", "ModelGlStateMixin", "accessor.ModelEntityAccessor", "accessor.ModelLightAccessor");
         //#else

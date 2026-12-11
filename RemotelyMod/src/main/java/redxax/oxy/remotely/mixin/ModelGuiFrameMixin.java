@@ -16,6 +16,9 @@ import org.spongepowered.asm.mixin.injection.Redirect;
 //$$ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 //#endif
 import redxax.oxy.remotely.rematrix.mc.MinecraftModels;
+//#if MC >= 1.20.1 && MC < 1.21.6
+//$$ import redxax.oxy.remotely.rematrix.mc.MinecraftLegacyFade;
+//#endif
 
 @Mixin(GameRenderer.class)
 public abstract class ModelGuiFrameMixin {
@@ -38,6 +41,13 @@ public abstract class ModelGuiFrameMixin {
     //$$ private void remotely$retireTextures(CallbackInfo callback) { MinecraftModels.endGuiFrame(); }
     //$$
     //$$ @Inject(method = "close", at = @At("HEAD"))
-    //$$ private void remotely$closeModels(CallbackInfo callback) { MinecraftModels.close(); }
+    //$$ private void remotely$closeModels(CallbackInfo callback) {
+    //#if MC >= 1.20.1
+    //$$     try { MinecraftModels.close(); }
+    //$$     finally { MinecraftLegacyFade.close(); }
+    //#else
+    //$$     MinecraftModels.close();
+    //#endif
+    //$$ }
     //#endif
 }
