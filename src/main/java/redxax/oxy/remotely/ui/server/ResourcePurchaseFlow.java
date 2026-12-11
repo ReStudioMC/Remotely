@@ -546,6 +546,7 @@ final class ResourcePurchaseFlow {
             this.label = label;
             this.divisor = divisor;
             slider = new DoubleSliderWidget.Builder().size((popupWidth - 28) * 3 / 5, 18).label("0").value(0)
+                    .standardDrag(true)
                     .onChange(this::slide).onTextCommit(this::enter)
                     .hint("Drag To Resize • Shift Drag For Single Steps • Double Click To Enter A Value").build();
             card = new MountableButtonWidget.Builder(label).iconPath(icon).addWidget(slider).build();
@@ -575,13 +576,13 @@ final class ResourcePurchaseFlow {
         }
 
         private void sync() {
-            slider.label = text;
             try {
                 BigInteger value = new BigInteger(raw());
-                slider.label = units(value.toString(), divisor);
+                slider.setLabel(units(value.toString(), divisor));
                 BigInteger steps = steps();
                 slider.setValue(steps.signum() <= 0 ? 0 : value.subtract(minimum).divide(step).doubleValue() / steps.doubleValue());
             } catch (IllegalArgumentException ignored) {
+                slider.setLabel(text);
             }
         }
 
@@ -634,7 +635,7 @@ final class ResourcePurchaseFlow {
         }
 
         private void active(boolean active) {
-            slider.active = active;
+            slider.setActive(active);
         }
     }
 
