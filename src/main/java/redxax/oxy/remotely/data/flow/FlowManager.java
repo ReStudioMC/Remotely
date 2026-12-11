@@ -1370,6 +1370,10 @@ public class FlowManager {
 
     public boolean hasNetworkReSyncSession(String serverId) { return connectionManager.hasNetworkSession(serverId); }
 
+    public ReSyncConnectionManager.LiveBridge liveBridge() { return closed ? null : connectionManager.liveBridge(); }
+
+    public void refreshLiveBridge() { if (!closed) connectionManager.refreshLiveBridge(); }
+
     public String reSyncTargetId(String serverId) { return connectionManager.targetId(serverId); }
 
     public Async<ReSyncConnectionManager.ProfileResolution> resolveReSyncProfile(String serverId, ClientServerView server) {
@@ -14588,6 +14592,16 @@ public class FlowManager {
     public long typedMembershipRevision(ServerConnectionToken token) {
         if (!isCurrentServerConnection(token)) throw new IllegalStateException("The ReSync Connection Changed");
         return projectMembershipRevisions.getOrDefault(token.serverId(), 0L);
+    }
+
+    public void ensureTypedMembership(ServerConnectionToken token) {
+        if (!isCurrentServerConnection(token) || !hasCoreGraphListener(token.source())) return;
+        runIfCurrentServerConnection(token, () -> {
+            if (!synchronizeAuthorityEpoch(token.serverId())) return;
+            for (ReSyncResourceType type : ReSyncResourceType.values()) {
+                if (type.enabled()) token.source().ensureResourceList(type);
+            }
+        });
     }
 
     public void requestTypedMembership(ServerConnectionToken token, ReSyncResourceType type, boolean refresh) {

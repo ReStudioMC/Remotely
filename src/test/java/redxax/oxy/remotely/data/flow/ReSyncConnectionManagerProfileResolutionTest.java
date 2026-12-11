@@ -3,6 +3,8 @@ package redxax.oxy.remotely.data.flow;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import restudio.resync.flow.identity.ServerId;
 import redxax.oxy.remotely.RemotelyServerApi;
 import restudio.rescreen.platform.Clock;
 import redxax.oxy.remotely.util.DesktopTaskIdentities;
@@ -21,6 +23,7 @@ import restudio.rebase.restudio.api.models.ServerModels.ClientServerView;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
@@ -441,6 +444,45 @@ class ReSyncConnectionManagerProfileResolutionTest {
             assertFalse(manager.withCurrentFlowClientNow(instance.getInstanceId(), owner, ignored -> { }));
         } finally {
             recheck.complete(false);
+            manager.shutdownAll();
+        }
+    }
+
+    @Test
+    void liveBridgeFindsOnlyTheMatchingLocalServerBeforeAnyProfileWasOpened(@TempDir Path root) throws Exception {
+        String serverId = UUID.randomUUID().toString();
+        Instance local = new Instance("P.26.2", "26.2", root.toString());
+        Path plugin = Files.createDirectories(root.resolve("plugins/ReSync"));
+        Files.writeString(plugin.resolve("server-id"), serverId + "\n");
+        var inventory = new AtomicReference<>(List.of(local));
+        var manager = new ReSyncConnectionManager(null, null) {
+            @Override String bridgeTarget(String id) { return DesktopReSyncLocalInstances.bridgeTarget(inventory.get(), id); }
+        };
+        var transport = new ScriptedReSyncTransport() {
+            @Override public Optional<ServerId> peerServerId() { return Optional.of(ServerId.parseCanonicalText(serverId)); }
+        };
+        try {
+            ReSyncFlowClient bridge = manager.activateLiveSession(new ReSyncLiveServerSession(serverId, "Live Server", transport));
+            assertNotNull(bridge);
+            Method invalidate = ReSyncConnectionManager.class.getDeclaredMethod("invalidateProfileSources");
+            invalidate.setAccessible(true);
+            for (int pass = 0; pass < 2; pass++) {
+                if (pass == 1) invalidate.invoke(manager);
+                assertTimeoutPreemptively(Duration.ofSeconds(3), () -> {
+                    while (!local.getInstanceId().equals(manager.targetId(serverId))) Thread.sleep(5);
+                });
+                assertSame(bridge, manager.getFlowClient(local.getInstanceId()));
+            }
+            Instance copy = new Instance("Copy", "26.2", root.toString());
+            inventory.set(List.of(local, copy));
+            invalidate.invoke(manager);
+            assertTimeoutPreemptively(Duration.ofSeconds(3), () -> {
+                while (manager.liveBridge().resolving()) Thread.sleep(5);
+            });
+            assertEquals(serverId, manager.targetId(serverId));
+            assertNull(manager.getFlowClient(local.getInstanceId()));
+            assertSame(bridge, manager.getFlowClient(serverId));
+        } finally {
             manager.shutdownAll();
         }
     }

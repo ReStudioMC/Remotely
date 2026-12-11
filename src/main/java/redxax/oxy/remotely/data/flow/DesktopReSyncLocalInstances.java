@@ -1,6 +1,9 @@
 package redxax.oxy.remotely.data.flow;
 
+import redxax.oxy.remotely.RemotelyClient;
+import redxax.oxy.remotely.host.DesktopServerHost;
 import restudio.rebase.Rebase;
+import restudio.rebase.backend.impl.ReStudioBackend;
 import restudio.rebase.backend.BackendConfig;
 import restudio.rebase.backend.FileSystemProvider;
 import restudio.rebase.backend.RemoteFileSystemProvider;
@@ -16,6 +19,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 
 public final class DesktopReSyncLocalInstances {
@@ -63,6 +67,60 @@ public final class DesktopReSyncLocalInstances {
         List<Instance> result = new ArrayList<>(manager.getLocalInstances());
         for (var host : manager.getRemoteHosts()) result.addAll(manager.getRemoteInstances(host));
         return result;
+    }
+
+    static String bridgeTarget(List<Instance> instances, String serverId) {
+        String match = "";
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(6);
+        List<CompletableFuture<String>> reads = new ArrayList<>();
+        for (Instance instance : instances.stream().distinct().toList()) {
+            if (instance == null || !instance.isServer() || instance.isTemporary()) continue;
+            try {
+                BackendConfig config = instance.getBackendConfig();
+                String path = instance.getPath();
+                if (config == null || config.type == null || config.type.isBlank() || "LOCAL".equalsIgnoreCase(config.type)) {
+                    if (path == null || path.isBlank()) continue;
+                    Path identity = Path.of(path).resolve("plugins/ReSync/server-id");
+                    if (!Files.isRegularFile(identity) || Files.size(identity) > 256 || !serverId.equalsIgnoreCase(Files.readString(identity).trim())) continue;
+                    if (!match.isEmpty() && !match.equals(instance.getInstanceId())) return "";
+                    match = instance.getInstanceId();
+                    if (match == null || match.isBlank()) return "";
+                } else {
+                    ServerBackend backend = instance.currentBackend();
+                    if (backend == null || !(backend instanceof ReStudioBackend) && !backend.isConnected()) continue;
+                    FileSystemProvider files = backend.getFileSystem();
+                    if (files == null || !(backend instanceof ReStudioBackend) && !files.supportsBoundedRead()) continue;
+                    String target = backend instanceof ReStudioBackend hosted ? hosted.getServerId() : instance.getInstanceId();
+                    Path root = backend instanceof ReStudioBackend ? Path.of("") : Path.of(path);
+                    Runnable current = files.captureFileView();
+                    Path identity = root.resolve("plugins/ReSync/server-id");
+                    CompletableFuture<String> read = backend instanceof ReStudioBackend ? files.read(identity)
+                        : files.readBounded(identity, 256).thenApply(value -> value.truncated() ? "" : value.text());
+                    reads.add(read.thenApply(value -> {
+                        current.run();
+                        return instance.currentBackend() == backend && value.length() <= 256 && serverId.equalsIgnoreCase(value.trim()) ? target : "";
+                    }).exceptionally(ignored -> ""));
+                }
+            } catch (IOException | RuntimeException unavailable) {
+                continue;
+            }
+        }
+        try {
+            CompletableFuture.allOf(reads.toArray(CompletableFuture[]::new)).get(Math.max(1, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            return "";
+        } catch (Exception unavailable) {
+            reads.forEach(read -> read.cancel(false));
+            return "";
+        }
+        for (var read : reads) {
+            String target = read.getNow("");
+            if (target == null || target.isBlank()) continue;
+            if (!match.isEmpty() && !match.equals(target)) return "";
+            match = target;
+        }
+        return match;
     }
 
     public static void install() {
@@ -126,6 +184,18 @@ public final class DesktopReSyncLocalInstances {
                 } catch (RuntimeException ignored) {
                 }
                 return null;
+            }
+
+            @Override
+            public String bridgeTarget(String serverId) {
+                if (!(manager() instanceof InstanceManager)) return "";
+                List<Instance> candidates = instances();
+                RemotelyClient client = RemotelyClient.INSTANCE;
+                if (client != null && client.getHost().serverScreenHost(client) instanceof DesktopServerHost host) {
+                    if (host.restudioInventory() == null) host.restudioServers();
+                    candidates.addAll(host.restudioInstances());
+                }
+                return DesktopReSyncLocalInstances.bridgeTarget(candidates, serverId);
             }
 
             @Override

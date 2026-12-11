@@ -86,6 +86,9 @@ public class ReSyncConnectionManager {
     private OwnerLifecycle ownerLifecycle = OwnerLifecycle.NONE;
     private volatile Consumer<String> connectionListener = serverId -> {};
     private volatile Consumer<String> disconnectListener = serverId -> {};
+    public record LiveBridge(String serverId, long generation, String targetId, boolean resolving) {}
+
+    private volatile LiveBridge liveBridge;
     private volatile boolean profileResolutionClosed;
     private volatile boolean connectionLifecycleClosed;
     private volatile boolean connectionLifecycleAbort;
@@ -474,19 +477,28 @@ public class ReSyncConnectionManager {
     }
 
     String connectionKey(String serverId) {
+        LiveBridge bridge = liveBridge;
+        if (bridge != null && !bridge.targetId().isEmpty() && bridge.targetId().equals(serverId)) return bridge.serverId();
         return serverId == null ? null : profileConnectionKeys.getOrDefault(serverId, serverId);
     }
 
     public String targetId(String serverId) {
         if (serverId == null || serverId.isBlank()) return serverId;
         synchronized (profileResolutionLock) {
-            CachedProfileResolution cached = profileResolutionCache.get(serverId);
-            if (cached == null || staleProfileAliases.contains(serverId) || !cached.resolution().available()
-                || !cached.resolution().serverId().equals(connectionKey(serverId))
-                || cached.target().instanceId().isBlank()) {
-                return serverId;
+            if (staleProfileAliases.contains(serverId)) return serverId;
+            String canonical = connectionKey(serverId);
+            LiveBridge bridge = liveBridge;
+            if (bridge != null && bridge.serverId().equals(canonical)) return bridge.targetId().isEmpty() ? canonical : bridge.targetId();
+            OwnedFlowClient owner = flowClients.get(canonical);
+            if (owner != null && !ownerRouteCurrent(owner)) return serverId;
+            ProfileTarget source = owner == null ? null : owner.profileSource;
+            if (source == null) {
+                CachedProfileResolution cached = profileResolutionCache.get(canonical);
+                if (cached == null || !cached.resolution().available() || !canonical.equals(cached.resolution().serverId())) return serverId;
+                source = cached.target();
             }
-            return cached.target().instanceId();
+            String target = source.instanceId();
+            return !target.isBlank() && !staleProfileAliases.contains(target) && canonical.equals(connectionKey(target)) ? target : serverId;
         }
     }
 
@@ -1410,6 +1422,7 @@ public class ReSyncConnectionManager {
                     owner.client.admitCatalogOwner(owner.generation);
                     ownerLifecycle.admitted(owner.client, owner.generation);
                     owner.admitted = true;
+                    discoverBridgeTarget(serverId, owner);
                 }
                 admitted[0] = true;
             }
@@ -1421,11 +1434,72 @@ public class ReSyncConnectionManager {
         if (owner == null) return;
         synchronized (owner.lifecycleLock) {
             owner.admitted = false;
+            synchronized (profileResolutionLock) {
+                if (liveBridge != null && liveBridge.generation() == owner.generation) liveBridge = null;
+            }
             owner.client.retireCatalogOwner(owner.generation);
             if (owner.retired) return;
             ownerLifecycle.retired(owner.client, owner.generation);
             owner.retired = true;
         }
+    }
+
+    public LiveBridge liveBridge() {
+        LiveBridge bridge = liveBridge;
+        if (bridge == null) return null;
+        OwnedFlowClient owner = flowClients.get(bridge.serverId());
+        return owner != null && owner.generation == bridge.generation() && liveRouteAvailable(owner)
+            && getFlowClient(bridge.serverId()) == owner.client ? bridge : null;
+    }
+
+    void refreshLiveBridge() {
+        LiveBridge bridge = liveBridge();
+        if (bridge == null) return;
+        OwnedFlowClient owner = flowClients.get(bridge.serverId());
+        if (owner != null && owner.generation == bridge.generation()) discoverBridgeTarget(bridge.serverId(), owner);
+    }
+
+    private void discoverBridgeTarget(String serverId, OwnedFlowClient owner) {
+        if (owner.callbackTransport == null || networkClients.containsKey(owner.callbackTransport)
+            || owner.callbackTransport.peerServerId().filter(id -> serverId.equals(id.canonicalText())).isEmpty()) return;
+        LiveBridge lookup = new LiveBridge(serverId, owner.generation, "", true);
+        synchronized (profileResolutionLock) {
+            if (getFlowClient(serverId) != owner.client) return;
+            liveBridge = lookup;
+        }
+        try {
+            profileResolutionExecutor.submit(() -> {
+                if (liveBridge != lookup) return;
+                String target = bridgeTarget(serverId);
+                synchronized (profileResolutionLock) {
+                    if (liveBridge != lookup || getFlowClient(serverId) != owner.client) return;
+                    if (!target.isBlank() && !target.equals(serverId)) {
+                        String prior = connectionKey(target);
+                        if (!serverId.equals(prior) && flowClients.containsKey(prior)) target = "";
+                        else if (staleProfileAliases.remove(target)) {
+                            profileConnectionKeys.remove(target);
+                            profileResolutionCache.remove(target);
+                            flowProfiles.remove(target);
+                        }
+                    }
+                    liveBridge = new LiveBridge(serverId, owner.generation, target, false);
+                }
+            }).whenComplete((ignored, failure) -> {
+                if (failure != null) finishBridgeLookup(lookup);
+            });
+        } catch (IllegalStateException unavailable) {
+            finishBridgeLookup(lookup);
+        }
+    }
+
+    private void finishBridgeLookup(LiveBridge lookup) {
+        synchronized (profileResolutionLock) {
+            if (liveBridge == lookup) liveBridge = new LiveBridge(lookup.serverId(), lookup.generation(), "", false);
+        }
+    }
+
+    String bridgeTarget(String serverId) {
+        return ReSyncLocalInstances.access.bridgeTarget(serverId);
     }
 
     private void notifyConnected(String serverId, OwnedFlowClient owner) {
@@ -2704,12 +2778,12 @@ public class ReSyncConnectionManager {
             return;
         }
         long now = System.nanoTime();
-        profileResolutionCache.entrySet().removeIf(entry -> entry.getValue().expiresAt() <= now);
+        profileResolutionCache.entrySet().removeIf(entry -> entry.getValue().expiresAt() <= now && !flowClients.containsKey(entry.getKey()));
         while (profileResolutionCache.size() > PROFILE_CACHE_CAPACITY) {
             String oldestServerId = null;
             long oldestExpiry = Long.MAX_VALUE;
             for (Map.Entry<String, CachedProfileResolution> entry : profileResolutionCache.entrySet()) {
-                if (entry.getValue().expiresAt() < oldestExpiry) {
+                if (entry.getValue().expiresAt() < oldestExpiry && !flowClients.containsKey(entry.getKey())) {
                     oldestServerId = entry.getKey();
                     oldestExpiry = entry.getValue().expiresAt();
                 }
@@ -2797,6 +2871,7 @@ public class ReSyncConnectionManager {
             completeProfileFlight(flight, "ReSyncProfileChanged");
         });
         refresh.forEach((serverId, owner) -> resolveAndStoreProfile(serverId, null, owner));
+        refreshLiveBridge();
     }
 
     private void shutdownProfileResolution() {

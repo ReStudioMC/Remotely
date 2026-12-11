@@ -20,6 +20,8 @@ public final class ReSyncLocalInstances {
 
         Object find(String serverId, ClientServerView server);
 
+        default String bridgeTarget(String serverId) { return ""; }
+
         String instanceId(Object instance);
 
         String instanceName(Object instance);

@@ -58,9 +58,11 @@ final class FlowManagerTypedMembershipProjectionTest {
         String exists = methodBody(source, "private boolean creationResourceExists(");
         String hydrate = methodBody(source, "private void hydrateProjectMetadata(String serverId, ReSyncProjectMetadata metadata)");
         String projectResources = methodBody(source, "public List<ReSyncProjectMetadata.ResourceEntry> getProjectResources(String serverId)");
+        String projectView = methodBody(source, "private ProjectResourcesView projectResourcesView(String serverId)");
         String projectStamp = methodBody(source, "public long projectMetadataStamp(String serverId)");
         String membershipPublication = methodBody(source, "private void publishTypedMembership(");
         String refresh = methodBody(source, "void refreshStudioWorkspace(String serverId, boolean rebuildContentBrowser)");
+        String publication = methodBody(source, "private void refreshStudioWorkspaceNow(");
         String reconnect = methodBody(source, "private void rehydrateRetainedCoreGraphSessions(");
 
         assertFalse(begin.contains("getProjectResource"));
@@ -69,12 +71,15 @@ final class FlowManagerTypedMembershipProjectionTest {
         assertTrue(exists.contains("guiStore.getFromCache(serverId, id) != null"));
         assertTrue(exists.contains("store != null && store.getFromCache(serverId, id) != null"));
         assertFalse(hydrate.contains("applyTypedMembershipProjection"));
-        assertTrue(projectResources.contains("deriveProjectResources(currentProjectMetadataSnapshot(serverId), snapshotTypedResourceMembership(serverId))"));
+        assertTrue(projectResources.contains("projectResourcesView(serverId)"));
+        assertTrue(projectView.contains("currentProjectMetadataSnapshot(actualServerId)"));
+        assertTrue(projectView.contains("deriveProjectResources(metadata, snapshotTypedResourceMembership(actualServerId))"));
         assertFalse(projectStamp.contains("snapshotTypedResourceMembership"));
         assertTrue(projectStamp.contains("projectMembershipRevisions.getOrDefault(actualServerId, 0L)"));
         assertTrue(membershipPublication.contains("advanceProjectMembershipRevision(token.serverId())"));
-        assertTrue(refresh.indexOf("rehydrateRetainedCoreGraphSessions(serverId)")
-            < refresh.indexOf("scheduleStudioWorkspaceRefresh(serverId, rebuildContentBrowser, true)"));
+        assertTrue(refresh.contains("scheduleStudioWorkspaceRefresh(serverId, rebuildContentBrowser, true)"));
+        int rehydrate = publication.indexOf("rehydrateRetainedCoreGraphSessions(serverId)");
+        assertTrue(rehydrate >= 0 && rehydrate < publication.indexOf("refreshOpenStudioWorkspace(serverId,"));
         assertTrue(reconnect.contains("currentCoreGraphOwnerToken(serverId, source)"));
         assertTrue(reconnect.contains("isCurrentServerConnection(connectionToken)"));
         assertTrue(reconnect.contains("ownsCoreGraphOwnerToken(ownerToken)"));
