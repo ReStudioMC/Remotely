@@ -37,6 +37,7 @@ import restudio.rebase.restudio.api.models.ServerModels;
 import restudio.rebase.resource.ResourcePoolModels;
 import restudio.rebase.instance.InstanceState;
 import restudio.rebase.health.ServerHealth;
+import restudio.rebase.ui.screens.resources.PackDownloadsWidget;
 import restudio.rebase.ui.screens.resources.ResourceContainer;
 import restudio.rebase.ui.screens.resources.ResourceContainerProvider;
 import restudio.rebase.ui.widgets.LifecycleButtonWidget;
@@ -744,7 +745,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         tabs().builder().position(5, 35).size(width - 10, 18).allowAdd(false).allowClose(false).allowReorder(false).allowRename(false).build();
         Container terminal = terminalContainer(0);
         packTerminal = ServerTerminal.installLog(5, 60, width - 10, Math.max(1, height - 65));
-        packDownloads = new PackDownloadsWidget();
+        packDownloads = new PackDownloadsWidget(InstanceResourceWidget::download);
         TabContext context = new TabContext(null, pendingPack);
         context.mainContainer = terminal;
         context.addView(packDownloads, "download.png", "Downloads", null);
