@@ -403,7 +403,9 @@ class ReSyncConnectionManagerProfileResolutionTest {
         TestBackend backend = new TestBackend(CompletableFuture.completedFuture(true),
             "port=8765\napi-key=retained-source-key");
         TestInstance instance = new TestInstance("profile:retained-source", "retained-backend", "10.0.0.14", backend);
-        TestConnectionManager manager = new TestConnectionManager(new AtomicReference<>(instance));
+        AtomicReference<Instance> current = new AtomicReference<>(instance);
+        TestConnectionManager manager = new TestConnectionManager(current);
+        CompletableFuture<Boolean> recheck = new CompletableFuture<>();
         try {
             ReSyncConnectionManager.ProfileResolution initial =
                 manager.resolveAndStoreProfile(instance.getInstanceId(), null).join();
@@ -412,10 +414,17 @@ class ReSyncConnectionManagerProfileResolutionTest {
 
             Method invalidate = ReSyncConnectionManager.class.getDeclaredMethod("invalidateProfileSources");
             invalidate.setAccessible(true);
+            backend.exists.set(recheck);
             invalidate.invoke(manager);
+            Async<ReSyncConnectionManager.ProfileResolution> checking = manager.resolveAndStoreProfile(initial.serverId(), null);
+            assertFalse(checking.isDone());
+            assertSame(owner, manager.getFlowClient(instance.getInstanceId()));
+            assertSame(owner, manager.getFlowClient(instance.backendIdentifier()));
+            assertSame(initial.profile(), manager.getProfile(initial.serverId()));
+            assertTrue(manager.withCurrentFlowClientNow(initial.serverId(), owner, ignored -> { }));
+            recheck.complete(true);
 
-            ReSyncConnectionManager.ProfileResolution refreshed =
-                manager.resolveAndStoreProfile(initial.serverId(), null).join();
+            ReSyncConnectionManager.ProfileResolution refreshed = checking.join();
             ReSyncFlowClient retained = ensureWithoutConnecting(manager, initial.serverId(), refreshed.profile());
 
             assertTrue(refreshed.available());
@@ -425,7 +434,13 @@ class ReSyncConnectionManagerProfileResolutionTest {
             assertTrue(backend.existsCalls.get() > initialReads);
             assertSame(owner, retained);
             assertSame(owner, manager.getFlowClient(initial.serverId()));
+
+            current.set(null);
+            invalidate.invoke(manager);
+            assertNull(manager.getFlowClient(initial.serverId()));
+            assertFalse(manager.withCurrentFlowClientNow(instance.getInstanceId(), owner, ignored -> { }));
         } finally {
+            recheck.complete(false);
             manager.shutdownAll();
         }
     }
@@ -644,11 +659,13 @@ class ReSyncConnectionManagerProfileResolutionTest {
         private final AtomicBoolean connected = new AtomicBoolean();
         private final AtomicReference<String> connectThread = new AtomicReference<>();
         private final AtomicInteger existsCalls = new AtomicInteger();
+        private final AtomicReference<CompletableFuture<Boolean>> exists;
         private final CountDownLatch existsCalled = new CountDownLatch(1);
         private final String serverId = UUID.randomUUID().toString();
         private final FileSystemProvider fileSystem;
 
         private TestBackend(CompletableFuture<Boolean> exists, String content) {
+            this.exists = new AtomicReference<>(exists);
             fileSystem = (FileSystemProvider) Proxy.newProxyInstance(FileSystemProvider.class.getClassLoader(),
                 new Class<?>[]{FileSystemProvider.class}, (proxy, method, args) -> switch (method.getName()) {
                     case "captureFileView" -> (Runnable) () -> { };
@@ -659,7 +676,7 @@ class ReSyncConnectionManagerProfileResolutionTest {
                         }
                         existsCalls.incrementAndGet();
                         existsCalled.countDown();
-                        yield exists;
+                        yield this.exists.get();
                     }
                     case "read" -> CompletableFuture.completedFuture(String.valueOf(args[0]).endsWith("server-id")
                         ? serverId : content);

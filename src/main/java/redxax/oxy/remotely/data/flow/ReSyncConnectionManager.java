@@ -21,6 +21,7 @@ import restudio.rescreen.util.NotificationDetails;
 import restudio.resync.flow.identity.ServerId;
 
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -64,7 +65,6 @@ public class ReSyncConnectionManager {
     private final Map<String, ReSyncConnectionProfile> flowProfiles = BrowserSafeState.map();
     private final Map<String, String> profileConnectionKeys = BrowserSafeState.map();
     private final Set<String> staleProfileAliases = BrowserSafeState.set();
-    private final Set<String> profileOwnerRefreshRequired = BrowserSafeState.set();
     private final Map<String, RetirementProgress> pendingRetirements = BrowserSafeState.map();
     private final Object profileResolutionLock = new Object();
     private final Map<String, CachedProfileResolution> profileResolutionCache = BrowserSafeState.map();
@@ -126,6 +126,8 @@ public class ReSyncConnectionManager {
         private final long generation;
         private final ReSyncFrameTransport callbackTransport;
         private ReSyncFrameTransportFactory profileTransport;
+        private volatile ProfileTarget profileSource;
+        private volatile boolean profileChanged;
         private final Object leaseMonitor = new Object();
         private final Object lifecycleLock = new Object();
         private volatile boolean admitted;
@@ -213,6 +215,10 @@ public class ReSyncConnectionManager {
     private record ProfileTarget(String serverId, List<String> aliases, Object instance, String instanceId,
                                  String path, Object backendConfig, String backendType, String backendHost,
                                  Map<String, String> backendCredentials, boolean apiManaged, boolean resolved) {
+        private ProfileTarget withoutAlias(String alias) {
+            return new ProfileTarget(serverId, aliases.stream().filter(value -> !alias.equals(value)).toList(), instance,
+                instanceId, path, backendConfig, backendType, backendHost, backendCredentials, apiManaged, resolved);
+        }
     }
 
     private record ProfileRead(ReSyncConnectionProfile profile, String issue, boolean found) {
@@ -233,15 +239,22 @@ public class ReSyncConnectionManager {
         private volatile Async<Void> task;
         private volatile TaskScheduler.ScheduledTask timeout;
         private volatile Object taskThread;
+        private final boolean refresh;
+        private boolean refreshAgain;
 
         private ProfileFlight(ProfileTarget target, List<String> lookupAliases, CachedProfileResolution candidate,
-                              String expectedOwnerKey, OwnedFlowClient expectedOwner, long generation) {
+                              String expectedOwnerKey, OwnedFlowClient expectedOwner, long generation, boolean refresh) {
             this.target = target;
+            this.refresh = refresh;
             this.lookupAliases = lookupAliases;
             this.candidate = candidate;
             this.expectedOwnerKey = expectedOwnerKey;
             this.expectedOwner = expectedOwner;
             this.generation = generation;
+        }
+
+        private boolean retainProfile() {
+            return expectedOwner != null && expectedOwner.profileSource != null && ownerRouteCurrent(expectedOwner);
         }
     }
 
@@ -827,7 +840,6 @@ public class ReSyncConnectionManager {
                         unpublished = null;
                         removeProfileIfSame(serverId, displacedProfile);
                         staleProfileAliases.remove(serverId);
-                        profileOwnerRefreshRequired.remove(serverId);
                         traceOwnerLifecycle(serverId, "connection_owner_published", owner, "live_session_owner_current");
                     }
                 }
@@ -905,7 +917,7 @@ public class ReSyncConnectionManager {
             if (profile != null) {
                 flowProfiles.put(serverId, profile);
             }
-            if (owner != null && profile != null && (profileOwnerRefreshRequired.contains(serverId) || !matchesProfile(owner, profile))) {
+            if (owner != null && profile != null && !matchesProfile(owner, profile)) {
                 requireNoCurrentThreadLease();
                 scheduleProfileReplacement(serverId, owner, profile, errorMode, connectIfNeeded);
                 return null;
@@ -917,7 +929,6 @@ public class ReSyncConnectionManager {
                     unpublished = flowClient;
                     connectClaim = null;
                 } else {
-                    profileOwnerRefreshRequired.remove(serverId);
                     connectClaim = connectIfNeeded ? claimConnect(owner) : null;
                 }
             } else {
@@ -968,7 +979,7 @@ public class ReSyncConnectionManager {
 
     private OwnedFlowClient publishOwner(String serverId, ReSyncFlowClient flowClient, ErrorMode errorMode, ReSyncConnectionProfile profile) {
         OwnedFlowClient owner = prepareOwner(serverId, flowClient, errorMode, null);
-        owner.profileTransport = profile == null ? null : profile.transport();
+        bindProfile(serverId, owner, profile);
         synchronized (connectionLifecycleAdmission) {
             if (connectionLifecycleClosed) {
                 traceOwnerLifecycle(serverId, "connection_owner_publication_rejected", owner, "lifecycle_closed");
@@ -980,12 +991,21 @@ public class ReSyncConnectionManager {
         }
     }
 
+    private void bindProfile(String serverId, OwnedFlowClient owner, ReSyncConnectionProfile profile) {
+        if (profile == null) return;
+        owner.profileTransport = profile.transport();
+        CachedProfileResolution cached = profileResolutionCache.get(serverId);
+        if (cached != null && cached.target().instance() != null && !cached.target().apiManaged()
+            && profile.equals(cached.resolution().profile())) owner.profileSource = cached.target();
+    }
+
     private boolean matchesProfile(OwnedFlowClient owner, ReSyncConnectionProfile profile) {
-        return Objects.equals(owner.profileTransport, profile.transport()) && owner.client.matchesDirectProfile(profile.wsUrl(), profile.apiKey());
+        return !owner.profileChanged && Objects.equals(owner.profileTransport, profile.transport())
+            && owner.client.matchesDirectProfile(profile.wsUrl(), profile.apiKey());
     }
 
     private static boolean ownerRouteCurrent(OwnedFlowClient owner) {
-        return owner.profileTransport == null || owner.profileTransport.current();
+        return !owner.profileChanged && (owner.profileTransport == null || owner.profileTransport.current());
     }
 
     private static boolean liveRouteAvailable(OwnedFlowClient owner) {
@@ -1124,7 +1144,7 @@ public class ReSyncConnectionManager {
                 callbackTransport = null;
             }
             published = prepareOwner(replacement.serverId(), flowClient, replacement.errorMode(), callbackTransport);
-            if (replacement.profile() != null) published.profileTransport = replacement.profile().transport();
+            bindProfile(replacement.serverId(), published, replacement.profile());
             synchronized (connectionLifecycleAdmission) {
                 if (connectionLifecycleClosed || !isCurrentProfileReplacement(replacement) || !isReplacementSourceCurrent(replacement)) {
                     unpublished = flowClient;
@@ -1133,7 +1153,6 @@ public class ReSyncConnectionManager {
                     flowClients.put(replacement.serverId(), published);
                     if (replacement.apiKey() != null) networkClients.put(callbackTransport, published);
                     if (replacement.liveSession() != null) staleProfileAliases.remove(replacement.serverId());
-                    profileOwnerRefreshRequired.remove(replacement.serverId());
                     traceOwnerLifecycle(replacement.serverId(), "connection_owner_published", published,
                         replacement.liveSession() == null ? "profile_replacement_current" : "live_replacement_current");
                 }
@@ -2011,7 +2030,6 @@ public class ReSyncConnectionManager {
             }
             pendingRetirements.remove(serverId);
             flowProfiles.remove(serverId);
-            profileOwnerRefreshRequired.remove(serverId);
             OwnershipLock ownership = connectionOwnershipLocks.remove(serverId);
             if (ownership != null && ownership.lock.tryLock()) {
                 try {
@@ -2026,7 +2044,6 @@ public class ReSyncConnectionManager {
         networkClients.clear();
         pendingRetirements.clear();
         flowProfiles.clear();
-        profileOwnerRefreshRequired.clear();
         connectionOwnershipLocks.clear();
     }
 
@@ -2110,6 +2127,10 @@ public class ReSyncConnectionManager {
     }
 
     public Async<ProfileResolution> resolveAndStoreProfile(String serverId, ClientServerView server) {
+        return resolveAndStoreProfile(serverId, server, null);
+    }
+
+    private Async<ProfileResolution> resolveAndStoreProfile(String serverId, ClientServerView server, OwnedFlowClient refresh) {
         ProfileTarget target = captureProfileRequest(serverId, server);
         if (target.serverId() == null || target.serverId().isBlank()) {
             return Async.completed(new ProfileResolution("", "", 0L, null, "ServerIdMissing"));
@@ -2117,8 +2138,14 @@ public class ReSyncConnectionManager {
         ProfileFlight flight;
         LinkedHashSet<ProfileFlight> displacedFlights = new LinkedHashSet<>();
         synchronized (profileResolutionLock) {
+            if (refresh != null && (flowClients.get(serverId) != refresh || !ownerRouteCurrent(refresh)
+                || pendingRetirements.containsKey(serverId) || pendingProfileReplacements.containsKey(serverId))) {
+                return Async.completed(new ProfileResolution(serverId, "", 0L, null, "ReSyncProfileChanged"));
+            }
             CachedProfileResolution candidate = profileResolutionCache.get(target.serverId());
             LinkedHashSet<String> lookupAliases = new LinkedHashSet<>(target.aliases());
+            String canonical = connectionKey(target.serverId());
+            if (!target.apiManaged() && flowClients.containsKey(canonical)) lookupAliases.add(canonical);
             if (candidate != null && sameProfileLookup(candidate.target(), target)) {
                 lookupAliases.addAll(candidate.target().aliases());
             }
@@ -2126,6 +2153,7 @@ public class ReSyncConnectionManager {
             ProfileFlight current = admittedAliases.stream().map(profileFlights::get)
                 .filter(existing -> existing != null).findFirst().orElse(null);
             if (current != null && sameProfileRequest(current.target, target)) {
+                if (refresh != null && current.expectedOwner == refresh) current.refreshAgain = true;
                 return current.completion;
             }
             if (profileResolutionClosed) {
@@ -2133,14 +2161,16 @@ public class ReSyncConnectionManager {
                     0L, null, "ReSyncProfileResolutionClosed"));
             }
             long generation = nextProfileResolutionGeneration.incrementAndGet();
-            String expectedOwnerKey = admittedAliases.stream().filter(alias -> flowClients.get(alias) != null)
-                .findFirst().orElse(target.serverId());
+            String expectedOwnerKey = flowClients.containsKey(canonical) ? canonical
+                : admittedAliases.stream().filter(flowClients::containsKey).findFirst().orElse(target.serverId());
             OwnedFlowClient expectedOwner = flowClients.get(expectedOwnerKey);
-            flight = new ProfileFlight(target, admittedAliases, candidate, expectedOwnerKey, expectedOwner, generation);
+            flight = new ProfileFlight(target, admittedAliases, candidate, expectedOwnerKey, expectedOwner, generation, refresh != null);
             for (String alias : admittedAliases) {
                 profileResolutionGenerations.put(alias, generation);
-                profileResolutionCache.remove(alias);
-                flowProfiles.remove(alias);
+                if (!flight.retainProfile()) {
+                    profileResolutionCache.remove(alias);
+                    flowProfiles.remove(alias);
+                }
                 ProfileFlight displaced = profileFlights.put(alias, flight);
                 if (displaced != null && displaced != flight) {
                     displacedFlights.add(displaced);
@@ -2392,7 +2422,7 @@ public class ReSyncConnectionManager {
                         return;
                     }
                     CachedProfileResolution candidate = flight.candidate;
-                    if (candidate != null && candidate.expiresAt() > System.nanoTime()
+                    if (!flight.refresh && candidate != null && candidate.expiresAt() > System.nanoTime()
                         && sameProfileTarget(candidate.target(), flight.target) && profileCurrent(candidate.resolution().profile())) {
                         ProfileResolution cached = candidate.resolution();
                         finishProfileFlight(flight, new ProfileRead(cached.profile(), cached.issue(), true), true);
@@ -2424,28 +2454,32 @@ public class ReSyncConnectionManager {
                     return false;
                 }
             }
-            for (String alias : resolved.aliases()) {
+            LinkedHashSet<String> aliases = new LinkedHashSet<>(resolved.aliases());
+            if (flight.expectedOwner != null && flight.expectedOwner.profileSource != null) aliases.add(flight.expectedOwnerKey);
+            for (String alias : aliases) {
                 if (profileResolutionGenerations.getOrDefault(alias, 0L) > flight.generation) {
                     return false;
                 }
             }
             for (String alias : flight.lookupAliases) {
-                if (!resolved.aliases().contains(alias)) {
+                if (!aliases.contains(alias)) {
                     profileFlights.remove(alias, flight);
                     profileResolutionGenerations.remove(alias, flight.generation);
                     profileConnectionKeys.remove(alias);
                 }
             }
             flight.target = resolved;
-            flight.lookupAliases = resolved.aliases();
-            for (String alias : resolved.aliases()) {
+            flight.lookupAliases = List.copyOf(aliases);
+            for (String alias : aliases) {
                 ProfileFlight displaced = profileFlights.put(alias, flight);
                 if (displaced != null && displaced != flight) {
                     displacedFlights.add(displaced);
                 }
                 profileResolutionGenerations.put(alias, flight.generation);
-                profileResolutionCache.remove(alias);
-                flowProfiles.remove(alias);
+                if (!flight.retainProfile()) {
+                    profileResolutionCache.remove(alias);
+                    flowProfiles.remove(alias);
+                }
             }
         }
         displacedFlights.forEach(displaced -> {
@@ -2507,8 +2541,12 @@ public class ReSyncConnectionManager {
         boolean targetCurrent = !verifyTarget || isProfileTargetCurrent(flight.target) && profileCurrent(read.profile());
         ProfileResolution resolution;
         boolean retireProfile = false;
+        boolean replaceProfile = false;
+        boolean refreshAgain = false;
         synchronized (profileResolutionLock) {
-            boolean ownsGeneration = targetCurrent && !profileResolutionClosed;
+            boolean ownsGeneration = targetCurrent && !profileResolutionClosed
+                && (!flight.refresh || flowClients.get(flight.expectedOwnerKey) == flight.expectedOwner
+                    && !pendingRetirements.containsKey(flight.expectedOwnerKey) && !pendingProfileReplacements.containsKey(flight.expectedOwnerKey));
             for (String alias : flight.lookupAliases) {
                 ownsGeneration &= profileFlights.get(alias) == flight
                     && profileResolutionGenerations.getOrDefault(alias, 0L) == flight.generation;
@@ -2526,19 +2564,40 @@ public class ReSyncConnectionManager {
                 resolution = new ProfileResolution(resolvedServerId, flight.target.instanceId(),
                     flight.generation, read.profile(), read.issue());
                 long expiresAt = System.nanoTime() + ((PROFILE_CACHE_MILLIS) * 1_000_000L);
-                CachedProfileResolution cached = new CachedProfileResolution(flight.target, resolution, expiresAt);
-                String ownerKey = resolvedServerId;
-                if (flight.expectedOwner != null && flight.candidate != null
-                    && !sameProfileTarget(flight.candidate.target(), flight.target)) {
-                    profileOwnerRefreshRequired.add(ownerKey);
+                OwnedFlowClient owner = flight.expectedOwner;
+                boolean directOwner = owner != null && owner.callbackTransport == null && owner.profileSource != null
+                    && flowClients.get(flight.expectedOwnerKey) == owner;
+                boolean changedId = directOwner && !flight.expectedOwnerKey.equals(resolvedServerId)
+                    && (read.profile() != null || definitiveProfileAbsence(read.issue()));
+                retireProfile = definitiveProfileAbsence(read.issue()) || changedId;
+                boolean keepProfile = directOwner && !retireProfile && read.issue() != null && ownerRouteCurrent(owner);
+                if (directOwner && !keepProfile) {
+                    if (retireProfile || read.profile() == null || !matchesProfile(owner, read.profile())
+                        || !sameProfileSource(owner.profileSource, flight.target)) {
+                        owner.profileChanged = true;
+                        replaceProfile = !retireProfile && read.profile() != null;
+                    } else {
+                        owner.profileSource = flight.target;
+                    }
                 }
+                boolean detachId = changedId && !flight.expectedOwnerKey.equals(flight.target.instanceId());
+                ProfileTarget source = detachId ? flight.target.withoutAlias(flight.expectedOwnerKey) : flight.target;
+                CachedProfileResolution cached = new CachedProfileResolution(source, resolution, expiresAt);
                 LinkedHashSet<String> resolvedAliases = new LinkedHashSet<>(flight.lookupAliases);
-                resolvedAliases.add(resolvedServerId);
+                if (!keepProfile) resolvedAliases.add(resolvedServerId);
                 for (String alias : resolvedAliases) {
                     profileFlights.remove(alias, flight);
                     profileResolutionGenerations.remove(alias, flight.generation);
+                    if (keepProfile) continue;
+                    if (detachId && alias.equals(flight.expectedOwnerKey)) {
+                        profileResolutionCache.remove(alias);
+                        profileConnectionKeys.remove(alias);
+                        flowProfiles.remove(alias);
+                        staleProfileAliases.add(alias);
+                        continue;
+                    }
                     profileResolutionCache.put(alias, cached);
-                    profileConnectionKeys.put(alias, ownerKey);
+                    profileConnectionKeys.put(alias, resolvedServerId);
                     staleProfileAliases.remove(alias);
                     if (resolution.available() && resolution.profile() != null) {
                         flowProfiles.put(alias, resolution.profile());
@@ -2546,32 +2605,28 @@ public class ReSyncConnectionManager {
                         flowProfiles.remove(alias);
                     }
                 }
-                if (resolution.available() && resolution.profile() != null) {
-                    flowProfiles.put(ownerKey, resolution.profile());
-                    if (flight.expectedOwner != null && flowClients.get(ownerKey) == flight.expectedOwner
-                        && matchesProfile(flight.expectedOwner, resolution.profile())) {
-                        profileOwnerRefreshRequired.remove(ownerKey);
-                    }
-                } else {
-                    flowProfiles.remove(ownerKey);
-                }
-                staleProfileAliases.remove(ownerKey);
                 trimProfileResolutionCache();
-                retireProfile = targetCurrent && definitiveProfileAbsence(read.issue());
+                refreshAgain = flight.refreshAgain && directOwner && ownerRouteCurrent(owner);
             }
         }
         retireProfileFlight(flight);
-        flight.completion.complete(resolution);
         if (retireProfile) {
             scheduleProfileRetirement(flight.expectedOwnerKey, flight.target.serverId(), flight.expectedOwner,
                 flight.generation);
+        } else if (replaceProfile) {
+            scheduleProfileReplacement(flight.expectedOwnerKey, flight.expectedOwner, resolution.profile(),
+                flight.expectedOwner.errorMode, flight.expectedOwner.client.connectionState() != ReSyncFlowClient.ConnectionState.DISCONNECTED);
         }
+        flight.completion.complete(resolution);
+        if (refreshAgain) resolveAndStoreProfile(flight.expectedOwnerKey, null, flight.expectedOwner);
     }
 
     private boolean definitiveProfileAbsence(String issue) {
         return "ServerNotFound".equals(issue) || "ReSyncNotConfigured".equals(issue)
             || "ReSyncPortMissing".equals(issue) || "ReSyncApiKeyMissing".equals(issue)
-            || "ReSyncHostMissing".equals(issue);
+            || "ReSyncHostMissing".equals(issue) || "ReSyncServerIdMissing".equals(issue)
+            || "ReSyncServerIdInvalid".equals(issue) || "ReSyncEndpointInvalid".equals(issue)
+            || "ReSyncTlsEndpointRequired".equals(issue);
     }
 
     private boolean profileCurrent(ReSyncConnectionProfile profile) {
@@ -2611,8 +2666,11 @@ public class ReSyncConnectionManager {
     }
 
     private boolean sameProfileTarget(ProfileTarget first, ProfileTarget second) {
+        return first.aliases().equals(second.aliases()) && sameProfileSource(first, second);
+    }
+
+    private boolean sameProfileSource(ProfileTarget first, ProfileTarget second) {
         return first.serverId().equals(second.serverId())
-            && first.aliases().equals(second.aliases())
             && first.instance() == second.instance()
             && first.backendConfig() == second.backendConfig()
             && first.instanceId().equals(second.instanceId())
@@ -2699,19 +2757,29 @@ public class ReSyncConnectionManager {
     }
 
     private void invalidateProfileSources() {
+        Map<String, OwnedFlowClient> observed;
+        synchronized (flowClients) {
+            observed = new LinkedHashMap<>(flowClients);
+        }
+        Map<String, OwnedFlowClient> refresh = new LinkedHashMap<>();
+        observed.forEach((serverId, owner) -> {
+            if (owner.profileSource != null && owner.profileTransport == null && ownerRouteCurrent(owner)
+                && isProfileTargetCurrent(owner.profileSource)) refresh.put(serverId, owner);
+        });
         LinkedHashSet<ProfileFlight> flights = new LinkedHashSet<>();
         synchronized (profileResolutionLock) {
             Set<String> retained = new LinkedHashSet<>();
             profileConnectionKeys.forEach((alias, serverId) -> {
                 OwnedFlowClient owner = flowClients.get(serverId);
                 ReSyncFrameTransportFactory route = owner == null ? null : owner.profileTransport;
-                if (route != null && route.current() && !staleProfileAliases.contains(alias)) {
+                if (owner != null && !staleProfileAliases.contains(alias)
+                    && (observed.get(serverId) != owner || route != null && route.current() || refresh.get(serverId) == owner)) {
                     retained.add(alias);
                 } else if (alias.equals(serverId) && liveRouteAvailable(owner)) {
                     staleProfileAliases.remove(alias);
                 } else {
                     staleProfileAliases.add(alias);
-                    if (owner != null && owner.callbackTransport == null) profileOwnerRefreshRequired.add(serverId);
+                    if (owner != null && owner.profileSource != null && refresh.get(serverId) != owner) owner.profileChanged = true;
                 }
             });
             profileResolutionCache.keySet().removeIf(alias -> !retained.contains(alias));
@@ -2728,6 +2796,7 @@ public class ReSyncConnectionManager {
             retireProfileFlight(flight);
             completeProfileFlight(flight, "ReSyncProfileChanged");
         });
+        refresh.forEach((serverId, owner) -> resolveAndStoreProfile(serverId, null, owner));
     }
 
     private void shutdownProfileResolution() {
@@ -2743,7 +2812,6 @@ public class ReSyncConnectionManager {
             profileResolutionGenerations.clear();
             profileConnectionKeys.clear();
             staleProfileAliases.clear();
-            profileOwnerRefreshRequired.clear();
             pendingProfileEnsures.clear();
         }
         profileTimeoutExecutor.shutdownNow();

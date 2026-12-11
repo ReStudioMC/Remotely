@@ -98,6 +98,8 @@ public final class DesktopReSyncLocalInstances {
                     return null;
                 }
                 try {
+                    Instance local = Rebase.get().getInstanceManager().getInstanceById(serverId);
+                    if (local != null) return local;
                     List<Instance> instances = instances();
                     for (Instance instance : instances) {
                         if (instance == null) {
