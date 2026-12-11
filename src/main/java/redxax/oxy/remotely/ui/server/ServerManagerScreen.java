@@ -2754,7 +2754,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
                 }
             }, "Show Deletion Options", ThemeManager.getAccent("danger"));
         }
-        builder.addIconItem("Customize Icon", "shades.png", () -> host.openIconCustomizer(this, server, remoteHost, this::loadServersForCurrentTab), "");
+        builder.addIconItem("Customize Icon", "shades.png", () -> host.openIconCustomizer(this, server, remoteHost, this::loadServersForCurrentTab), "Change The Server Icon");
         showDesktopContextMenu(widget.getX() + widget.getWidth() + 4, widget.getY() + 24, builder);
     }
 
@@ -3356,21 +3356,32 @@ public class ServerManagerScreen extends DesktopShellScreen {
             if (isCurrentCallback(generation) && tab == tabs().getActiveTab() && host == serverHost()
                     && account.equals(accountKey(host.accountIdentity()))) action.run();
         };
-        long running = selected.stream().filter(this::isServerActive).count();
-        ContextMenuWidget.Builder builder = new ContextMenuWidget.Builder(this)
-                .addIconItem(selected.size() + " Servers Selected", "info.png", () -> {}, running + " Running")
-                .addIconItem("Start Selected", "start.png", () -> run.accept(() -> targets.stream().filter(instance -> !isServerActive(instance))
-                        .forEach(instance -> setServerPower(instance, true))), "Start Servers That Are Stopped", ThemeManager.getAccent("nice"))
-                .addIconItem("Stop Selected", "stop.png", () -> run.accept(() -> targets.stream().filter(this::isServerActive)
-                        .forEach(instance -> setServerPower(instance, false))), "Stop Servers That Are Running", ThemeManager.getAccent("danger"))
-                .addIconItem("Group Selected", "folder.png", () -> run.accept(() -> createServerGroup(targets)), "Keep These Servers Together");
-        if (selected.stream().allMatch(this::canDuplicateServer)) {
-            builder.addIconItem("Duplicate Selected", "copy.png", () -> run.accept(() -> targets.forEach(this::duplicateInstance)), "Create A Copy Of Each Server");
+        String selection = targets.size() + " Servers";
+        var power = targets.stream().collect(Collectors.partitioningBy(this::isServerActive));
+        var stopped = power.get(false);
+        var running = power.get(true);
+        ContextMenuWidget.Builder builder = new ContextMenuWidget.Builder(this);
+        if (!stopped.isEmpty()) {
+            builder.addIconItem("Start (" + stopped.size() + ")", "start.png", () -> run.accept(() -> stopped.stream()
+                    .filter(instance -> !isServerActive(instance)).forEach(instance -> setServerPower(instance, true))),
+                    "Start Stopped Servers", ThemeManager.getAccent("nice"));
         }
-        if (selected.stream().allMatch(server -> canServerManagerAction(server, ServerScreenHost.Action.DELETE_SERVER, "server.delete"))) {
-            builder.addIconItem("Delete Selected", "delete.png", () -> run.accept(() -> showDeleteServersPopup(targets)), "Review Deletion Options For These Servers", ThemeManager.getAccent("danger"));
+        if (!running.isEmpty()) {
+            builder.addIconItem("Stop (" + running.size() + ")", "stop.png", () -> run.accept(() -> running.stream()
+                    .filter(this::isServerActive).forEach(instance -> setServerPower(instance, false))),
+                    "Stop Running Servers", ThemeManager.getAccent("danger"));
         }
-        builder.addIconItem("Hide Selected", "hide.png", () -> run.accept(() -> showDeleteServersPopup(targets)), "Review Options To Hide These Servers Without Deleting Files");
+        builder.addSeparator().addIconItem("Group " + selection, "folder.png", () -> run.accept(() -> createServerGroup(targets)), "Keep These Servers Together");
+        if (targets.stream().allMatch(this::canDuplicateServer)) {
+            builder.addIconItem("Duplicate " + selection, "copy.png", () -> run.accept(() -> targets.forEach(this::duplicateInstance)), "Create A Copy Of Each Server");
+        }
+        builder.addSeparator();
+        Runnable review = () -> run.accept(() -> showDeleteServersPopup(targets));
+        if (targets.stream().allMatch(server -> canServerManagerAction(server, ServerScreenHost.Action.DELETE_SERVER, "server.delete"))) {
+            builder.addIconItem("Hide Or Delete " + selection, "delete.png", review, "Review Hiding And Deletion Options", ThemeManager.getAccent("danger"));
+        } else {
+            builder.addIconItem("Hide " + selection, "hide.png", review, "Hide These Servers Without Deleting Files");
+        }
         showDesktopContextMenu(anchor.getX() + anchor.getWidth() + 4, anchor.getY() + 24, builder);
     }
 
@@ -3541,7 +3552,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
             ServerScreenHost.HostView host = target instanceof ServerScreenHost.HostView value ? value : null;
             choose(() -> serverHost().createServerFromRelaunched(ServerManagerScreen.this, host, "RESTUDIO_MARKER".equals(target)));
         });
-        private final IconButton importServer = button("Import", "explorer.png", () -> {
+        private final IconButton importServer = button("Import Server", "explorer.png", () -> {
             boolean hosted = "RESTUDIO_MARKER".equals(target());
             choose(() -> {
                 if (hosted) remotelyClient.serverImports().open(ServerManagerScreen.this);
@@ -3551,6 +3562,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
         private final IconButton server = MorphChoice.submenu("Server", "server.png", page -> page
                 .addIconItem(empty.getMessage(), empty, null)
                 .addIconItem(modpacks.getMessage(), modpacks, null)
+                .addSeparator()
                 .addIconItem(sync.getMessage(), sync, null)
                 .addIconItem(importServer.getMessage(), importServer, null));
         private final ContextMenuWidget menu;
@@ -3579,9 +3591,9 @@ public class ServerManagerScreen extends DesktopShellScreen {
             server.setHint(panel ? "Create Servers In Your Panel" : "Create, Install Or Import A Server");
             applyManagerAction(network, ServerScreenHost.Action.NETWORK_CREATE, target, "Create A Proxy And Managed Servers");
             applyManagerAction(empty, ServerScreenHost.Action.CREATE_SERVER, target, "Create And Customize An Empty Server");
-            applyManagerAction(modpacks, ServerScreenHost.Action.MODPACK_SERVER, target, "Browse For Online Modpacks");
-            applyManagerAction(sync, ServerScreenHost.Action.RELAUNCHED_SYNC_SERVER, target, "Sync From Relaunched");
-            applyManagerAction(importServer, ServerScreenHost.Action.IMPORT_SERVER, target, "Choose Files To Import");
+            applyManagerAction(modpacks, ServerScreenHost.Action.MODPACK_SERVER, target, "Install A Modpack As A Server");
+            applyManagerAction(sync, ServerScreenHost.Action.RELAUNCHED_SYNC_SERVER, target, "Build A Server From A Relaunched Instance");
+            applyManagerAction(importServer, ServerScreenHost.Action.IMPORT_SERVER, target, "Import An Existing Server");
         }
 
         private Object target() {
