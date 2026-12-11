@@ -2,57 +2,57 @@ package redxax.oxy.remotely.flow.ui;
 
 import com.google.gson.JsonObject;
 import redxax.oxy.remotely.flow.data.ReSyncResourceDragPayload;
-import redxax.oxy.remotely.flow.ui.studio.ReSyncContentBrowserWidget;
+import redxax.oxy.remotely.flow.ui.studio.StudioPanel;
 import redxax.oxy.remotely.flow.ui.studio.StudioScreen;
 import restudio.rescreen.platform.IDrawContext;
 import restudio.rescreen.platform.input.ReKeyEvent;
 import restudio.rescreen.platform.input.ReMouseEvent;
-import restudio.rescreen.platform.input.ReScrollEvent;
 import restudio.rescreen.platform.input.ReTextInputEvent;
+import restudio.rescreen.render.Render;
 import restudio.rescreen.theme.ThemeColor;
 import restudio.rescreen.theme.ThemeManager;
+import restudio.rescreen.ui.core.Screen;
 import restudio.rescreen.ui.core.Widget;
 import restudio.rescreen.ui.rescreen.Container;
+import restudio.rescreen.ui.rescreen.PanelContent;
 import restudio.rescreen.ui.rescreen.layout.FreeLayout;
-import restudio.rescreen.ui.rescreen.layout.ManagedLayout;
 import restudio.rescreen.ui.widgets.AnimatedButton;
 import restudio.rescreen.ui.widgets.AnimatedWidget;
 import restudio.rescreen.ui.widgets.PopupWidget;
-import restudio.rescreen.ui.widgets.RowWidget;
 import restudio.rescreen.ui.widgets.TabSwitchWidget;
-import restudio.rescreen.ui.widgets.TitledRowWidget;
-import restudio.rescreen.ui.widgets.ToggleWidget;
+import restudio.rescreen.ui.widgets.TextInputWidget;
 
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 
 public class ChatDesignerScreen extends FocusedJsonResourceDesignerScreen {
-    private static final List<String> SECTIONS = List.of("Channel", "Rules", "Private", "Mentions");
     private static final List<String> PREVIEW_MODES = List.of("Public", "Private", "Mention");
-    private static final int GAP = 6;
-    private static final int TOOLBAR_HEIGHT = 20;
-    private static final int MIN_SPLIT_WIDTH = 620;
+    private static final List<String> RULE_ACTIONS = List.of("none", "block", "replace", "flow", "redirect");
+    private static final List<String> LEGACY_RULE_ACTIONS = List.of("none", "block", "replace", "flow", "redirect", "channel");
+    private static final int PANEL_GAP = 12;
+    private static final int PREVIEW_PADDING = 12;
+    private static final int CONTROL_HEIGHT = 22;
+    private static final int CONTROL_GAP = 6;
+    private static final int ACTIONS_WIDTH = 182;
+    private static final int MAX_PREVIEW_WIDTH = 760;
+    private static final int MAX_PREVIEW_HEIGHT = 400;
+    private static final int SEND_WIDTH = 54;
 
-    private Container editorPane;
-    private Container previewPane;
-    private TabSwitchWidget sectionTabs;
+    private StudioPanel standaloneInspector;
+    private List<AnimatedWidget> chatHeaderActions;
+    private Container preview;
+    private AnimatedButton previewTitle;
     private TabSwitchWidget previewTabs;
     private AnimatedButton samplesButton;
     private AnimatedButton guideButton;
-    private AnimatedButton previewToggleButton;
     private ChatPreviewWidget previewWidget;
-    private boolean initialized;
-    private boolean compactPreview;
-    private boolean pairedLayout;
-    private int activeSection;
-    private int previewMode;
-    private int workspaceX;
-    private int workspaceY;
-    private int workspaceWidth;
-    private int workspaceHeight;
-    private int viewportWidth;
-    private int viewportHeight;
+    private TextInputWidget composer;
+    private AnimatedButton sendButton;
+    private PopupWidget previewPopup;
+    private TabSwitchWidget popupTabs;
+    private ChatPreviewWidget popupMessages;
+    private long previewVersion = Long.MIN_VALUE;
     private String sampleSender = "Steve";
     private String sampleReceiver = "Alex";
     private String sampleMessage = "Hello @Alex";
@@ -62,264 +62,186 @@ public class ChatDesignerScreen extends FocusedJsonResourceDesignerScreen {
     }
 
     @Override
-    public boolean hasPanel() {
-        return false;
-    }
-
-    @Override
     public void init() {
-        ensureWorkspace();
+        super.init();
+        if (standalone && standaloneInspector == null) {
+            standaloneInspector = new StudioPanel(this, "chat-inspector", false).collapsible("Resource Inspector").layout().show();
+            standaloneInspector.sidePanel().inputPriority(true);
+            configurePanel(standaloneInspector);
+        }
+        if (preview == null) {
+            preview = new Container("chat-preview", 0, 0, 0, 0);
+            preview.layout(new FreeLayout()).padding(0).scrolling(false).backgroundDrawing(true).enableSelecting(false);
+            preview.setCollaborationEnabled(false);
+            previewTitle = PanelContent.caption("Chat Preview", 1);
+            previewWidget = new ChatPreviewWidget();
+            previewTabs = new TabSwitchWidget.Builder()
+                .options(PREVIEW_MODES)
+                .entranceAnimation(false)
+                .onChange(() -> selectPreviewMode(previewTabs.getCurrentIndex()))
+                .build();
+            samplesButton = new AnimatedButton.Builder()
+                .label("Preview Data")
+                .hint("Edit Sample Messages")
+                .animateElevation(false)
+                .entranceAnimation(false)
+                .onClick(this::showPreviewDataPopup)
+                .build();
+            guideButton = new AnimatedButton.Builder()
+                .label("Placeholders")
+                .hint("View Format Placeholders")
+                .animateElevation(false)
+                .entranceAnimation(false)
+                .onClick(this::showPlaceholderPopup)
+                .build();
+            composer = new TextInputWidget.Builder().placeholder("Type A Sample Message").forcePlaceholder(false)
+                .entranceAnimation(false).onEnter(this::sendSample).build();
+            composer.setCollaborationEnabled(false);
+            sendButton = new AnimatedButton.Builder().label("Send").hint("Send A Preview Message")
+                .animateElevation(false).entranceAnimation(false).onClick(this::sendSample).build();
+            preview.addWidget(previewTitle);
+            preview.addWidget(previewTabs);
+            preview.addWidget(samplesButton);
+            preview.addWidget(guideButton);
+            preview.addWidget(previewWidget);
+            preview.addWidget(composer);
+            preview.addWidget(sendButton);
+        }
+        addHudWidget(preview);
+        layoutPreview();
     }
 
     @Override
-    public void resize(int width, int height) {
-        viewportWidth = width;
-        viewportHeight = height;
-        updateWorkspaceBounds();
-        ensureWorkspace();
-        updateWorkspaceLayout();
-    }
-
-    private void updateWorkspaceBounds() {
-        int browserWidth = host != null ? host.studioContentBrowserPanelWidth() : 0;
-        int edge = browserWidth > 0 ? ReSyncContentBrowserWidget.STUDIO_CONTENT_BROWSER_GAP : 18;
-        workspaceX = browserWidth > 0 ? browserWidth + edge : 18;
-        workspaceY = ReSyncContentBrowserWidget.STUDIO_CONTENT_BROWSER_TOP;
-        workspaceWidth = Math.max(120, viewportWidth - workspaceX - edge);
-        workspaceHeight = Math.max(80, viewportHeight - workspaceY - ReSyncContentBrowserWidget.STUDIO_CONTENT_BROWSER_BOTTOM);
+    public List<AnimatedWidget> headerButtons() {
+        if (chatHeaderActions == null) {
+            List<AnimatedWidget> actions = new ArrayList<>(super.headerButtons());
+            actions.add(headerButton("chat.png", "Open Chat Preview", this::showPreview));
+            chatHeaderActions = List.copyOf(actions);
+        }
+        return chatHeaderActions;
     }
 
     @Override
     public void render(IDrawContext context, int mouseX, int mouseY, float delta) {
-        ensureWorkspace();
         settleResourceDraft();
-        updateWorkspaceBounds();
-        updateWorkspaceLayout();
-        if (editorPane.isVisible()) {
-            editorPane.render(context, mouseX, mouseY, delta);
+        layoutPreview();
+        long version = collaborationEditVersion();
+        if (previewWidget != null && previewVersion != version) {
+            previewVersion = version;
+            invalidatePreview();
         }
-        if (previewPane.isVisible()) {
-            previewPane.render(context, mouseX, mouseY, delta);
+    }
+
+    private void layoutPreview() {
+        if (preview == null) return;
+        int left = standalone ? 0 : host.studioContentBrowserPanelWidth();
+        int right = standalone ? getRightSidePanelLayoutWidth() : host.studioRightPanelWidth();
+        int top = studioPanelTop();
+        int bottom = studioPanelBottomReserve() + (standalone ? getTotalBottomSidePanelHeight() : host.getTotalBottomSidePanelHeight());
+        int availableWidth = Math.max(0, getWidth() - left - right - 2 * PANEL_GAP);
+        int availableHeight = Math.max(0, getHeight() - top - bottom - 2 * PANEL_GAP);
+        if (standaloneInspector != null) standaloneInspector.layout();
+        int width = Math.min(MAX_PREVIEW_WIDTH, availableWidth);
+        int height = Math.min(MAX_PREVIEW_HEIGHT, availableHeight);
+        boolean visible = width >= 220 && height >= 170;
+        preview.setVisible(visible);
+        if (!visible && composer.isFocused()) setFocusedWidget(null);
+        if (!visible) return;
+
+        int x = left + PANEL_GAP + (availableWidth - width) / 2;
+        int y = top + PANEL_GAP + (availableHeight - height) / 3;
+        preview.bounds(x, y, width, height);
+        int innerX = x + PREVIEW_PADDING;
+        int innerY = y + PREVIEW_PADDING;
+        int innerWidth = width - 2 * PREVIEW_PADDING;
+        int actionWidth = Math.min(ACTIONS_WIDTH, innerWidth / 2);
+        int actionX = innerX + innerWidth - actionWidth;
+        int dataWidth = (actionWidth - CONTROL_GAP) / 2;
+        int modesY = innerY + CONTROL_HEIGHT + CONTROL_GAP;
+        int messagesY = modesY + CONTROL_HEIGHT + CONTROL_GAP;
+        int composerY = y + height - PREVIEW_PADDING - CONTROL_HEIGHT;
+
+        previewTitle.setPosition(innerX, innerY);
+        previewTitle.setSize(actionX - innerX - CONTROL_GAP, CONTROL_HEIGHT);
+        samplesButton.setMessage(actionWidth >= 148 ? "Preview Data" : "Data");
+        samplesButton.setPosition(actionX, innerY);
+        samplesButton.setSize(dataWidth, CONTROL_HEIGHT);
+        guideButton.setMessage(actionWidth >= 148 ? "Placeholders" : "Guide");
+        guideButton.setPosition(actionX + dataWidth + CONTROL_GAP, innerY);
+        guideButton.setSize(actionWidth - dataWidth - CONTROL_GAP, CONTROL_HEIGHT);
+        previewTabs.setPosition(innerX, modesY);
+        previewTabs.setSize(innerWidth, CONTROL_HEIGHT);
+        previewWidget.setPosition(innerX, messagesY);
+        previewWidget.setSize(innerWidth, composerY - messagesY - CONTROL_GAP);
+        composer.setPosition(innerX, composerY);
+        composer.setSize(innerWidth - SEND_WIDTH - CONTROL_GAP, CONTROL_HEIGHT);
+        sendButton.setPosition(innerX + innerWidth - SEND_WIDTH, composerY);
+        sendButton.setSize(SEND_WIDTH, CONTROL_HEIGHT);
+    }
+
+    private void sendSample() {
+        String message = composer.getText().strip();
+        if (message.isEmpty()) return;
+        sampleMessage = message;
+        composer.setText("");
+        invalidatePreview();
+    }
+
+    private Screen previewHost() {
+        return standalone ? this : host;
+    }
+
+    private void showPreview() {
+        if (previewPopup == null) {
+            popupTabs = new TabSwitchWidget.Builder().options(PREVIEW_MODES)
+                .entranceAnimation(false).onChange(() -> selectPreviewMode(popupTabs.getCurrentIndex())).build();
+            popupMessages = new ChatPreviewWidget();
+            popupMessages.setSize(400, 172);
+            previewPopup = new PopupWidget.Builder("Chat Preview")
+                .width(440).setResizable(false).setAntiOutOfBound(true)
+                .addRow("", popupTabs)
+                .addRow("", popupMessages)
+                .build().setOwnerScreen(previewHost());
         }
-        sectionTabs.render(context, mouseX, mouseY, delta);
-        if (previewToggleButton.isVisible()) {
-            previewToggleButton.render(context, mouseX, mouseY, delta);
-        }
+        selectPreviewMode(previewTabs.getCurrentIndex());
+        previewPopup.show();
     }
 
     @Override
-    public void renderStudioOverlay(IDrawContext context, int mouseX, int mouseY, float delta) {
-        super.renderStudioOverlay(context, mouseX, mouseY, delta);
-        if (!initialized) {
-            return;
-        }
-        if (editorPane.isVisible()) {
-            editorPane.renderHintOverlay(context);
-        }
-        if (previewPane.isVisible()) {
-            previewPane.renderHintOverlay(context);
-        }
-        sectionTabs.renderHintOverlay(context);
-        if (previewToggleButton.isVisible()) {
-            previewToggleButton.renderHintOverlay(context);
-        }
+    public void deselected() {
+        if (previewPopup != null) previewPopup.hide();
+        super.deselected();
     }
 
-    private void ensureWorkspace() {
-        if (initialized) {
-            return;
-        }
-        initialized = true;
-        editorPane = new Container("chat-editor", 0, 0, 300, 160);
-        editorPane.layout(new ManagedLayout()).columns(1).padding(GAP).scrolling(true).backgroundDrawing(true);
-
-        previewPane = new Container("chat-preview", 0, 0, 260, 160);
-        previewPane.layout(new FreeLayout()).padding(GAP).scrolling(false).backgroundDrawing(true);
-
-        sectionTabs = new TabSwitchWidget.Builder()
-            .options(SECTIONS)
-            .currentIndex(activeSection)
-            .entranceAnimation(false)
-            .onChange(this::selectSection)
-            .build();
-        previewTabs = new TabSwitchWidget.Builder()
-            .options(PREVIEW_MODES)
-            .currentIndex(previewMode)
-            .entranceAnimation(false)
-            .onChange(index -> previewMode = index)
-            .build();
-        samplesButton = new AnimatedButton.Builder()
-            .label("Preview Data")
-            .size(88, TOOLBAR_HEIGHT)
-            .entranceAnimation(false)
-            .onClick(this::showPreviewDataPopup)
-            .build();
-        guideButton = new AnimatedButton.Builder()
-            .label("Placeholders")
-            .size(82, TOOLBAR_HEIGHT)
-            .entranceAnimation(false)
-            .onClick(this::showPlaceholderPopup)
-            .build();
-        previewToggleButton = new AnimatedButton.Builder()
-            .label("Preview")
-            .size(74, TOOLBAR_HEIGHT)
-            .entranceAnimation(false)
-            .onClick(() -> {
-                compactPreview = !compactPreview;
-                updateWorkspaceLayout();
-            })
-            .build();
-        previewWidget = new ChatPreviewWidget(0, 0, 240, 120);
-
-        previewPane.addWidget(previewTabs);
-        previewPane.addWidget(previewWidget);
-        previewPane.addWidget(guideButton);
-        previewPane.addWidget(samplesButton);
-        rebuildEditorFields();
+    @Override
+    public void closed() {
+        if (previewPopup != null) previewPopup.hide();
+        super.closed();
     }
 
-    private void selectSection(int index) {
-        activeSection = Math.clamp(index, 0, SECTIONS.size() - 1);
-        compactPreview = false;
-        previewMode = switch (activeSection) {
-            case 2 -> 1;
-            case 3 -> 2;
-            default -> 0;
-        };
-        previewTabs.setCurrentIndex(previewMode);
-        rebuildEditorFields();
+    @Override
+    protected boolean handleResourceMouseClicked(ReMouseEvent event) {
+        return !standalone && preview != null && preview.isVisible() && Widget.dispatchMouseClicked(preview, event);
     }
 
-    private void rebuildEditorFields() {
-        if (!initialized) {
-            return;
-        }
-        clearStudioResourcePanelWidgets();
-        editorPane.clearWidgets();
-        int rowWidth = Math.max(120, editorPane.getWidth() - GAP * 2);
-        switch (activeSection) {
-            case 0 -> {
-                addField("format.template", rowWidth);
-                addPair("displayName", "channel.prefix", rowWidth);
-                addPair("channel.range", "channel.allowMiniMessage", rowWidth);
-                addPair("channel.speakPermission", "channel.readPermission", rowWidth);
-                if (Boolean.parseBoolean(jsonPathText("channel.allowMiniMessage"))) {
-                    addField("channel.miniMessagePermission", rowWidth);
-                }
-            }
-            case 1 -> {
-                addPair("rule.contains", "rule.action", rowWidth);
-                ruleFields().stream().filter(field -> !List.of("rule.contains", "rule.action").contains(field)).forEach(field -> addField(field, rowWidth));
-            }
-            case 2 -> {
-                addPair("privateMessages.sender", "privateMessages.receiver", rowWidth);
-                addField("privateMessages.spy", rowWidth);
-                addField("privateMessages.privateMessageFlow", rowWidth);
-            }
-            default -> {
-                addField("mention.template", rowWidth);
-                addField("mention.mentionFlow", rowWidth);
-                addField("ignorePlayersText", rowWidth);
-            }
-        }
-        editorPane.resetScroll();
-        updateWorkspaceLayout();
+    @Override
+    protected boolean handleResourceMouseReleased(ReMouseEvent event) {
+        return preview != null && preview.isVisible() && Widget.dispatchMouseReleased(preview, event);
     }
 
-    private void addField(String field, int width) {
-        editorPane.addWidget(fieldRow(field, width));
+    @Override
+    protected boolean handleResourceMouseDragged(ReMouseEvent event) {
+        return preview != null && preview.isVisible() && composer.isFocused() && Widget.dispatchMouseDragged(preview, event);
     }
 
-    private void addPair(String firstField, String secondField, int width) {
-        if (!pairedLayout) {
-            addField(firstField, width);
-            addField(secondField, width);
-            return;
-        }
-        AnimatedWidget first = fieldRow(firstField, width / 2);
-        AnimatedWidget second = fieldRow(secondField, width / 2);
-        int height = Math.max(first.getHeight(), second.getHeight());
-        editorPane.addWidget(new RowWidget.Builder()
-            .size(width, height)
-            .padding(GAP)
-            .entranceAnimation(false)
-            .addWidget(first, second)
-            .build());
+    @Override
+    protected boolean handleResourceKeyPressed(ReKeyEvent event) {
+        return preview != null && preview.isVisible() && Widget.dispatchKeyPressed(preview, event);
     }
 
-    private List<String> ruleFields() {
-        List<String> fields = new ArrayList<>(List.of("rule.contains", "rule.action"));
-        switch (jsonPathText("rule.action").trim().toLowerCase(Locale.ROOT)) {
-            case "replace" -> fields.add("rule.replacement");
-            case "channel" -> fields.add("rule.channel");
-            case "flow" -> fields.add("rule.flowId");
-            default -> {
-            }
-        }
-        return fields;
-    }
-
-    private void updateWorkspaceLayout() {
-        if (!initialized) {
-            return;
-        }
-        int innerX = workspaceX + GAP;
-        int toolbarY = workspaceY + GAP;
-        int innerWidth = Math.max(80, workspaceWidth - GAP * 2);
-        int contentY = toolbarY + TOOLBAR_HEIGHT + GAP;
-        int contentHeight = Math.max(40, workspaceY + workspaceHeight - GAP - contentY);
-        boolean compact = innerWidth < MIN_SPLIT_WIDTH || contentHeight < 220;
-        boolean compactToggleAvailable = compact && innerWidth >= 260;
-
-        previewToggleButton.setVisible(compactToggleAvailable);
-        previewToggleButton.setMessage(compactPreview ? "Editor" : "Preview");
-        sectionTabs.setPosition(innerX, toolbarY);
-        sectionTabs.setSize(Math.max(80, innerWidth - (compactToggleAvailable ? previewToggleButton.getWidth() + GAP : 0)), TOOLBAR_HEIGHT);
-        if (compactToggleAvailable) {
-            previewToggleButton.setPosition(innerX + innerWidth - previewToggleButton.getWidth(), toolbarY);
-        }
-
-        boolean nextPairedLayout;
-        if (!compact) {
-            int editorWidth = Math.clamp((int) (innerWidth * 0.62), 360, innerWidth - 250 - GAP);
-            editorPane.setPosition(innerX, contentY);
-            editorPane.size(editorWidth, contentHeight);
-            previewPane.setPosition(innerX + editorWidth + GAP, contentY);
-            previewPane.size(innerWidth - editorWidth - GAP, contentHeight);
-            editorPane.setVisible(true);
-            previewPane.setVisible(true);
-            nextPairedLayout = editorWidth >= 520;
-        } else {
-            editorPane.setPosition(innerX, contentY);
-            editorPane.size(innerWidth, contentHeight);
-            previewPane.setPosition(innerX, contentY);
-            previewPane.size(innerWidth, contentHeight);
-            editorPane.setVisible(!compactPreview || !compactToggleAvailable);
-            previewPane.setVisible(compactPreview && compactToggleAvailable);
-            nextPairedLayout = false;
-        }
-        if (nextPairedLayout != pairedLayout) {
-            pairedLayout = nextPairedLayout;
-            rebuildEditorFields();
-            return;
-        }
-
-        int previewInnerWidth = Math.max(60, previewPane.getWidth() - GAP * 2);
-        previewTabs.setPosition(previewPane.getX() + GAP, previewPane.getY() + GAP);
-        previewTabs.setSize(previewInnerWidth, 18);
-        boolean showPreviewActions = previewPane.getHeight() >= 100;
-        guideButton.setVisible(showPreviewActions);
-        samplesButton.setVisible(showPreviewActions);
-        previewWidget.setPosition(previewPane.getX() + GAP, previewPane.getY() + 30);
-        previewWidget.setSize(previewInnerWidth, Math.max(20, previewPane.getHeight() - (showPreviewActions ? 62 : 36)));
-        if (showPreviewActions) {
-            int actionY = previewPane.getY() + previewPane.getHeight() - 26;
-            int actionWidth = Math.max(48, (previewInnerWidth - GAP) / 2);
-            guideButton.setPosition(previewPane.getX() + GAP, actionY);
-            guideButton.setSize(actionWidth, TOOLBAR_HEIGHT);
-            samplesButton.setPosition(guideButton.getX() + actionWidth + GAP, actionY);
-            samplesButton.setSize(previewInnerWidth - actionWidth - GAP, TOOLBAR_HEIGHT);
-        }
+    @Override
+    public boolean textInput(ReTextInputEvent event) {
+        return super.textInput(event) || preview != null && preview.isVisible() && Widget.dispatchTextInput(preview, event);
     }
 
     private void showPreviewDataPopup() {
@@ -327,11 +249,20 @@ public class ChatDesignerScreen extends FocusedJsonResourceDesignerScreen {
             .width(390)
             .setResizable(false)
             .setAntiOutOfBound(true);
-        builder.addTextField("Sender", sampleSender, value -> sampleSender = previewValue(value, "Steve"));
-        builder.addTextField("Receiver", sampleReceiver, value -> sampleReceiver = previewValue(value, "Alex"));
-        builder.addTextField("Message", sampleMessage, value -> sampleMessage = previewValue(value, "Hello @Alex"));
+        builder.addTextField("Sender", sampleSender, value -> {
+            sampleSender = previewValue(value, "Steve");
+            invalidatePreview();
+        });
+        builder.addTextField("Receiver", sampleReceiver, value -> {
+            sampleReceiver = previewValue(value, "Alex");
+            invalidatePreview();
+        });
+        builder.addTextField("Message", sampleMessage, value -> {
+            sampleMessage = previewValue(value, "Hello @Alex");
+            invalidatePreview();
+        });
         PopupWidget popup = builder.build();
-        hostScreen().addDrawableChild(popup);
+        previewHost().addDrawableChild(popup);
         popup.show();
     }
 
@@ -356,7 +287,7 @@ public class ChatDesignerScreen extends FocusedJsonResourceDesignerScreen {
             .setAntiOutOfBound(true)
             .addMarkdown("", markdown)
             .build();
-        hostScreen().addDrawableChild(popup);
+        previewHost().addDrawableChild(popup);
         popup.show();
     }
 
@@ -365,105 +296,72 @@ public class ChatDesignerScreen extends FocusedJsonResourceDesignerScreen {
     }
 
     @Override
-    protected void reloadFields() {
-        rebuildEditorFields();
+    protected boolean retainResourcePanelRows() {
+        return true;
     }
 
     @Override
-    public void onStudioCatalogRefreshed() {
-        rebuildEditorFields();
+    protected boolean remountPanelOnFieldReload() {
+        return true;
     }
 
     @Override
-    protected Iterable<Widget> screenOverlayContainers() {
-        return initialized ? List.of(editorPane, previewPane) : super.screenOverlayContainers();
-    }
-
-    @Override
-    protected boolean handleResourceMouseClicked(ReMouseEvent event) {
-        return initialized && (
-            previewToggleButton.isVisible() && Widget.dispatchMouseClicked(previewToggleButton, event)
-                || Widget.dispatchMouseClicked(sectionTabs, event)
-                || previewPane.isVisible() && Widget.dispatchMouseClicked(previewPane, event)
-                || editorPane.isVisible() && Widget.dispatchMouseClicked(editorPane, event)
-        );
-    }
-
-    @Override
-    protected boolean handleResourceMouseReleased(ReMouseEvent event) {
-        return initialized && (
-            previewToggleButton.isVisible() && Widget.dispatchMouseReleased(previewToggleButton, event)
-                || Widget.dispatchMouseReleased(sectionTabs, event)
-                || previewPane.isVisible() && Widget.dispatchMouseReleased(previewPane, event)
-                || editorPane.isVisible() && Widget.dispatchMouseReleased(editorPane, event)
-        );
-    }
-
-    @Override
-    protected boolean handleResourceMouseDragged(ReMouseEvent event) {
-        return initialized && (
-            previewPane.isVisible() && Widget.dispatchMouseDragged(previewPane, event)
-                || editorPane.isVisible() && Widget.dispatchMouseDragged(editorPane, event)
-        );
-    }
-
-    @Override
-    protected boolean handleResourceMouseScrolled(ReScrollEvent event) {
-        return initialized && (
-            previewPane.isVisible() && Widget.dispatchMouseScrolled(previewPane, event)
-                || editorPane.isVisible() && Widget.dispatchMouseScrolled(editorPane, event)
-        );
-    }
-
-    @Override
-    protected boolean handleResourceKeyPressed(ReKeyEvent event) {
-        return initialized && (
-            previewPane.isVisible() && Widget.dispatchKeyPressed(previewPane, event)
-                || editorPane.isVisible() && Widget.dispatchKeyPressed(editorPane, event)
-        );
-    }
-
-    @Override
-    public boolean textInput(ReTextInputEvent event) {
-        if (super.textInput(event)) {
-            return true;
-        }
-        return initialized && (
-            previewPane.isVisible() && Widget.dispatchTextInput(previewPane, event)
-                || editorPane.isVisible() && Widget.dispatchTextInput(editorPane, event)
-        );
-    }
-
-    @Override
-    protected void renderResourcePreview(IDrawContext context, int previewX, int previewY, int previewWidth, int previewHeight, int mouseX, int mouseY, int text, int muted) {
-        renderChatRealPreview(context, previewX, previewY, previewWidth, previewHeight, text, muted);
+    protected void onResourceSnapshotRestored() {
+        invalidatePreview();
     }
 
     @Override
     protected List<String> editorFields() {
-        return chatFields();
+        List<String> fields = new ArrayList<>(List.of(
+            "format.template", "channel.prefix", "channel.range", "channel.speakPermission", "channel.readPermission", "channel.allowMiniMessage"
+        ));
+        if (Boolean.parseBoolean(jsonPathText("channel.allowMiniMessage"))) {
+            fields.add("channel.miniMessagePermission");
+        }
+        fields.addAll(List.of("rule.contains", "rule.action"));
+        switch (jsonPathText("rule.action").strip().toLowerCase(Locale.ROOT)) {
+            case "replace" -> fields.add("rule.replacement");
+            case "channel", "redirect" -> fields.add("rule.channel");
+            case "flow" -> fields.add("rule.flowId");
+            default -> { }
+        }
+        fields.addAll(List.of(
+            "privateMessages.sender", "privateMessages.receiver", "privateMessages.spy", "privateMessages.privateMessageFlow",
+            "mention.template", "mention.mentionFlow", "ignorePlayersText"
+        ));
+        return fields;
     }
 
     @Override
     protected List<ResourcePanelSection> editorSections(List<String> fields) {
-        return appendRemainingSections(List.of(
-            new ResourcePanelSection("Channel", fields.stream().filter(field -> field.equals("displayName") || field.startsWith("channel.")).toList()),
-            new ResourcePanelSection("Format", fields.stream().filter(field -> field.startsWith("format.")).toList()),
-            new ResourcePanelSection("Rule", fields.stream().filter(field -> field.startsWith("rule.")).toList()),
-            new ResourcePanelSection("Private Messages", fields.stream().filter(field -> field.startsWith("privateMessages.")).toList()),
-            new ResourcePanelSection("Mentions", fields.stream().filter(field -> field.startsWith("mention.")).toList()),
-            new ResourcePanelSection("Ignore", fields.stream().filter(field -> field.equals("ignorePlayersText")).toList())
-        ), fields);
+        return List.of(
+            new ResourcePanelSection("Public Chat", fields.stream().filter(field -> field.startsWith("format.") || field.startsWith("channel.")).toList(), true,
+                () -> selectPreviewMode(0)),
+            new ResourcePanelSection("Filter Rule", fields.stream().filter(field -> field.startsWith("rule.")).toList()),
+            new ResourcePanelSection("Private Messages", fields.stream().filter(field -> field.startsWith("privateMessages.")).toList(), false,
+                () -> selectPreviewMode(1)),
+            new ResourcePanelSection("Mentions", fields.stream().filter(field -> field.startsWith("mention.")).toList(), false,
+                () -> selectPreviewMode(2)),
+            new ResourcePanelSection("Ignore", List.of("ignorePlayersText"))
+        );
     }
 
-    @Override
-    protected List<String> actionOptions(String field) {
-        return List.of("block", "replace", "flow", "channel");
+    private void selectPreviewMode(int index) {
+        if (previewTabs == null) return;
+        previewTabs.setCurrentIndex(index);
+        if (popupTabs != null) popupTabs.setCurrentIndex(index);
+        invalidatePreview();
+    }
+
+    private void invalidatePreview() {
+        if (previewWidget != null) previewWidget.invalidatePaint();
+        if (popupMessages != null) popupMessages.invalidatePaint();
     }
 
     @Override
     protected List<String> customSelectorOptions(String field) {
-        return "rule.action".equals(field) ? actionOptions(field) : null;
+        if (!"rule.action".equals(field)) return null;
+        return "channel".equalsIgnoreCase(jsonPathText(field).strip()) ? LEGACY_RULE_ACTIONS : RULE_ACTIONS;
     }
 
     @Override
@@ -477,28 +375,27 @@ public class ChatDesignerScreen extends FocusedJsonResourceDesignerScreen {
     }
 
     @Override
-    protected AnimatedWidget customFieldRow(String field, String label, int rowWidth) {
-        if (!"channel.allowMiniMessage".equals(field)) {
-            return null;
-        }
-        ToggleWidget toggle = new ToggleWidget.Builder()
-            .label("Enabled")
-            .toggled(Boolean.parseBoolean(jsonPathText(field)))
-            .size(96, 18)
-            .entranceAnimation(false)
-            .build();
-        toggle.onChange = () -> {
-            putJsonText(field, Boolean.toString(toggle.getValue()));
-            rebuildEditorFields();
+    protected Object resourcePanelFieldIdentity(String field) {
+        return "rule.action".equals(field) ? customSelectorOptions(field) : super.resourcePanelFieldIdentity(field);
+    }
+
+    @Override
+    protected void putJsonText(String field, String value) {
+        super.putJsonText(field, "rule.action".equals(field) && "none".equals(value) ? "" : value);
+    }
+
+    @Override
+    protected String jsonResourceDescription(String field, String label) {
+        return switch (field) {
+            case "rule.action" -> "Block stops the message. Replace rewrites it. Flow runs logic. Redirect sends to another channel.";
+            case "rule.channel" -> "Channel ID used by the Redirect action.";
+            default -> super.jsonResourceDescription(field, label);
         };
-        return new TitledRowWidget.Builder()
-            .enableHoverColors(true)
-            .title(label)
-            .description(jsonResourceDescription(field, label))
-            .size(rowWidth, 34)
-            .gap(4)
-            .addWidget(toggle)
-            .build();
+    }
+
+    @Override
+    protected void onToggleChanged(String field) {
+        if ("channel.allowMiniMessage".equals(field)) reloadFields();
     }
 
     @Override
@@ -524,11 +421,6 @@ public class ChatDesignerScreen extends FocusedJsonResourceDesignerScreen {
     }
 
     @Override
-    protected String resourceSummary() {
-        return firstFilled(jsonText("displayName"), jsonPathText("channel.prefix"), "Chat");
-    }
-
-    @Override
     protected String resourceDisplayName() {
         return "Chat";
     }
@@ -538,17 +430,39 @@ public class ChatDesignerScreen extends FocusedJsonResourceDesignerScreen {
         return jsonPathText("mention.template");
     }
 
-    protected void renderChatRealPreview(IDrawContext context, int previewX, int previewY, int previewWidth, int previewHeight, int text, int muted) {
+    private void renderChatPreview(IDrawContext context, int x, int y, int width, int height) {
+        int inset = 8;
+        if (width <= inset * 2 || height <= inset * 2) return;
         List<PreviewLine> lines = previewLines();
-        int lineY = previewY + Math.max(8, previewHeight - lines.size() * 19 - 8);
-        for (PreviewLine line : lines) {
-            drawFormattedLine(context, line.text(), previewX + 8, lineY, line.muted() ? muted : text, true);
-            lineY += 19;
+        int ink = ThemeManager.getColor(ThemeColor.text);
+        int muted = ThemeManager.getColor(ThemeColor.textDark);
+        int messageBackground = ThemeManager.getColor(ThemeColor.inClickableBackground);
+        Render.drawLayeredBox(context, x, y, width, height, ThemeManager.getColor(ThemeColor.innerBackground),
+            ThemeManager.getColor(ThemeColor.innerBorder));
+        int visibleLines = Math.clamp((height - inset * 2) / 22, 1, lines.size());
+        int rowHeight = Math.max(18, (height - inset * 2) / visibleLines);
+        int lineY = y + inset;
+        context.pushScissorState();
+        try {
+            context.enableLocalScissor(x + inset, y + inset, x + width - inset, y + height - inset);
+            for (PreviewLine line : lines.subList(lines.size() - visibleLines, lines.size())) {
+                context.fill(x + inset, lineY, x + width - inset, lineY + rowHeight - 4, messageBackground);
+                int textX = x + inset + 8;
+                int textY = lineY + (rowHeight - 12) / 2;
+                if (!line.role().isEmpty() && rowHeight >= 32) {
+                    context.drawText(line.role(), textX, textY - 7, muted, false);
+                    textY += 7;
+                }
+                drawFormattedLine(context, line.text(), textX, textY, line.muted() ? muted : ink, true);
+                lineY += rowHeight;
+            }
+        } finally {
+            context.popScissorState();
         }
     }
 
     private List<PreviewLine> previewLines() {
-        return switch (previewMode) {
+        return switch (previewTabs.getCurrentIndex()) {
             case 1 -> privatePreviewLines();
             case 2 -> mentionPreviewLines();
             default -> publicPreviewLines();
@@ -559,9 +473,11 @@ public class ChatDesignerScreen extends FocusedJsonResourceDesignerScreen {
         String template = firstFilled(jsonPathText("format.template"), "{prefix}{sender}: {message}");
         String prefix = jsonPathText("channel.prefix");
         return List.of(
-            new PreviewLine(expand(template, prefix, sampleSender, sampleReceiver, sampleMessage), false),
-            new PreviewLine(expand(template, prefix, sampleReceiver, sampleSender, "Looks good"), true),
-            new PreviewLine(expand(template, prefix, sampleSender, sampleReceiver, "This updates live"), false)
+            new PreviewLine("", expand(template, prefix, sampleReceiver, sampleSender, "Anyone heading to the mines?"), false),
+            new PreviewLine("", expand(template, prefix, sampleSender, sampleReceiver, "I'm at spawn."), false),
+            new PreviewLine("", expand(template, prefix, sampleReceiver, sampleSender, "I'll bring torches."), false),
+            new PreviewLine("", expand(template, prefix, sampleSender, sampleReceiver, "Meet at the bridge."), false),
+            new PreviewLine("", expand(template, prefix, sampleSender, sampleReceiver, sampleMessage), false)
         );
     }
 
@@ -570,9 +486,9 @@ public class ChatDesignerScreen extends FocusedJsonResourceDesignerScreen {
         String receiver = firstFilled(jsonPathText("privateMessages.receiver"), "<gray>{sender} -> You: {message}");
         String spy = firstFilled(jsonPathText("privateMessages.spy"), "<dark_gray>[Spy] {sender} -> {receiver}: {message}");
         return List.of(
-            new PreviewLine(expand(sender, "", sampleSender, sampleReceiver, sampleMessage), false),
-            new PreviewLine(expand(receiver, "", sampleSender, sampleReceiver, sampleMessage), false),
-            new PreviewLine(expand(spy, "", sampleSender, sampleReceiver, sampleMessage), true)
+            new PreviewLine("Sender", expand(sender, "", sampleSender, sampleReceiver, sampleMessage), false),
+            new PreviewLine("Receiver", expand(receiver, "", sampleSender, sampleReceiver, sampleMessage), false),
+            new PreviewLine("Spy", expand(spy, "", sampleSender, sampleReceiver, sampleMessage), true)
         );
     }
 
@@ -581,9 +497,10 @@ public class ChatDesignerScreen extends FocusedJsonResourceDesignerScreen {
         String prefix = jsonPathText("channel.prefix");
         String line = expand(template, prefix, sampleSender, sampleReceiver, sampleMessage);
         return List.of(
-            new PreviewLine(applySampleMention(line, sampleReceiver), false),
-            new PreviewLine(expand(template, prefix, sampleReceiver, sampleSender, "I saw that"), true),
-            new PreviewLine(applySampleMention(expand(template, prefix, sampleReceiver, sampleSender, "Thanks @" + sampleSender), sampleSender), false)
+            new PreviewLine("", expand(template, prefix, sampleSender, sampleReceiver, "The farm is ready."), false),
+            new PreviewLine("", applySampleMention(expand(template, prefix, sampleReceiver, sampleSender, "Thanks @" + sampleSender), sampleSender), false),
+            new PreviewLine("", applySampleMention(expand(template, prefix, sampleSender, sampleReceiver, "I saved some seeds for @" + sampleReceiver), sampleReceiver), false),
+            new PreviewLine("", applySampleMention(line, sampleReceiver), false)
         );
     }
 
@@ -601,47 +518,25 @@ public class ChatDesignerScreen extends FocusedJsonResourceDesignerScreen {
             .replace("{message}", message);
     }
 
-    protected List<String> chatFields() {
-        return List.of(
-            "displayName",
-            "channel.prefix",
-            "format.template",
-            "channel.range",
-            "channel.speakPermission",
-            "channel.readPermission",
-            "channel.allowMiniMessage",
-            "channel.miniMessagePermission",
-            "rule.contains",
-            "rule.action",
-            "rule.replacement",
-            "rule.channel",
-            "rule.flowId",
-            "privateMessages.sender",
-            "privateMessages.receiver",
-            "privateMessages.spy",
-            "privateMessages.privateMessageFlow",
-            "mention.template",
-            "mention.mentionFlow",
-            "ignorePlayersText"
-        );
-    }
-
-    private record PreviewLine(String text, boolean muted) {
+    private record PreviewLine(String role, String text, boolean muted) {
     }
 
     private final class ChatPreviewWidget extends AnimatedWidget {
-        private ChatPreviewWidget(int x, int y, int width, int height) {
-            super(x, y, width, height, "");
+        private ChatPreviewWidget() {
+            super(0, 0, 0, 0, "");
             entranceAnimationEnabled = false;
             animateElevation = false;
             enableHoverColors = false;
         }
 
         @Override
+        public boolean canBeFocused() {
+            return false;
+        }
+
+        @Override
         protected void drawContent(IDrawContext context, int mouseX, int mouseY) {
-            int text = ThemeManager.getColor(ThemeColor.text);
-            int muted = ThemeManager.getColor(ThemeColor.textDark);
-            renderChatRealPreview(context, getX(), getY(), getWidth(), getHeight(), text, muted);
+            renderChatPreview(context, getX(), getY(), getWidth(), getHeight());
         }
 
         @Override

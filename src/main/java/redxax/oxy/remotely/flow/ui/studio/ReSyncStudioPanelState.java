@@ -4,6 +4,7 @@ import restudio.rebase.ui.widgets.editor.CodeEditorWidget;
 import restudio.rescreen.theme.ThemeManager;
 import restudio.rescreen.ui.core.Widget;
 import restudio.rescreen.ui.core.WidgetComposite;
+import restudio.rescreen.ui.rescreen.PanelContent;
 import restudio.rescreen.ui.rescreen.SidePanel;
 import restudio.rescreen.ui.widgets.AnimatedButton;
 import restudio.rescreen.ui.widgets.AnimatedWidget;
@@ -53,19 +54,7 @@ public class ReSyncStudioPanelState {
     }
 
     public AnimatedButton hint(String label, int width) {
-        AnimatedButton button = new AnimatedButton.Builder()
-            .label(label)
-            .size(width, 18)
-            .centered(false)
-            .active(false)
-            .flat(true)
-            .transparent(true)
-            .animateElevation(false)
-            .enableHoverColors(false)
-            .entranceAnimation(false)
-            .build();
-        disableEntrance(button);
-        return button;
+        return PanelContent.caption(label, width);
     }
 
     public TextInputWidget input(String label, String value, Consumer<String> onChange) {
@@ -89,15 +78,7 @@ public class ReSyncStudioPanelState {
     public TitledRowWidget row(String label, Widget widget, int width, String description) {
         disableEntrance(widget);
         identify(widget, "field:" + collaborationToken(label));
-        TitledRowWidget row = new TitledRowWidget.Builder()
-            .title(label)
-            .description(description)
-            .size(width, ROW_HEIGHT)
-            .gap(4)
-            .addWidget(widget)
-            .build();
-        disableEntrance(row);
-        return row;
+        return row(label, widget, width, ROW_HEIGHT, description);
     }
 
     public TitledRowWidget row(String label, Widget widget) {
@@ -109,15 +90,12 @@ public class ReSyncStudioPanelState {
     }
 
     public TitledRowWidget codeRow(String label, CodeEditorWidget editor, int width, int height, String description) {
-        disableEntrance(editor);
-        identify(editor, "field:" + collaborationToken(label));
-        TitledRowWidget row = new TitledRowWidget.Builder()
-            .title(label)
-            .description(description)
-            .size(width, height)
-            .gap(4)
-            .addWidget(editor)
-            .build();
+        return row(label, editor, width, height, description);
+    }
+
+    private TitledRowWidget row(String label, Widget widget, int width, int height, String description) {
+        identify(widget, "field:" + collaborationToken(label));
+        TitledRowWidget row = PanelContent.row(label, description, width, height, widget);
         disableEntrance(row);
         return row;
     }

@@ -13,6 +13,7 @@ import restudio.rescreen.ui.core.ScreenManager;
 import restudio.rescreen.ui.widgets.AnimatedWidget;
 import restudio.rescreen.util.Notification;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.stream.Collectors;
 
@@ -104,21 +105,8 @@ public class ManagedResourceDesignerScreen extends FocusedJsonResourceDesignerSc
     }
 
     @Override
-    protected String resourceSummary() {
-        if (model == null) {
-            return "Identity Unavailable";
-        }
-        if (model.opaque()) {
-            return "Opaque · " + descriptor.unavailableReason();
-        }
-        if (readOnly()) {
-            return "Read Only · " + readOnlyReason();
-        }
-        return "Managed Resource · " + availableOperations();
-    }
-
-    @Override
-    protected void appendResourcePanelWidgets(List<AnimatedWidget> widgets, int rowWidth) {
+    protected List<AnimatedWidget> extraResourcePanelWidgets(int rowWidth) {
+        List<AnimatedWidget> widgets = new ArrayList<>();
         String availability = availableOperations();
         if (!availability.isBlank()) {
             widgets.add(studioPanelState.hint("Available: " + availability, rowWidth));
@@ -126,11 +114,7 @@ public class ManagedResourceDesignerScreen extends FocusedJsonResourceDesignerSc
         if (readOnly()) {
             widgets.add(studioPanelState.hint("Read Only: " + readOnlyReason(), rowWidth));
         }
-    }
-
-    @Override
-    protected boolean resourcePanelSaveButtonVisible() {
-        return !readOnly();
+        return widgets;
     }
 
     @Override

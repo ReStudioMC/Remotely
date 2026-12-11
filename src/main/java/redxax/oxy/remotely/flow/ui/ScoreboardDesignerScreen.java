@@ -25,7 +25,7 @@ import restudio.rescreen.platform.input.ReMouseEvent;
 import restudio.rescreen.ui.core.Screen;
 import restudio.rescreen.ui.core.ScreenManager;
 import restudio.rescreen.ui.desktop.DesktopWindowBehaviorProvider;
-import restudio.rescreen.ui.rescreen.Container;
+import restudio.rescreen.ui.rescreen.PanelContent;
 import restudio.rescreen.ui.rescreen.SidePanel;
 import restudio.rescreen.ui.widgets.TextInputWidget;
 import restudio.rescreen.util.Notification;
@@ -64,6 +64,9 @@ public class ScoreboardDesignerScreen extends StudioScreen implements DesktopWin
         scoreboardDraft.markMutation();
         if (oldId.equals(scoreboard.getId())) {
             ReSyncResourceType.SCOREBOARD.applyRename(scoreboard, newId);
+            if (inspectorStudioPanel != null) {
+                buildInspectorPanel();
+            }
         }
     }
 
@@ -487,9 +490,9 @@ public class ScoreboardDesignerScreen extends StudioScreen implements DesktopWin
             inspectorStudioPanel = rightStudioPanel("scoreboard_inspector")
                 .show();
             inspectorPanel = inspectorStudioPanel.sidePanel();
+            inspectorStudioPanel.padding(panelState.padding());
         }
-        Container container = inspectorPanel.container();
-        inspectorStudioPanel.padding(panelState.padding());
+        refreshInspectorTitle();
         int rowWidth = inspectorStudioPanel.rowWidth();
         if (titleInput != null && objectiveInput != null && linesInput != null) {
             if (!titleInput.isFocused()) {
@@ -512,7 +515,6 @@ public class ScoreboardDesignerScreen extends StudioScreen implements DesktopWin
             .onChange(this::updateTitle)
             .build();
         ReSyncStudioPanelState.disableEntrance(titleInput);
-        container.addWidget(panelState.row("Title", titleInput, rowWidth, scoreboardPanelDescription("Title")));
 
         objectiveInput = new TextInputWidget.Builder()
             .text(scoreboard.getObjectiveId() != null ? scoreboard.getObjectiveId() : "")
@@ -522,12 +524,26 @@ public class ScoreboardDesignerScreen extends StudioScreen implements DesktopWin
             .onChange(this::updateObjective)
             .build();
         ReSyncStudioPanelState.disableEntrance(objectiveInput);
-        container.addWidget(panelState.row("Objective", objectiveInput, rowWidth, scoreboardPanelDescription("Objective")));
 
         linesInput = new CodeEditorWidget(0, 0, rowWidth, 220);
         linesInput.setText(String.join("\n", scoreboard.getLines()));
         linesInput.onChange = t -> updateLines(linesInput.getText());
-        container.addWidget(panelState.codeRow("Lines", linesInput, rowWidth, 238, scoreboardPanelDescription("Lines")));
+        inspectorStudioPanel.setContent(List.of(
+            new PanelContent.Category("Display", List.of(
+                new PanelContent.Entry(panelState.row("Title", titleInput, rowWidth, scoreboardPanelDescription("Title"))),
+                new PanelContent.Entry(panelState.row("Objective", objectiveInput, rowWidth, scoreboardPanelDescription("Objective")))
+            ), true),
+            new PanelContent.Category("Content", List.of(
+                new PanelContent.Entry(panelState.codeRow("Lines", linesInput, rowWidth, 238, scoreboardPanelDescription("Lines")))
+            ))
+        ));
+    }
+
+    private void refreshInspectorTitle() {
+        if (inspectorStudioPanel != null) {
+            String title = scoreboard.getTitle();
+            titleStudioInspector(inspectorStudioPanel, title == null || title.isBlank() ? scoreboard.getId() : title, ResourceIcons.forType(ReSyncResourceType.SCOREBOARD.typeId()));
+        }
     }
 
     private String scoreboardPanelDescription(String label) {
@@ -765,6 +781,7 @@ public class ScoreboardDesignerScreen extends StudioScreen implements DesktopWin
         }
         captureHistory();
         scoreboard.setTitle(next);
+        refreshInspectorTitle();
         refreshPreviewText();
     }
 

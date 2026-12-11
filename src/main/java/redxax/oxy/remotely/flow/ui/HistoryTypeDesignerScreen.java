@@ -24,8 +24,13 @@ public final class HistoryTypeDesignerScreen extends FocusedJsonResourceDesigner
     }
 
     @Override
-    protected String resourceSummary() {
-        return "Used By Log Player History";
+    protected boolean editorUsesDisplayName() {
+        return true;
+    }
+
+    @Override
+    protected String fieldLabel(String field) {
+        return "displayName".equals(field) ? "History Label" : super.fieldLabel(field);
     }
 
     @Override

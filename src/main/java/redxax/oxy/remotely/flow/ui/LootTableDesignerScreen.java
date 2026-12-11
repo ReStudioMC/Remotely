@@ -189,9 +189,9 @@ public class LootTableDesignerScreen extends FocusedJsonResourceDesignerScreen i
     @Override
     protected List<ResourcePanelSection> editorSections(List<String> fields) {
         return appendRemainingSections(List.of(
-            new ResourcePanelSection("", fields.stream().filter(field -> field.startsWith("trigger.")).toList()),
-            new ResourcePanelSection("", fields.stream().filter(field -> field.startsWith("pools.")).toList()),
-            new ResourcePanelSection("", fields.stream().filter(field -> field.startsWith("hooks.")).toList())
+            new ResourcePanelSection("Trigger", fields.stream().filter(field -> field.startsWith("trigger.")).toList(), true),
+            new ResourcePanelSection("Selected Pool", fields.stream().filter(field -> field.startsWith("pools.")).toList()),
+            new ResourcePanelSection("Actions", fields.stream().filter(field -> field.startsWith("hooks.")).toList())
         ), fields);
     }
 
@@ -384,8 +384,6 @@ public class LootTableDesignerScreen extends FocusedJsonResourceDesignerScreen i
             return "Item metadata applied to the generated stack.\nSupports display name, lore, custom model data, and enchantments.";
         }
         return switch (field) {
-            case "displayName" -> "Loot table name shown in project views and previews.";
-            case "enabled" -> "Export state.\nOn: synchronized and active.\nOff: saved but not used live.";
             case "trigger.event" -> "Event that starts this loot table.\nChoose Vault Open to roll it when a matching vault begins opening.\nChoose None to disable event-based rolls.";
             case "trigger.target" -> {
                 if (VAULT_OPEN_EVENT.equalsIgnoreCase(triggerEvent())) {
@@ -425,11 +423,6 @@ public class LootTableDesignerScreen extends FocusedJsonResourceDesignerScreen i
             case "hooks.deniedRollAction" -> "Function run when a roll is requested for this disabled table.\nReceives the request context and no generated items.";
             default -> super.jsonResourceDescription(field, label);
         };
-    }
-
-    @Override
-    protected String resourceSummary() {
-        return firstFilled(jsonText("displayName"), "Loot Table");
     }
 
     @Override
@@ -852,7 +845,7 @@ public class LootTableDesignerScreen extends FocusedJsonResourceDesignerScreen i
 
     protected List<String> lootTableFields() {
         String event = triggerEvent();
-        List<String> fields = new ArrayList<>(List.of("displayName", "enabled", "trigger.event", "trigger.target"));
+        List<String> fields = new ArrayList<>(List.of("trigger.event", "trigger.target"));
         if (triggerEventMatches(event, "block_break", "block_place", "entity_death", "item_hit_entity", VAULT_OPEN_EVENT)) {
             fields.add("trigger.tool");
         }

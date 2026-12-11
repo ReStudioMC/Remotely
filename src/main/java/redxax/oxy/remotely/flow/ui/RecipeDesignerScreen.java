@@ -189,6 +189,16 @@ public class RecipeDesignerScreen extends FocusedJsonResourceDesignerScreen impl
         return recipeFields();
     }
 
+    @Override
+    protected List<ResourcePanelSection> editorSections(List<String> fields) {
+        return appendRemainingSections(List.of(
+            new ResourcePanelSection("", List.of("type")),
+            new ResourcePanelSection("Cooking", fields.stream().filter(field -> List.of("experience", "cookingTime").contains(field)).toList(), true),
+            new ResourcePanelSection("Access", fields.stream().filter(field -> field.startsWith("conditions.") || field.equals("conditionBinding")).toList()),
+            new ResourcePanelSection("Actions", fields.stream().filter(field -> List.of("craftedBinding", "cookedBinding", "deniedBinding").contains(field)).toList())
+        ), fields);
+    }
+
     protected boolean recipeBindingField(String field) {
         return switch (field) {
             case "craftedBinding", "cookedBinding", "conditionBinding", "deniedBinding" -> true;
@@ -331,11 +341,6 @@ public class RecipeDesignerScreen extends FocusedJsonResourceDesignerScreen impl
     }
 
     @Override
-    protected String resourceSummary() {
-        return firstFilled(jsonText(jsonObject("output"), "material"), "Crafting");
-    }
-
-    @Override
     protected String resourceDisplayName() {
         return "Recipe";
     }
@@ -371,7 +376,7 @@ public class RecipeDesignerScreen extends FocusedJsonResourceDesignerScreen impl
             .size(rowWidth, 18)
             .entranceAnimation(false)
             .build();
-        registerResourceBindingWidget(widget);
+        registerResourceBindingWidget(field, widget);
         ReSyncStudioPanelState.disableEntrance(widget);
         return studioPanelState.row(label, widget, rowWidth, jsonResourceDescription(field, label));
     }

@@ -47,8 +47,8 @@ class CatalogAuthoritySourceTest {
         String code = Files.readString(source("ContentDesignerScreen.java"));
 
         assertTrue(code.contains("ScreenManager.getInstance()"));
-        assertTrue(code.contains("showStudioSelector(options, selected, selectorX, selectorY"));
-        assertTrue(code.contains("StudioDocumentLifecycleScreen, StudioSelectorView"));
+        assertTrue(code.contains("showStudioSelector(selector, OptionCatalogSelector.label(serverId, source, context, selected), selectorX, selectorY"));
+        assertTrue(code.contains("extends GraphEditorScreen implements StudioSelectorView"));
         assertTrue(code.contains("handleActiveStudioSelectorMouseClicked(event)"));
         assertTrue(code.contains("handleActiveStudioSelectorMouseScrolled(event)"));
         assertFalse(code.contains("activeSearchSelector"));

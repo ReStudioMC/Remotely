@@ -54,15 +54,15 @@ public class MessageRuleDesignerScreen extends FocusedJsonResourceDesignerScreen
     @Override
     protected List<ResourcePanelSection> editorSections(List<String> fields) {
         return appendRemainingSections(List.of(
-            new ResourcePanelSection("Match", fields.stream().filter(field -> List.of("source", "contains", "players", "permission").contains(field)).toList()),
+            new ResourcePanelSection("Match", fields.stream().filter(field -> List.of("source", "contains", "players", "permission").contains(field)).toList(), true),
             new ResourcePanelSection("Action", fields.stream().filter(field -> List.of("action", "replacement", "flowPredicate", "flowId").contains(field)).toList()),
             new ResourcePanelSection("State", fields.stream().filter(field -> List.of("priority", "enabled").contains(field)).toList())
         ), fields);
     }
 
     @Override
-    protected void appendResourcePanelWidgets(List<AnimatedWidget> widgets, int rowWidth) {
-        widgets.addAll(messageLogPanelWidgets(rowWidth));
+    protected List<AnimatedWidget> extraResourcePanelWidgets(int rowWidth) {
+        return messageLogPanelWidgets(rowWidth);
     }
 
     @Override
@@ -141,11 +141,6 @@ public class MessageRuleDesignerScreen extends FocusedJsonResourceDesignerScreen
         resource.remove("regex");
         resource.remove("componentPath");
         resource.remove("componentValue");
-    }
-
-    @Override
-    protected String resourceSummary() {
-        return firstFilled(jsonText("source"), "Rewrite");
     }
 
     @Override

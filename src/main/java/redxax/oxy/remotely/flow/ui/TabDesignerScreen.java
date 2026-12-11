@@ -24,7 +24,7 @@ import restudio.rescreen.platform.input.ReMouseEvent;
 import restudio.rescreen.ui.core.Screen;
 import restudio.rescreen.ui.core.ScreenManager;
 import restudio.rescreen.ui.desktop.DesktopWindowBehaviorProvider;
-import restudio.rescreen.ui.rescreen.Container;
+import restudio.rescreen.ui.rescreen.PanelContent;
 import restudio.rescreen.ui.rescreen.SidePanel;
 import restudio.rebase.ui.widgets.editor.CodeEditorWidget;
 import restudio.rescreen.ui.widgets.TextInputWidget;
@@ -62,6 +62,9 @@ public class TabDesignerScreen extends StudioScreen implements DesktopWindowBeha
         tabDraft.markMutation();
         if (oldId.equals(tab.getId())) {
             ReSyncResourceType.TAB.applyRename(tab, newId);
+            if (inspectorStudioPanel != null) {
+                titleStudioInspector(inspectorStudioPanel, tab.getId(), ResourceIcons.forType(ReSyncResourceType.TAB.typeId()));
+            }
         }
     }
 
@@ -484,9 +487,9 @@ public class TabDesignerScreen extends StudioScreen implements DesktopWindowBeha
             inspectorStudioPanel = rightStudioPanel("tab_inspector")
                 .show();
             inspectorPanel = inspectorStudioPanel.sidePanel();
+            inspectorStudioPanel.padding(panelState.padding());
         }
-        Container container = inspectorPanel.container();
-        inspectorStudioPanel.padding(panelState.padding());
+        titleStudioInspector(inspectorStudioPanel, tab.getId(), ResourceIcons.forType(ReSyncResourceType.TAB.typeId()));
         int rowWidth = inspectorStudioPanel.rowWidth();
         if (headerInput != null && entryFormatInput != null && footerInput != null) {
             if (!headerInput.isFocused()) {
@@ -504,7 +507,6 @@ public class TabDesignerScreen extends StudioScreen implements DesktopWindowBeha
         headerInput = new CodeEditorWidget(0, 0, rowWidth, 100);
         headerInput.setText(tab.getHeader());
         headerInput.onChange = t -> updateHeader(headerInput.getText());
-        container.addWidget(panelState.codeRow("Header", headerInput, rowWidth, 118, tabPanelDescription("Header")));
 
         entryFormatInput = new TextInputWidget.Builder()
             .text(tab.getEntryFormat() != null ? tab.getEntryFormat() : "%player%")
@@ -514,12 +516,19 @@ public class TabDesignerScreen extends StudioScreen implements DesktopWindowBeha
             .onChange(this::updateEntryFormat)
             .build();
         ReSyncStudioPanelState.disableEntrance(entryFormatInput);
-        container.addWidget(panelState.row("Entry", entryFormatInput, rowWidth, tabPanelDescription("Entry")));
 
         footerInput = new CodeEditorWidget(0, 0, rowWidth, 100);
         footerInput.setText(tab.getFooter());
         footerInput.onChange = t -> updateFooter(footerInput.getText());
-        container.addWidget(panelState.codeRow("Footer", footerInput, rowWidth, 118, tabPanelDescription("Footer")));
+        inspectorStudioPanel.setContent(List.of(
+            new PanelContent.Category("Players", List.of(
+                new PanelContent.Entry(panelState.row("Entry", entryFormatInput, rowWidth, tabPanelDescription("Entry")))
+            ), true),
+            new PanelContent.Category("Header And Footer", List.of(
+                new PanelContent.Entry(panelState.codeRow("Header", headerInput, rowWidth, 118, tabPanelDescription("Header"))),
+                new PanelContent.Entry(panelState.codeRow("Footer", footerInput, rowWidth, 118, tabPanelDescription("Footer")))
+            ))
+        ));
     }
 
     private String tabPanelDescription(String label) {

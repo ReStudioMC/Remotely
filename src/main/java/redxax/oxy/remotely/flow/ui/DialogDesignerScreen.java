@@ -41,7 +41,7 @@ import restudio.rescreen.ui.core.Screen;
 import restudio.rescreen.ui.core.ScreenManager;
 import restudio.rescreen.ui.core.Widget;
 import restudio.rescreen.ui.desktop.DesktopWindowBehaviorProvider;
-import restudio.rescreen.ui.rescreen.Container;
+import restudio.rescreen.ui.rescreen.PanelContent;
 import restudio.rescreen.ui.rescreen.SidePanel;
 import restudio.rescreen.ui.widgets.AnimatedButton;
 import restudio.rescreen.ui.widgets.AnimatedWidget;
@@ -49,7 +49,6 @@ import restudio.rescreen.ui.widgets.CompactBindingWidget;
 import restudio.rescreen.ui.widgets.DropDownWidget;
 import restudio.rescreen.ui.widgets.IconButton;
 import restudio.rescreen.ui.widgets.TextInputWidget;
-import restudio.rescreen.ui.widgets.TitledRowWidget;
 import restudio.rescreen.ui.widgets.ToggleWidget;
 import restudio.rescreen.util.Notification;
 import restudio.resync.flow.workspace.WorkspacePatch;
@@ -101,10 +100,10 @@ public class DialogDesignerScreen extends StudioScreen implements DesktopWindowB
         dialogDraft.markMutation();
         if (oldId.equals(ReSyncResourceType.DIALOG.extractId(dialog))) {
             ReSyncResourceType.DIALOG.applyRename(dialog, newId);
+            refreshInspectorTitle();
         }
     }
-    private final List<AnimatedWidget> inspectorWidgets = new ArrayList<>();
-    private final List<AnimatedWidget> selectionInspectorWidgets = new ArrayList<>();
+    private PanelContent.Category inspectorFields;
     private final List<PreviewElementRect> previewElements = new ArrayList<>();
     private final List<PreviewOrderRect> previewOrderControls = new ArrayList<>();
     private StudioPanel inspectorStudioPanel;
@@ -121,7 +120,6 @@ public class DialogDesignerScreen extends StudioScreen implements DesktopWindowB
     private boolean studioCloseNotified;
     private Runnable studioCloseHandler;
     private boolean syncing;
-    private boolean collectingSelectionWidgets;
 
     @Override
     public JsonObject collaborationDocument() {
@@ -507,6 +505,13 @@ public class DialogDesignerScreen extends StudioScreen implements DesktopWindowB
         inspectorStudioPanel.padding(panelState.padding());
     }
 
+    private void refreshInspectorTitle() {
+        if (inspectorStudioPanel != null) {
+            String name = ReSyncResourceType.DIALOG.extractName(dialog);
+            titleStudioInspector(inspectorStudioPanel, name.isBlank() ? text(dialog, "id") : name, ResourceIcons.forType(ReSyncResourceType.DIALOG.typeId()));
+        }
+    }
+
     private void requestClose() {
         if (closeCompleted) {
             return;
@@ -586,56 +591,37 @@ public class DialogDesignerScreen extends StudioScreen implements DesktopWindowB
     }
 
     private void rebuildInspector() {
-        if (inspector == null) {
+        if (inspectorStudioPanel == null) {
             return;
         }
-        Container container = inspector.container();
-        float scroll = container.getScrollOffset();
-        for (AnimatedWidget widget : new ArrayList<>(inspectorWidgets)) {
-            container.removeWidget(widget);
-        }
-        for (AnimatedWidget widget : new ArrayList<>(selectionInspectorWidgets)) {
-            container.removeWidget(widget);
-        }
-        inspectorWidgets.clear();
-        selectionInspectorWidgets.clear();
-        int rowWidth = inspectorStudioPanel != null ? inspectorStudioPanel.rowWidth() : panelState.rowWidth(inspector);
+        refreshInspectorTitle();
         syncing = true;
         try {
-            buildGlobalSection(container, rowWidth);
+            inspectorFields = buildGlobalSection(inspectorStudioPanel.rowWidth());
         } finally {
             syncing = false;
         }
-        rebuildSelectionSection(container, rowWidth);
-        container.setTargetScrollOffset(scroll);
+        rebuildSelectionSection();
     }
 
     private void rebuildSelectionSection() {
-        if (inspector == null) {
+        if (inspectorStudioPanel == null || inspectorFields == null) {
             return;
         }
-        Container container = inspector.container();
-        float scroll = container.getScrollOffset();
-        int rowWidth = inspectorStudioPanel != null ? inspectorStudioPanel.rowWidth() : panelState.rowWidth(inspector);
-        rebuildSelectionSection(container, rowWidth);
-        container.setTargetScrollOffset(scroll);
-    }
-
-    private void rebuildSelectionSection(Container container, int rowWidth) {
-        selectionInspectorWidgets.clear();
+        int rowWidth = inspectorStudioPanel.rowWidth();
+        List<PanelContent.Item> content = new ArrayList<>();
+        content.add(inspectorFields);
         actionBinding = null;
         predicateBinding = null;
-        collectingSelectionWidgets = true;
         syncing = true;
         try {
-            buildBodySection(container, rowWidth);
-            buildInputSection(container, rowWidth);
-            buildActionSection(container, rowWidth);
+            buildBodySection(content, rowWidth);
+            buildInputSection(content, rowWidth);
+            buildActionSection(content, rowWidth);
         } finally {
             syncing = false;
-            collectingSelectionWidgets = false;
         }
-        container.replaceWidgetsFromIndex(inspectorWidgets.size(), selectionInspectorWidgets);
+        inspectorStudioPanel.setContent(content);
         if (actionBinding != null) {
             actionBinding.refresh();
         }
@@ -661,40 +647,41 @@ public class DialogDesignerScreen extends StudioScreen implements DesktopWindowB
         }
     }
 
-    private void buildGlobalSection(Container container, int rowWidth) {
-        addRow(container, panelState.hint("Dialog", rowWidth));
-        addTextRow(container, "Name", text(dialog, "displayName"), value -> updateString(dialog, "displayName", value), rowWidth);
+    private PanelContent.Category buildGlobalSection(int rowWidth) {
+        List<PanelContent.Entry> rows = new ArrayList<>();
         DropDownWidget<String> type = dropdown(DIALOG_TYPES, dialogType(), value -> updateDialogType(value));
-        addRow(container, panelState.row("Type", type, rowWidth, inspectorDescription("Type")));
-        addTextRow(container, "Title", text(dialog, "title"), value -> updateString(dialog, "title", value), rowWidth);
+        addRow(rows, panelState.row("Type", type, rowWidth, inspectorDescription("Type")));
+        addTextRow(rows, "Title", text(dialog, "title"), value -> updateString(dialog, "title", value), rowWidth);
         ToggleWidget escape = toggle(bool(dialog, "can_close_with_escape", true), value -> updateBoolean(dialog, "can_close_with_escape", value));
-        addRow(container, panelState.row("Escape", escape, rowWidth, inspectorDescription("Escape")));
+        addRow(rows, panelState.row("Escape", escape, rowWidth, inspectorDescription("Escape")));
         DropDownWidget<String> afterAction = dropdown(List.of("close", "none", "wait_for_response"), textOr(dialog, "after_action", "close"), value -> updateString(dialog, "after_action", value));
-        addRow(container, panelState.row("After", afterAction, rowWidth, inspectorDescription("After")));
-        addTextRow(container, "Columns", String.valueOf(intValue(dialog, "columns", 1)), value -> updateInt(dialog, "columns", value, 1, 8), rowWidth);
+        addRow(rows, panelState.row("After", afterAction, rowWidth, inspectorDescription("After")));
+        addTextRow(rows, "Columns", String.valueOf(intValue(dialog, "columns", 1)), value -> updateInt(dialog, "columns", value, 1, 8), rowWidth);
+        return new PanelContent.Category("Layout", rows, true);
     }
 
-    private void buildBodySection(Container container, int rowWidth) {
+    private void buildBodySection(List<PanelContent.Item> content, int rowWidth) {
         JsonArray body = array("body");
         if (selection.kind().equals("body") && validIndex(body, selection.index())) {
-            addRow(container, panelState.hint("Text", rowWidth));
-            buildSelectedBody(container, rowWidth, objectAt(body, selection.index()));
+            List<PanelContent.Entry> rows = new ArrayList<>();
+            buildSelectedBody(rows, rowWidth, objectAt(body, selection.index()));
+            content.add(new PanelContent.Category("Text", rows, true));
         }
     }
 
-    private void buildSelectedBody(Container container, int rowWidth, JsonObject block) {
+    private void buildSelectedBody(List<PanelContent.Entry> rows, int rowWidth, JsonObject block) {
         DropDownWidget<String> type = dropdown(BODY_TYPES, textOr(block, "type", "minecraft:plain_message"), value -> updateBodyType(block, value));
-        addRow(container, panelState.row("Body Type", type, rowWidth, inspectorDescription("Body Type")));
+        addRow(rows, panelState.row("Body Type", type, rowWidth, inspectorDescription("Body Type")));
         if ("minecraft:item".equals(text(block, "type"))) {
-            addTextRow(container, "Item", textOr(block, "item", "minecraft:stone"), value -> updateString(block, "item", value), rowWidth);
-            addTextRow(container, "Count", String.valueOf(intValue(block, "count", 1)), value -> updateInt(block, "count", value, 1, 64), rowWidth);
-            addTextRow(container, "Description", text(block, "description"), value -> updateString(block, "description", value), rowWidth);
-            addTextRow(container, "Width", String.valueOf(intValue(block, "width", 32)), value -> updateInt(block, "width", value, 1, 256), rowWidth);
-            addTextRow(container, "Height", String.valueOf(intValue(block, "height", 32)), value -> updateInt(block, "height", value, 1, 256), rowWidth);
+            addTextRow(rows, "Item", textOr(block, "item", "minecraft:stone"), value -> updateString(block, "item", value), rowWidth);
+            addTextRow(rows, "Count", String.valueOf(intValue(block, "count", 1)), value -> updateInt(block, "count", value, 1, 64), rowWidth);
+            addTextRow(rows, "Description", text(block, "description"), value -> updateString(block, "description", value), rowWidth);
+            addTextRow(rows, "Width", String.valueOf(intValue(block, "width", 32)), value -> updateInt(block, "width", value, 1, 256), rowWidth);
+            addTextRow(rows, "Height", String.valueOf(intValue(block, "height", 32)), value -> updateInt(block, "height", value, 1, 256), rowWidth);
             ToggleWidget decorations = toggle(bool(block, "show_decorations", true), value -> updateBoolean(block, "show_decorations", value));
-            addRow(container, panelState.row("Decorations", decorations, rowWidth, inspectorDescription("Decorations")));
+            addRow(rows, panelState.row("Decorations", decorations, rowWidth, inspectorDescription("Decorations")));
             ToggleWidget tooltip = toggle(bool(block, "show_tooltip", true), value -> updateBoolean(block, "show_tooltip", value));
-            addRow(container, panelState.row("Tooltip", tooltip, rowWidth, inspectorDescription("Tooltip")));
+            addRow(rows, panelState.row("Tooltip", tooltip, rowWidth, inspectorDescription("Tooltip")));
         } else {
             TextAreaWidget contents = new TextAreaWidget.Builder()
                 .text(text(block, "contents"))
@@ -702,35 +689,36 @@ public class DialogDesignerScreen extends StudioScreen implements DesktopWindowB
                 .size(rowWidth, 64)
                 .onChange(value -> updateString(block, "contents", value))
                 .build();
-            addRow(container, tallRow("Contents", contents, rowWidth, 82));
-            addTextRow(container, "Width", String.valueOf(intValue(block, "width", 200)), value -> updateInt(block, "width", value, 1, 1024), rowWidth);
+            addRow(rows, tallRow("Contents", contents, rowWidth, 82));
+            addTextRow(rows, "Width", String.valueOf(intValue(block, "width", 200)), value -> updateInt(block, "width", value, 1, 1024), rowWidth);
         }
-        addRemoveRow(container, rowWidth, array("body"));
+        addRemoveRow(rows, rowWidth, array("body"));
     }
 
-    private void buildInputSection(Container container, int rowWidth) {
+    private void buildInputSection(List<PanelContent.Item> content, int rowWidth) {
         JsonArray inputs = array("inputs");
         if (selection.kind().equals("input") && validIndex(inputs, selection.index())) {
-            addRow(container, panelState.hint("Input", rowWidth));
-            buildSelectedInput(container, rowWidth, objectAt(inputs, selection.index()));
+            List<PanelContent.Entry> rows = new ArrayList<>();
+            buildSelectedInput(rows, rowWidth, objectAt(inputs, selection.index()));
+            content.add(new PanelContent.Category("Input", rows, true));
         }
     }
 
-    private void buildSelectedInput(Container container, int rowWidth, JsonObject input) {
+    private void buildSelectedInput(List<PanelContent.Entry> rows, int rowWidth, JsonObject input) {
         DropDownWidget<String> type = dropdown(INPUT_TYPES, textOr(input, "type", "minecraft:text"), value -> updateInputType(input, value));
-        addRow(container, panelState.row("Input Type", type, rowWidth, inspectorDescription("Input Type")));
-        addTextRow(container, "Key", text(input, "key"), value -> updateString(input, "key", value), rowWidth);
-        addTextRow(container, "Label", text(input, "label"), value -> updateString(input, "label", value), rowWidth);
-        addTextRow(container, "Width", String.valueOf(intValue(input, "width", 200)), value -> updateInt(input, "width", value, 1, 1024), rowWidth);
+        addRow(rows, panelState.row("Input Type", type, rowWidth, inspectorDescription("Input Type")));
+        addTextRow(rows, "Key", text(input, "key"), value -> updateString(input, "key", value), rowWidth);
+        addTextRow(rows, "Label", text(input, "label"), value -> updateString(input, "label", value), rowWidth);
+        addTextRow(rows, "Width", String.valueOf(intValue(input, "width", 200)), value -> updateInt(input, "width", value, 1, 1024), rowWidth);
         String typeName = text(input, "type");
         if ("minecraft:boolean".equals(typeName)) {
             ToggleWidget initial = toggle(bool(input, "initial", false), value -> updateBoolean(input, "initial", value));
-            addRow(container, panelState.row("Initial", initial, rowWidth, inspectorDescription("Initial")));
+            addRow(rows, panelState.row("Initial", initial, rowWidth, inspectorDescription("Initial")));
         } else if ("minecraft:number_range".equals(typeName)) {
-            addTextRow(container, "Min", textOr(input, "min", "0"), value -> updateString(input, "min", value), rowWidth);
-            addTextRow(container, "Max", textOr(input, "max", "100"), value -> updateString(input, "max", value), rowWidth);
-            addTextRow(container, "Initial", textOr(input, "initial", "0"), value -> updateString(input, "initial", value), rowWidth);
-            addTextRow(container, "Step", textOr(input, "step", "1"), value -> updateString(input, "step", value), rowWidth);
+            addTextRow(rows, "Min", textOr(input, "min", "0"), value -> updateString(input, "min", value), rowWidth);
+            addTextRow(rows, "Max", textOr(input, "max", "100"), value -> updateString(input, "max", value), rowWidth);
+            addTextRow(rows, "Initial", textOr(input, "initial", "0"), value -> updateString(input, "initial", value), rowWidth);
+            addTextRow(rows, "Step", textOr(input, "step", "1"), value -> updateString(input, "step", value), rowWidth);
         } else if ("minecraft:single_option".equals(typeName)) {
             TextAreaWidget options = new TextAreaWidget.Builder()
                 .text(joinStringArray(optionalArray(input, "options")))
@@ -738,29 +726,30 @@ public class DialogDesignerScreen extends StudioScreen implements DesktopWindowB
                 .size(rowWidth, 58)
                 .onChange(value -> updateStringArray(input, "options", value))
                 .build();
-            addRow(container, tallRow("Options", options, rowWidth, 76));
-            addTextRow(container, "Initial", text(input, "initial"), value -> updateString(input, "initial", value), rowWidth);
+            addRow(rows, tallRow("Options", options, rowWidth, 76));
+            addTextRow(rows, "Initial", text(input, "initial"), value -> updateString(input, "initial", value), rowWidth);
         } else {
-            addTextRow(container, "Initial", text(input, "initial"), value -> updateString(input, "initial", value), rowWidth);
-            addTextRow(container, "Max Length", String.valueOf(intValue(input, "max_length", 128)), value -> updateInt(input, "max_length", value, 1, 1024), rowWidth);
+            addTextRow(rows, "Initial", text(input, "initial"), value -> updateString(input, "initial", value), rowWidth);
+            addTextRow(rows, "Max Length", String.valueOf(intValue(input, "max_length", 128)), value -> updateInt(input, "max_length", value, 1, 1024), rowWidth);
             ToggleWidget multiline = toggle(bool(input, "multiline", false), value -> updateBoolean(input, "multiline", value));
-            addRow(container, panelState.row("Multiline", multiline, rowWidth, inspectorDescription("Multiline")));
+            addRow(rows, panelState.row("Multiline", multiline, rowWidth, inspectorDescription("Multiline")));
         }
-        addRemoveRow(container, rowWidth, array("inputs"));
+        addRemoveRow(rows, rowWidth, array("inputs"));
     }
 
-    private void buildActionSection(Container container, int rowWidth) {
+    private void buildActionSection(List<PanelContent.Item> content, int rowWidth) {
         JsonArray actions = array("actions");
         if (selection.kind().equals("action") && validIndex(actions, selection.index())) {
-            addRow(container, panelState.hint("Button", rowWidth));
-            buildSelectedAction(container, rowWidth, objectAt(actions, selection.index()));
+            List<PanelContent.Entry> rows = new ArrayList<>();
+            buildSelectedAction(rows, rowWidth, objectAt(actions, selection.index()));
+            content.add(new PanelContent.Category("Button", rows, true));
         }
     }
 
-    private void buildSelectedAction(Container container, int rowWidth, JsonObject action) {
-        addTextRow(container, "Label", text(action, "label"), value -> updateString(action, "label", value), rowWidth);
-        addTextRow(container, "Tooltip", text(action, "tooltip"), value -> updateString(action, "tooltip", value), rowWidth);
-        addTextRow(container, "Width", String.valueOf(intValue(action, "width", 150)), value -> updateInt(action, "width", value, 1, 1024), rowWidth);
+    private void buildSelectedAction(List<PanelContent.Entry> rows, int rowWidth, JsonObject action) {
+        addTextRow(rows, "Label", text(action, "label"), value -> updateString(action, "label", value), rowWidth);
+        addTextRow(rows, "Tooltip", text(action, "tooltip"), value -> updateString(action, "tooltip", value), rowWidth);
+        addTextRow(rows, "Width", String.valueOf(intValue(action, "width", 150)), value -> updateInt(action, "width", value, 1, 1024), rowWidth);
         actionBinding = new CompactBindingWidget.Builder(
             this,
             ACTION_MODES,
@@ -773,11 +762,10 @@ public class DialogDesignerScreen extends StudioScreen implements DesktopWindowB
             () -> openActionTarget(action)
         )
             .createAction("Create New", () -> canCreateActionTarget(action), () -> createActionTarget(action))
-            .animationKey("dialog.action")
             .size(rowWidth, 18)
             .entranceAnimation(false)
             .build();
-        addRow(container, panelState.row("Action", actionBinding, rowWidth, inspectorDescription("Action")));
+        addRow(rows, panelState.row("Action", actionBinding, rowWidth, inspectorDescription("Action")));
         predicateBinding = new CompactBindingWidget.Builder(
             this,
             PREDICATE_MODES,
@@ -790,32 +778,25 @@ public class DialogDesignerScreen extends StudioScreen implements DesktopWindowB
             () -> openPredicateTarget(action)
         )
             .createAction("Create New", () -> "Function".equals(predicateMode(action)), () -> createPredicateTarget(action))
-            .animationKey("dialog.predicate")
             .size(rowWidth, 18)
             .entranceAnimation(false)
             .build();
-        addRow(container, panelState.row("Predicate", predicateBinding, rowWidth, inspectorDescription("Predicate")));
-        addRemoveRow(container, rowWidth, array("actions"));
+        addRow(rows, panelState.row("Predicate", predicateBinding, rowWidth, inspectorDescription("Predicate")));
+        addRemoveRow(rows, rowWidth, array("actions"));
     }
 
-    private void addTextRow(Container container, String label, String value, Consumer<String> onChange, int rowWidth) {
-        addRow(container, panelState.row(label, input(label, value, onChange), rowWidth, inspectorDescription(label)));
+    private void addTextRow(List<PanelContent.Entry> rows, String label, String value, Consumer<String> onChange, int rowWidth) {
+        addRow(rows, panelState.row(label, input(label, value, onChange), rowWidth, inspectorDescription(label)));
     }
 
     private AnimatedWidget tallRow(String label, Widget widget, int rowWidth, int height) {
         ReSyncStudioPanelState.disableEntrance(widget);
-        AnimatedWidget row = new TitledRowWidget.Builder()
-            .title(label)
-            .description(inspectorDescription(label))
-            .size(rowWidth, height)
-            .gap(4)
-            .addWidget(widget)
-            .build();
+        AnimatedWidget row = PanelContent.row(label, inspectorDescription(label), rowWidth, height, widget);
         ReSyncStudioPanelState.disableEntrance(row);
         return row;
     }
 
-    private void addRemoveRow(Container container, int rowWidth, JsonArray array) {
+    private void addRemoveRow(List<PanelContent.Entry> rows, int rowWidth, JsonArray array) {
         AnimatedButton remove = new AnimatedButton.Builder()
             .label("Remove")
             .size(rowWidth, 20)
@@ -833,12 +814,11 @@ public class DialogDesignerScreen extends StudioScreen implements DesktopWindowB
                 rebuildSelectionSection();
             })
             .build();
-        addRow(container, remove);
+        addRow(rows, remove);
     }
 
     private String inspectorDescription(String label) {
         return switch (label) {
-            case "Name" -> "Project display name shown in Studio views.";
             case "Type" -> "Vanilla dialog layout type.";
             case "Title" -> "Main title shown at the top of the dialog.";
             case "Escape" -> "Allow players to close the dialog with Escape.";
@@ -881,17 +861,9 @@ public class DialogDesignerScreen extends StudioScreen implements DesktopWindowB
         selection = new Selection(selection.kind(), target);
     }
 
-    private void addRow(Container container, AnimatedWidget widget) {
-        if (widget == null) {
-            return;
-        }
+    private void addRow(List<PanelContent.Entry> rows, AnimatedWidget widget) {
         ReSyncStudioPanelState.disableEntrance(widget);
-        if (collectingSelectionWidgets) {
-            selectionInspectorWidgets.add(widget);
-        } else {
-            container.addWidget(widget);
-            inspectorWidgets.add(widget);
-        }
+        rows.add(new PanelContent.Entry(widget));
     }
 
     private TextInputWidget input(String label, String value, Consumer<String> onChange) {

@@ -3,123 +3,95 @@ package redxax.oxy.remotely.worldgen.ui;
 import redxax.oxy.remotely.flow.ui.studio.StudioPanel;
 import redxax.oxy.remotely.flow.ui.studio.ReSyncStudioPanelState;
 import redxax.oxy.remotely.worldgen.data.WorldGenStage;
-import restudio.rescreen.platform.IDrawContext;
-import restudio.rescreen.platform.input.ReKeyEvent;
-import restudio.rescreen.platform.input.ReMouseEvent;
-import restudio.rescreen.platform.input.ReScrollEvent;
 import restudio.rescreen.theme.Accent;
 import restudio.rescreen.theme.ThemeManager;
-import restudio.rescreen.ui.rescreen.SidePanel;
+import restudio.rescreen.ui.rescreen.PanelContent.Category;
+import restudio.rescreen.ui.rescreen.PanelContent.Entry;
 import restudio.rescreen.ui.widgets.AnimatedButton;
-import restudio.rescreen.ui.widgets.AnimatedWidget;
 
 import java.util.ArrayList;
+import java.util.EnumMap;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.Objects;
 
 public final class WorldGenNavigationPanel {
     private final WorldGenEditorScreen screen;
     private final StudioPanel panel;
-    private final SidePanel sidePanel;
-    private int contentSignature;
+    private final Map<WorldGenStage, AnimatedButton> stages = new EnumMap<>(WorldGenStage.class);
+    private final int[] nodeCounts = new int[WorldGenStage.values().length];
+    private String projectId;
+    private String generationMode;
+    private WorldGenStage selectedStage;
 
     public WorldGenNavigationPanel(WorldGenEditorScreen screen) {
         this.screen = screen;
         panel = new StudioPanel(screen, "worldgen_navigation")
             .right()
-            .padding(8)
             .show();
-        sidePanel = panel.sidePanel()
+        panel.sidePanel()
             .minWidth(260)
             .maxWidth(380)
             .widthAtMinimum();
         panel.layout();
-        refresh(true);
+        AnimatedButton projects = action("Open Projects", "Browse World Generation Projects", screen::showProjectPopup,
+            ThemeManager.getDefaultAccent(), "project");
+        AnimatedButton settings = action("World Settings", "Configure The Terrain Preset, Content, And Version", screen::showSettingsPopup,
+            ThemeManager.getDefaultAccent(), "settings");
+        List<Entry> design = new ArrayList<>();
+        for (WorldGenStage stage : WorldGenStage.values()) {
+            AnimatedButton button = stageButton(stage);
+            stages.put(stage, button);
+            nodeCounts[stage.ordinal()] = -1;
+            design.add(new Entry(button));
+        }
+        AnimatedButton preview = action("Preview World", "Generate A Temporary World From This Project", screen::showPreviewPopup,
+            ThemeManager.getDefaultAccent(), "preview");
+        AnimatedButton stop = action("Stop Preview", "Close The Temporary Preview World", screen::stopPreview,
+            ThemeManager.getAccent("danger"), "stop-preview");
+        panel.setContent(List.of(
+            new Category("Project", List.of(new Entry(projects), new Entry(settings))),
+            new Category("Design", design, true),
+            new Category("Preview", List.of(new Entry(preview), new Entry(stop)))
+        ));
+        refresh();
     }
 
     public int layoutWidth() {
-        if (sidePanel.isVisible()) {
-            return sidePanel.getDesiredWidth() + 8;
-        }
-        return (int) Math.ceil(sidePanel.getAnimatedWidth());
+        return panel.sidePanel().layoutWidth(8);
     }
 
-    public void layout() {
-        panel.layout();
-    }
-
-    public void render(IDrawContext context, int mouseX, int mouseY, float delta) {
-        refresh(false);
-        panel.layout();
-        sidePanel.update();
-        if (!sidePanel.isVisible() && sidePanel.getAnimatedWidth() <= 1f) {
-            return;
-        }
-        sidePanel.container().render(context, mouseX, mouseY, delta);
-        sidePanel.renderHeader(context, mouseX, mouseY);
-        panel.renderHintOverlay(context);
-    }
-
-    public boolean mouseClicked(ReMouseEvent event) {
-        return sidePanel.mouseClicked(event.retarget(sidePanel, event.x(), event.y())) || sidePanel.isMouseOver(event.x(), event.y());
-    }
-
-    public boolean mouseReleased(ReMouseEvent event) {
-        return sidePanel.mouseReleased(event.retarget(sidePanel, event.x(), event.y()));
-    }
-
-    public boolean mouseDragged(ReMouseEvent event) {
-        return sidePanel.mouseDragged(event.retarget(sidePanel, event.x(), event.y(), event.deltaX(), event.deltaY()));
-    }
-
-    public boolean mouseScrolled(ReScrollEvent event) {
-        return sidePanel.mouseScrolled(event.retarget(sidePanel, event.x(), event.y()));
-    }
-
-    public boolean keyPressed(ReKeyEvent event) {
-        return sidePanel.keyPressed(event.retarget(sidePanel));
+    StudioPanel panel() {
+        return panel;
     }
 
     public void refresh() {
-        refresh(true);
-    }
-
-    private void refresh(boolean force) {
-        int signature = signature();
-        if (!force && signature == contentSignature) {
-            return;
+        String currentProject = screen.projectId();
+        String currentMode = screen.generationMode();
+        boolean modeChanged = !Objects.equals(generationMode, currentMode);
+        if (!Objects.equals(projectId, currentProject)) {
+            projectId = currentProject;
+            screen.titleNavigation(panel, projectId);
         }
-        contentSignature = signature;
-        List<AnimatedWidget> content = new ArrayList<>();
-        content.add(section("Project"));
-        content.add(action(screen.generationMode() + " · " + screen.projectId(), "Open Worldgen Projects", screen::showProjectPopup,
-            ThemeManager.getDefaultAccent(), "project"));
-        content.add(action("World Settings", "Configure The Terrain Preset, Content, And Version", screen::showSettingsPopup,
-            ThemeManager.getDefaultAccent(), "settings"));
-        content.add(section("Design"));
-        for (WorldGenStage stage : WorldGenStage.values()) {
-            content.add(stage(stage));
+        generationMode = currentMode;
+        WorldGenStage currentStage = screen.activeStage();
+        for (Map.Entry<WorldGenStage, AnimatedButton> entry : stages.entrySet()) {
+            WorldGenStage stage = entry.getKey();
+            AnimatedButton button = entry.getValue();
+            if (modeChanged) {
+                button.setHint(screen.stageDescription(stage));
+            }
+            int count = screen.stageNodeCount(stage);
+            if (nodeCounts[stage.ordinal()] != count) {
+                nodeCounts[stage.ordinal()] = count;
+                button.setText(stage.displayName() + " · " + count + (count == 1 ? " Node" : " Nodes"));
+            }
+            if (selectedStage != currentStage && (stage == selectedStage || stage == currentStage)) {
+                button.setSelected(stage == currentStage);
+            }
         }
-        content.add(section("Preview"));
-        content.add(action("Preview World", "Generate A Temporary World From This Project", screen::showPreviewPopup,
-            ThemeManager.getDefaultAccent(), "preview"));
-        content.add(action("Stop Preview", "Close The Temporary Preview World", screen::stopPreview,
-            ThemeManager.getAccent("danger"), "stop-preview"));
-        panel.setWidgets(content);
-    }
-
-    private AnimatedButton section(String label) {
-        return new AnimatedButton.Builder()
-            .label(label)
-            .size(panel.rowWidth(), 18)
-            .centered(false)
-            .active(false)
-            .flat(true)
-            .transparent(true)
-            .animateElevation(false)
-            .enableHoverColors(false)
-            .entranceAnimation(false)
-            .build();
+        selectedStage = currentStage;
     }
 
     private AnimatedButton action(String label, String hint, Runnable action, Accent accent, String key) {
@@ -136,28 +108,17 @@ public final class WorldGenNavigationPanel {
         return button;
     }
 
-    private AnimatedButton stage(WorldGenStage stage) {
-        int nodeCount = screen.stageNodeCount(stage);
+    private AnimatedButton stageButton(WorldGenStage stage) {
         AnimatedButton button = new AnimatedButton.Builder()
-            .label(stage.displayName() + " · " + nodeCount + (nodeCount == 1 ? " Node" : " Nodes"))
+            .label(stage.displayName())
             .size(panel.rowWidth(), 18)
             .centered(false)
-            .hint(screen.stageDescription(stage))
-            .accentType(stage == screen.activeStage() ? ThemeManager.getAccent("calm") : ThemeManager.getDefaultAccent())
+            .accentType(ThemeManager.getDefaultAccent())
             .setSelectable(true)
             .entranceAnimation(false)
             .onClick(() -> screen.switchStage(stage))
             .build();
-        button.setSelected(stage == screen.activeStage());
-        ReSyncStudioPanelState.identify(button, "worldgen-stage:" + stage.name().toLowerCase());
+        ReSyncStudioPanelState.identify(button, "worldgen-stage:" + stage.name().toLowerCase(Locale.ROOT));
         return button;
-    }
-
-    private int signature() {
-        int signature = Objects.hash(screen.generationMode(), screen.projectId(), screen.activeStage());
-        for (WorldGenStage stage : WorldGenStage.values()) {
-            signature = 31 * signature + screen.stageNodeCount(stage);
-        }
-        return signature;
     }
 }

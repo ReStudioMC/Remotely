@@ -55,7 +55,6 @@ import restudio.rescreen.ui.widgets.IconButton;
 import restudio.rescreen.ui.widgets.PopupWidget;
 import restudio.rescreen.ui.widgets.RowWidget;
 import restudio.rescreen.ui.widgets.SquareButtonWidget;
-import restudio.rescreen.ui.widgets.TabSwitchWidget;
 import restudio.rescreen.ui.widgets.TextInputWidget;
 import restudio.rescreen.ui.widgets.TitledRowWidget;
 import restudio.rescreen.ui.widgets.ToggleWidget;
@@ -92,6 +91,8 @@ import java.util.stream.Collectors;
 public final class HologramDesignerScreen extends FocusedJsonResourceDesignerScreen implements CollaborationParticipantState, CollaborationAnchor {
     private static final Gson JSON = new GsonBuilder().setPrettyPrinting().create();
     private static final List<String> CLICK_MODES = List.of("None", "Run Flow", "Run Function", "Run Command", "Open Menu", "Open Trade", "Open Dialog", "Custom Event");
+    private static final List<String> ADD_FIELDS = List.of("addText", "addItem", "addBlock", "addSection", "examples");
+    private static final List<String> SETTING_FIELDS = List.of("permission", "priority", "offsetY", "viewRange", "refreshTicks");
     private static final Pattern TEXT_RESOURCE = Pattern.compile("%resync_(animation|text)[:_]([^%]+)%", Pattern.CASE_INSENSITIVE);
     private final EntityPreviewWidget subject = new EntityPreviewWidget();
     private final MinecraftScene scene = new MinecraftScene();
@@ -116,7 +117,6 @@ public final class HologramDesignerScreen extends FocusedJsonResourceDesignerScr
     private final Map<String, DropDownWidget<String>> navigationInputs = new LinkedHashMap<>();
     private final Map<String, TextInputWidget> vectorInputs = new LinkedHashMap<>();
     private final MinecraftGizmo gizmo = viewport.gizmo();
-    private final TabSwitchWidget propertyTabs;
     private final HologramTimeline timeline;
     private HologramDefinition.Transform dragPose;
     private HologramDefinition.Transform poseValue = HologramDefinition.Transform.IDENTITY;
@@ -129,6 +129,9 @@ public final class HologramDesignerScreen extends FocusedJsonResourceDesignerScr
     private boolean frameCamera = true;
     private AnimatedButton textResourceButton;
     private boolean syncingFields;
+    private long physicalVersion = Long.MIN_VALUE;
+    private Set<String> physicalSelection = Set.of();
+    private boolean hasPhysicalSelection;
     private HologramPose poses;
     private HologramPages pages;
     private final Map<String, HologramPages.State> pageStates = new HashMap<>();
@@ -137,13 +140,11 @@ public final class HologramDesignerScreen extends FocusedJsonResourceDesignerScr
     private final Map<String, HologramDefinition.Transform> dragStarts = new LinkedHashMap<>();
     private final Map<String, HologramDefinition.Transform> dragValues = new LinkedHashMap<>();
     private final Map<String, MinecraftTransform.Edit> dragEdits = new LinkedHashMap<>();
-    private boolean pageEditor;
     private String pageChoice = "";
     private final DropDownWidget<String> previewPages;
     private ToggleWidget automaticPages;
     private TextInputWidget pageHoldInput;
     private TextInputWidget pageTransitionInput;
-    private DropDownWidget<String> pageTransitionSelector;
     private boolean syncingPagePreview;
     private List<HologramDefinition.Page> previewPageDefinitions = List.of();
     private String previewPageMode = "";
@@ -157,9 +158,7 @@ public final class HologramDesignerScreen extends FocusedJsonResourceDesignerScr
     private long saveFontVersion;
     private String fontCaptureError = "";
     private final Map<String, AnimatedButton> colorButtons = new LinkedHashMap<>();
-    private String inspectorKey = "";
     private String selection = "global";
-    private String propertyGroup = "content";
     private String transformKind = "translation";
     private HologramDefinition.Animation animationValue = HologramDefinition.Animation.NONE;
     private HologramAnimation animationPreset = HologramAnimation.NONE;
@@ -199,8 +198,8 @@ public final class HologramDesignerScreen extends FocusedJsonResourceDesignerScr
     private HologramDefinition preview;
     private String error = "";
     private final String playerName;
-    private record ViewState(Set<String> selected, String primary, boolean pageEditor, String page, String placement,
-                             String group, String tool, boolean player, boolean threeDimensions, MinecraftScene.Camera camera,
+    private record ViewState(Set<String> selected, String primary, String page, String placement,
+                             String tool, boolean player, boolean threeDimensions, MinecraftScene.Camera camera,
                              boolean playing, long revision, long tick, long pageTick, HologramPages.Playback pages,
                              Map<String, HologramDefinition.Transform> starts, Map<String, HologramDefinition.Transform> poses) { }
     private record Peer(JsonObject source, int color, Set<String> selected, Map<String, HologramDefinition.Transform> starts,
@@ -237,8 +236,6 @@ public final class HologramDesignerScreen extends FocusedJsonResourceDesignerScr
             @Override public void finish(boolean commit) { finishDrag(commit); refreshResourcePanelFields(); }
             @Override public boolean shortcut(ReKeyEvent event) { return viewportShortcut(event); }
         });
-        propertyTabs = new TabSwitchWidget.Builder().options(List.of("Properties", "Animation", "Interaction")).size(240, 18).entranceAnimation(false)
-            .onChange((Integer index) -> { propertyGroup = List.of("content", "animation", "interaction").get(index); reloadFields(); }).build();
         for (String name : List.of("move", "rotate", "scale")) {
             String tool = name.equals("move") ? "translation" : name.equals("rotate") ? "rotation" : "scale";
             String hint = Character.toUpperCase(name.charAt(0)) + name.substring(1) + " (" + Character.toUpperCase(name.charAt(0)) + ")";
@@ -258,14 +255,6 @@ public final class HologramDesignerScreen extends FocusedJsonResourceDesignerScr
         subject.setPlayerEffects(List.of());
         subject.setPreviewPadding(0);
         ItemOptionCatalog.ensureLoaded(serverId);
-        headerButtons().add(headerButton("text.png", "Add Text", () -> action("text")));
-        headerButtons().add(headerButton("item.png", "Add Item", () -> action("item")));
-        headerButtons().add(headerButton("block.png", "Add Block", () -> action("block")));
-        headerButtons().add(headerButton("folder.png", "Add Section", () -> action("section")));
-        headerButtons().add(headerButton("copy.png", "Examples", this::showExamples));
-        headerButtons().add(headerButton("layout.png", "Pages", this::openPages));
-        headerButtons().add(headerButton("map.png", "World Placements", () -> { pageEditor = false; select("", ""); }));
-        headerButtons().add(headerButton("settings.png", "Hologram Settings", () -> action("settings")));
         previewPages = new DropDownWidget.Builder<String>(List.of()).displayFunction(value -> value).hint("Preview Page").size(120, 18).entranceAnimation(false)
             .onSelectionChanged(value -> { if (!syncingPagePreview && value != null && !value.isBlank()) previewPage(value); }).build();
         viewportButtons.put("pagePrevious", new IconButton.Builder().imagePath("goback.png").hint("Preview Previous Page").centered(true).iconSize(16).size(18, 18).entranceAnimation(false).onClick(() -> previewStep(-1)).build());
@@ -273,8 +262,6 @@ public final class HologramDesignerScreen extends FocusedJsonResourceDesignerScr
         viewportButtons.put("play", new IconButton.Builder().imagePath("start.png").hint("Play Or Pause").iconSize(16).size(18, 18).entranceAnimation(false).onClick(() -> action("play")).build());
         viewportButtons.put("anchor", new IconButton.Builder().imagePath("steve.png").hint("Switch Steve And World").iconSize(16).size(18, 18).entranceAnimation(false).onClick(() -> action("anchor")).build());
         viewportButtons.put("view", new AnimatedButton.Builder().label("2D").hint("Switch 2D And 3D").size(28, 18).entranceAnimation(false).onClick(() -> action("view")).build());
-        viewportButtons.put("pageAdd", new IconButton.Builder().imagePath("add.png").hint("Add Page").centered(true).iconSize(16).size(18, 18).entranceAnimation(false).onClick(() -> editPage(false)).build());
-        viewportButtons.put("pageRemove", new IconButton.Builder().imagePath("delete.png").hint("Remove Page").centered(true).iconSize(16).size(18, 18).entranceAnimation(false).onClick(() -> editPage(true)).build());
         for (String id : List.of("up", "down", "delete", "reset")) {
             String icon = id.equals("reset") ? "refresh.png" : id + ".png";
             String hint = id.equals("reset") ? "Reset View" : Character.toUpperCase(id.charAt(0)) + id.substring(1);
@@ -295,8 +282,8 @@ public final class HologramDesignerScreen extends FocusedJsonResourceDesignerScr
 
     @Override
     public String collaborationScope() {
-        String target = pageEditor ? "pages:" + pageChoice : selection.equals("global") ? "settings:" + placementIdentity() : String.join(",", selectedIds.stream().sorted().toList());
-        return "hologram:" + target + ':' + propertyGroup;
+        String target = selection.equals("global") ? "settings:" + placementIdentity() : String.join(",", selectedIds.stream().sorted().toList());
+        return "hologram:" + target + ":content";
     }
 
     @Override
@@ -334,8 +321,8 @@ public final class HologramDesignerScreen extends FocusedJsonResourceDesignerScr
     @Override
     public JsonObject collaborationParticipantState() {
         if (disposed || !followedSession.isEmpty()) return null;
-        ViewState value = new ViewState(Set.copyOf(selectedIds), viewport.primarySelection(), pageEditor, pageChoice, placementIdentity(),
-            propertyGroup, transformKind, showPlayer, viewport.threeDimensions(), viewport.targetCamera(), playing, collaborationEditVersion(),
+        ViewState value = new ViewState(Set.copyOf(selectedIds), viewport.primarySelection(), pageChoice, placementIdentity(),
+            transformKind, showPlayer, viewport.threeDimensions(), viewport.targetCamera(), playing, collaborationEditVersion(),
             playing ? 0 : Math.round(clock), playing ? 0 : Math.round(pageClock), pages == null ? null : pages.playback(),
             Map.copyOf(dragStarts), Map.copyOf(dragValues));
         if (value.equals(publishedView)) return publishedState;
@@ -345,10 +332,10 @@ public final class HologramDesignerScreen extends FocusedJsonResourceDesignerScr
         value.selected().stream().sorted().forEach(selected::add);
         state.add("selected", selected);
         state.addProperty("primary", value.primary());
-        state.addProperty("pageEditor", value.pageEditor());
+        state.addProperty("pageEditor", false);
         state.addProperty("page", value.page());
         state.addProperty("placement", value.placement());
-        state.addProperty("group", value.group());
+        state.addProperty("group", "content");
         state.addProperty("tool", value.tool());
         state.addProperty("player", value.player());
         state.addProperty("threeDimensions", value.threeDimensions());
@@ -477,10 +464,7 @@ public final class HologramDesignerScreen extends FocusedJsonResourceDesignerScr
             MinecraftScene.Camera view = new MinecraftScene.Camera(camera.get(0).getAsFloat(), camera.get(1).getAsFloat(), camera.get(2).getAsFloat(),
                 camera.get(3).getAsFloat(), camera.get(4).getAsFloat(), camera.get(5).getAsFloat(), camera.get(6).getAsFloat());
             applySelection(peer.selected(), FlowJson.string(state, "primary", ""), false);
-            pageEditor = FlowJson.bool(state, "pageEditor", false);
             pageChoice = FlowJson.string(state, "page", "");
-            propertyGroup = FlowJson.string(state, "group", "content");
-            if (!List.of("content", "animation", "interaction").contains(propertyGroup)) propertyGroup = "content";
             String tool = FlowJson.string(state, "tool", "translation");
             if (List.of("translation", "rotation", "scale").contains(tool)) transformKind = tool;
             placementChoice = FlowJson.string(state, "placement", "");
@@ -598,10 +582,9 @@ public final class HologramDesignerScreen extends FocusedJsonResourceDesignerScr
         JsonArray next = sections().deepCopy();
         next.add(JsonParser.parseString(CanonicalJson.canonicalize(HologramDefinition.value(section))));
         putJsonPathElement("sections", next);
-        String target = addPage();
+        String target = pageForNewObject();
         if (!target.isEmpty()) assignSectionPage(unique, target);
         previewVersion = Long.MIN_VALUE;
-        propertyGroup = "content";
         frameCamera = true;
         select(unique, section.lines().getFirst().id());
     }
@@ -707,15 +690,6 @@ public final class HologramDesignerScreen extends FocusedJsonResourceDesignerScr
         return "$all";
     }
 
-    private RowWidget actionsRow(int width, String first, Runnable add, String second, Runnable remove) {
-        RowWidget row = new RowWidget.Builder().size(width, 18).padding(2).build();
-        row.addWidget(new AnimatedButton.Builder().label(first).size((width - 4) / 2, 18).entranceAnimation(false).onClick(add).build());
-        AnimatedButton button = new AnimatedButton.Builder().label(second).size((width - 4) / 2, 18).entranceAnimation(false).onClick(remove).build();
-        button.active = placementIndex >= 0;
-        row.addWidget(button);
-        return row;
-    }
-
     private void editPage(boolean remove) {
         if (deferResourceMutation(() -> editPage(remove))) return;
         if (remove && pageIndex() < 0 || !remove && pageArray().size() >= 16) return;
@@ -754,26 +728,23 @@ public final class HologramDesignerScreen extends FocusedJsonResourceDesignerScr
         putJsonPathElement("pages", next);
     }
 
-    private void openPages() {
-        finishDrag(true);
-        pageEditor = true;
-        pageChoice = pages == null ? "" : pages.targetPageId();
-        if (pageIndex() < 0) pageChoice = pageArray().isEmpty() ? "" : pageArray().get(0).getAsJsonObject().get("id").getAsString();
-        reloadFields();
+    private void repairPageChoice() {
+        JsonArray definitions = pageArray();
+        if (pageIndex() < 0) {
+            pageChoice = definitions.isEmpty() ? "" : definitions.get(0).getAsJsonObject().get("id").getAsString();
+        }
     }
 
-    private String addPage() {
+    private String pageForNewObject() {
         if (pageArray().isEmpty()) return "";
-        if (pageEditor && pageIndex() >= 0) return pageChoice;
         if (!selection.equals("global")) return sectionPage(sectionId);
-        return pages == null ? "" : pages.targetPageId();
+        return pages == null ? pageChoice : pages.targetPageId();
     }
 
     private void previewPage(String id) {
         if (pages == null || preview.pages().stream().noneMatch(page -> page.id().equals(id))) return;
         finishDrag(true);
         pages.switchTo(id, pageClock);
-        if (pageEditor && !pageChoice.equals(id)) { pageChoice = id; reloadFields(); }
         playing = true;
         FrameSchedule.request();
     }
@@ -866,72 +837,104 @@ public final class HologramDesignerScreen extends FocusedJsonResourceDesignerScr
     @Override
     protected List<String> editorFields() {
         repairSelection();
+        repairPageChoice();
         List<String> fields = new ArrayList<>();
-        fields.add("objectPick");
-        if (pageEditor) {
-            fields.add("pageMode");
-            if (!pageArray().isEmpty()) fields.addAll(List.of("pageHold", "pageTransition", "pageTransitionTime"));
-            int index = pageIndex();
-            if (index >= 0) fields.add("pages." + index + ".id");
-            return fields;
+        if (selectedIds.size() > 1) {
+            fields.add("selectionSummary");
+            addPoseFields(fields);
+        } else if (!selection.equals("global") && !sections().isEmpty()) {
+            addObjectFields(fields);
         }
-        if (selection.equals("global") || sections().isEmpty()) {
-            fields.addAll(List.of("permission", "priority", "offsetY", "viewRange", "refreshTicks", "placementPick", "placementActions"));
-            JsonArray placements = placementArray();
-            if (placementIndex >= placements.size()) restorePlacement();
-            if (placementIndex >= 0) {
-                String path = "placements." + placementIndex;
-                fields.addAll(List.of(path + ".id", path + ".world", "placementPosition", path + ".yaw", path + ".pitch"));
-            }
-            return fields;
+        fields.addAll(ADD_FIELDS);
+        fields.addAll(List.of("addPage", "pageMode"));
+        int page = pageIndex();
+        if (page >= 0) {
+            fields.addAll(List.of("pagePick", "pages." + page + ".id", "removePage", "pageHold", "pageTransition", "pageTransitionTime"));
         }
-        fields.add("propertyGroup");
-        if (selectedIds.size() > 1) { fields.add("selectionSummary"); addPoseFields(fields); return fields; }
-        String base = selectedPath();
-        String projection = selection.equals("line") ? jsonPathText(base + ".projection") : "";
-        switch (propertyGroup) {
-            case "content" -> {
-                fields.add(base + ".id");
-                if (selection.equals("section") && !pageArray().isEmpty()) fields.add("sectionPage");
-                if (selection.equals("line")) {
-                    fields.add(base + ".projection");
-                    if (projection.endsWith("display")) fields.add(base + ".style.billboard");
-                    if (projection.equals("text_display") || projection.equals("entity_name")) {
-                        fields.add(base + ".text");
-                        fields.add("textPreset");
-                        if (textAnimation().active()) fields.add(base + ".textAnimation.frameMillis");
-                        if (textAnimation().mode().equals("scroll")) fields.add(base + ".textAnimation.width");
-                        fields.add("textResource");
-                    }
-                    if (projection.startsWith("item_")) fields.add(base + ".item");
-                    if (projection.equals("block_display")) fields.add(base + ".block");
-                    if (projection.equals("item_display")) fields.add(base + ".style.itemTransform");
-                }
-                addPoseFields(fields);
-                if (selection.equals("line")) {
-                    if (!projection.equals("text_display") && !projection.equals("entity_name")) for (String field : List.of("glow", "glowColor")) fields.add(base + ".style." + field);
-                    if (projection.equals("text_display")) for (String field : List.of("lineWidth", "alignment", "backgroundColor", "textShadow", "seeThrough")) fields.add(base + ".style." + field);
-                }
-            }
-            case "animation" -> {
-                fields.add("animationPreset");
-                HologramAnimation preset = selectedPreset();
-                if (preset != null && preset != HologramAnimation.NONE) fields.add("animationCycle");
-            }
-            case "interaction" -> {
-                fields.add("clickContext");
-                for (String field : List.of("permission", "playerOnly", "leftPage", "leftClick", "rightPage", "rightClick", "width", "height", "cooldownTicks")) fields.add(base + ".interaction." + field);
-            }
-            default -> throw new IllegalArgumentException("Unknown Hologram Properties");
+        fields.addAll(SETTING_FIELDS);
+        fields.addAll(List.of("placementPick", "addPlacement"));
+        if (placementIndex >= placementArray().size()) restorePlacement();
+        if (placementIndex >= 0) {
+            String path = "placements." + placementIndex;
+            fields.addAll(List.of(path + ".id", path + ".world", "placementPosition", path + ".yaw", path + ".pitch", "removePlacement"));
         }
         return fields;
     }
 
+    private void addObjectFields(List<String> fields) {
+        String base = selectedPath();
+        fields.add(base + ".id");
+        if (selection.equals("section") && !pageArray().isEmpty()) fields.add("sectionPage");
+        if (selection.equals("line")) {
+            String projection = jsonPathText(base + ".projection");
+            boolean text = projection.equals("text_display") || projection.equals("entity_name");
+            fields.add(base + ".projection");
+            if (projection.endsWith("display")) fields.add(base + ".style.billboard");
+            if (text) {
+                fields.addAll(List.of(base + ".text", "textResource", "textPreset"));
+                if (textAnimation().active()) fields.add(base + ".textAnimation.frameMillis");
+                if (textAnimation().mode().equals("scroll")) fields.add(base + ".textAnimation.width");
+            }
+            if (projection.startsWith("item_")) fields.add(base + ".item");
+            if (projection.equals("block_display")) fields.add(base + ".block");
+            if (projection.equals("item_display")) fields.add(base + ".style.itemTransform");
+            if (!text) {
+                fields.add(base + ".style.glow");
+                fields.add(base + ".style.glowColor");
+            }
+            if (projection.equals("text_display")) {
+                for (String field : List.of("lineWidth", "alignment", "backgroundColor", "textShadow", "seeThrough")) {
+                    fields.add(base + ".style." + field);
+                }
+            }
+        }
+        addPoseFields(fields);
+        fields.add("animationPreset");
+        HologramAnimation preset = selectedPreset();
+        if (preset != null && preset != HologramAnimation.NONE) fields.add("animationCycle");
+        for (String field : List.of("permission", "playerOnly", "leftPage", "leftClick", "rightPage", "rightClick", "width", "height", "cooldownTicks")) {
+            fields.add(base + ".interaction." + field);
+        }
+    }
+
     private void addPoseFields(List<String> fields) {
         fields.add("pose.translation");
-        List<String> allowed = customSelectorOptions("transformKind");
+        List<String> allowed = transformTools();
         if (allowed.contains("rotation")) fields.add("pose.rotation");
         if (allowed.contains("scale")) fields.add("pose.scale");
+    }
+
+    private List<String> transformTools() {
+        if (!physicalSelection()) return List.of("translation", "rotation", "scale");
+        return selectedIds.size() == 1 && selection.equals("section") ? List.of("translation", "rotation") : List.of("translation");
+    }
+
+    private boolean physicalSelection() {
+        long version = collaborationEditVersion();
+        if (physicalVersion != version || !physicalSelection.equals(selectedIds)) {
+            physicalVersion = version;
+            physicalSelection = selectedIds;
+            hasPhysicalSelection = readPhysicalSelection();
+        }
+        return hasPhysicalSelection;
+    }
+
+    private boolean readPhysicalSelection() {
+        for (String id : selectedIds) {
+            String path = pathFor(id);
+            if (path.isEmpty()) continue;
+            JsonObject object = jsonPathElement(path).getAsJsonObject();
+            if (id.endsWith("/")) {
+                for (JsonElement line : object.getAsJsonArray("lines")) {
+                    if (physicalLine(line.getAsJsonObject())) return true;
+                }
+            } else if (physicalLine(object)) return true;
+        }
+        return false;
+    }
+
+    private static boolean physicalLine(JsonObject line) {
+        return !line.get("projection").getAsString().endsWith("display");
     }
 
     private HologramDefinition.TextAnimation textAnimation() {
@@ -1107,52 +1110,56 @@ public final class HologramDesignerScreen extends FocusedJsonResourceDesignerScr
 
     @Override
     protected List<ResourcePanelSection> editorSections(List<String> fields) {
-        List<ResourcePanelSection> result = new ArrayList<>();
-        result.add(new ResourcePanelSection("", List.of("objectPick")));
-        if (pageEditor) {
-            result.add(new ResourcePanelSection("Playback", fields.stream().filter(field -> field.equals("pageMode") || field.equals("pageHold")).toList()));
-            if (!pageArray().isEmpty()) {
-                result.add(new ResourcePanelSection("Transition", List.of("pageTransition", "pageTransitionTime")));
-                result.add(new ResourcePanelSection("Current Page", fields.stream().filter(field -> field.startsWith("pages.")).toList()));
-            }
-            return result;
-        }
-        if (selection.equals("global") || sections().isEmpty()) {
-            Set<String> placement = Set.of("placementPick", "placementActions", "placementPosition");
-            result.add(new ResourcePanelSection("Hologram", fields.stream().filter(field -> !field.equals("objectPick") && !placement.contains(field) && !field.startsWith("placements.")).toList()));
-            result.add(new ResourcePanelSection("World Placements", fields.stream().filter(field -> placement.contains(field) || field.startsWith("placements.")).toList()));
-            return result;
-        }
-        result.add(new ResourcePanelSection("", List.of("propertyGroup")));
-        List<String> content = fields.stream().filter(field -> !field.equals("objectPick") && !field.equals("propertyGroup")).toList();
-        if (propertyGroup.equals("content") || selectedIds.size() > 1) {
-            result.add(new ResourcePanelSection(selectedIds.size() > 1 ? "Objects" : selection.equals("section") ? "Section" : "Object", content.stream().filter(field -> !field.startsWith("pose.")).toList()));
-            result.add(new ResourcePanelSection("Transform", content.stream().filter(field -> field.startsWith("pose.")).toList()));
-        } else if (propertyGroup.equals("interaction")) {
-            result.add(new ResourcePanelSection("Access", content.stream().filter(field -> field.endsWith(".permission") || field.endsWith(".playerOnly")).toList()));
-            result.add(new ResourcePanelSection("Actions", content.stream().filter(field -> field.equals("clickContext") || pageLinkField(field) || runtimeFunctionBindingField(field)).toList()));
-            result.add(new ResourcePanelSection("Click Area", content.stream().filter(field -> field.endsWith(".width") || field.endsWith(".height") || field.endsWith(".cooldownTicks")).toList()));
-        } else result.add(new ResourcePanelSection("", content));
-        return result;
+        return appendRemainingSections(List.of(
+            new ResourcePanelSection("", fields.stream().filter("selectionSummary"::equals).toList()),
+            new ResourcePanelSection("Properties", fields.stream().filter(this::objectProperty).toList(), true),
+            new ResourcePanelSection("Transform", fields.stream().filter(field -> field.startsWith("pose.")).toList()),
+            new ResourcePanelSection("Appearance", fields.stream().filter(field -> field.contains(".style.")).toList()),
+            new ResourcePanelSection("Animation", fields.stream().filter(field -> field.startsWith("animation") || field.equals("textPreset") || field.contains(".textAnimation.")).toList()),
+            new ResourcePanelSection("Interaction", fields.stream().filter(field -> field.contains(".interaction.")).toList()),
+            new ResourcePanelSection("Add Objects", ADD_FIELDS),
+            new ResourcePanelSection("Pages", fields.stream().filter(field -> field.startsWith("page") || field.equals("addPage") || field.equals("removePage")).toList()),
+            new ResourcePanelSection("World Placements", fields.stream().filter(field -> field.startsWith("placement") || field.equals("addPlacement") || field.equals("removePlacement")).toList()),
+            new ResourcePanelSection("Hologram Settings", SETTING_FIELDS)
+        ), fields);
+    }
+
+    private boolean objectProperty(String field) {
+        return field.equals("sectionPage") || field.equals("textResource") || field.startsWith("sections.")
+            && List.of(".id", ".projection", ".text", ".item", ".block").stream().anyMatch(field::endsWith);
     }
 
     @Override
-    protected void buildResourcePanel() {
-        textInputs.clear();
-        colorButtons.clear();
-        vectorInputs.clear();
-        navigationInputs.clear();
-        textResourceButton = null;
-        super.buildResourcePanel();
-        inspectorKey = inspectorIdentity();
-        refreshResourcePanelFields();
+    protected boolean retainResourcePanelRows() {
+        return true;
     }
 
-    private String inspectorIdentity() {
-        JsonElement projection = selection.equals("line") ? jsonPathElement(linePath() + ".projection") : null;
-        return pageEditor + "/" + pageChoice + '/' + pageIndex() + '/' + placementIndex + '/' + (selectedIds.size() > 1) + '/' + selection + '/' + sectionId + '/' + lineId + '/' + projection + '/' + propertyGroup
-            + '/' + (selection.equals("global") ? "" : selectedPath())
-            + (selection.equals("line") && propertyGroup.equals("content") ? '/' + textAnimation().mode() + '/' + textAnimation().motion() : "");
+    @Override
+    protected Object resourcePanelFieldIdentity(String field) {
+        if (field.equals("selectionSummary")) return selectedIds.size();
+        if (field.equals("addPage")) return pageArray().size() < 16;
+        if (field.equals("addPlacement")) return placementArray().size() < 128;
+        if (field.startsWith("pages.")) return pageChoice;
+        if (field.startsWith("placements.") || field.equals("placementPosition")) return placementChoice;
+        if (field.startsWith("pose.")) return List.of(selectedIds, sectionId, lineId);
+        if (field.startsWith("sections.") || Set.of("sectionPage", "textResource", "textPreset", "animationPreset", "animationCycle").contains(field)) {
+            return List.of(sectionId, lineId);
+        }
+        return field;
+    }
+
+    @Override
+    protected void retainResourceFieldWidgets(Set<String> fields) {
+        super.retainResourceFieldWidgets(fields);
+        textInputs.keySet().retainAll(fields);
+        colorButtons.keySet().retainAll(fields);
+        navigationInputs.keySet().retainAll(fields);
+        vectorInputs.keySet().removeIf(path -> path.startsWith("pose.")
+            ? !fields.contains(path.substring(0, path.lastIndexOf('.'))) : !fields.contains("placementPosition"));
+        if (!fields.contains("textResource")) textResourceButton = null;
+        if (!fields.contains("pageMode")) automaticPages = null;
+        if (!fields.contains("pageHold")) pageHoldInput = null;
+        if (!fields.contains("pageTransitionTime")) pageTransitionInput = null;
     }
 
     @Override
@@ -1172,7 +1179,6 @@ public final class HologramDesignerScreen extends FocusedJsonResourceDesignerScr
                 else if (!Objects.equals(input.getSelectedItem(), value)) input.setSelectedItem(value);
             });
             vectorInputs.forEach((field, input) -> { if (!input.isFocused()) input.setText(jsonPathText(field)); });
-            propertyTabs.setCurrentIndex(Math.max(0, List.of("content", "animation", "interaction").indexOf(propertyGroup)));
             if (textResourceButton != null) textResourceButton.setMessage(textResourceLabel());
             colorButtons.forEach((field, button) -> button.setMessage(jsonPathText(field)));
             boolean automatic = jsonPathText("pageMode").equals("automatic");
@@ -1188,10 +1194,22 @@ public final class HologramDesignerScreen extends FocusedJsonResourceDesignerScr
 
     @Override
     protected AnimatedWidget customFieldRow(String field, String label, int width) {
-        if (field.equals("clickContext")) return studioPanelState.hint("Nametags Require Sneaking", width);
+        AnimatedWidget action = switch (field) {
+            case "addText" -> addObjectAction("Add Text", "text.png", width, () -> action("text"));
+            case "addItem" -> addObjectAction("Add Item", "item.png", width, () -> action("item"));
+            case "addBlock" -> addObjectAction("Add Block", "block.png", width, () -> action("block"));
+            case "addSection" -> addObjectAction("Add Section", "folder.png", width, () -> action("section"));
+            case "examples" -> addObjectAction("Add An Example", "copy.png", width, this::showExamples);
+            case "addPage" -> inspectorAction("Add Page", width, pageArray().size() < 16, () -> editPage(false));
+            case "removePage" -> inspectorAction("Remove Page", width, true, () -> editPage(true));
+            case "addPlacement" -> inspectorAction("Add Placement", width, placementArray().size() < 128, () -> editPlacement(false));
+            case "removePlacement" -> inspectorAction("Remove Placement", width, true, () -> editPlacement(true));
+            default -> null;
+        };
+        if (action != null) return action;
         if (field.equals("selectionSummary")) return studioPanelState.hint(selectedIds.size() + " Objects Selected", width);
         if (field.equals("pageMode")) {
-            if (automaticPages == null) automaticPages = new ToggleWidget.Builder().toggled(jsonPathText(field).equals("automatic")).size(46, 18).entranceAnimation(false)
+            automaticPages = new ToggleWidget.Builder().toggled(jsonPathText(field).equals("automatic")).size(46, 18).entranceAnimation(false)
                 .onChange(value -> {
                     if (syncingFields) return;
                     putJsonText("pageMode", value ? "automatic" : "manual");
@@ -1201,15 +1219,12 @@ public final class HologramDesignerScreen extends FocusedJsonResourceDesignerScr
             return studioPanelState.row("Automatic Pages", automaticPages, width, jsonResourceDescription(field, label));
         }
         if (field.equals("pageHold") || field.equals("pageTransitionTime")) {
-            TextInputWidget input = field.equals("pageHold") ? pageHoldInput : pageTransitionInput;
-            if (input == null) input = new TextInputWidget.Builder().text(jsonPathText(field)).placeholder("Mixed").numericOnly(true).size(width, 18).entranceAnimation(false)
+            TextInputWidget input = new TextInputWidget.Builder().text(jsonPathText(field)).placeholder("Mixed").numericOnly(true).size(width, 18).entranceAnimation(false)
                 .onChange(value -> { if (!syncingFields) putJsonText(field, value); }).build();
-            input.setWidth(width);
             input.active = !field.equals("pageHold") || jsonPathText("pageMode").equals("automatic");
             if (field.equals("pageHold")) pageHoldInput = input; else pageTransitionInput = input;
             return studioPanelState.row(label, input, width, jsonResourceDescription(field, label));
         }
-        if (field.equals("placementActions")) return actionsRow(width, "Add Placement", () -> editPlacement(false), "Remove Placement", () -> editPlacement(true));
         if (field.endsWith(".backgroundColor") || field.endsWith(".glowColor")) {
             AnimatedButton button = new AnimatedButton.Builder().label(jsonPathText(field)).hint("Choose Color").size(width, 18).entranceAnimation(false)
                 .onClick(() -> showColor(field)).build();
@@ -1226,13 +1241,6 @@ public final class HologramDesignerScreen extends FocusedJsonResourceDesignerScr
             }
             return studioPanelState.row("Position (X, Y, Z)", row, width);
         }
-        if (field.equals("propertyGroup")) {
-            propertyTabs.setSize(width, 18);
-            propertyTabs.active = selectedIds.size() <= 1;
-            propertyTabs.setHint(propertyTabs.active ? "" : "Select One Object To Edit Animation Or Interaction");
-            propertyTabs.setCurrentIndex(Math.max(0, List.of("content", "animation", "interaction").indexOf(propertyGroup)));
-            return propertyTabs;
-        }
         if (field.startsWith("pose.")) {
             RowWidget row = new RowWidget.Builder().size(width, 18).padding(2).build();
             int cell = Math.max(18, (width - 28) / 3);
@@ -1248,50 +1256,24 @@ public final class HologramDesignerScreen extends FocusedJsonResourceDesignerScr
                 .onClick(() -> resetPose(field.substring(5))).build());
             return studioPanelState.row(label + " (X, Y, Z)", row, width);
         }
-        if (Set.of("objectPick", "animationPreset", "textPreset", "pageTransition", "sectionPage", "placementPick").contains(field) || pageLinkField(field)) {
-            if (field.equals("pageTransition") && pageTransitionSelector != null) {
-                pageTransitionSelector.setSize(width, 18);
-                navigationInputs.put(field, pageTransitionSelector);
-                return studioPanelState.row(label, pageTransitionSelector, width, jsonResourceDescription(field, label));
-            }
+        if (Set.of("pagePick", "animationPreset", "textPreset", "pageTransition", "sectionPage", "placementPick").contains(field) || pageLinkField(field)) {
             DropDownWidget<String> input = new DropDownWidget.Builder<>(customSelectorOptions(field)).selectedItem(jsonPathText(field))
-                .displayFunction(value -> selectorLabel(field, value)).emptyText(field.equals("objectPick") ? "Settings" : "Select...").size(width, 18).entranceAnimation(false)
-                .onSelectionChanged(value -> {
-                    if (syncingFields || value == null) return;
-                    if (field.equals("objectPick")) {
-                        finishDrag(true);
-                        if (value.equals("$pages")) openPages();
-                        else if (value.equals("$settings")) { pageEditor = false; select("", ""); }
-                        else {
-                            pageEditor = false;
-                            int split = value.indexOf('/');
-                            if (split >= 0) select(value.substring(0, split), value.substring(split + 1));
-                        }
-                    }
-                    else if (field.equals("pageTransition")) { if (!value.equals("$mixed")) putJsonText(field, value); refreshResourcePanelFields(); }
-                    else if (pageLinkField(field)) { putJsonText(field, value); refreshResourcePanelFields(); }
-                    else if (field.equals("sectionPage")) { putJsonText(field, value); reloadFields(); }
-                    else if (field.equals("placementPick")) { selectPlacement(value.equals("none") ? -1 : Integer.parseInt(value)); reloadFields(); }
-                    else if (field.equals("propertyGroup")) { propertyGroup = value; reloadFields(); }
-                    else if (field.equals("transformKind")) { transformKind = value; reloadFields(); }
-                    else if (field.equals("textPreset")) applyTextPreset(value);
-                    else applyPreset(value);
-                }).build();
+                .displayFunction(value -> selectorLabel(field, value)).emptyText("Select").size(width, 18).entranceAnimation(false)
+                .onSelectionChanged(value -> selectInspectorOption(field, value)).build();
             if (jsonPathText(field) == null) input.clearSelection();
-            if (field.equals("pageTransition")) pageTransitionSelector = input;
             navigationInputs.put(field, input);
-            if (field.equals("objectPick")) return input;
             return studioPanelState.row(label, input, width, jsonResourceDescription(field, label));
         }
         if (field.equals("textResource")) {
             textResourceButton = new AnimatedButton.Builder().label(textResourceLabel()).size(width - 22, 18).entranceAnimation(false)
                 .onClick(this::showTextResources).build();
-            IconButton open = new IconButton.Builder().imagePath("folder.png").hint("Open Text Resource").size(18, 18).entranceAnimation(false)
+            SquareButtonWidget open = new SquareButtonWidget.Builder().identifier(Identifier.icon("folder.png")).hint("Open Text Resource")
+                .size(18, 18).entranceAnimation(false)
                 .onClick(() -> {
                     String target = linkedTextResource();
                     if (host != null && !target.isBlank()) host.openWorkspaceResource(ReSyncResourceDragPayload.TEXT_TEMPLATE, target);
                 }).build();
-            RowWidget row = new RowWidget.Builder().size(width, 18).addWidget(textResourceButton, open).build();
+            RowWidget row = new RowWidget.Builder().size(width, 18).padding(4).addWidget(textResourceButton, open).build();
             return studioPanelState.row(label, row, width, jsonResourceDescription(field, label));
         }
         if (field.endsWith(".text")) {
@@ -1302,6 +1284,44 @@ public final class HologramDesignerScreen extends FocusedJsonResourceDesignerScr
                 .size(width, 82).gap(4).addWidget(input).build();
         }
         return null;
+    }
+
+    private AnimatedButton inspectorAction(String label, int width, boolean active, Runnable action) {
+        return new AnimatedButton.Builder().label(label).size(width, 18).active(active).entranceAnimation(false).onClick(action).build();
+    }
+
+    private IconButton addObjectAction(String label, String icon, int width, Runnable action) {
+        return new IconButton.Builder().label(label).imagePath(icon).iconSize(14).centered(false).scissorText(true)
+            .size(width, 18).entranceAnimation(false).onClick(action).build();
+    }
+
+    private void selectInspectorOption(String field, String value) {
+        if (syncingFields || value == null) return;
+        switch (field) {
+            case "pagePick" -> {
+                pageChoice = value;
+                previewPage(value);
+                reloadFields();
+            }
+            case "pageTransition" -> {
+                if (!value.equals("$mixed")) putJsonText(field, value);
+                refreshResourcePanelFields();
+            }
+            case "sectionPage" -> {
+                putJsonText(field, value);
+                reloadFields();
+            }
+            case "placementPick" -> {
+                selectPlacement(value.equals("none") ? -1 : Integer.parseInt(value));
+                reloadFields();
+            }
+            case "textPreset" -> applyTextPreset(value);
+            case "animationPreset" -> applyPreset(value);
+            default -> {
+                putJsonText(field, value);
+                refreshResourcePanelFields();
+            }
+        }
     }
 
     @Override
@@ -1317,7 +1337,7 @@ public final class HologramDesignerScreen extends FocusedJsonResourceDesignerScr
             () -> clickInputs(field), () -> openClickTarget(field))
             .createAction("Create New", () -> clickResourceType(field) != null, () -> createClickTarget(field))
             .animationKey("json." + type + "." + field).size(width, 18).entranceAnimation(false).build();
-        resourceBindingWidgets.add(binding);
+        registerResourceBindingWidget(field, binding);
         return studioPanelState.row(label, binding, width, jsonResourceDescription(field, label));
     }
 
@@ -1460,14 +1480,7 @@ public final class HologramDesignerScreen extends FocusedJsonResourceDesignerScr
     @Override
     protected String selectorLabel(String field, String value) {
         if (value == null) return "None";
-        if (field.equals("objectPick")) {
-            if (value.equals("$settings")) return "Hologram Settings";
-            if (value.equals("$pages")) return "Pages";
-            return "Settings";
-        }
         if (field.equals("pageTransition")) return value.equals("$mixed") ? "Mixed" : Character.toUpperCase(value.charAt(0)) + value.substring(1);
-        if (field.equals("propertyGroup")) return Character.toUpperCase(value.charAt(0)) + value.substring(1);
-        if (field.equals("transformKind")) return switch (value) { case "translation" -> "Position"; case "rotation" -> "Rotation"; default -> "Scale"; };
         if (pageLinkField(field)) return switch (value) { case "$none" -> "No Page Change"; case "$next" -> "Next Page"; case "$previous" -> "Previous Page"; default -> value; };
         if (field.equals("sectionPage")) return value.equals("$all") ? "All Pages" : value;
         if (field.equals("placementPick")) return value.equals("none") ? "No Placement" : placementArray().get(Integer.parseInt(value)).getAsJsonObject().get("id").getAsString();
@@ -1532,14 +1545,12 @@ public final class HologramDesignerScreen extends FocusedJsonResourceDesignerScr
 
     @Override
     protected boolean remountPanelOnFieldReload() {
-        return !inspectorKey.equals(inspectorIdentity());
+        return true;
     }
 
     @Override
     protected List<String> customSelectorOptions(String field) {
-        if (field.equals("objectPick")) {
-            return List.of("$settings", "$pages");
-        }
+        if (field.equals("pagePick")) return pageArray().asList().stream().map(page -> page.getAsJsonObject().get("id").getAsString()).toList();
         if (field.equals("pageTransition")) return pageSetting("transition") == null ? List.of("$mixed", "none", "fade", "depth", "slide") : List.of("none", "fade", "depth", "slide");
         if (pageLinkField(field)) {
             List<String> values = new ArrayList<>(List.of("$none"));
@@ -1551,24 +1562,8 @@ public final class HologramDesignerScreen extends FocusedJsonResourceDesignerScr
         if (field.equals("placementPick")) { List<String> values = new ArrayList<>(List.of("none")); for (int index = 0; index < placementArray().size(); index++) values.add(Integer.toString(index)); return values; }
         if (field.startsWith("pages.") && field.endsWith(".transition")) return List.of("none", "fade", "depth", "slide");
         if (field.equals("textPreset")) return Arrays.stream(HologramText.values()).filter(value -> !value.create().spatial() || !selection.equals("line") || jsonPathText(linePath() + ".projection").equals("text_display")).map(HologramText::label).toList();
-        if (field.equals("propertyGroup")) return List.of("content", "animation", "interaction");
-        if (field.equals("transformKind") || field.equals("animationPreset")) {
-            boolean physical = selection.equals("line") ? !lines().get(lineIndex()).getAsJsonObject().get("projection").getAsString().endsWith("display")
-                : lines().asList().stream().anyMatch(line -> !line.getAsJsonObject().get("projection").getAsString().endsWith("display"));
-            if (selectedIds.size() > 1) {
-                for (String id : selectedIds) {
-                    String path = pathFor(id);
-                    if (path.isEmpty()) continue;
-                    JsonElement object = jsonPathElement(path);
-                    if (id.endsWith("/")) {
-                        for (JsonElement line : object.getAsJsonObject().getAsJsonArray("lines")) physical |= !line.getAsJsonObject().get("projection").getAsString().endsWith("display");
-                    } else physical |= !object.getAsJsonObject().get("projection").getAsString().endsWith("display");
-                }
-                if (field.equals("transformKind") && physical) return List.of("translation");
-            }
-            if (field.equals("transformKind")) return physical ? selection.equals("section") ? List.of("translation", "rotation") : List.of("translation")
-                : List.of("translation", "rotation", "scale");
-            List<String> choices = new ArrayList<>(physical ? selection.equals("section") ? List.of("None", "Float", "Spin", "Sway", "Bounce") : List.of("None", "Float", "Bounce")
+        if (field.equals("animationPreset")) {
+            List<String> choices = new ArrayList<>(physicalSelection() ? selection.equals("section") ? List.of("None", "Float", "Spin", "Sway", "Bounce") : List.of("None", "Float", "Bounce")
                 : List.of("None", "Float", "Spin", "Pulse", "Sway", "Bounce"));
             if (selectedPreset() == null) choices.add("Saved Animation");
             return choices;
@@ -1612,7 +1607,7 @@ public final class HologramDesignerScreen extends FocusedJsonResourceDesignerScr
 
     @Override
     protected String jsonPathText(String field) {
-        if (field.equals("objectPick")) return pageEditor ? "$pages" : selection.equals("global") ? "$settings" : null;
+        if (field.equals("pagePick")) return pageChoice;
         if (field.equals("pageMode")) return resource.has(field) ? resource.get(field).getAsString() : "manual";
         if (pageLinkField(field)) { JsonElement value = jsonPathElement(field); return value == null || value.getAsString().isBlank() ? "$none" : value.getAsString(); }
         if (field.equals("sectionPage")) return sectionPage(sectionId);
@@ -1624,8 +1619,6 @@ public final class HologramDesignerScreen extends FocusedJsonResourceDesignerScr
         if (field.equals("pageTransition")) { JsonElement value = pageSetting("transition"); return value == null ? "$mixed" : value.getAsString(); }
         if (field.startsWith("pose.")) return poseFieldText(field);
         if (field.equals("textPreset")) return HologramText.match(textAnimation()).label();
-        if (field.equals("propertyGroup")) return propertyGroup;
-        if (field.equals("transformKind")) return transformKind;
         if (field.equals("animationPreset")) { HologramAnimation preset = selectedPreset(); return preset == null ? "Saved Animation" : preset.label(); }
         if (field.equals("animationCycle")) { selectedPreset(); return number((animationValue.equals(HologramDefinition.Animation.NONE) ? 80 : animationValue.durationTicks()) / 20.0); }
 
@@ -1738,7 +1731,7 @@ public final class HologramDesignerScreen extends FocusedJsonResourceDesignerScr
 
     @Override
     protected String fieldLabel(String field) {
-        if (field.equals("objectPick")) return "Settings";
+        if (field.equals("pagePick")) return "Page";
         if (field.equals("pageMode")) return "Automatic Pages";
         if (field.endsWith(".leftPage")) return "Left Click Page";
         if (field.endsWith(".rightPage")) return "Right Click Page";
@@ -1755,8 +1748,6 @@ public final class HologramDesignerScreen extends FocusedJsonResourceDesignerScr
         if (field.equals("textResource")) return "Shared Text";
         if (field.startsWith("pose.")) return switch (field.substring(5)) { case "translation" -> "Position"; case "rotation" -> "Rotation"; default -> "Scale"; };
         if (field.equals("textPreset")) return "Text Animation";
-        if (field.equals("propertyGroup")) return "Properties";
-        if (field.equals("transformKind")) return "Transform";
         if (field.equals("animationPreset")) return "Animation";
         if (field.equals("animationCycle")) return "Cycle (Seconds)";
 
@@ -1781,7 +1772,6 @@ public final class HologramDesignerScreen extends FocusedJsonResourceDesignerScr
 
     @Override
     protected String jsonResourceDescription(String field, String label) {
-        if (field.equals("objectPick")) return "Open Hologram Or Page Settings. Select Objects Directly In The Preview.";
         if (field.equals("pageMode")) return "Off Keeps The Current Page Until A Click Or Flow Changes It. On Rotates Pages After The Interval. Save Applies This Setting To Player And World Holograms.";
         if (pageLinkField(field)) return "Switch The Clicked Hologram To A Page Before Running Its Action. Navigation Keeps That Page Until The Next Change.";
         if (runtimeFunctionBindingField(field)) return "Actions Use The Clicking Player. Functions Also Receive Hologram, Left Click And Location. Sneak To Click Nametags. World Holograms Use Normal Clicks.";
@@ -1830,16 +1820,6 @@ public final class HologramDesignerScreen extends FocusedJsonResourceDesignerScr
     }
 
     @Override
-    protected boolean resourcePanelSummaryVisible() {
-        return false;
-    }
-
-    @Override
-    protected boolean resourcePanelSaveButtonVisible() {
-        return false;
-    }
-
-    @Override
     protected boolean hasResourceHistory() {
         return true;
     }
@@ -1860,6 +1840,7 @@ public final class HologramDesignerScreen extends FocusedJsonResourceDesignerScr
             return false;
         });
         restorePlacement();
+        repairPageChoice();
         repairSelection();
         previewVersion = Long.MIN_VALUE;
     }
@@ -1880,7 +1861,6 @@ public final class HologramDesignerScreen extends FocusedJsonResourceDesignerScr
                 && lineId.equals(value.getAsJsonObject().get("id").getAsString())) found = true;
             if (!found) { selection = "section"; lineId = ""; Set<String> next = new LinkedHashSet<>(selectedIds); next.add(sectionId + '/'); updateSelection(next); }
         }
-        if (!List.of("content", "animation", "interaction").contains(propertyGroup)) propertyGroup = "content";
     }
 
     private void refreshPreview() {
@@ -2139,8 +2119,6 @@ public final class HologramDesignerScreen extends FocusedJsonResourceDesignerScr
         sectionId = split < 0 ? "" : primary.substring(0, split);
         lineId = split < 0 ? "" : primary.substring(split + 1);
         selection = sectionId.isBlank() ? "global" : lineId.isBlank() ? "section" : "line";
-        pageEditor = false;
-        if (!List.of("content", "animation", "interaction").contains(propertyGroup)) propertyGroup = "content";
         updateSelection(next);
         if (refresh) reloadFields();
     }
@@ -2171,17 +2149,15 @@ public final class HologramDesignerScreen extends FocusedJsonResourceDesignerScr
         if (Set.of("section", "text", "item", "block", "delete", "up", "down").contains(id) && deferResourceMutation(() -> action(id))) return;
         if (Set.of("delete", "up", "down").contains(id) && selection.equals("global")) return;
         switch (id) {
-            case "settings" -> { pageEditor = false; select("", ""); }
             case "section" -> {
-                String page = addPage();
+                String page = pageForNewObject();
                 int count = sections().size();
                 editStructure("addSection");
                 if (sections().size() > count) { if (!page.isEmpty()) assignSectionPage(sectionId, page); select(sectionId, ""); }
             }
             case "text", "item", "block" -> {
-                String page = addPage();
-                boolean newSection = sections().isEmpty() || selection.equals("global") || pageEditor && !sectionPage(sectionId).equals(page);
-                pageEditor = false;
+                String page = pageForNewObject();
+                boolean newSection = selection.equals("global") || sections().isEmpty();
                 if (newSection) {
                     int count = sections().size();
                     editStructure("addSection");
@@ -2366,9 +2342,9 @@ public final class HologramDesignerScreen extends FocusedJsonResourceDesignerScr
     }
 
     private void prepareGizmo() {
-        if (selection.equals("global") || preview == null || pageEditor || viewport.selecting()) { scene.gizmo(null); return; }
+        if (selection.equals("global") || preview == null || viewport.selecting()) { scene.gizmo(null); return; }
         scene.gizmo(gizmo);
-        List<String> allowed = customSelectorOptions("transformKind");
+        List<String> allowed = transformTools();
         if (!allowed.contains(transformKind)) transformKind = "translation";
         long version = 1;
         for (Section section : preview.sections()) {
@@ -2494,7 +2470,7 @@ public final class HologramDesignerScreen extends FocusedJsonResourceDesignerScr
         visibleButtons.clear();
         selectionButtons.clear();
         boolean pageControls = !previewPageOptions.isEmpty();
-        int headerHeight = (pageControls || pageEditor) && width < (pageEditor ? 320 : 280) ? 42 : 20;
+        int headerHeight = pageControls && width < 280 ? 42 : 20;
         viewportX = x; viewportY = y + headerHeight + 4; viewportWidth = Math.max(1, width); viewportHeight = Math.max(1, height - headerHeight - 32);
         drawViewportHeader(context, x, y, width, mouseX, mouseY, muted);
         if (preview == null) { context.drawText(error, x + 8, y + 8, text, false); return; }
@@ -2539,7 +2515,6 @@ public final class HologramDesignerScreen extends FocusedJsonResourceDesignerScr
         viewportButtons.get("pageNext").active = available && previewPageOptions.size() > 1;
         if (available) {
             String shown = pages.targetPageId();
-            if (pageEditor && !pageChoice.equals(shown)) { pageChoice = shown; reloadFields(); }
             if (pagePreviewItems != previewPageOptions || !pagePreviewSelected.equals(shown)) {
                 syncingPagePreview = true;
                 try { previewPages.setItems(previewPageOptions, shown); }
@@ -2554,8 +2529,8 @@ public final class HologramDesignerScreen extends FocusedJsonResourceDesignerScr
             pagePreviewItems = List.of();
             pagePreviewSelected = "";
         }
-        boolean selected = !selection.equals("global") && !pageEditor;
-        List<String> tools = selected ? customSelectorOptions("transformKind") : List.of();
+        boolean selected = !selection.equals("global");
+        List<String> tools = selected ? transformTools() : List.of();
         for (String name : List.of("move", "rotate", "scale")) {
             String tool = name.equals("move") ? "translation" : name.equals("rotate") ? "rotation" : "scale";
             AnimatedWidget button = viewportButtons.get(name);
@@ -2567,12 +2542,10 @@ public final class HologramDesignerScreen extends FocusedJsonResourceDesignerScr
         viewportButtons.get("up").active = selected && selectedIds.size() == 1 && index > 0;
         viewportButtons.get("down").active = selected && selectedIds.size() == 1 && index + 1 < count;
         viewportButtons.get("delete").active = selected && (selectedIds.size() > 1 || sections().size() > 1 || lines().size() > 1);
-        viewportButtons.get("pageAdd").active = pageArray().size() < 16;
-        viewportButtons.get("pageRemove").active = pageIndex() >= 0;
     }
 
     private void drawSelectionControls(IDrawContext context, int mouseX, int mouseY) {
-        if (pageEditor || selectedIds.isEmpty() || viewport.dragging() || viewportWidth < 26 || viewportHeight < 26) return;
+        if (selectedIds.isEmpty() || viewport.dragging() || viewportWidth < 26 || viewportHeight < 26) return;
         float left = Float.POSITIVE_INFINITY, top = Float.POSITIVE_INFINITY;
         float right = Float.NEGATIVE_INFINITY, bottom = Float.NEGATIVE_INFINITY;
         for (MinecraftScene.Pick pick : scene.picks()) {
@@ -2613,11 +2586,11 @@ public final class HologramDesignerScreen extends FocusedJsonResourceDesignerScr
             drawButton(context, name, left, y, mouseX, mouseY);
             left += 22;
         }
-        if (previewPageOptions.isEmpty() && !pageEditor) return;
-        int rowY = width < (pageEditor ? 320 : 280) ? y + 22 : y;
+        if (previewPageOptions.isEmpty()) return;
+        int rowY = width < 280 ? y + 22 : y;
         int pageX = rowY != y ? x + 4 : left + 8;
         int available = Math.max(0, x + width - 4 - pageX);
-        int pageWidth = Math.max(36, Math.min(100, available - (pageEditor ? 86 : 42)));
+        int pageWidth = Math.max(36, Math.min(100, available - 42));
         drawButton(context, "pagePrevious", pageX, rowY, mouseX, mouseY);
         previewPages.setPosition(pageX + 20, rowY);
         previewPages.setSize(pageWidth, 18);
@@ -2625,10 +2598,6 @@ public final class HologramDesignerScreen extends FocusedJsonResourceDesignerScr
         visibleButtons.add(previewPages);
         int nextX = pageX + 22 + pageWidth;
         drawButton(context, "pageNext", nextX, rowY, mouseX, mouseY);
-        if (pageEditor) {
-            drawButton(context, "pageAdd", nextX + 22, rowY, mouseX, mouseY);
-            drawButton(context, "pageRemove", nextX + 44, rowY, mouseX, mouseY);
-        }
     }
 
     @Override
@@ -2683,7 +2652,7 @@ public final class HologramDesignerScreen extends FocusedJsonResourceDesignerScr
 
     private boolean viewportShortcut(ReKeyEvent event) {
         String tool = switch (event.key()) { case M -> "translation"; case R -> "rotation"; case S -> "scale"; default -> null; };
-        if (tool != null && !selection.equals("global") && customSelectorOptions("transformKind").contains(tool)) {
+        if (tool != null && !selection.equals("global") && transformTools().contains(tool)) {
             finishDrag(true); transformKind = tool; FrameSchedule.request(); return true;
         }
         if (event.key() == ReKey.DELETE && !selectedIds.isEmpty()) { action("delete"); return true; }

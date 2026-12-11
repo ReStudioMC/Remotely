@@ -18,6 +18,7 @@ import redxax.oxy.remotely.flow.ui.studio.ReSyncResourceCreator;
 import redxax.oxy.remotely.flow.ui.studio.ReSyncStudioPanelState;
 import redxax.oxy.remotely.flow.ui.studio.ReSyncStudioView;
 import redxax.oxy.remotely.flow.ui.studio.ScreenBackedStudioView;
+import redxax.oxy.remotely.flow.ui.studio.StudioPanel;
 import redxax.oxy.remotely.flow.ui.studio.StudioSaveProvider;
 import redxax.oxy.remotely.flow.ui.studio.StudioSelectorView;
 import redxax.oxy.remotely.flow.ui.studio.StudioScreen;
@@ -26,6 +27,9 @@ import restudio.rescreen.platform.IDrawContext;
 import restudio.rescreen.ui.core.Screen;
 import restudio.rescreen.ui.core.ScreenManager;
 import restudio.rescreen.ui.rescreen.Container;
+import restudio.rescreen.ui.rescreen.PanelContent;
+import restudio.rescreen.ui.rescreen.PanelContent.Entry;
+import restudio.rescreen.ui.rescreen.PanelSection;
 import restudio.rescreen.ui.rescreen.ReScreen;
 import restudio.rescreen.ui.rescreen.SidePanel;
 import restudio.rescreen.ui.rescreen.layout.ManagedLayout;
@@ -47,10 +51,12 @@ import restudio.resync.flow.identity.ServerId;
 import restudio.resync.flow.identity.ServerResourceLocator;
 import restudio.resync.flow.protocol.ResourceActivationState;
 import restudio.resync.flow.protocol.ResourceLoadRequest;
+import restudio.resync.flow.resource.ResourceNames;
 
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Comparator;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -99,10 +105,11 @@ public final class AutomationDefinitionDesignerScreen extends ReScreen implement
     private JsonObject document;
     private JsonObject baselineDocument;
     private Container workspace;
-    private SidePanel navigation;
-    private TextInputWidget navigationSearch;
-    private final Map<String, Setting> definitionGroups = new LinkedHashMap<>();
-    private final Map<ContextKey, NavigationEntryWidget> definitionEntries = new LinkedHashMap<>();
+    private StudioPanel navigation;
+    private final Map<String, PanelSection> definitionGroups = new LinkedHashMap<>();
+    private final Map<ContextKey, AnimatedButton> definitionEntries = new LinkedHashMap<>();
+    private final Map<String, AnimatedButton> definitionStates = new LinkedHashMap<>();
+    private final Map<AnimatedWidget, String> navigationTerms = new IdentityHashMap<>();
     private String navigationFilter = "";
     private boolean contentBrowserHidden;
     private MountableButtonWidget validationRow;
@@ -286,26 +293,33 @@ public final class AutomationDefinitionDesignerScreen extends ReScreen implement
         scheduleTargetReport = null;
         definitionGroups.clear();
         definitionEntries.clear();
+        definitionStates.clear();
+        navigationTerms.clear();
         mountedFormType = null;
     }
 
     private void buildDesignerChrome() {
         buildHeader();
-        navigation = createSidePanel("automation-definition-navigation").collapsible("Sub Resources").left().animation(false)
+        navigation = new StudioPanel(this, "automation-definition-navigation", false)
+            .collapsible("Sub Resources").left().title("Sub Resources");
+        navigation.sidePanel()
             .y(HEADER_HEIGHT).height(Math.max(100, height - HEADER_HEIGHT - 5)).minWidth(NAVIGATION_MIN_WIDTH).maxWidth(380)
-            .maxWidthRatio(45).widthAtMinimum().padding(3).gap(2).scrolling(true).show();
-        navigationSearch = new TextInputWidget.Builder().placeholder("Search Sub Resources")
-            .size(NAVIGATION_MIN_WIDTH - 10, 20).onChange(value -> {
+            .maxWidthRatio(45).widthAtMinimum().show();
+        TextInputWidget navigationSearch = new TextInputWidget.Builder().placeholder("Search")
+            .text(navigationFilter).size(navigation.rowWidth(), 20).onChange(value -> {
                 navigationFilter = normalize(value);
                 filterNavigation();
-                navigation.container().resetScroll();
+                navigation.resetScroll();
             }).build();
-        navigation.addWidget(navigationSearch);
+        List<PanelContent.Item> navigationItems = new ArrayList<>();
+        navigationItems.add(new Entry(navigationSearch));
         for (String resourceType : SUBRESOURCE_TYPES) {
-            Setting group = new Setting.Builder(pluralName(resourceType)).build();
+            PanelSection group = new PanelSection(pluralName(resourceType), resourceType.equals(type));
+            group.setCollaborationKey("automation-navigation:" + resourceType);
             definitionGroups.put(resourceType, group);
-            navigation.addWidget(group);
+            navigationItems.add(group);
         }
+        navigation.setContent(navigationItems);
         int left = navigationWidth();
         workspace = createContainer("automation-definition-workspace", left, HEADER_HEIGHT,
             Math.max(220, width - left - 5), Math.max(100, height - HEADER_HEIGHT - 5));
@@ -318,49 +332,69 @@ public final class AutomationDefinitionDesignerScreen extends ReScreen implement
         if (definitionGroups.size() != SUBRESOURCE_TYPES.size()) {
             return;
         }
-        definitionEntries.clear();
+        navigationTerms.clear();
+        Set<ContextKey> available = new LinkedHashSet<>();
         for (String resourceType : SUBRESOURCE_TYPES) {
-            Setting group = definitionGroups.get(resourceType);
-            group.clearRows();
+            PanelSection group = definitionGroups.get(resourceType);
+            List<Entry> rows = new ArrayList<>();
             ContextKey creationKey = ContextKey.creation(resourceType);
-            NavigationEntryWidget create = new NavigationEntryWidget("New " + singularName(resourceType),
-                typeDescription(resourceType), "Create", () -> requestNew(resourceType));
-            definitionEntries.put(creationKey, create);
-            addRow(group, "create", 30, create);
+            available.add(creationKey);
+            AnimatedButton create = definitionEntries.computeIfAbsent(creationKey, key ->
+                navigationEntry(key, "New " + singularName(key.type()), typeDescription(key.type()), () -> requestNew(key.type())));
+            navigationTerms.put(create, normalize("new create " + singularName(resourceType) + " " + pluralName(resourceType)));
+            rows.add(new Entry(create));
             List<Item> categoryItems = itemsByType.getOrDefault(resourceType, List.of());
-            if (!categoryItems.isEmpty()) {
-                for (Item item : categoryItems) {
-                    ContextKey key = ContextKey.definition(resourceType, item.id());
-                    String detail = definitionDescription(resourceType, item);
-                    NavigationEntryWidget entry = new NavigationEntryWidget(item.name(), detail,
-                        item.diagnostic().isBlank() ? "" : "Needs Attention",
-                        () -> requestOpenItem(resourceType, item));
-                    definitionEntries.put(key, entry);
-                    addRow(group, "definition:" + item.id(), 30, entry);
-                }
-            } else {
+            for (Item item : categoryItems) {
+                ContextKey key = ContextKey.definition(resourceType, item.id());
+                available.add(key);
+                String detail = definitionDescription(resourceType, item);
+                AnimatedButton entry = definitionEntries.computeIfAbsent(key, id ->
+                    navigationEntry(id, item.name(), detail, () -> requestOpenItem(id.type(), id.id())));
+                entry.setText(item.name());
+                entry.setHint(item.diagnostic().isBlank() ? detail : "Needs Attention · " + detail);
+                navigationTerms.put(entry, normalize(pluralName(resourceType) + " " + item.searchText()));
+                rows.add(new Entry(entry));
+            }
+            if (categoryItems.isEmpty()) {
                 boolean complete = completeType(membership, resourceType);
                 boolean ready = itemsByType.containsKey(resourceType) && complete;
                 String title = ready ? "No " + pluralName(resourceType) : resourceType.equals(type)
                     ? listMessage : "Loading " + pluralName(resourceType);
                 String detail = ready ? typeDescription(resourceType) : resourceType.equals(type)
                     ? listDetail : "Reading Server Resources";
-                NavigationEntryWidget state = new NavigationEntryWidget(title, detail, "", () -> {});
-                state.setActive(false);
-                addRow(group, "state", 30, state);
+                AnimatedButton state = definitionStates.computeIfAbsent(resourceType, ignored -> {
+                    AnimatedButton entry = PanelContent.caption(title, navigation.rowWidth());
+                    entry.setHint(detail);
+                    return entry;
+                });
+                state.setText(title);
+                state.setHint(detail);
+                navigationTerms.put(state, normalize(pluralName(resourceType) + " " + title + " " + detail));
+                rows.add(new Entry(state));
+            } else {
+                definitionStates.remove(resourceType);
             }
+            group.setEntries(rows);
         }
+        definitionEntries.keySet().retainAll(available);
         updateNavigationSelection();
         filterNavigation();
-        navigation.container().updateWidgetPositions();
     }
 
-    private void requestOpenItem(String requestedType, Item item) {
-        if (item == null || savePending || creationPending || deletePending
-            || requestedType.equals(type) && item.id().equals(activeId) && !creating) {
+    private AnimatedButton navigationEntry(ContextKey key, String title, String detail, Runnable action) {
+        AnimatedButton button = new AnimatedButton.Builder().label(title).hint(detail).size(navigation.rowWidth(), 18)
+            .centered(false).entranceAnimation(false).setSelectable(true).onClick(action).build();
+        ReSyncStudioPanelState.identify(button, "automation-navigation:" + key.type()
+            + (key.creating() ? ":create" : ":definition:" + key.id()));
+        return button;
+    }
+
+    private void requestOpenItem(String requestedType, String id) {
+        if (savePending || creationPending || deletePending
+            || requestedType.equals(type) && id.equals(activeId) && !creating) {
             return;
         }
-        showDefinition(requestedType, item.id());
+        showDefinition(requestedType, id);
     }
 
     private void requestNew(String requestedType) {
@@ -489,23 +523,11 @@ public final class AutomationDefinitionDesignerScreen extends ReScreen implement
         if (definitionGroups.isEmpty()) {
             return;
         }
-        for (String resourceType : SUBRESOURCE_TYPES) {
-            Setting group = definitionGroups.get(resourceType);
-            List<Item> categoryItems = itemsByType.getOrDefault(resourceType, List.of());
-            if (categoryItems.isEmpty()) {
-                group.filter(navigationFilter);
-                continue;
-            }
-            group.setRowVisibility("create", navigationFilter.isBlank()
-                || normalize("new create " + singularName(resourceType) + " " + pluralName(resourceType))
-                    .contains(navigationFilter));
-            for (Item item : categoryItems) {
-                group.setRowVisibility("definition:" + item.id(), navigationFilter.isBlank()
-                    || normalize(pluralName(resourceType) + " " + item.searchText()).contains(navigationFilter));
-            }
+        for (PanelSection group : definitionGroups.values()) {
+            group.filter(widget -> navigationTerms.getOrDefault(widget, "").contains(navigationFilter));
         }
         if (navigation != null) {
-            navigation.container().updateWidgetPositions();
+            navigation.relayout();
         }
     }
 
@@ -585,8 +607,12 @@ public final class AutomationDefinitionDesignerScreen extends ReScreen implement
             workspace.updateWidgetPositions();
             return;
         }
-        addSection("Identity", creating ? List.of("id", "name", "description")
-            : List.of("name", "description"));
+        if (creating) {
+            addSection("Identity", List.of("id", "name", "description"));
+        } else {
+            addSection("Details", AutomationDefinitionDraft.HISTORY_TYPE.equals(type) ? List.of("name", "description")
+                : List.of("description"));
+        }
         switch (type) {
             case AutomationDefinitionDraft.VARIABLE -> {
                 addSection("Value", List.of("valueType", "defaultValue"));
@@ -694,7 +720,7 @@ public final class AutomationDefinitionDesignerScreen extends ReScreen implement
         String material = "item".equals(AutomationDefinitionDraft.text(type, document, "scopeKind"))
             ? AutomationDefinitionDraft.text(type, document, "scopeValue") : "";
         VersionedEditorDraft<JsonObject> editor = draft;
-        componentEditor.open(new ItemComponentEditorPanel.Model(name(document, currentId()), material, scope,
+        componentEditor.open(new ItemComponentEditorPanel.Model(currentDisplayName(), material, scope,
             components, false, snapshot -> updateComponentBuilderDraft(editor, snapshot), ignored -> {}, this::rebuildForm));
     }
 
@@ -1373,7 +1399,7 @@ public final class AutomationDefinitionDesignerScreen extends ReScreen implement
         PopupWidget[] popup = new PopupWidget[1];
         int popupWidth = Math.clamp(width * 38 / 100, 340, 480);
         int popupHeight = Math.clamp(height * 32 / 100, 150, 220);
-        PopupWidget.Builder builder = new PopupWidget.Builder("Delete " + name(document, activeId))
+        PopupWidget.Builder builder = new PopupWidget.Builder("Delete " + currentDisplayName())
             .size(popupWidth, popupHeight).setMinSize(320, 140).setResizable(true)
             .setAntiOutOfBound(true).setBoundOffset(header().headerSize + 5);
         MountableButtonWidget effect = new MountableButtonWidget.Builder("Remove This Definition")
@@ -1723,11 +1749,9 @@ public final class AutomationDefinitionDesignerScreen extends ReScreen implement
 
     private void layoutDesigner() {
         if (navigation != null) {
-            navigation.y(HEADER_HEIGHT).height(Math.max(100, height - HEADER_HEIGHT - 5));
-            navigation.updateContainerBounds();
-            if (navigationSearch != null) {
-                navigationSearch.setWidth(Math.max(80, navigation.getConfiguredWidth() - 10));
-            }
+            SidePanel panel = navigation.sidePanel();
+            panel.y(HEADER_HEIGHT).height(Math.max(100, height - HEADER_HEIGHT - 5));
+            panel.updateContainerBounds();
         }
         if (workspace != null) {
             int left = navigationWidth();
@@ -1735,13 +1759,10 @@ public final class AutomationDefinitionDesignerScreen extends ReScreen implement
             workspace.setSize(Math.max(220, width - left - 5), Math.max(100, height - HEADER_HEIGHT - 5));
             workspace.updateWidgetPositions();
         }
-        if (navigation != null) {
-            navigation.container().updateWidgetPositions();
-        }
     }
 
     private int navigationWidth() {
-        return navigation == null ? NAVIGATION_MIN_WIDTH + 8 : navigation.layoutWidth(8);
+        return navigation == null ? NAVIGATION_MIN_WIDTH + 8 : navigation.sidePanel().layoutWidth(8);
     }
 
     @Override
@@ -1902,6 +1923,7 @@ public final class AutomationDefinitionDesignerScreen extends ReScreen implement
         ReSyncValueTypeCatalog.Snapshot preparedCatalog = ReSyncValueTypeCatalog.active(
             manager.existingFlowClient(serverId));
         ManagedResourceCatalog.Descriptor preparedDescriptor = manager.managedResourceDescriptor(serverId, type);
+        ResourceNames resourceNames = manager.resourceNames(serverId);
         Map<String, List<Item>> preparedItemsByType = new LinkedHashMap<>();
         categoryLoop:
         for (String resourceType : SUBRESOURCE_TYPES) {
@@ -1946,7 +1968,9 @@ public final class AutomationDefinitionDesignerScreen extends ReScreen implement
                     DefinitionValidation validation = validateDefinition(resourceType, resource.id(), exact,
                         dataTypes);
                     exact = validation.document();
-                    preparedItems.add(new Item(resource.id(), name(exact, resource.id()),
+                    var key = ResourceNames.key(resourceType, resource.id());
+                    String title = resourceNames.contains(key) ? resourceNames.label(key) : name(exact, resource.id());
+                    preparedItems.add(new Item(resource.id(), title,
                         text(exact, "description"), resource.path(), validation.diagnostic(), exact, lease));
                 } catch (RuntimeException exception) {
                     if (resourceType.equals(type)) {
@@ -2349,6 +2373,11 @@ public final class AutomationDefinitionDesignerScreen extends ReScreen implement
         return name.isBlank() ? fallback : name;
     }
 
+    private String currentDisplayName() {
+        Item current = creating ? null : item(activeId);
+        return current != null ? current.name() : name(document, currentId());
+    }
+
     private static String singularName(String type) {
         return switch (type) {
             case AutomationDefinitionDraft.VARIABLE -> "Variable";
@@ -2486,9 +2515,10 @@ public final class AutomationDefinitionDesignerScreen extends ReScreen implement
         return value == null ? "" : value.trim().toLowerCase(Locale.ROOT);
     }
 
-    private static String fieldLabel(String field) {
+    private String fieldLabel(String field) {
         return switch (field) {
             case "id" -> "ID";
+            case "name" -> AutomationDefinitionDraft.HISTORY_TYPE.equals(type) ? "History Label" : "Name";
             case "valueType" -> "Value Type";
             case "defaultValue" -> "Default Value";
             case "defaultDuration" -> "Default Duration";
@@ -2511,10 +2541,10 @@ public final class AutomationDefinitionDesignerScreen extends ReScreen implement
         };
     }
 
-    private static String fieldDescription(String field) {
+    private String fieldDescription(String field) {
         return switch (field) {
             case "id" -> "The name other nodes use to start or check this definition.";
-            case "name" -> "The name shown in Studio.";
+            case "name" -> AutomationDefinitionDraft.HISTORY_TYPE.equals(type) ? "The label recorded with new player history events." : "The name shown in Studio.";
             case "description" -> "A short note about what this is for.";
             case "valueType" -> "The type of value this variable stores.";
             case "defaultValue" -> "Returned before anything has set this variable.";
@@ -2650,20 +2680,6 @@ public final class AutomationDefinitionDesignerScreen extends ReScreen implement
     }
 
     private record FieldRow(Setting setting, String rowId, MountableButtonWidget widget) {
-    }
-
-    private static final class NavigationEntryWidget extends MountableButtonWidget {
-        private NavigationEntryWidget(String title, String detail, String badge, Runnable action) {
-            super(title, "", detail, BrowserSafeState.list(), null);
-            setSize(NAVIGATION_MIN_WIDTH - 12, 30);
-            setHiddenText(badge);
-            setOnClick(action);
-            animateElevation = false;
-            elevateOnFocused = false;
-            roundedCorners = false;
-            selectable = true;
-            enableHoverColors = true;
-        }
     }
 
     private record ContextKey(String type, String id, boolean creating) {

@@ -14,6 +14,7 @@ import redxax.oxy.remotely.data.flow.ReSyncResourceType;
 import redxax.oxy.remotely.flow.data.CustomContentDefinition;
 import redxax.oxy.remotely.flow.data.FlowDataType;
 import redxax.oxy.remotely.flow.data.FlowGraph;
+import redxax.oxy.remotely.flow.data.FlowJson;
 import redxax.oxy.remotely.flow.data.FlowWorkspaceDocument;
 import redxax.oxy.remotely.flow.data.ReSyncProjectMetadata;
 import redxax.oxy.remotely.flow.data.ReSyncResourceDragPayload;
@@ -51,13 +52,13 @@ import restudio.rescreen.ui.core.ScreenManager;
 import restudio.rescreen.ui.core.WidgetCleanup;
 import restudio.rescreen.ui.desktop.DesktopWindowBehaviorProvider;
 import restudio.rescreen.ui.rescreen.Container;
+import restudio.rescreen.ui.rescreen.PanelContent;
 import restudio.rescreen.ui.widgets.AnimatedButton;
 import restudio.rescreen.ui.widgets.AnimatedWidget;
 import restudio.rescreen.ui.widgets.DropDownWidget;
 import restudio.rescreen.ui.widgets.IconButton;
 import restudio.rescreen.ui.widgets.IconMessage;
 import restudio.rescreen.ui.widgets.ItemSelectorWidget;
-import restudio.rescreen.ui.widgets.MountableButtonWidget;
 import restudio.rescreen.ui.widgets.PopupWidget;
 import restudio.rescreen.ui.widgets.RowWidget;
 import restudio.rescreen.ui.widgets.SquareButtonWidget;
@@ -109,9 +110,10 @@ public abstract class FocusedJsonResourceDesignerScreen extends StudioScreen imp
     protected final String serverId;
     protected final Object parent;
     protected final StudioScreen host;
+    protected final boolean standalone;
     private static final String MATERIAL_OPTIONS_SOURCE = "server:minecraft:material";
     private static final String RECIPE_ITEM_OPTIONS_SOURCE = "server:custom_content:recipe_item";
-    private final List<AnimatedWidget> resourceHeaderActions = new ArrayList<>();
+    private List<AnimatedWidget> resourceHeaderActions;
     private final Map<String, TextInputWidget> resourceFieldInputs = new LinkedHashMap<>();
     private final Map<String, CodeEditorWidget> resourceCodeFieldInputs = new LinkedHashMap<>();
     private final Map<String, ToggleWidget> resourceToggleFieldInputs = new LinkedHashMap<>();
@@ -121,17 +123,17 @@ public abstract class FocusedJsonResourceDesignerScreen extends StudioScreen imp
     private final Map<String, AnimatedWidget> resourceSelectorButtons = new LinkedHashMap<>();
     private final Map<String, ItemSelection> resourceItemSelections = new LinkedHashMap<>();
     private final Map<String, AnimatedWidget> resourcePanelRows = new LinkedHashMap<>();
-    private final Map<String, AnimatedWidget> resourcePanelHints = new LinkedHashMap<>();
-    private MountableButtonWidget resourcePanelSummary;
+    private String projectPanelName = "";
+    private long panelTitleVersion = Long.MIN_VALUE;
     private int resourcePanelRowWidth;
-    private List<String> resourcePanelFields = List.of();
+    private List<PanelField> resourcePanelFields = List.of();
     private ItemSelectorWidget recipeItemSelector;
     private String recipeItemSelectorField = "";
     private record ItemSelection(String value, ItemIconPreview.Stamp stamp) {}
-    protected final List<CompactBindingWidget> resourceBindingWidgets = new ArrayList<>();
+    private final Map<String, CompactBindingWidget> resourceBindingWidgets = new LinkedHashMap<>();
     private final Map<AnimatedWidget, Accent> diagnosticAccents = new LinkedHashMap<>();
     private EditorError activeEditorError;
-    private boolean resourcePanelMounted;
+    private long resourcePanelRevision = -1;
     protected String resourceLinkDraftMode = "";
     protected boolean resourceEditHistoryBatch;
     private int x;
@@ -145,7 +147,17 @@ public abstract class FocusedJsonResourceDesignerScreen extends StudioScreen imp
         () -> resource.deepCopy(), this::restoreResourceSnapshot, this::collaborationEditVersion, this::sameResourceContent);
     private final HistoryRebaseCoordinator<JsonObject> resourceHistoryRebase;
 
-    protected record ResourcePanelSection(String title, List<String> fields) {
+    protected record ResourcePanelSection(String title, List<String> fields, boolean initiallyOpen, Runnable onExpand) {
+        protected ResourcePanelSection(String title, List<String> fields, boolean initiallyOpen) {
+            this(title, fields, initiallyOpen, null);
+        }
+
+        protected ResourcePanelSection(String title, List<String> fields) {
+            this(title, fields, false);
+        }
+    }
+
+    private record PanelField(String path, Object identity) {
     }
 
     @Override
@@ -157,6 +169,7 @@ public abstract class FocusedJsonResourceDesignerScreen extends StudioScreen imp
         this.resource = resource != null ? resource : new JsonObject();
         this.serverId = serverId;
         this.parent = parent;
+        this.standalone = owner == null;
         this.host = owner != null ? owner : parent instanceof StudioScreen screen ? screen : null;
         this.resourceDraft = new VersionedEditorDraft<>(this.resource, JsonObject::toString,
             payload -> gson.fromJson(payload, JsonObject.class), this::rebindResource, this::failSnapshot,
@@ -464,6 +477,7 @@ public abstract class FocusedJsonResourceDesignerScreen extends StudioScreen imp
             resourceType.applyRename(resource, newId);
         }
         id = newId;
+        refreshProjectPanelName();
     }
 
     public StudioScreen.History<JsonObject> resourceHistory() {
@@ -532,7 +546,19 @@ public abstract class FocusedJsonResourceDesignerScreen extends StudioScreen imp
 
     @Override
     public List<AnimatedWidget> headerButtons() {
+        if (resourceHeaderActions == null) {
+            resourceHeaderActions = List.of(headerButton("save.png", "Save", this::requestStudioSave));
+        }
         return resourceHeaderActions;
+    }
+
+    @Override
+    public void init() {
+        super.init();
+        if (standalone) {
+            header().replaceRightButtons(headerButtons());
+            header().build();
+        }
     }
 
     @Override
@@ -547,12 +573,24 @@ public abstract class FocusedJsonResourceDesignerScreen extends StudioScreen imp
 
     @Override
     public void configurePanel(StudioPanel panel) {
-        useStudioResourcePanel(panel);
-        if (!resourcePanelMounted || !resourcePanelWidgetsMounted()) {
+        if (studioResourceStudioPanel != panel) {
+            clearFocusedResourcePanelState();
+            if (standalone) studioResourceStudioPanel = panel;
+            else useStudioResourcePanel(panel);
+        }
+        refreshProjectPanelName();
+        if (!resourcePanelMounted()) {
             mountResourcePanel();
             return;
         }
         refreshResourcePanelFields();
+    }
+
+    @Override
+    public void deselected() {
+        if (studioResourceStudioPanel != null) {
+            clearFocusedResourcePanelState();
+        }
     }
 
     @Override
@@ -562,28 +600,19 @@ public abstract class FocusedJsonResourceDesignerScreen extends StudioScreen imp
     }
 
     private void clearFocusedResourcePanelState() {
-        resourcePanelMounted = false;
-        resourcePanelRows.clear();
-        resourcePanelHints.clear();
-        resourcePanelSummary = null;
+        clearDiagnosticAccents();
+        resourcePanelRevision = -1;
+        projectPanelName = "";
+        panelTitleVersion = Long.MIN_VALUE;
         resourcePanelFields = List.of();
-        resourceFieldInputs.clear();
-        resourceCodeFieldInputs.clear();
-        resourceToggleFieldInputs.clear();
-        resourceDropdownFieldInputs.clear();
-        resourceSelectorButtons.clear();
-        resourceItemSelections.clear();
-        resourceBindingWidgets.clear();
-        studioResourcePanelWidgets.clear();
-        studioResourcePanelKey = "";
-        studioResourcePanelInputs.clear();
-        studioResourcePanelToggles.clear();
+        retainResourceFieldWidgets(Set.of());
         studioResourceStudioPanel = null;
         studioResourcePanel = null;
     }
 
     @Override
     public void resize(int width, int height) {
+        super.resize(width, height);
         int leftReserve = previewLeftReserve();
         this.x = 18 + leftReserve;
         this.y = 44;
@@ -613,7 +642,29 @@ public abstract class FocusedJsonResourceDesignerScreen extends StudioScreen imp
             if (!remountPanelOnFieldReload()) {
                 refreshBindingWidgets();
             }
+            updateResourcePanelTitle();
+        } else if (studioResourceStudioPanel != null && projectPanelName.isBlank() && panelTitleVersion != collaborationEditVersion()) {
+            updateResourcePanelTitle();
         }
+    }
+
+    private void refreshProjectPanelName() {
+        if (studioResourceStudioPanel == null) return;
+        FlowManager manager = FlowManager.getInstance();
+        ReSyncResourceType resourceType = ReSyncResourceType.byTypeId(type);
+        projectPanelName = manager == null ? "" : manager.projectResourceName(serverId, resourceType, id).orElse("");
+        updateResourcePanelTitle();
+    }
+
+    private void updateResourcePanelTitle() {
+        if (studioResourceStudioPanel == null) return;
+        panelTitleVersion = collaborationEditVersion();
+        String title = projectPanelName.isBlank() ? firstFilled(documentName(resource), id) : projectPanelName;
+        studioResourceStudioPanel.title(title.isBlank() ? resourceDisplayName() : title, studioResourceIconPath(type, id));
+    }
+
+    private String documentName(JsonObject document) {
+        return firstFilled(FlowJson.string(document, "displayName", ""), FlowJson.string(document, "name", "")).strip();
     }
 
     private void renderPreviewCanvas(IDrawContext context, int mouseX, int mouseY, int text, int muted) {
@@ -738,58 +789,67 @@ public abstract class FocusedJsonResourceDesignerScreen extends StudioScreen imp
         return false;
     }
 
+    protected Object resourcePanelFieldIdentity(String field) {
+        return field;
+    }
+
+    protected void retainResourceFieldWidgets(Set<String> fields) {
+        resourceFieldInputs.keySet().retainAll(fields);
+        resourceCodeFieldInputs.keySet().retainAll(fields);
+        resourceToggleFieldInputs.keySet().retainAll(fields);
+        resourceDropdownFieldInputs.keySet().retainAll(fields);
+        resourceSelectorButtons.keySet().retainAll(fields);
+        resourceItemSelections.keySet().retainAll(fields);
+        resourceBindingWidgets.keySet().retainAll(fields);
+        resourcePanelRows.keySet().retainAll(fields);
+    }
+
     protected void mountResourcePanel() {
-        if (studioResourcePanel == null) {
+        if (studioResourceStudioPanel == null) {
             return;
         }
         clearDiagnosticAccents();
-        int rowWidth = studioPanelState.rowWidth(studioResourcePanel);
-        List<String> fields = editorFields().stream().filter(field -> !"id".equals(field) && !"enabled".equals(field)).toList();
-        boolean retain = retainResourcePanelRows() && rowWidth == resourcePanelRowWidth;
-        if (retain && resourcePanelFields.equals(fields) && resourcePanelWidgetsMounted()) {
+        int rowWidth = studioResourceStudioPanel.rowWidth();
+        List<String> fields = editorFields().stream().filter(this::editablePanelField).toList();
+        boolean residentRows = retainResourcePanelRows();
+        boolean retain = residentRows && rowWidth == resourcePanelRowWidth;
+        List<PanelField> panelFields = residentRows
+            ? fields.stream().map(field -> new PanelField(field, resourcePanelFieldIdentity(field))).toList()
+            : List.of();
+        if (retain && resourcePanelFields.equals(panelFields) && resourcePanelMounted()) {
             refreshResourcePanelFields();
             refreshBindingWidgets();
-            applyEditorDiagnostics();
+            applyEditorDiagnostics(false);
             return;
         }
         if (!retain) {
-            resourceFieldInputs.clear();
-            resourceCodeFieldInputs.clear();
-            resourceToggleFieldInputs.clear();
-            resourceDropdownFieldInputs.clear();
-            resourceSelectorButtons.clear();
-            resourceItemSelections.clear();
-            resourceBindingWidgets.clear();
-            resourcePanelRows.clear();
-            resourcePanelHints.clear();
-            resourcePanelSummary = null;
+            retainResourceFieldWidgets(Set.of());
         } else {
-            resourceFieldInputs.keySet().retainAll(fields);
-            resourceCodeFieldInputs.keySet().retainAll(fields);
-            resourceToggleFieldInputs.keySet().retainAll(fields);
-            resourceDropdownFieldInputs.keySet().retainAll(fields);
-            resourceSelectorButtons.keySet().retainAll(fields);
-            resourceItemSelections.keySet().retainAll(fields);
-            resourcePanelRows.keySet().retainAll(fields);
+            Set<PanelField> previous = new HashSet<>(resourcePanelFields);
+            Set<String> retained = new HashSet<>();
+            for (PanelField field : panelFields) {
+                if (previous.contains(field)) {
+                    retained.add(field.path());
+                }
+            }
+            retainResourceFieldWidgets(retained);
         }
         resourcePanelRowWidth = rowWidth;
-        studioResourcePanelWidgets.clear();
-        studioResourcePanelKey = ReSyncProjectMetadata.resourceKey(type, id);
-        buildResourcePanel();
-        resourcePanelFields = fields;
-        resourcePanelMounted = true;
-        if (retainResourcePanelRows()) {
+        buildResourcePanel(fields, rowWidth);
+        resourcePanelFields = panelFields;
+        resourcePanelRevision = studioResourceStudioPanel.revision();
+        if (residentRows) {
             refreshResourcePanelFields();
             refreshBindingWidgets();
         }
-        applyEditorDiagnostics();
+        applyEditorDiagnostics(false);
     }
 
     @Override
     public void applyEditorError(EditorError error) {
         clearDiagnosticAccents();
         activeEditorError = error;
-        applyEditorDiagnostics();
+        applyEditorDiagnostics(true);
     }
 
     @Override
@@ -798,7 +858,7 @@ public abstract class FocusedJsonResourceDesignerScreen extends StudioScreen imp
         activeEditorError = null;
     }
 
-    private void applyEditorDiagnostics() {
+    private void applyEditorDiagnostics(boolean reveal) {
         if (activeEditorError == null) {
             return;
         }
@@ -819,7 +879,10 @@ public abstract class FocusedJsonResourceDesignerScreen extends StudioScreen imp
             focused.setAccent(ThemeManager.getAccent("danger"));
             first = focused;
         }
-        if (first != null) {
+        if (first != null && reveal) {
+            if (studioResourceStudioPanel != null) {
+                studioResourceStudioPanel.reveal(first);
+            }
             setFocusedWidget(first);
         }
     }
@@ -858,72 +921,45 @@ public abstract class FocusedJsonResourceDesignerScreen extends StudioScreen imp
         diagnosticAccents.clear();
     }
 
-    protected void buildResourcePanel() {
-        if (studioResourcePanel == null) {
-            return;
-        }
-        int rowWidth = studioPanelState.rowWidth(studioResourcePanel);
-        List<String> fields = editorFields().stream().filter(field -> !"id".equals(field) && !"enabled".equals(field)).toList();
+    protected void buildResourcePanel(List<String> fields, int rowWidth) {
         preloadFieldCatalogs(fields);
-        List<AnimatedWidget> widgets = new ArrayList<>();
-        if (resourcePanelSummaryVisible()) {
-            if (resourcePanelSummary == null || !retainResourcePanelRows()) {
-                resourcePanelSummary = new MountableButtonWidget.Builder(resourceDisplayName())
-                    .description(resourceSummary())
-                    .iconPath(studioResourceIconPath(type, id))
-                    .build();
-            }
-            resourcePanelSummary.setSize(rowWidth, 30);
-            widgets.add(resourcePanelSummary);
-        }
-        Set<String> hints = new HashSet<>();
+        Set<String> available = new HashSet<>(fields);
+        List<PanelContent.Item> content = new ArrayList<>();
         for (ResourcePanelSection section : editorSections(fields)) {
-            if (!section.title().isBlank()) {
-                hints.add(section.title());
-                widgets.add(retainResourcePanelRows()
-                    ? resourcePanelHints.computeIfAbsent(section.title(), title -> studioPanelState.hint(title, rowWidth))
-                    : studioPanelState.hint(section.title(), rowWidth));
-            }
-            for (String field : section.fields()) {
+            List<PanelContent.Entry> entries = section.fields().stream().filter(available::contains).map(field -> {
                 AnimatedWidget row = retainResourcePanelRows()
                     ? resourcePanelRows.computeIfAbsent(field, key -> fieldRow(key, rowWidth))
                     : fieldRow(field, rowWidth);
                 ReSyncStudioPanelState.identify(row, "resource-field:" + field);
-                widgets.add(row);
+                return panelEntry(row);
+            }).toList();
+            if (section.title().isBlank()) {
+                content.addAll(entries);
+            } else if (!entries.isEmpty()) {
+                content.add(new PanelContent.Category(section.title(), entries, section.initiallyOpen()).withOnExpand(section.onExpand()));
             }
         }
-        resourcePanelHints.keySet().retainAll(hints);
-        appendResourcePanelWidgets(widgets, rowWidth);
-        if (resourcePanelSaveButtonVisible()) {
-            widgets.add(panelSaveButton(this::save));
+        for (AnimatedWidget widget : extraResourcePanelWidgets(rowWidth)) {
+            content.add(panelEntry(widget));
         }
-        for (AnimatedWidget widget : widgets) {
-            ReSyncStudioPanelState.disableEntrance(widget);
-        }
-        studioResourcePanel.container().replaceWidgets(widgets);
-        studioResourcePanelWidgets.clear();
-        studioResourcePanelWidgets.addAll(widgets);
+        studioResourceStudioPanel.setContent(content);
     }
 
-    protected void appendResourcePanelWidgets(List<AnimatedWidget> widgets, int rowWidth) {
+    private PanelContent.Entry panelEntry(AnimatedWidget widget) {
+        ReSyncStudioPanelState.disableEntrance(widget);
+        return new PanelContent.Entry(widget);
     }
 
-    protected boolean resourcePanelSummaryVisible() {
-        return true;
+    protected List<AnimatedWidget> extraResourcePanelWidgets(int rowWidth) {
+        return List.of();
     }
 
-    protected boolean resourcePanelSaveButtonVisible() {
-        return true;
-    }
-
-    protected boolean resourcePanelWidgetsMounted() {
-        return studioResourcePanel != null
-            && !studioResourcePanelWidgets.isEmpty()
-            && studioResourcePanel.container().getWidgets().containsAll(studioResourcePanelWidgets);
+    private boolean resourcePanelMounted() {
+        return studioResourceStudioPanel != null && resourcePanelRevision == studioResourceStudioPanel.revision();
     }
 
     protected List<ResourcePanelSection> editorSections(List<String> fields) {
-        return List.of(new ResourcePanelSection("", fields));
+        return List.of(new ResourcePanelSection(fields.size() <= 1 ? "" : "Properties", fields, true));
     }
 
     protected List<ResourcePanelSection> appendRemainingSections(List<ResourcePanelSection> sections, List<String> fields) {
@@ -943,10 +979,6 @@ public abstract class FocusedJsonResourceDesignerScreen extends StudioScreen imp
     }
 
     protected void refreshResourcePanelFields() {
-        if (resourcePanelSummary != null) {
-            resourcePanelSummary.setName(resourceDisplayName());
-            resourcePanelSummary.setDescription(resourceSummary());
-        }
         for (Map.Entry<String, TextInputWidget> entry : resourceFieldInputs.entrySet()) {
             TextInputWidget input = entry.getValue();
             String value = jsonPathText(entry.getKey());
@@ -1068,8 +1100,8 @@ public abstract class FocusedJsonResourceDesignerScreen extends StudioScreen imp
         resourceSelectorButtons.put(field, button);
     }
 
-    protected void registerResourceBindingWidget(CompactBindingWidget widget) {
-        resourceBindingWidgets.add(widget);
+    protected void registerResourceBindingWidget(String field, CompactBindingWidget widget) {
+        resourceBindingWidgets.put(field, widget);
     }
 
     protected AnimatedWidget recipeItemFieldRow(String field, String label, int rowWidth) {
@@ -1101,11 +1133,20 @@ public abstract class FocusedJsonResourceDesignerScreen extends StudioScreen imp
             .label("")
             .toggled(value)
             .size(46, ReSyncStudioPanelState.FIELD_HEIGHT)
-            .onChange(val -> putJsonText(field, String.valueOf(val)))
+            .onChange(val -> changePanelToggle(field, val))
             .build();
         ReSyncStudioPanelState.disableEntrance(toggle);
         resourceToggleFieldInputs.put(field, toggle);
         return studioPanelState.row(label, toggle, rowWidth, jsonResourceDescription(field, label));
+    }
+
+    private void changePanelToggle(String field, boolean value) {
+        if (resourceDraft.defer(() -> changePanelToggle(field, value))) return;
+        putJsonText(field, Boolean.toString(value));
+        onToggleChanged(field);
+    }
+
+    protected void onToggleChanged(String field) {
     }
 
     protected boolean defaultToggleValue(String field) {
@@ -1129,16 +1170,19 @@ public abstract class FocusedJsonResourceDesignerScreen extends StudioScreen imp
             .size(rowWidth, ReSyncStudioPanelState.FIELD_HEIGHT)
             .onSelectionChanged(value -> {
                 if (syncingResourceDropdown) return;
-                putJsonText(field, value);
-                onDropdownSelectionChanged(field, value);
-                if (rebuildOnSelection(field)) {
-                    reloadFields();
-                }
+                changePanelDropdown(field, value);
             })
             .build();
         ReSyncStudioPanelState.disableEntrance(dropdown);
         resourceDropdownFieldInputs.put(field, dropdown);
         return studioPanelState.row(label, dropdown, rowWidth, jsonResourceDescription(field, label));
+    }
+
+    private void changePanelDropdown(String field, String value) {
+        if (resourceDraft.defer(() -> changePanelDropdown(field, value))) return;
+        putJsonText(field, value);
+        onDropdownSelectionChanged(field, value);
+        if (rebuildOnSelection(field)) reloadFields();
     }
 
     protected void onDropdownSelectionChanged(String field, String value) {
@@ -1175,7 +1219,7 @@ public abstract class FocusedJsonResourceDesignerScreen extends StudioScreen imp
             .size(rowWidth, 18)
             .entranceAnimation(false)
             .build();
-        resourceBindingWidgets.add(widget);
+        registerResourceBindingWidget(field, widget);
         ReSyncStudioPanelState.disableEntrance(widget);
         return studioPanelState.row(label, widget, rowWidth, jsonResourceDescription(field, label));
     }
@@ -1210,7 +1254,7 @@ public abstract class FocusedJsonResourceDesignerScreen extends StudioScreen imp
             .size(rowWidth, 18)
             .entranceAnimation(false)
             .build();
-        resourceBindingWidgets.add(widget);
+        registerResourceBindingWidget(field, widget);
         ReSyncStudioPanelState.disableEntrance(widget);
         return studioPanelState.row(label, widget, rowWidth, jsonResourceDescription(field, label));
     }
@@ -1270,7 +1314,7 @@ public abstract class FocusedJsonResourceDesignerScreen extends StudioScreen imp
             .size(rowWidth, 18)
             .entranceAnimation(false)
             .build();
-        resourceBindingWidgets.add(widget);
+        registerResourceBindingWidget(field, widget);
         ReSyncStudioPanelState.disableEntrance(widget);
         return studioPanelState.row(label, widget, rowWidth, jsonResourceDescription(field, label));
     }
@@ -1303,7 +1347,7 @@ public abstract class FocusedJsonResourceDesignerScreen extends StudioScreen imp
     }
 
     protected void refreshBindingWidgets(String flowId) {
-        for (CompactBindingWidget widget : resourceBindingWidgets) {
+        for (CompactBindingWidget widget : resourceBindingWidgets.values()) {
             if (widget != null && (flowId == null || widget.referencesTarget(flowId))) {
                 widget.refresh();
             }
@@ -1311,7 +1355,7 @@ public abstract class FocusedJsonResourceDesignerScreen extends StudioScreen imp
     }
 
     protected boolean hasFlowBinding(String flowId) {
-        for (CompactBindingWidget widget : resourceBindingWidgets) {
+        for (CompactBindingWidget widget : resourceBindingWidgets.values()) {
             if (widget != null && widget.referencesTarget(flowId)) {
                 return true;
             }
@@ -1956,7 +2000,7 @@ public abstract class FocusedJsonResourceDesignerScreen extends StudioScreen imp
     @Override
     public void onStudioCatalogRefreshed() {
         resourceItemSelections.clear();
-        if (!resourcePanelMounted || !resourcePanelWidgetsMounted()) {
+        if (!resourcePanelMounted()) {
             mountResourcePanel();
         } else {
             refreshResourcePanelFields();
@@ -2147,10 +2191,6 @@ public abstract class FocusedJsonResourceDesignerScreen extends StudioScreen imp
         return Math.clamp(lines * 18 + 28, 100, 208);
     }
 
-    protected String resourceSummary() {
-        return id;
-    }
-
     protected String firstFilled(String... values) {
         for (String value : values) {
             if (value != null && !value.isBlank()) {
@@ -2223,6 +2263,9 @@ public abstract class FocusedJsonResourceDesignerScreen extends StudioScreen imp
         if (handleActiveStudioSelectorMouseClicked(event)) {
             return true;
         }
+        if (standalone && super.mouseClicked(event)) {
+            return true;
+        }
         return handleResourceMouseClicked(event);
     }
 
@@ -2293,7 +2336,19 @@ public abstract class FocusedJsonResourceDesignerScreen extends StudioScreen imp
 
 
     protected List<String> editorFields() {
-        return List.of("displayName");
+        return List.of();
+    }
+
+    private boolean editablePanelField(String field) {
+        return switch (field) {
+            case "id", "enabled", "name" -> false;
+            case "displayName" -> editorUsesDisplayName();
+            default -> true;
+        };
+    }
+
+    protected boolean editorUsesDisplayName() {
+        return false;
     }
 
     protected List<String> functionInputFields(String basePath) {

@@ -13,17 +13,16 @@ import redxax.oxy.remotely.flow.ui.studio.ReSyncStudioPanelState;
 import redxax.oxy.remotely.flow.ui.studio.StudioPanel;
 import restudio.rebase.ui.widgets.editor.CodeEditorWidget;
 import restudio.rescreen.platform.IDrawContext;
-import restudio.rescreen.render.PaintFragment;
 import restudio.rescreen.theme.ThemeManager;
 import restudio.rescreen.ui.core.ScreenManager;
 import restudio.rescreen.ui.core.Widget;
+import restudio.rescreen.ui.rescreen.PanelContent;
 import restudio.rescreen.ui.rescreen.ReScreen;
 import restudio.rescreen.ui.rescreen.SidePanel;
 import restudio.rescreen.ui.widgets.AnimatedButton;
 import restudio.rescreen.ui.widgets.AnimatedWidget;
 import restudio.rescreen.ui.widgets.DropDownWidget;
 import restudio.rescreen.ui.widgets.ItemSelectorWidget;
-import restudio.rescreen.ui.widgets.MountableButtonWidget;
 import restudio.rescreen.ui.widgets.RowWidget;
 import restudio.rescreen.ui.widgets.SquareButtonWidget;
 import restudio.rescreen.ui.widgets.TextInputWidget;
@@ -90,14 +89,13 @@ public final class ItemComponentEditorPanel {
     }
 
     private final ReScreen screen;
-    private final PaintFragment headerPaint = new PaintFragment();
     private long preparedFrame = -1;
-    private long paintRevision;
     private final String serverId;
     private final StudioPanel panel;
     private final SidePanel sidePanel;
     private final Map<String, ComponentView> componentViews = new LinkedHashMap<>();
-    private final Map<String, GroupView> groupViews = new LinkedHashMap<>();
+    private final Map<String, List<ComponentView>> groups = new LinkedHashMap<>();
+    private List<PanelContent.Item> controls = List.of();
     private Model model;
     private JsonObject scope;
     private Map<String, Object> components = new LinkedHashMap<>();
@@ -106,15 +104,15 @@ public final class ItemComponentEditorPanel {
     private String catalogContextKey = "";
     private long catalogRevision = Long.MIN_VALUE;
     private int editorWidth;
-    private MountableButtonWidget header;
-    private MountableButtonWidget componentsHeader;
-    private MountableButtonWidget catalogStatus;
+    private AnimatedButton summary;
+    private AnimatedButton catalogStatus;
+    private boolean catalogReady;
+    private String catalogDiagnostic = "";
     private TitledRowWidget categoryRow;
     private TitledRowWidget targetRow;
     private DropDownWidget<String> kindControl;
     private DropDownWidget<String> categoryControl;
     private TextInputWidget targetInput;
-    private TextInputWidget searchInput;
     private boolean syncingControls;
     private boolean open;
     private boolean dismissing;
@@ -125,7 +123,7 @@ public final class ItemComponentEditorPanel {
         this.screen = screen;
         this.serverId = serverId == null ? "" : serverId;
         panel = new StudioPanel(screen, id == null || id.isBlank() ? "itemComponentEditor" : id)
-            .right().dismissible("Item Components").padding(3).hide();
+            .right().dismissible("Item Components").hide();
         sidePanel = panel.sidePanel();
         sidePanel.minWidth(330).maxWidth(380).maxWidthRatio(45).widthAtMinimum();
         sidePanel.onUserVisibilityChanged(visible -> {
@@ -156,13 +154,13 @@ public final class ItemComponentEditorPanel {
         catalogContextKey = "";
         catalogRevision = Long.MIN_VALUE;
         componentViews.clear();
-        groupViews.clear();
+        groups.clear();
         open = true;
         dismissing = false;
         buildWidgetTree();
         preloadCatalogs();
         refreshForCatalogPublication();
-        panel.show();
+        sidePanel.replacement(screen.rightPanelSlot()).show(true);
     }
 
     public void close() {
@@ -208,21 +206,15 @@ public final class ItemComponentEditorPanel {
         if (open) {
             refreshForCatalogPublication();
         }
-        panel.layout();
-        sidePanel.update();
-        sidePanel.container().advanceOwner(screen, null, context, mouseX, mouseY, delta);
-        headerPaint.prepare(context, ++paintRevision, 0, 0, screen.width, screen.height,
-            paint -> sidePanel.renderHeader(paint, mouseX, mouseY));
+        panel.prepareOwnerPaint(context, mouseX, mouseY, delta);
         if (!open && sidePanel.getAnimatedWidth() <= 1f) {
             dismissing = false;
-            headerPaint.clear();
+            sidePanel.clearOwnerPaint();
         }
     }
 
     public void paintPrepared(IDrawContext context, int mouseX, int mouseY, float delta) {
-        if (!isPresenting()) return;
-        sidePanel.container().submitPrepared(context, mouseX, mouseY, delta);
-        context.drawFragment(headerPaint, 0, 0);
+        if (isPresenting()) panel.paintPrepared(context, mouseX, mouseY, delta);
     }
 
     public void renderHints(IDrawContext context) {
@@ -230,39 +222,39 @@ public final class ItemComponentEditorPanel {
     }
 
     private void buildWidgetTree() {
-        editorWidth = 320;
-        MountableButtonWidget.Builder headerBuilder = new MountableButtonWidget.Builder(model.title())
-            .description(componentSummary()).iconPath("item.png");
+        panel.clear();
+        editorWidth = panel.rowWidth();
+        catalogReady = false;
+        catalogDiagnostic = "";
+        List<PanelContent.Item> roots = new ArrayList<>();
+        roots.add(entry(PanelContent.caption(model.title(), editorWidth)));
+        summary = PanelContent.caption(componentSummary(), editorWidth);
+        roots.add(entry(summary));
+        AnimatedButton back = action("Back To Designer", this::close);
         if (model.saveAction()) {
-            headerBuilder.addButton(new SquareButtonWidget.Builder().imagePath("save.png").hint("Save Component Builder")
-                .entranceAnimation(false).onClick(() -> model.onSave().accept(snapshot())).build());
+            AnimatedButton save = action("Save Component Builder", () -> model.onSave().accept(snapshot()));
+            roots.add(entry(new RowWidget.Builder().size(editorWidth, 18).padding(4).addWidget(back).addWidget(save).build()));
+        } else {
+            roots.add(entry(back));
         }
-        header = headerBuilder.addButton(new SquareButtonWidget.Builder().imagePath("close.png").hint("Close")
-            .entranceAnimation(false).onClick(this::close).build()).build();
-        header.setSize(editorWidth, 30);
-        List<AnimatedWidget> roots = new ArrayList<>();
-        roots.add(header);
         if (scope != null) {
-            addStableScopeRows(roots);
+            List<AnimatedWidget> fields = new ArrayList<>();
+            addStableScopeRows(fields);
+            roots.add(new PanelContent.Category("Scope", fields.stream().map(this::entry).toList(), true));
         }
-        searchInput = new TextInputWidget.Builder().text("").placeholder("Search Components")
-            .forcePlaceholder(false).size(Math.max(180, editorWidth - 12), 18).build();
-        searchInput.setSearch(true);
-        searchInput.setOnChange(() -> {
-            query = searchInput.getText();
-            updateVisibility();
-        });
-        roots.add(row("Search", "Name Or Purpose", editorWidth, searchInput));
-        componentsHeader = section("Components", componentCountSummary(), editorWidth);
-        roots.add(componentsHeader);
-        catalogStatus = section("Loading Components", "Waiting For The Server Catalog", editorWidth);
-        roots.add(catalogStatus);
-        roots.forEach(ReSyncStudioPanelState::disableEntrance);
-        panel.setWidgets(roots);
+        TextInputWidget search = new TextInputWidget.Builder().text("").placeholder("Search Components")
+            .forcePlaceholder(false).size(editorWidth, 18).onChange(value -> {
+                query = value.strip().toLowerCase(Locale.ROOT);
+                publishPanelContent();
+            }).build();
+        search.setSearch(true);
+        roots.add(entry(search));
+        catalogStatus = PanelContent.caption("Loading Components", editorWidth);
+        controls = List.copyOf(roots);
         components.keySet().stream().sorted(String.CASE_INSENSITIVE_ORDER)
             .forEach(id -> admitComponent(id, null, "Current Components", true));
         syncScopeRows();
-        updateVisibility();
+        publishPanelContent();
     }
 
     private void addStableScopeRows(List<AnimatedWidget> roots) {
@@ -336,7 +328,7 @@ public final class ItemComponentEditorPanel {
         syncingControls = false;
         categoryRow.setVisible("category".equals(kind));
         targetRow.setVisible("tag".equals(kind) || "item".equals(kind));
-        panel.container().updateWidgetPositions();
+        panel.relayout();
     }
 
     private void refreshCatalogContext() {
@@ -360,9 +352,9 @@ public final class ItemComponentEditorPanel {
             .sorted(Comparator.comparing(this::catalogGroup, String.CASE_INSENSITIVE_ORDER)
                 .thenComparing(OptionCatalogItem::getLabel, String.CASE_INSENSITIVE_ORDER))
             .forEach(item -> admitComponent(item.getValue(), item, catalogGroup(item), false));
-        catalogStatus.setName(snapshot.present() ? "No Components Available" : "Loading Components");
-        catalogStatus.setDescription(snapshot.present() ? snapshot.diagnostic() : "Waiting For The Server Catalog");
-        updateVisibility();
+        catalogReady = snapshot.present();
+        catalogDiagnostic = snapshot.diagnostic();
+        publishPanelContent();
     }
 
     private void admitComponent(String id, OptionCatalogItem item, String group, boolean seeded) {
@@ -375,57 +367,41 @@ public final class ItemComponentEditorPanel {
         }
         ComponentView view = new ComponentView(id, item, group, seeded);
         componentViews.put(id, view);
-        GroupView groupView = groupViews.computeIfAbsent(group, this::mountGroup);
-        groupView.components.add(view);
-        mountInGroup(groupView, view.row);
+        groups.computeIfAbsent(group, ignored -> new ArrayList<>()).add(view);
     }
 
-    private GroupView mountGroup(String name) {
-        GroupView group = new GroupView(section(name, "Item Components", editorWidth));
-        panel.mountWidget(group.header, insertionIndex());
-        return group;
-    }
-
-    private void mountInGroup(GroupView group, AnimatedWidget widget) {
-        List<AnimatedWidget> widgets = panel.container().getWidgets();
-        int index = widgets.indexOf(group.header) + 1;
-        for (ComponentView component : group.components) {
-            int current = widgets.indexOf(component.row);
-            if (current >= index) index = current + 1;
+    private void publishPanelContent() {
+        List<PanelContent.Item> items = new ArrayList<>(controls);
+        boolean matches = false;
+        for (Map.Entry<String, List<ComponentView>> group : groups.entrySet()) {
+            String title = group.getKey();
+            List<PanelContent.Category> sections = group.getValue().stream().map(ComponentView::category).toList();
+            boolean visible = sections.stream().anyMatch(PanelContent.Category::visible);
+            matches |= visible;
+            items.add(new PanelContent.Category("group:" + title, title, sections, true, visible));
         }
-        panel.mountWidget(widget, index);
+        catalogStatus.setVisible(!matches);
+        catalogStatus.setMessage(!catalogReady ? "Loading Components" : query.isBlank() ? "No Components Available" : "No Matching Components");
+        catalogStatus.setHint(!catalogReady ? "Waiting For The Server Catalog" : catalogDiagnostic);
+        items.add(entry(catalogStatus));
+        panel.setContent(items);
     }
 
-    private int insertionIndex() {
-        List<AnimatedWidget> widgets = panel.container().getWidgets();
-        int status = widgets.indexOf(catalogStatus);
-        return status < 0 ? widgets.size() : status;
+    private PanelContent.Entry entry(AnimatedWidget widget) {
+        ReSyncStudioPanelState.disableEntrance(widget);
+        return new PanelContent.Entry(widget);
     }
 
-    private void updateVisibility() {
-        int visibleComponents = 0;
-        for (ComponentView view : componentViews.values()) {
-            boolean visible = (view.seeded || view.catalogEligible || view.enabled()) && matchesQuery(view);
-            view.row.setVisible(visible);
-            if (visible) visibleComponents++;
-            view.refreshHeader();
-        }
-        for (GroupView group : groupViews.values()) {
-            group.header.setVisible(group.components.stream().anyMatch(component -> component.row.isVisible()));
-        }
-        boolean hasCatalogRows = componentViews.values().stream().anyMatch(view -> view.catalogEligible);
-        catalogStatus.setVisible(!hasCatalogRows && visibleComponents == 0);
-        componentsHeader.setDescription(componentCountSummary());
-        header.setDescription(componentSummary());
-        panel.container().updateWidgetPositions();
+    private AnimatedButton action(String title, Runnable onClick) {
+        return new AnimatedButton.Builder().label(title).size(editorWidth, 18).entranceAnimation(false).onClick(onClick).build();
     }
 
     private boolean matchesQuery(ComponentView view) {
-        if (query == null || query.isBlank()) return true;
+        if (query.isBlank()) return true;
         OptionCatalogItem item = view.item;
         String candidate = view.id + " " + view.title() + " " + view.group + " "
             + (item == null ? "" : item.getDescription());
-        return candidate.toLowerCase(Locale.ROOT).contains(query.toLowerCase(Locale.ROOT));
+        return candidate.toLowerCase(Locale.ROOT).contains(query);
     }
 
     private List<AnimatedWidget> componentEditors(ComponentView view) {
@@ -433,9 +409,8 @@ public final class ItemComponentEditorPanel {
         String id = view.id;
         Object value = view.value();
         int width = editorWidth - 8;
-        if (PRESENCE_COMPONENTS.contains(id)) {
-            rows.add(section(label(id), "Enabled While This Component Is Present", width));
-        } else if ("minecraft:custom_name".equals(id) || "minecraft:item_name".equals(id)) {
+        if (PRESENCE_COMPONENTS.contains(id)) return rows;
+        if ("minecraft:custom_name".equals(id) || "minecraft:item_name".equals(id)) {
             rows.add(row("Text", "Displayed Item Name", width,
                 textControl(textComponent(value), next -> view.replace(Map.of("text", next)), width)));
         } else if ("minecraft:lore".equals(id)) {
@@ -444,10 +419,8 @@ public final class ItemComponentEditorPanel {
             rows.add(largeRow("Lore", "One Line Per Entry", width, editor));
         } else if ("minecraft:enchantments".equals(id) || "minecraft:stored_enchantments".equals(id)) {
             view.enchantments = new EnchantmentsEditor(view, value, width);
-            rows.addAll(view.enchantments.widgets());
         } else if ("minecraft:attribute_modifiers".equals(id)) {
             view.modifiers = new ModifierEditor(view, value, width);
-            rows.addAll(view.modifiers.widgets());
         } else {
             addValueEditors(rows, view, "", value, schema(view.item), label(id), width, 0);
         }
@@ -516,7 +489,7 @@ public final class ItemComponentEditorPanel {
 
     private void changed() {
         if (model != null) model.onChange().accept(snapshot());
-        updateVisibility();
+        summary.setMessage(componentSummary());
     }
 
     private Snapshot snapshot() {
@@ -664,20 +637,11 @@ public final class ItemComponentEditorPanel {
     }
 
     private TitledRowWidget row(String title, String description, int width, Widget... controls) {
-        return new TitledRowWidget.Builder().title(title).description(description).size(width, 36)
-            .gap(4).addWidget(controls).build();
+        return PanelContent.row(title, description, width, 36, controls);
     }
 
     private TitledRowWidget largeRow(String title, String description, int width, AnimatedWidget editor) {
-        return new TitledRowWidget.Builder().title(title).description(description).size(width, 96)
-            .gap(4).addWidget(editor).build();
-    }
-
-    private MountableButtonWidget section(String title, String description, int width) {
-        MountableButtonWidget row = new MountableButtonWidget.Builder(title).description(description).build();
-        row.setActive(false);
-        row.setSize(width, 24);
-        return row;
+        return PanelContent.row(title, description, width, 96, editor);
     }
 
     private String componentSummary() {
@@ -691,22 +655,17 @@ public final class ItemComponentEditorPanel {
         return components.size() + (components.size() == 1 ? " Component" : " Components");
     }
 
-    private String valueSummary(Object value) {
-        if (value instanceof Map<?, ?> map) return map.size() + (map.size() == 1 ? " Field" : " Fields");
-        if (value instanceof Collection<?> collection) return collection.size() + (collection.size() == 1 ? " Entry" : " Entries");
-        return value == null ? "Set Up" : String.valueOf(value);
-    }
-
     private final class ComponentView {
         private final String id;
         private final String group;
-        private final MountableButtonWidget row;
-        private final ToggleWidget toggle;
+        private final AnimatedButton description;
+        private final PanelContent.Entry enabledControl;
+        private final Runnable onExpand = this::openEditor;
         private OptionCatalogItem item;
         private Object draft;
         private boolean seeded;
         private boolean catalogEligible;
-        private boolean bodyMounted;
+        private List<PanelContent.Entry> editors;
         private EnchantmentsEditor enchantments;
         private ModifierEditor modifiers;
 
@@ -717,29 +676,27 @@ public final class ItemComponentEditorPanel {
             this.seeded = seeded;
             catalogEligible = item != null;
             draft = copy(components.containsKey(id) ? components.get(id) : defaultValue(item));
-            toggle = new ToggleWidget.Builder().toggled(enabled()).size(32, 18).entranceAnimation(false)
+            ToggleWidget toggle = new ToggleWidget.Builder().label("Enabled").toggled(enabled()).size(80, 18).entranceAnimation(false)
                 .onChange(this::setEnabled).build();
-            row = new MountableButtonWidget.Builder(title()).description(description()).onClick(this::toggleExpanded)
-                .addWidget(toggle).build();
-            row.setSize(editorWidth, 28);
-            ReSyncStudioPanelState.disableEntrance(row);
+            enabledControl = entry(toggle);
+            description = PanelContent.caption(descriptionText(), Math.max(0, editorWidth - 16));
+            description.setHint(description.getMessage());
         }
 
         private void updateCatalog(OptionCatalogItem next) {
             if (next == null) return;
             item = next;
-            row.setName(title());
-            refreshHeader();
+            description.setMessage(descriptionText());
+            description.setHint(description.getMessage());
         }
 
         private String title() {
             return item != null && item.getLabel() != null && !item.getLabel().isBlank() ? item.getLabel() : label(id);
         }
 
-        private String description() {
-            if (enabled()) return valueSummary(value());
+        private String descriptionText() {
             return item != null && item.getDescription() != null && !item.getDescription().isBlank()
-                ? item.getDescription() : "Can Add";
+                ? item.getDescription() : "";
         }
 
         private Object value() {
@@ -753,30 +710,35 @@ public final class ItemComponentEditorPanel {
         private void setEnabled(boolean enabled) {
             if (enabled) {
                 components.put(id, copy(draft));
-                setExpanded(true);
+                ensureEditors();
             } else {
                 draft = copy(components.remove(id));
-                setExpanded(false);
             }
-            toggle.setValue(enabled);
             changed();
+            publishPanelContent();
         }
 
-        private void toggleExpanded() {
-            if (enabled()) setExpanded(!row.isEmbeddedBodyVisible());
+        private void openEditor() {
+            if (!enabled() || editors != null) return;
+            ensureEditors();
+            publishPanelContent();
         }
 
-        private void setExpanded(boolean expanded) {
-            if (expanded && !bodyMounted) {
-                List<AnimatedWidget> editors = componentEditors(this);
-                editors.forEach(ReSyncStudioPanelState::disableEntrance);
-                row.setEmbeddedBody(editors, true);
-                bodyMounted = true;
-            } else if (bodyMounted) {
-                row.setEmbeddedBody(null, expanded);
+        private void ensureEditors() {
+            if (editors == null) editors = componentEditors(this).stream().map(ItemComponentEditorPanel.this::entry).toList();
+        }
+
+        private PanelContent.Category category() {
+            boolean visible = (seeded || catalogEligible || enabled()) && matchesQuery(this);
+            List<PanelContent.Item> entries = new ArrayList<>();
+            entries.add(enabledControl);
+            if (!description.getMessage().isBlank()) entries.add(entry(description));
+            if (enabled() && editors != null) {
+                if (enchantments != null) entries.addAll(enchantments.entries());
+                else if (modifiers != null) entries.addAll(modifiers.entries());
+                else entries.addAll(editors);
             }
-            row.setSelected(expanded);
-            panel.container().updateWidgetPositions();
+            return new PanelContent.Category(id, title(), entries, false, visible).withOnExpand(onExpand);
         }
 
         private void replace(Object next) {
@@ -785,23 +747,12 @@ public final class ItemComponentEditorPanel {
                 components.put(id, copy(next));
                 changed();
             }
-            refreshHeader();
         }
 
         private void replacePath(String path, Object next) {
             replace(updatePath(value(), path, next));
         }
 
-        private void refreshHeader() {
-            row.setDescription(description());
-            if (toggle.getValue() != enabled()) toggle.setValue(enabled());
-        }
-
-        private void insertBefore(AnimatedWidget anchor, AnimatedWidget widget) {
-            ReSyncStudioPanelState.disableEntrance(widget);
-            row.addEmbeddedBodyWidgetBefore(anchor, widget);
-            panel.container().updateWidgetPositions();
-        }
     }
 
     private final class EnchantmentsEditor {
@@ -809,7 +760,7 @@ public final class ItemComponentEditorPanel {
         private final boolean wrapped;
         private final Map<String, Object> root;
         private final LinkedHashMap<String, EnchantmentEntry> entries = new LinkedHashMap<>();
-        private final TitledRowWidget actionRow;
+        private final AnimatedButton addButton;
         private final int width;
 
         private EnchantmentsEditor(ComponentView component, Object value, int width) {
@@ -819,16 +770,14 @@ public final class ItemComponentEditorPanel {
             wrapped = root.containsKey("levels");
             Map<String, Object> levels = wrapped ? map(root.get("levels")) : root;
             levels.forEach((id, level) -> entries.put(id, new EnchantmentEntry(id, level)));
-            AnimatedButton add = new AnimatedButton.Builder().label("Add Enchantment").size(180, 18)
-                .entranceAnimation(false).onClick(() -> showCatalogSelector("server:minecraft:enchantment", this::add)).build();
-            actionRow = row("Enchantments", levels.isEmpty() ? "None" : levels.size() + " Total", width, add);
+            addButton = action("Add Enchantment", () -> showCatalogSelector("server:minecraft:enchantment", this::add));
         }
 
-        private List<AnimatedWidget> widgets() {
-            List<AnimatedWidget> widgets = new ArrayList<>();
-            entries.values().forEach(entry -> widgets.add(entry.row));
-            widgets.add(actionRow);
-            return widgets;
+        private List<PanelContent.Entry> entries() {
+            List<PanelContent.Entry> rows = new ArrayList<>();
+            entries.values().stream().filter(entry -> entry.active).forEach(entry -> rows.add(entry(entry.row)));
+            rows.add(entry(addButton));
+            return rows;
         }
 
         private void add(String id) {
@@ -837,13 +786,12 @@ public final class ItemComponentEditorPanel {
                 existing.active = true;
                 existing.level = 1;
                 existing.input.setText("1");
-                existing.row.setVisible(true);
             } else {
                 EnchantmentEntry created = new EnchantmentEntry(id, 1);
                 entries.put(id, created);
-                component.insertBefore(actionRow, created.row);
             }
             sync();
+            publishPanelContent();
         }
 
         private void sync() {
@@ -874,9 +822,8 @@ public final class ItemComponentEditorPanel {
 
             private void remove() {
                 active = false;
-                row.setVisible(false);
                 sync();
-                panel.container().updateWidgetPositions();
+                publishPanelContent();
             }
         }
     }
@@ -886,7 +833,7 @@ public final class ItemComponentEditorPanel {
         private final boolean wrapped;
         private final Map<String, Object> root;
         private final List<ModifierEntry> entries = new ArrayList<>();
-        private final TitledRowWidget actionRow;
+        private final AnimatedButton addButton;
         private final int width;
         private int nextOrdinal = 1;
 
@@ -904,16 +851,14 @@ public final class ItemComponentEditorPanel {
                 values = List.of();
             }
             values.forEach(entry -> entries.add(new ModifierEntry(map(entry), nextOrdinal++)));
-            AnimatedButton add = new AnimatedButton.Builder().label("Add Modifier").size(180, 18)
-                .entranceAnimation(false).onClick(this::add).build();
-            actionRow = row("Modifiers", values.isEmpty() ? "None" : values.size() + " Total", width, add);
+            addButton = action("Add Modifier", this::add);
         }
 
-        private List<AnimatedWidget> widgets() {
-            List<AnimatedWidget> widgets = new ArrayList<>();
-            entries.forEach(entry -> widgets.addAll(entry.widgets));
-            widgets.add(actionRow);
-            return widgets;
+        private List<PanelContent.Item> entries() {
+            List<PanelContent.Item> rows = new ArrayList<>();
+            entries.stream().filter(entry -> entry.active).forEach(entry -> rows.add(entry.category));
+            rows.add(entry(addButton));
+            return rows;
         }
 
         private void add() {
@@ -925,8 +870,8 @@ public final class ItemComponentEditorPanel {
             value.put("slot", "any");
             ModifierEntry entry = new ModifierEntry(value, nextOrdinal++);
             entries.add(entry);
-            entry.widgets.forEach(widget -> component.insertBefore(actionRow, widget));
             sync();
+            publishPanelContent();
         }
 
         private void sync() {
@@ -937,12 +882,12 @@ public final class ItemComponentEditorPanel {
 
         private final class ModifierEntry {
             private final Map<String, Object> value;
-            private final List<AnimatedWidget> widgets = new ArrayList<>();
+            private final PanelContent.Category category;
             private boolean active = true;
 
             private ModifierEntry(Map<String, Object> value, int ordinal) {
                 this.value = new LinkedHashMap<>(value);
-                widgets.add(section("Modifier " + ordinal, String.valueOf(value.getOrDefault("type", "Attribute")), width));
+                List<AnimatedWidget> widgets = new ArrayList<>();
                 widgets.add(row("Attribute", "Minecraft Attribute", width,
                     searchableText(String.valueOf(value.getOrDefault("type", "minecraft:generic.attack_damage")),
                         "server:minecraft:attribute", next -> update("type", next), width)));
@@ -957,7 +902,8 @@ public final class ItemComponentEditorPanel {
                         String.valueOf(value.getOrDefault("slot", "any")), next -> update("slot", next))));
                 AnimatedButton remove = new AnimatedButton.Builder().label("Remove Modifier").size(180, 18)
                     .accentType(ThemeManager.getAccent("danger")).entranceAnimation(false).onClick(this::remove).build();
-                widgets.add(row("Action", "Delete This Modifier", width, remove));
+                widgets.add(remove);
+                category = new PanelContent.Category("Modifier " + ordinal, widgets.stream().map(ItemComponentEditorPanel.this::entry).toList());
             }
 
             private void update(String field, Object next) {
@@ -967,19 +913,9 @@ public final class ItemComponentEditorPanel {
 
             private void remove() {
                 active = false;
-                widgets.forEach(widget -> widget.setVisible(false));
                 sync();
-                panel.container().updateWidgetPositions();
+                publishPanelContent();
             }
-        }
-    }
-
-    private final class GroupView {
-        private final MountableButtonWidget header;
-        private final List<ComponentView> components = new ArrayList<>();
-
-        private GroupView(MountableButtonWidget header) {
-            this.header = header;
         }
     }
 

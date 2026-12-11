@@ -18,9 +18,6 @@ import restudio.rescreen.ui.widgets.PopupWidget.PopupRow;
 import restudio.rescreen.ui.core.ScreenManager;
 import restudio.rescreen.ui.core.Widget;
 import restudio.rescreen.ui.core.WidgetCleanup;
-import restudio.rescreen.platform.input.ReMouseEvent;
-import restudio.rescreen.platform.input.ReKeyEvent;
-import restudio.rescreen.platform.input.ReTextInputEvent;
 import restudio.rescreen.theme.ThemeManager;
 import restudio.rescreen.ui.desktop.StartQueryWidget;
 import restudio.rescreen.ui.desktop.StartCatalog;
@@ -268,25 +265,9 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
         composer.setAnimateLayout(true);
         composer.setAnimateLayoutPosition(false);
         composer.footer(actions);
-        toolbar = new MountableButtonWidget("", null, null, new ArrayList<>(List.of(choices, navigation)), null) {
-            @Override public boolean mouseClicked(ReMouseEvent event) {
-                if (!headerHit(choices, event.x(), event.y()) && !headerHit(navigation, event.x(), event.y())) return false;
-                screen.setFocusedWidget(this);
-                return super.mouseClicked(event);
-            }
-            @Override public boolean keyPressed(ReKeyEvent event) {
-                return isVisible() && isActive() && screen.getFocusedWidget() == this && super.keyPressed(event);
-            }
-            @Override public boolean textInput(ReTextInputEvent event) {
-                return isVisible() && isActive() && screen.getFocusedWidget() == this && super.textInput(event);
-            }
-        };
-        toolbar.headerPadding(6).mountedGap(4);
-        toolbar.entranceAnimationEnabled = false;
-        toolbar.setCollaborationEnabled(false);
         panel = screen.createSidePanel("assistant").right().collapsible("Regen").inputPriority(true)
                 .minWidth(MIN_WIDTH).maxWidthRatio(65).widthAtMinimum()
-                .toolbar(toolbar).padding(6).gap(0).scrolling(false).layout(new ManagedLayout() {
+                .toolbarRows(choices, navigation).padding(6).gap(0).scrolling(false).layout(new ManagedLayout() {
                     @Override public void layout(Container container) {
                         allocate(container);
                         super.layout(container);
@@ -298,13 +279,9 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
                         return widget == transcript ? container.getX() + 1 : x;
                     }
                 });
+        toolbar = panel.toolbar();
         panel.replacement(screen.rightPanelSlot());
         panel.onSelected(value -> { if (!closed) assistant.expanded(value); });
-        toolbar.setClickableSurface(true);
-        toolbar.autoSetHovered = false;
-        toolbar.selectable = true;
-        toolbar.setSelected(false);
-        toolbar.setRelativeScissor(-1, -1, -1, -4);
         panel.container().setCollaborationEnabled(false);
         panel.container().setAnimateLayout(false);
         panel.container().reflowAnimation(false);
@@ -354,12 +331,6 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
         button.entranceAnimationEnabled = false;
         button.setCollaborationEnabled(false);
         return button;
-    }
-
-    private static boolean headerHit(Widget widget, double x, double y) {
-        if (!widget.isVisible() || !widget.isActive()) return false;
-        if (widget instanceof RowWidget row) return row.getWidgets().stream().anyMatch(child -> headerHit(child, x, y));
-        return (widget instanceof IconButton || widget instanceof SquareButtonWidget || widget instanceof AnimatedButton) && widget.isMouseOver(x, y);
     }
 
     private static IconButton icon(String path, String hint, Runnable action) {
@@ -421,9 +392,6 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
         composerBounds = bounds;
         composer.setWidth(Math.max(1, container.getEffectiveWidth() - padding * 2));
         int rowHeight = 18;
-        int toolbarWidth = Math.max(1, container.getWidth() - 12);
-        choices.setWidth(toolbarWidth);
-        if (navigation.isVisible()) navigation.setWidth(toolbarWidth);
         if (choices.getHeight() != rowHeight) choices.setHeight(rowHeight);
         if (navigation.getHeight() != rowHeight) navigation.setHeight(rowHeight);
         if (attention.getHeight() != rowHeight) attention.setHeight(rowHeight);

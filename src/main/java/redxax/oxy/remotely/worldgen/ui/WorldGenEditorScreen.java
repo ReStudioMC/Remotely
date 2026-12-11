@@ -6,12 +6,14 @@ import com.google.gson.JsonObject;
 import redxax.oxy.remotely.data.flow.FlowManager;
 import redxax.oxy.remotely.data.flow.FlowDebugController;
 import redxax.oxy.remotely.data.flow.ReSyncProtocolContract;
+import redxax.oxy.remotely.data.flow.ReSyncResourceType;
 import redxax.oxy.remotely.data.flow.player.PlayerDossier;
 import redxax.oxy.remotely.flow.data.FlowGraph;
 import redxax.oxy.remotely.flow.ui.FlowGraphDesignerScreen;
 import redxax.oxy.remotely.flow.ui.FlowNodeWidget;
 import redxax.oxy.remotely.flow.ui.studio.ReSyncCollaborativeView;
 import redxax.oxy.remotely.flow.ui.studio.ReSyncStudioPanelState;
+import redxax.oxy.remotely.flow.ui.studio.StudioPanel;
 import redxax.oxy.remotely.worldgen.WorldGenManager;
 import redxax.oxy.remotely.worldgen.data.WorldGenProject;
 import redxax.oxy.remotely.worldgen.data.WorldGenProjectSettings;
@@ -659,7 +661,9 @@ public class WorldGenEditorScreen extends FlowGraphDesignerScreen implements ReS
     @Override
     public void init() {
         super.init();
-        navigationPanel = new WorldGenNavigationPanel(this);
+        if (navigationPanel == null) {
+            navigationPanel = new WorldGenNavigationPanel(this);
+        }
         manager.ensureLocalDefinitions(actualServerId);
         manager.requestRegistry(actualServerId);
         manager.requestProjectList(actualServerId);
@@ -774,6 +778,10 @@ public class WorldGenEditorScreen extends FlowGraphDesignerScreen implements ReS
 
     String projectId() {
         return project.getId();
+    }
+
+    void titleNavigation(StudioPanel panel, String projectId) {
+        titleStudioInspector(panel, projectId, studioResourceIconPath(ReSyncResourceType.WORLDGEN.typeId(), projectId));
     }
 
     String generationMode() {
@@ -1281,12 +1289,10 @@ public class WorldGenEditorScreen extends FlowGraphDesignerScreen implements ReS
         builder.addRow("Safety Radius", structureRadius);
         builder.addRow("Maximum Height Difference", structureHeightDelta);
         PopupWidget[] popupRef = new PopupWidget[1];
-        builder.addTitleAction("Save", () -> {
-            if (!canMutateWorldGen()) {
-                return;
+        builder.addTitleAction("Done", () -> {
+            if (canMutateWorldGen()) {
+                refreshNodeRegistry();
             }
-            refreshNodeRegistry();
-            saveGraph();
             if (popupRef[0] != null) {
                 popupRef[0].hide();
             }
@@ -1817,7 +1823,16 @@ public class WorldGenEditorScreen extends FlowGraphDesignerScreen implements ReS
     protected void renderAdditionalStudioPanels(IDrawContext context, int mouseX, int mouseY, float delta) {
         super.renderAdditionalStudioPanels(context, mouseX, mouseY, delta);
         if (navigationPanel != null) {
-            navigationPanel.render(context, mouseX, mouseY, delta);
+            navigationPanel.refresh();
+            renderStudioPanel(navigationPanel.panel(), context, mouseX, mouseY, delta);
+        }
+    }
+
+    @Override
+    protected void paintHints(IDrawContext context) {
+        super.paintHints(context);
+        if (navigationPanel != null) {
+            renderStudioPanelHints(navigationPanel.panel(), context);
         }
     }
 
@@ -1825,7 +1840,7 @@ public class WorldGenEditorScreen extends FlowGraphDesignerScreen implements ReS
     public void updatePositions() {
         super.updatePositions();
         if (navigationPanel != null) {
-            navigationPanel.layout();
+            navigationPanel.panel().layout();
         }
     }
 
@@ -1836,7 +1851,7 @@ public class WorldGenEditorScreen extends FlowGraphDesignerScreen implements ReS
             return admission == InteractionAdmission.DEFERRED;
         }
         try {
-            if (navigationPanel != null && navigationPanel.mouseClicked(event)) {
+            if (navigationPanel != null && dispatchSidePanelMouseClicked(event, navigationPanel.panel().sidePanel())) {
                 return true;
             }
             return super.mouseClicked(event);
@@ -1852,7 +1867,7 @@ public class WorldGenEditorScreen extends FlowGraphDesignerScreen implements ReS
             return admission == InteractionAdmission.DEFERRED;
         }
         try {
-            if (navigationPanel != null && navigationPanel.mouseReleased(event)) {
+            if (navigationPanel != null && dispatchSidePanelMouseReleased(event, navigationPanel.panel().sidePanel())) {
                 return true;
             }
             return super.mouseReleased(event);
@@ -1868,7 +1883,7 @@ public class WorldGenEditorScreen extends FlowGraphDesignerScreen implements ReS
             return admission == InteractionAdmission.DEFERRED;
         }
         try {
-            if (navigationPanel != null && navigationPanel.mouseDragged(event)) {
+            if (navigationPanel != null && dispatchSidePanelMouseDragged(event, navigationPanel.panel().sidePanel())) {
                 return true;
             }
             return super.mouseDragged(event);
@@ -1884,7 +1899,7 @@ public class WorldGenEditorScreen extends FlowGraphDesignerScreen implements ReS
             return admission == InteractionAdmission.DEFERRED;
         }
         try {
-            if (navigationPanel != null && navigationPanel.mouseScrolled(event)) {
+            if (navigationPanel != null && dispatchSidePanelMouseScrolled(event, navigationPanel.panel().sidePanel())) {
                 return true;
             }
             return super.mouseScrolled(event);
@@ -1900,7 +1915,7 @@ public class WorldGenEditorScreen extends FlowGraphDesignerScreen implements ReS
             return admission == InteractionAdmission.DEFERRED;
         }
         try {
-            if (navigationPanel != null && navigationPanel.keyPressed(event)) {
+            if (navigationPanel != null && dispatchSidePanelKeyPressed(event, navigationPanel.panel().sidePanel())) {
                 return true;
             }
             return super.keyPressed(event);

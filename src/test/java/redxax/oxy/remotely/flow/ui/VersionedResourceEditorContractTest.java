@@ -53,7 +53,7 @@ class VersionedResourceEditorContractTest {
         String content = source("ContentDesignerScreen.java");
         String quickEdit = method(content, "private void applyQuickEdit()");
 
-        assertTrue(quickEdit.contains("submitFrozenWorkspaceGraph(frozenGraph ->"));
+        assertTrue(quickEdit.contains("submitContentGraph(frozenGraph ->"));
         assertTrue(quickEdit.contains("CustomContentGraphAdapter.toDefinition(frozenGraph)"));
         for (String input : List.of("mouseClicked", "mouseReleased", "mouseDragged", "mouseScrolled", "keyPressed", "textInput")) {
             String rawInput = method(content, "public boolean " + input + "(");

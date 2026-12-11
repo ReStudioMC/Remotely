@@ -175,6 +175,7 @@ import restudio.rescreen.ui.core.ScreenRoute;
 import restudio.rescreen.ui.core.Widget;
 import restudio.rescreen.ui.core.WidgetCleanup;
 import restudio.rescreen.ui.rescreen.*;
+import restudio.rescreen.ui.rescreen.PanelContent.Entry;
 import restudio.rescreen.ui.rescreen.ReScreen.HeaderBuilder.Position;
 import restudio.rescreen.ui.screens.PopupOverlay;
 import restudio.rescreen.ui.widgets.*;
@@ -633,10 +634,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
     protected SidePanel paletteSidePanel;
     protected StudioPanel paletteStudioPanel;
     private ItemComponentEditorPanel itemComponentEditor;
-    private SidePanel itemComponentEditorPeerPanel;
-    private boolean itemComponentEditorPeerWasVisible;
-    private final Map<NodeDefinition.NodeCategory, PopupWidget> categoryPopups = new HashMap<>();
-    private List<NodeDefinition.NodeCategory> categoryOrder = List.of();
+    private final Map<NodeDefinition.NodeCategory, PaletteSection> paletteSections = new HashMap<>();
     private static final int CATALOG_WIDGETS_PER_TICK = 12;
     private static final long CATALOG_WIDGET_DRAIN_NANOS = ((2L) * 1_000_000L);
     private static final int CATALOG_WIDGET_RETRY_LIMIT = 3;
@@ -2224,17 +2222,17 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
 
     private static final class PaletteRefresh {
         private final ReSyncTypedInteractionProjection.Palette palette;
-        private final List<NodeDefinition.NodeCategory> obsolete;
         private int categoryIndex;
         private int rowIndex;
-        private int obsoleteIndex;
+        private List<NodeDefinition> definitions;
+        private final Set<String> usedActions = new HashSet<>();
 
-        private PaletteRefresh(ReSyncTypedInteractionProjection.Palette palette,
-                               Collection<NodeDefinition.NodeCategory> existing) {
+        private PaletteRefresh(ReSyncTypedInteractionProjection.Palette palette) {
             this.palette = palette;
-            this.obsolete = existing.stream().filter(category -> palette == null
-                || !palette.categoryOrder().contains(category)).toList();
         }
+    }
+
+    private record PaletteSection(PanelSection section, Map<String, AnimatedButton> actions) {
     }
 
     private record PinPoint(double x, double y) {
@@ -9791,17 +9789,23 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
     }
 
     private void refreshPalette() {
-        if (paletteSidePanel == null) {
+        if (paletteStudioPanel == null) {
             return;
         }
         if (hasTypedCatalogProjection()) {
             beginPaletteRefresh(typedCatalogPalette().orElse(null));
-        } else if (!legacyCatalogDefinitions().isEmpty()) {
-            populateLegacyCategoryPopups();
-        } else if (catalogAuthorityRequired() && !catalogAuthorityAllowsInteraction()) {
-            clearUnavailableCategoryPopups();
+            return;
+        }
+        paletteRefresh = null;
+        List<NodeDefinition> definitions = legacyCatalogDefinitions();
+        if (!definitions.isEmpty()) {
+            populateLegacyPalette(definitions);
         } else {
-            populateFallbackPopups();
+            setPaletteSections(catalogAuthorityRequired() && !catalogAuthorityAllowsInteraction() ? List.of() : resolveCategoryOrder());
+            paletteSections.values().forEach(section -> {
+                section.section().clear();
+                section.actions().clear();
+            });
         }
     }
 
@@ -9812,76 +9816,23 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         paletteSidePanel = paletteStudioPanel.sidePanel();
         paletteStudioPanel.padding(studioPanelState.padding());
 
-        categoryPopups.clear();
-        categoryOrder = resolveCategoryOrder();
-        for (NodeDefinition.NodeCategory category : categoryOrder) {
-            PopupWidget popup = new PopupWidget.Builder(getCategoryLabel(category)).enableCollapseOnClose(true)
-                .virtualizeRows(true).build();
-            popup.setTitleBadge(catalogGroupName(category));
-            ReSyncStudioPanelState.disableEntrance(popup);
-            popup.collapse(true);
-            categoryPopups.put(category, popup);
-            paletteSidePanel.addWidget(popup);
-        }
-
-        if (hasTypedCatalogProjection()) {
-            beginPaletteRefresh(typedCatalogPalette().orElse(null));
-        } else if (!legacyCatalogDefinitions().isEmpty()) {
-            populateLegacyCategoryPopups();
-        } else if (catalogAuthorityRequired() && !catalogAuthorityAllowsInteraction()) {
-            clearUnavailableCategoryPopups();
-        } else {
-            populateFallbackPopups();
-        }
+        refreshPalette();
     }
 
     protected void openItemComponentEditor(ItemComponentEditorPanel.Model model) {
         if (itemComponentEditor == null) {
             itemComponentEditor = new ItemComponentEditorPanel(this, serverId, "itemComponentEditorPanel");
         }
-        if (!itemComponentEditor.isOpen()) {
-            suppressItemComponentEditorPeerPanel();
-        }
         ItemComponentEditorPanel.Model wrapped = new ItemComponentEditorPanel.Model(model.title(), model.material(),
             model.scope(), model.components(), model.saveAction(), model.onChange(), model.onSave(), () -> {
                 try {
                     model.onClose().run();
                 } finally {
-                    restoreItemComponentEditorPeerPanel();
                     updatePositions();
                 }
             });
         itemComponentEditor.open(wrapped);
         updatePositions();
-    }
-
-    private void suppressItemComponentEditorPeerPanel() {
-        SidePanel peer = studioResourcePanel;
-        if (peer == null || peer.isLeftAnchored()) {
-            itemComponentEditorPeerPanel = null;
-            itemComponentEditorPeerWasVisible = false;
-            return;
-        }
-        itemComponentEditorPeerPanel = peer;
-        itemComponentEditorPeerWasVisible = peer.isVisible();
-        peer.onUserVisibilityChanged(visible -> {
-            if (visible && peer == itemComponentEditorPeerPanel && isItemComponentEditorOpen()) {
-                closeItemComponentEditor();
-            }
-        });
-        if (itemComponentEditorPeerWasVisible) {
-            peer.collapse();
-        }
-    }
-
-    private void restoreItemComponentEditorPeerPanel() {
-        SidePanel peer = itemComponentEditorPeerPanel;
-        boolean restore = itemComponentEditorPeerWasVisible;
-        itemComponentEditorPeerPanel = null;
-        itemComponentEditorPeerWasVisible = false;
-        if (restore && peer != null && peer.isAvailable() && !peer.isVisible()) {
-            peer.expand();
-        }
     }
 
     protected void closeItemComponentEditor() {
@@ -10152,11 +10103,11 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
                 refreshNodeRegistry();
             }
         }
-        if (paletteSidePanel != null) {
+        if (paletteStudioPanel != null) {
             if (usesStudioPalette(document) && shouldCreatePaletteSidePanel()) {
-                paletteSidePanel.show();
+                paletteStudioPanel.show();
             } else {
-                paletteSidePanel.hide();
+                paletteStudioPanel.hide();
             }
         }
         activateWorkspaceGraph(graph);
@@ -10556,149 +10507,117 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         pendingSourceNodeId = null;
         pendingSourcePin = null;
         activeNodeRegistryServerId = serverId;
-        if (paletteSidePanel != null) {
-            paletteSidePanel.hide();
+        if (paletteStudioPanel != null) {
+            paletteStudioPanel.hide();
         }
-    }
-
-    private void populateCategoryPopups() {
-        beginPaletteRefresh(typedCatalogPalette().orElse(null));
     }
 
     private void beginPaletteRefresh(ReSyncTypedInteractionProjection.Palette palette) {
-        if (paletteSidePanel == null) {
-            paletteRefresh = null;
-            return;
+        paletteRefresh = paletteStudioPanel != null && palette != null ? new PaletteRefresh(palette) : null;
+        if (paletteStudioPanel != null) {
+            setPaletteSections(palette != null ? palette.categoryOrder() : List.of());
         }
-        categoryOrder = palette != null ? palette.categoryOrder() : List.of();
-        paletteRefresh = new PaletteRefresh(palette, List.copyOf(categoryPopups.keySet()));
     }
 
     private void drainPaletteRefresh() {
         PaletteRefresh refresh = paletteRefresh;
-        if (refresh == null || paletteSidePanel == null) {
+        if (refresh == null || paletteStudioPanel == null) {
             return;
         }
-        if (refresh.palette != null) {
-            Optional<ReSyncTypedInteractionProjection.Palette> current = typedCatalogPalette();
-            if (current.isEmpty() || current.orElseThrow() != refresh.palette) {
-                beginPaletteRefresh(current.orElse(null));
-                return;
-            }
+        Optional<ReSyncTypedInteractionProjection.Palette> current = typedCatalogPalette();
+        if (current.isEmpty() || current.orElseThrow() != refresh.palette) {
+            beginPaletteRefresh(current.orElse(null));
+            return;
         }
         int remaining = CATALOG_PALETTE_ROWS_PER_TICK;
-        Map<PopupWidget, List<PopupWidget.PopupRow>> addedRows = new LinkedHashMap<>();
-        List<NodeDefinition.NodeCategory> order = refresh.palette != null
-            ? refresh.palette.categoryOrder() : List.of();
+        Map<PanelSection, List<Entry>> addedRows = new LinkedHashMap<>();
+        List<NodeDefinition.NodeCategory> order = refresh.palette.categoryOrder();
         while (remaining > 0 && refresh.categoryIndex < order.size()) {
             NodeDefinition.NodeCategory category = order.get(refresh.categoryIndex);
-            ensureCategoryPopup(category);
-            PopupWidget popup = getCategoryPopup(category);
-            List<NodeDefinition> definitions = addableNodeDefinitions(
-                refresh.palette.categories().getOrDefault(category, List.of()));
-            if (refresh.rowIndex == 0 && popup != null) {
-                popup.clearRows();
-                popup.setVisible(true);
-                popup.setActive(true);
-                if (isContentEditor() && category == NodeDefinition.NodeCategory.ABILITY && !definitions.isEmpty()) {
-                    popup.collapse(false);
-                }
+            PaletteSection section = paletteSections.get(category);
+            if (refresh.definitions == null) {
+                refresh.definitions = addableNodeDefinitions(refresh.palette.categories().getOrDefault(category, List.of()));
+                section.section().clear();
             }
-            if (popup == null || refresh.rowIndex >= definitions.size()) {
+            if (refresh.rowIndex >= refresh.definitions.size()) {
+                section.actions().keySet().retainAll(refresh.usedActions);
+                refresh.usedActions.clear();
+                refresh.definitions = null;
                 refresh.categoryIndex++;
                 refresh.rowIndex = 0;
                 continue;
             }
-            NodeDefinition definition = definitions.get(refresh.rowIndex++);
-            IconButton button = new IconButton.Builder()
-                .label(definition.getDisplayName())
-                .entranceAnimation(false)
-                .onClick(() -> {
-                    captureSnapshot();
-                    addNodeAtCenter(catalogNodeType(definition));
-                })
-                .build();
-            ReSyncStudioPanelState.disableEntrance(button);
-            addedRows.computeIfAbsent(popup, ignored -> new ArrayList<>())
-                .add(new PopupWidget.PopupRow.Builder("", button).build());
+            NodeDefinition definition = refresh.definitions.get(refresh.rowIndex++);
+            addedRows.computeIfAbsent(section.section(), ignored -> new ArrayList<>())
+                .add(paletteEntry(section, definition, refresh.usedActions));
             remaining--;
         }
-        addedRows.forEach(PopupWidget::addRows);
-        while (remaining > 0 && refresh.categoryIndex >= order.size()
-            && refresh.obsoleteIndex < refresh.obsolete.size()) {
-            PopupWidget popup = getCategoryPopup(refresh.obsolete.get(refresh.obsoleteIndex++));
-            if (popup != null) {
-                popup.clearRows();
-                popup.setVisible(false);
-                popup.setActive(false);
-            }
-            remaining--;
-        }
-        if (refresh.categoryIndex >= order.size() && refresh.obsoleteIndex >= refresh.obsolete.size()) {
+        addedRows.forEach(PanelSection::append);
+        if (refresh.categoryIndex >= order.size()) {
             paletteRefresh = null;
         }
     }
 
-    private void populateLegacyCategoryPopups() {
-        populateCategoryPopups(legacyCatalogDefinitions());
-    }
-
-    private void populateCategoryPopups(List<NodeDefinition> definitions) {
-        definitions = addableNodeDefinitions(definitions);
-        List<NodeDefinition.NodeCategory> order = new ArrayList<>(categoryOrder.isEmpty() ? resolveCategoryOrder() : categoryOrder);
-        for (NodeDefinition definition : definitions) {
-            NodeDefinition.NodeCategory category = selectorCategory(definition);
-            if (!order.contains(category)) {
-                order.add(category);
-            }
-        }
-        categoryOrder = List.copyOf(order);
-        for (NodeDefinition.NodeCategory category : order) {
-            ensureCategoryPopup(category);
-        }
+    private void populateLegacyPalette(List<NodeDefinition> definitions) {
+        Set<NodeDefinition.NodeCategory> order = new LinkedHashSet<>(resolveCategoryOrder());
         Map<NodeDefinition.NodeCategory, List<NodeDefinition>> categories = new HashMap<>();
-        for (NodeDefinition.NodeCategory category : order) {
-            categories.put(category, new ArrayList<>());
+        for (NodeDefinition definition : addableNodeDefinitions(definitions)) {
+            NodeDefinition.NodeCategory category = selectorCategory(definition);
+            order.add(category);
+            categories.computeIfAbsent(category, ignored -> new ArrayList<>()).add(definition);
         }
-
-        for (NodeDefinition def : definitions) {
-            NodeDefinition.NodeCategory category = def.getCategory();
-            if (def.getId().startsWith("event:")) {
-                category = NodeDefinition.NodeCategory.EVENT;
-            }
-            categories.computeIfAbsent(category, ignored -> new ArrayList<>()).add(def);
-        }
+        setPaletteSections(order);
 
         Comparator<NodeDefinition> comparator = Comparator
                 .comparingInt(NodeDefinition::getPriority)
                 .thenComparing(NodeDefinition::getDisplayName, String.CASE_INSENSITIVE_ORDER);
 
         for (NodeDefinition.NodeCategory category : order) {
-            PopupWidget targetPopup = getCategoryPopup(category);
-            if (targetPopup == null) {
-                continue;
-            }
-            targetPopup.setVisible(true);
-            targetPopup.setActive(true);
-            targetPopup.clearRows();
-            List<NodeDefinition> nodes = categories.getOrDefault(category, new ArrayList<>());
-            nodes.sort(comparator);
-            if (isContentEditor() && category == NodeDefinition.NodeCategory.ABILITY && !nodes.isEmpty()) {
-                targetPopup.collapse(false);
-            }
-            for (NodeDefinition def : nodes) {
-                IconButton btn = new IconButton.Builder()
-                        .label(def.getDisplayName())
-                        .entranceAnimation(false)
-                        .onClick(() -> {
-                            captureSnapshot();
-                            addNodeAtCenter(catalogNodeType(def));
-                        })
-                        .build();
-                ReSyncStudioPanelState.disableEntrance(btn);
-                targetPopup.addRow("", btn);
-            }
+            PaletteSection section = paletteSections.get(category);
+            Set<String> usedActions = new HashSet<>();
+            List<Entry> entries = categories.getOrDefault(category, List.of()).stream()
+                .sorted(comparator)
+                .map(definition -> paletteEntry(section, definition, usedActions))
+                .toList();
+            section.section().setEntries(entries);
+            section.actions().keySet().retainAll(usedActions);
         }
+    }
+
+    private Entry paletteEntry(PaletteSection section, NodeDefinition definition, Set<String> usedActions) {
+        String type = catalogNodeType(definition);
+        usedActions.add(type);
+        AnimatedButton button = section.actions().computeIfAbsent(type, ignored -> {
+            AnimatedButton entry = new AnimatedButton.Builder()
+                .label(definition.getDisplayName())
+                .size(1, 18)
+                .centered(false)
+                .entranceAnimation(false)
+                .onClick(() -> {
+                    captureSnapshot();
+                    addNodeAtCenter(type);
+                })
+                .build();
+            ReSyncStudioPanelState.identify(entry, "palette:" + type);
+            return entry;
+        });
+        button.setText(definition.getDisplayName());
+        return new Entry(button);
+    }
+
+    private void setPaletteSections(Collection<NodeDefinition.NodeCategory> order) {
+        paletteSections.keySet().retainAll(order);
+        List<PanelSection> sections = new ArrayList<>(order.size());
+        for (NodeDefinition.NodeCategory category : order) {
+            PaletteSection section = paletteSections.computeIfAbsent(category, key -> {
+                boolean open = isContentEditor() && key == NodeDefinition.NodeCategory.ABILITY;
+                PanelSection group = new PanelSection(getCategoryLabel(key), open);
+                group.setCollaborationKey("palette-section:" + key.getId());
+                return new PaletteSection(group, new HashMap<>());
+            });
+            sections.add(section.section());
+        }
+        paletteStudioPanel.setContent(sections);
     }
 
     private List<NodeDefinition.NodeCategory> resolveCategoryOrder() {
@@ -10718,30 +10637,6 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             result.add(NodeDefinition.NodeCategory.fromString(m.getId()));
         }
         return result;
-    }
-
-    private void populateFallbackPopups() {
-        PopupWidget eventsPopup = getCategoryPopup(NodeDefinition.NodeCategory.EVENT);
-        PopupWidget actionsPopup = getCategoryPopup(NodeDefinition.NodeCategory.ACTION);
-        PopupWidget logicPopup = getCategoryPopup(NodeDefinition.NodeCategory.LOGIC);
-        PopupWidget dataPopup = getCategoryPopup(NodeDefinition.NodeCategory.DATA);
-
-        if (eventsPopup != null) {
-            eventsPopup.clearRows();
-        }
-        if (actionsPopup != null) {
-            actionsPopup.clearRows();
-        }
-        if (logicPopup != null) {
-            logicPopup.clearRows();
-        }
-        if (dataPopup != null) {
-            dataPopup.clearRows();
-        }
-    }
-
-    private PopupWidget getCategoryPopup(NodeDefinition.NodeCategory category) {
-        return categoryPopups.get(category);
     }
 
     private String getCategoryLabel(NodeDefinition.NodeCategory category) {
@@ -10856,7 +10751,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         addHeaderButton(backButton);
         setGraphHeaderButtonVisible(backButton, shouldShowBackButton());
 
-        addHeaderButton(headerButton("save.png", "Save", this::onSave));
+        addHeaderButton(headerButton("save.png", "Save", this::requestStudioSave));
 
         workspaceConflictButton = headerButton("merge.png", "Resolve Workspace Conflict", this::showWorkspaceConflictPopup);
         addHeaderButton(workspaceConflictButton);
@@ -11106,19 +11001,6 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             .isPresent();
     }
 
-    private void ensureCategoryPopup(NodeDefinition.NodeCategory category) {
-        if (category == null || paletteSidePanel == null || categoryPopups.containsKey(category)) {
-            return;
-        }
-        PopupWidget popup = new PopupWidget.Builder(getCategoryLabel(category)).enableCollapseOnClose(true)
-            .virtualizeRows(true).build();
-        popup.setTitleBadge(catalogGroupName(category));
-        ReSyncStudioPanelState.disableEntrance(popup);
-        popup.collapse(true);
-        categoryPopups.put(category, popup);
-        paletteSidePanel.addWidget(popup);
-    }
-
     private void addOpaqueCatalogInspectorRows(PopupWidget.Builder builder,
                                                ReSyncOpaqueCatalogInspector.Inspection inspection) {
         String key = inspection.definitionKey().canonicalText();
@@ -11139,15 +11021,6 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         }
         if (!inspection.unknown().isEmpty()) {
             addRegistryInspectorRow(builder, "Preserved Fields", String.valueOf(inspection.unknown().size()), inspection.unknown().toString(), "calm");
-        }
-    }
-
-    private void clearUnavailableCategoryPopups() {
-        categoryOrder = List.of();
-        for (PopupWidget popup : categoryPopups.values()) {
-            popup.clearRows();
-            popup.setVisible(false);
-            popup.setActive(false);
         }
     }
 
@@ -17121,11 +16994,10 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             return false;
         }
         if (panel == paletteSidePanel) {
-            return !isItemComponentEditorOpen() && activeStudioDocument != null && activeStudioView() == null
-                && usesStudioPalette(activeStudioDocument);
+            return activeStudioDocument != null && activeStudioView() == null && usesStudioPalette(activeStudioDocument);
         }
         if (itemComponentEditor != null && panel == itemComponentEditor.sidePanel()) {
-            return itemComponentEditor.isOpen();
+            return itemComponentEditor.isPresenting();
         }
         return super.isSidePanelActive(panel);
     }
@@ -18877,8 +18749,8 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         }
         if (itemComponentEditor != null && itemComponentEditor.isOpen()) {
             SidePanel panel = itemComponentEditor.sidePanel();
-            if (panel.isMouseOver(mouseX, mouseY)) {
-                panel.mouseClicked(event.retarget(panel, mouseX, mouseY));
+            if (isSidePanelShown(panel) && panel.isMouseOver(mouseX, mouseY)) {
+                dispatchSidePanelMouseClicked(event, panel);
                 return true;
             }
         }
@@ -19380,18 +19252,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
     @Override
     public boolean keyPressed(ReKeyEvent event) {
         boolean childAuthorityValid = validateNodeChildAuthority();
-        if (StudioSaveProvider.isStudioSaveShortcut(event)) {
-            if (blockPendingCoreStudioSave()) {
-                return true;
-            }
-            ReSyncStudioView view = studioMode ? activeStudioView() : null;
-            if (view != null) {
-                view.requestSave();
-            } else {
-                onSave();
-            }
-            return true;
-        }
+        if (handleStudioSaveShortcut(event)) return true;
         if (!childAuthorityValid) {
             return true;
         }
@@ -21654,14 +21515,17 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
 
     @Override
     public boolean requestStudioSave() {
-        onSave();
+        if (blockPendingCoreStudioSave()) return true;
+        ReSyncStudioView view = activeStudioView();
+        if (view != null) {
+            view.requestSave();
+            return true;
+        }
+        if (!saveActiveResourceInspector()) onSave();
         return true;
     }
 
     protected void onSave() {
-        if (blockPendingCoreStudioSave()) {
-            return;
-        }
         saveGraph();
     }
 
@@ -22957,7 +22821,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             }
         }
         if (itemComponentEditor != null && itemComponentEditor.isOpen()
-            && itemComponentEditor.sidePanel().mouseScrolled(event.retarget(itemComponentEditor.sidePanel(), mouseX, mouseY))) {
+            && dispatchSidePanelMouseScrolled(event, itemComponentEditor.sidePanel())) {
             return true;
         }
         if (dragState.isDragging && panFromScroll(event)) {
@@ -22967,7 +22831,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         if (handleStudioWorkspaceMouseScrolled(event)) {
             return true;
         }
-        if (paletteSidePanel != null && paletteSidePanel.isVisible() && paletteSidePanel.mouseScrolled(event.retarget(paletteSidePanel, mouseX, mouseY))) {
+        if (paletteSidePanel != null && dispatchSidePanelMouseScrolled(event, paletteSidePanel)) {
             return true;
         }
         cancelInitialViewportFit();

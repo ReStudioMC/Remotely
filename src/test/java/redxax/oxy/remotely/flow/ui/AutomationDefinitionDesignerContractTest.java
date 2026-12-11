@@ -31,7 +31,7 @@ import restudio.rescreen.theme.ThemeManager;
 import restudio.rescreen.ui.core.Screen;
 import restudio.rescreen.ui.core.ScreenManager;
 import restudio.rescreen.ui.rescreen.Container;
-import restudio.rescreen.ui.rescreen.SidePanel;
+import restudio.rescreen.ui.rescreen.PanelSection;
 import restudio.rescreen.ui.widgets.AnimatedButton;
 import restudio.rescreen.ui.widgets.AnimatedWidget;
 import restudio.rescreen.ui.widgets.DropDownWidget;
@@ -176,8 +176,8 @@ class AutomationDefinitionDesignerContractTest {
         AutomationDefinitionDesignerScreen screen = designer(AutomationDefinitionDraft.VARIABLE, null);
         mountWithoutRefresh(screen);
         Map<?, ?> entries = value(screen, "definitionEntries", Map.class);
-        List<String> labels = entries.values().stream().map(MountableButtonWidget.class::cast)
-            .map(MountableButtonWidget::getMessage).toList();
+        List<String> labels = entries.values().stream().map(AnimatedButton.class::cast)
+            .map(AnimatedButton::getMessage).toList();
 
         assertTrue(labels.contains("New Variable"));
         assertTrue(labels.contains("New Timer"));
@@ -429,8 +429,10 @@ class AutomationDefinitionDesignerContractTest {
                 List.of("first", "second"));
             JsonObject first = AutomationDefinitionDraft.create(AutomationDefinitionDraft.TIMER, "first", "", null);
             first.addProperty("name", "First Timer");
+            first.addProperty("description", "First Description");
             JsonObject second = AutomationDefinitionDraft.create(AutomationDefinitionDraft.TIMER, "second", "", null);
             second.addProperty("name", "Second Timer");
+            second.addProperty("description", "Second Description");
             manager.cacheJsonResource(serverId, ReSyncResourceType.TIMER_DEFINITION, first);
             manager.cacheJsonResource(serverId, ReSyncResourceType.TIMER_DEFINITION, second);
             AutomationDefinitionDesignerScreen screen = designer(serverId, AutomationDefinitionDraft.TIMER, null);
@@ -442,17 +444,18 @@ class AutomationDefinitionDesignerContractTest {
                 items.getFirst(), false);
             Container workspace = value(screen, "workspace", Container.class);
             List<AnimatedWidget> settings = List.copyOf(workspace.getWidgets());
-            Setting identity = (Setting) settings.getFirst();
-            identity.collapse(true);
-            TextInputWidget name = textInput(screen, "Name");
+            Setting details = (Setting) settings.getFirst();
+            details.collapse(true);
+            TextInputWidget description = textInput(screen, "Description");
+            assertFalse(value(screen, "fieldControls", Map.class).containsKey("name"));
 
             invoke(screen, "openItem", new Class<?>[]{items.get(1).getClass(), boolean.class}, items.get(1), false);
 
             assertEquals(settings, workspace.getWidgets());
-            assertSame(identity, workspace.getWidgets().getFirst());
-            assertTrue(identity.isCollapsed);
-            assertSame(name, textInput(screen, "Name"));
-            assertEquals("Second Timer", name.getText());
+            assertSame(details, workspace.getWidgets().getFirst());
+            assertTrue(details.isCollapsed);
+            assertSame(description, textInput(screen, "Description"));
+            assertEquals("Second Description", description.getText());
         } finally {
             manager.shutdown();
         }
@@ -541,19 +544,20 @@ class AutomationDefinitionDesignerContractTest {
         AutomationDefinitionDesignerScreen designer = (AutomationDefinitionDesignerScreen) screenView.screen();
 
         view.init();
-        SidePanel navigation = value(designer, "navigation", SidePanel.class);
+        StudioPanel navigation = value(designer, "navigation", StudioPanel.class);
         Container workspace = value(designer, "workspace", Container.class);
         assertFalse(view.hasPanel());
         assertFalse(workspace.getWidgets().isEmpty());
         assertTrue(workspace.getWidgets().stream().allMatch(Setting.class::isInstance));
         assertTrue(workspace.getWidgets().stream().map(Setting.class::cast).flatMap(setting -> setting.getRows().stream())
             .allMatch(PopupWidget.PopupRow::fillsWidth));
-        assertTrue(navigation.getDesiredWidth() >= 210);
+        assertTrue(navigation.sidePanel().getDesiredWidth() >= 210);
         Map<?, ?> definitionGroups = value(designer, "definitionGroups", Map.class);
         assertEquals(Set.of(AutomationDefinitionDraft.VARIABLE, AutomationDefinitionDraft.TIMER,
-            AutomationDefinitionDraft.SCHEDULE), definitionGroups.keySet());
-        assertTrue(navigation.container().getWidgets().containsAll(definitionGroups.values()));
-        assertTrue(definitionGroups.values().stream().map(Setting.class::cast)
+            AutomationDefinitionDraft.SCHEDULE, AutomationDefinitionDraft.COMPONENT_BUILDER,
+            AutomationDefinitionDraft.HISTORY_TYPE), definitionGroups.keySet());
+        assertTrue(navigation.widgets().containsAll(definitionGroups.values()));
+        assertTrue(definitionGroups.values().stream().map(PanelSection.class::cast)
             .flatMap(setting -> setting.getRows().stream()).allMatch(PopupWidget.PopupRow::fillsWidth));
         assertEquals(3, view.headerButtons().size());
         AnimatedWidget add = value(designer, "addAction", AnimatedWidget.class);
@@ -563,18 +567,22 @@ class AutomationDefinitionDesignerContractTest {
         assertTrue(add.getX() < delete.getX());
         assertTrue(delete.getX() < save.getX());
         TestDrawContext context = new TestDrawContext();
+        view.selected();
+        screenView.advanceOwner(context, 0, 0, 0.0F);
         view.render(context, 0, 0, 0.0F);
         assertTrue(designer.widgets.contains(workspace));
-        assertTrue(designer.widgets.contains(navigation.container()));
-        view.selected();
+        assertTrue(designer.widgets.contains(navigation.sidePanel().container()));
         assertTrue(owner.contentBrowserHidden());
         view.deselected();
         assertFalse(owner.contentBrowserHidden());
         view.selected();
-        int resizedWidth = navigation.getDesiredWidth() + 40;
-        navigation.width(resizedWidth);
+        int resizedWidth = navigation.sidePanel().getDesiredWidth() + 40;
+        navigation.sidePanel().width(resizedWidth);
         invoke(designer, "layoutDesigner", new Class<?>[0]);
-        assertEquals(resizedWidth, navigation.getDesiredWidth());
+        assertEquals(resizedWidth, navigation.sidePanel().getDesiredWidth());
+        assertEquals(navigation.sidePanel().layoutWidth(8), workspace.getX());
+        navigation.sidePanel().animation(false);
+        invoke(designer, "layoutDesigner", new Class<?>[0]);
         assertEquals(resizedWidth + 8, workspace.getX());
         assertEquals(designer.width - workspace.getX() - 5, workspace.getWidth());
         assertFalse(view.hasUnsavedChanges());
@@ -601,7 +609,7 @@ class AutomationDefinitionDesignerContractTest {
         openNew(designer, "");
         Map<?, ?> definitionGroups = value(designer, "definitionGroups", Map.class);
         List<?> categoryPopups = List.copyOf(definitionGroups.values());
-        Setting variables = (Setting) definitionGroups.get(AutomationDefinitionDraft.VARIABLE);
+        PanelSection variables = (PanelSection) definitionGroups.get(AutomationDefinitionDraft.VARIABLE);
         variables.collapse(true);
         invoke(designer, "updateField", new Class<?>[]{String.class, String.class}, "name", "Unsaved Value");
         designer.showType(AutomationDefinitionDraft.SCHEDULE);

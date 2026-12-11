@@ -77,6 +77,9 @@ import restudio.rescreen.ui.collaboration.CollaborationPresentation.Pointer;
 import restudio.rescreen.ui.core.Widget;
 import restudio.rescreen.ui.core.WidgetCleanup;
 import restudio.rescreen.ui.rescreen.Container;
+import restudio.rescreen.ui.rescreen.PanelContent;
+import restudio.rescreen.ui.rescreen.PanelContent.Category;
+import restudio.rescreen.ui.rescreen.PanelContent.Entry;
 import restudio.rescreen.ui.rescreen.ReScreen;
 import restudio.rescreen.ui.widgets.ContextMenuWidget;
 import restudio.rescreen.ui.rescreen.SidePanel;
@@ -266,10 +269,10 @@ public class StudioScreen extends StudioInfiniteScreen implements MinecraftPrevi
     private String lastPresenceDocument = "";
     private boolean lastPresenceTyping;
     private boolean lastPresenceActive;
-    protected final List<AnimatedWidget> studioResourcePanelWidgets = new ArrayList<>();
-    protected String studioResourcePanelKey = "";
-    protected final Map<String, TextInputWidget> studioResourcePanelInputs = new HashMap<>();
-    protected final Map<String, ToggleWidget> studioResourcePanelToggles = new HashMap<>();
+    private String studioResourcePanelKey = "";
+    private Runnable resourceInspectorSave;
+    private final Map<String, TextInputWidget> studioResourcePanelInputs = new HashMap<>();
+    private final Map<String, ToggleWidget> studioResourcePanelToggles = new HashMap<>();
     protected IconMessage studioEmptyMessage;
     private AnimatedButton studioCatalogStatus;
     private ReSyncFlowClient studioCatalogClient;
@@ -1286,8 +1289,12 @@ public class StudioScreen extends StudioInfiniteScreen implements MinecraftPrevi
     }
 
     public void refreshStudioContentBrowserOnly() {
+        StudioDocument previous = activeStudioDocument;
         refreshStudioCoreDocumentNames();
         refreshStudioContentBrowser();
+        if (previous != activeStudioDocument && studioResourcePanel != null && isSidePanelActive(studioResourcePanel)) {
+            refreshStudioResourcePanel();
+        }
     }
 
     private void refreshStudioCoreDocumentNames() {
@@ -1303,6 +1310,7 @@ public class StudioScreen extends StudioInfiniteScreen implements MinecraftPrevi
             StudioDocument named = new StudioDocument(document.type(), document.id(), name, document.graph(),
                 document.coreSession(), document.view(), document.viewport());
             studioDocuments.set(index, named);
+            if (named.view() instanceof ScreenBackedStudioView screenView) screenView.documentTitle(name);
             if (activeStudioDocument == document) activeStudioDocument = named;
             changed = true;
         }
@@ -1849,24 +1857,12 @@ public class StudioScreen extends StudioInfiniteScreen implements MinecraftPrevi
             studioContentBrowser.clampHeight();
             studioContentBrowser.layoutInScreen();
         }
-        if (studioResourcePanel != null) {
-            int previousRowWidth = studioResourceStudioPanel != null ? studioResourceStudioPanel.rowWidth() : studioPanelState.rowWidth();
-            if (studioResourceStudioPanel != null) {
-                studioResourceStudioPanel.layout();
-            }
-            int currentRowWidth = studioResourceStudioPanel != null ? studioResourceStudioPanel.rowWidth() : studioPanelState.rowWidth();
-            if (previousRowWidth != currentRowWidth) {
-                handleStudioResourcePanelRowWidthChanged(previousRowWidth, currentRowWidth);
-            }
-        }
+        if (studioResourceStudioPanel != null) studioResourceStudioPanel.layout();
         for (StudioDocument document : studioDocuments) {
             if (document.view() != null) {
                 document.view().resize(width, studioEditorHeight());
             }
         }
-    }
-
-    protected void handleStudioResourcePanelRowWidthChanged(int previousRowWidth, int currentRowWidth) {
     }
 
     private int studioHeaderRightReserve(boolean includeCollaborators) {
@@ -3288,14 +3284,17 @@ public class StudioScreen extends StudioInfiniteScreen implements MinecraftPrevi
         } else {
             studioResourcePanel.right();
         }
-        studioResourcePanel.show();
+        studioResourceStudioPanel.show();
         if (view != null && view.hasPanel()) {
             view.configurePanel(studioResourceStudioPanel);
-        } else if (!buildStudioResourcePanel(activeStudioDocument)) {
-            clearStudioResourcePanelWidgets();
-            studioResourcePanel.hide();
+        } else {
+            studioResourceStudioPanel.title(activeStudioDocument.title(), studioResourceIconPath(activeStudioDocument.type(), activeStudioDocument.id()));
+            if (!buildStudioResourcePanel(activeStudioDocument)) {
+                clearStudioResourcePanelWidgets();
+                studioResourcePanel.hide();
+            }
         }
-        studioResourcePanel.container().updateWidgetPositions();
+        studioResourceStudioPanel.relayout();
     }
 
     protected boolean hidesStudioResourcePanel(StudioDocument document) {
@@ -3324,10 +3323,6 @@ public class StudioScreen extends StudioInfiniteScreen implements MinecraftPrevi
         }
         if (ReSyncResourceDragPayload.DIALOG.equals(document.type())) {
             buildDialogResourcePanel();
-            return true;
-        }
-        if (ReSyncResourceDragPayload.WORLDGEN.equals(document.type())) {
-            buildWorldGenResourcePanel();
             return true;
         }
         return false;
@@ -3446,9 +3441,9 @@ public class StudioScreen extends StudioInfiniteScreen implements MinecraftPrevi
         rememberStudioPanelInput("rows", rows);
         rememberStudioPanelToggle("inventory", playerInventory);
         int rowWidth = studioPanelState.rowWidth(studioResourcePanel);
-        setStudioResourcePanelWidgets(studioPanelState.row("Title", title, rowWidth, studioResourceDescription("Gui Title")),
+        setResourceInspector("GUI", List.of(studioPanelState.row("Title", title, rowWidth, studioResourceDescription("Gui Title")),
             studioPanelState.row("Rows", rows, rowWidth, studioResourceDescription("Gui Rows")),
-            studioPanelState.row("Inventory", playerInventory, rowWidth, studioResourceDescription("Gui Inventory")), panelSaveButton(() -> {
+            studioPanelState.row("Inventory", playerInventory, rowWidth, studioResourceDescription("Gui Inventory"))), () -> {
             String updatedTitle = title.getText();
             int updatedRows = parseStudioInt(rows.getText(), gui.getRows(), 1, 6);
             boolean updatedInventory = playerInventory.getValue();
@@ -3458,7 +3453,7 @@ public class StudioScreen extends StudioInfiniteScreen implements MinecraftPrevi
                 updated.setRows(updatedRows);
                 updated.setExtendToPlayerInventory(updatedInventory);
             });
-        }));
+        });
     }
 
     protected void buildCommandResourcePanel() {
@@ -3504,9 +3499,9 @@ public class StudioScreen extends StudioInfiniteScreen implements MinecraftPrevi
         rememberStudioPanelInput("objective", objective);
         rememberStudioPanelInput("lines", lines);
         int rowWidth = studioPanelState.rowWidth(studioResourcePanel);
-        setStudioResourcePanelWidgets(studioPanelState.row("Title", title, rowWidth, studioResourceDescription("Scoreboard Title")),
+        setResourceInspector("Scoreboard", List.of(studioPanelState.row("Title", title, rowWidth, studioResourceDescription("Scoreboard Title")),
             studioPanelState.row("Objective", objective, rowWidth, studioResourceDescription("Objective")),
-            studioPanelState.row("Lines", lines, rowWidth, studioResourceDescription("Scoreboard Lines")), panelSaveButton(() -> {
+            studioPanelState.row("Lines", lines, rowWidth, studioResourceDescription("Scoreboard Lines"))), () -> {
             String updatedTitle = title.getText();
             String updatedObjective = objective.getText();
             List<String> updatedLines = parseStudioLines(lines.getText());
@@ -3516,7 +3511,7 @@ public class StudioScreen extends StudioInfiniteScreen implements MinecraftPrevi
                 updated.setObjectiveId(updatedObjective);
                 updated.setLines(updatedLines);
             });
-        }));
+        });
     }
 
     protected void buildTabResourcePanel() {
@@ -3539,9 +3534,9 @@ public class StudioScreen extends StudioInfiniteScreen implements MinecraftPrevi
         rememberStudioPanelInput("entry", entry);
         rememberStudioPanelInput("footer", footer);
         int rowWidth = studioPanelState.rowWidth(studioResourcePanel);
-        setStudioResourcePanelWidgets(studioPanelState.row("Header", header, rowWidth, studioResourceDescription("Tab Header")),
+        setResourceInspector("Tab List", List.of(studioPanelState.row("Header", header, rowWidth, studioResourceDescription("Tab Header")),
             studioPanelState.row("Entry", entry, rowWidth, studioResourceDescription("Tab Entry")),
-            studioPanelState.row("Footer", footer, rowWidth, studioResourceDescription("Tab Footer")), panelSaveButton(() -> {
+            studioPanelState.row("Footer", footer, rowWidth, studioResourceDescription("Tab Footer"))), () -> {
             String updatedHeader = header.getText();
             String updatedEntry = entry.getText();
             String updatedFooter = footer.getText();
@@ -3551,7 +3546,7 @@ public class StudioScreen extends StudioInfiniteScreen implements MinecraftPrevi
                 updated.setEntryFormat(updatedEntry);
                 updated.setFooter(updatedFooter);
             });
-        }));
+        });
     }
 
     protected void buildDialogResourcePanel() {
@@ -3562,50 +3557,30 @@ public class StudioScreen extends StudioInfiniteScreen implements MinecraftPrevi
         }
         String panelKey = activeStudioDocument.key();
         if (reuseStudioResourcePanel(panelKey)) {
-            updateStudioPanelInput("name", jsonText(dialog, "displayName"));
             updateStudioPanelInput("title", jsonText(dialog, "title"));
             updateStudioPanelInput("type", jsonText(dialog, "type"));
             return;
         }
         setStudioResourcePanelKey(panelKey);
-        TextInputWidget name = panelInput("Name", jsonText(dialog, "displayName"));
         TextInputWidget title = panelInput("Title", jsonText(dialog, "title"));
         TextInputWidget type = panelInput("Type", jsonText(dialog, "type"));
-        rememberStudioPanelInput("name", name);
         rememberStudioPanelInput("title", title);
         rememberStudioPanelInput("type", type);
         int rowWidth = studioPanelState.rowWidth(studioResourcePanel);
-        setStudioResourcePanelWidgets(studioPanelState.row("Name", name, rowWidth, studioResourceDescription("Dialog Name")),
-            studioPanelState.row("Title", title, rowWidth, studioResourceDescription("Dialog Title")),
-            studioPanelState.row("Type", type, rowWidth, studioResourceDescription("Dialog Type")), panelSaveButton(() -> {
-            String updatedName = name.getText();
+        String display = activeStudioDocument.title();
+        setResourceInspector("Dialog", List.of(studioPanelState.row("Title", title, rowWidth, studioResourceDescription("Dialog Title")),
+            studioPanelState.row("Type", type, rowWidth, studioResourceDescription("Dialog Type"))), () -> {
             String updatedTitle = title.getText();
             String updatedType = type.getText();
             String dialogId = ReSyncResourceType.DIALOG.extractId(dialog);
-            submitStudioPanelSave(ReSyncResourceType.DIALOG, dialogId, updatedName, resource -> {
+            submitStudioPanelSave(ReSyncResourceType.DIALOG, dialogId, display, resource -> {
                 JsonObject updated = (JsonObject) resource;
-                updated.addProperty("displayName", updatedName);
                 updated.addProperty("title", updatedTitle);
                 updated.addProperty("type", updatedType);
                 updated.remove("pause");
                 updated.remove("external_title");
             });
-        }));
-    }
-
-    protected void buildWorldGenResourcePanel() {
-        String panelKey = activeStudioDocument.key();
-        if (reuseStudioResourcePanel(panelKey)) {
-            return;
-        }
-        setStudioResourcePanelKey(panelKey);
-        setStudioResourcePanelWidgets(panelSaveButton(() -> {
-            String projectId = activeStudioDocument == null ? "" : activeStudioDocument.id();
-            Screen screen = activeStudioViewScreen();
-            if (!(screen instanceof WorldGenEditorScreen editor) || !editor.requestProjectSave(projectId)) {
-                new Notification("World Generation Failed", "Save Not Submitted", Notification.Type.ERROR);
-            }
-        }));
+        });
     }
 
     protected void useStudioResourcePanel(StudioPanel panel) {
@@ -3614,34 +3589,23 @@ public class StudioScreen extends StudioInfiniteScreen implements MinecraftPrevi
     }
 
     protected void clearStudioResourcePanelWidgets() {
-        if (studioResourcePanel == null || studioResourcePanelWidgets.isEmpty()) {
-            studioResourcePanelKey = "";
-            studioResourcePanelInputs.clear();
-            studioResourcePanelToggles.clear();
-            return;
-        }
-        Container container = studioResourcePanel.container();
-        for (AnimatedWidget widget : new ArrayList<>(studioResourcePanelWidgets)) {
-            container.removeWidget(widget);
-        }
-        studioResourcePanelWidgets.clear();
+        if (studioResourceStudioPanel != null) studioResourceStudioPanel.clear();
         studioResourcePanelKey = "";
+        resourceInspectorSave = null;
         studioResourcePanelInputs.clear();
         studioResourcePanelToggles.clear();
     }
 
-    protected void setStudioResourcePanelWidgets(AnimatedWidget... widgets) {
-        if (studioResourcePanel == null) {
-            return;
-        }
-        Container container = studioResourcePanel.container();
-        container.beginBatchAdd();
-        for (AnimatedWidget widget : widgets) {
-            ReSyncStudioPanelState.disableEntrance(widget);
-            container.addWidget(widget);
-            studioResourcePanelWidgets.add(widget);
-        }
-        container.endBatchAdd();
+    private void setResourceInspector(String title, List<AnimatedWidget> widgets, Runnable save) {
+        studioResourceStudioPanel.setContent(List.of(new Category(title, widgets.stream().map(Entry::new).toList(), true)));
+        resourceInspectorSave = save;
+    }
+
+    protected boolean saveActiveResourceInspector() {
+        if (resourceInspectorSave == null || activeStudioDocument == null || activeStudioView() != null
+            || !reuseStudioResourcePanel(activeStudioDocument.key())) return false;
+        resourceInspectorSave.run();
+        return true;
     }
 
     protected boolean reuseStudioResourcePanel(String key) {
@@ -3688,17 +3652,17 @@ public class StudioScreen extends StudioInfiniteScreen implements MinecraftPrevi
         return input;
     }
 
-    protected AnimatedButton panelSaveButton(Runnable action) {
-        return studioPanelState.action("Save", studioPanelState.rowWidth(studioResourcePanel), action);
+    protected void buildCommandResourcePanel(CommandBindingContext command) {
+        buildCommandResourcePanel(command, false);
     }
 
-    protected void buildCommandResourcePanel(CommandBindingContext command) {
+    private void buildCommandResourcePanel(CommandBindingContext command, boolean replacePaths) {
         String panelKey = activeStudioDocument.key();
         List<String> paths = command.subcommands != null ? new ArrayList<>(command.subcommands) : new ArrayList<>();
         if (paths.isEmpty()) {
             paths.add("");
         }
-        if (reuseStudioResourcePanel(panelKey) && commandPathInputs.size() == paths.size()) {
+        if (!replacePaths && reuseStudioResourcePanel(panelKey) && commandPathInputs.size() == paths.size()) {
             syncingCommandPanel = true;
             try {
                 updateStudioPanelInput("command", command.command != null && !command.command.isBlank() ? command.command : activeStudioDocument.id());
@@ -3715,12 +3679,11 @@ public class StudioScreen extends StudioInfiniteScreen implements MinecraftPrevi
             }
             return;
         }
-        clearStudioResourcePanelWidgets();
+        setStudioResourcePanelKey(panelKey);
         commandPathInputs.clear();
         commandPathList = null;
         commandLabelInput = null;
         commandStructuredToggle = null;
-        studioResourcePanelKey = panelKey;
         commandLabelInput = panelInput("Command", command.command != null && !command.command.isBlank() ? command.command : activeStudioDocument.id());
         commandLabelInput.setOnChange(this::commandInteractionChanged);
         commandStructuredToggle = new ToggleWidget.Builder()
@@ -3733,10 +3696,10 @@ public class StudioScreen extends StudioInfiniteScreen implements MinecraftPrevi
         rememberStudioPanelInput("command", commandLabelInput);
         rememberStudioPanelToggle("structured", commandStructuredToggle);
         int rowWidth = studioPanelState.rowWidth(studioResourcePanel);
-        List<AnimatedWidget> widgets = new ArrayList<>();
-        widgets.add(commandSummaryRow(rowWidth));
-        widgets.add(studioPanelState.row("Command", commandLabelInput, rowWidth, studioResourceDescription("Command")));
-        widgets.add(studioPanelState.row("Structured", commandStructuredToggle, rowWidth, studioResourceDescription("Structured")));
+        Category settings = new Category("Command", List.of(
+            new Entry(studioPanelState.row("Label", commandLabelInput, rowWidth, studioResourceDescription("Command"))),
+            new Entry(studioPanelState.row("Structured", commandStructuredToggle, rowWidth, studioResourceDescription("Structured")))
+        ), true);
         List<RowWidget> pathRows = new ArrayList<>();
         for (int i = 0; i < paths.size(); i++) {
             pathRows.add(commandPathEntryRow(paths, i, rowWidth));
@@ -3749,17 +3712,11 @@ public class StudioScreen extends StudioInfiniteScreen implements MinecraftPrevi
             .size(rowWidth, paths.size() * 20 - 2)
             .build();
         commandPathList.setHint("Drag To Reorder · Alt + Up/Down");
-        TitledRowWidget pathsRow = new TitledRowWidget.Builder()
-            .title("Paths")
-            .description(studioResourceDescription("Paths"))
-            .size(rowWidth, commandPathList.getHeight())
-            .gap(4)
-            .addWidget(commandPathList)
-            .build();
+        TitledRowWidget pathsRow = PanelContent.row("Paths", studioResourceDescription("Paths"),
+            rowWidth, commandPathList.getHeight(), commandPathList);
         ReSyncStudioPanelState.disableEntrance(commandPathList);
         ReSyncStudioPanelState.disableEntrance(pathsRow);
-        widgets.add(pathsRow);
-        widgets.add(new AnimatedButton.Builder()
+        AnimatedButton addPath = new AnimatedButton.Builder()
             .label("Add Path")
             .size(rowWidth, 18)
             .entranceAnimation(false)
@@ -3768,21 +3725,8 @@ public class StudioScreen extends StudioInfiniteScreen implements MinecraftPrevi
                 draft.subcommands.add("");
                 applyCommandInteraction(draft, true);
             })
-            .build());
-        setStudioResourcePanelWidgets(widgets.toArray(new AnimatedWidget[0]));
-    }
-
-    protected MountableButtonWidget commandSummaryRow(int rowWidth) {
-        String command = commandLabelInput != null && commandLabelInput.getText() != null && !commandLabelInput.getText().isBlank()
-            ? "/" + normalizeCommandLabel(commandLabelInput.getText())
-            : "/" + activeStudioDocument.id();
-        MountableButtonWidget row = new MountableButtonWidget.Builder("Command")
-            .description(command)
-            .iconPath("terminal.png")
             .build();
-        row.setSize(rowWidth, 30);
-        ReSyncStudioPanelState.disableEntrance(row);
-        return row;
+        studioResourceStudioPanel.setContent(List.of(settings, new Category("Paths", List.of(new Entry(pathsRow), new Entry(addPath)), true)));
     }
 
     protected RowWidget commandPathEntryRow(List<String> paths, int index, int rowWidth) {
@@ -3877,9 +3821,7 @@ public class StudioScreen extends StudioInfiniteScreen implements MinecraftPrevi
     protected void rebuildCommandResourcePanel(CommandBindingContext draft) {
         syncingCommandPanel = true;
         try {
-            studioResourcePanelKey = "";
-            buildCommandResourcePanel(draft);
-            studioResourcePanel.container().updateWidgetPositions();
+            buildCommandResourcePanel(draft, true);
         } finally {
             syncingCommandPanel = false;
         }
@@ -4288,6 +4230,7 @@ public class StudioScreen extends StudioInfiniteScreen implements MinecraftPrevi
             pendingIntent != null ? pendingIntent.phase() : "none", "activate", true);
         if (selected.view() != null) {
             if (selected.view() instanceof ScreenBackedStudioView screenView) {
+                screenView.documentTitle(selected.title());
                 screenView.bindViewport(new StudioViewportState.DocumentId(studioServerId(), selected.type(), selected.id()),
                     selected.viewport());
             }
@@ -4339,13 +4282,7 @@ public class StudioScreen extends StudioInfiniteScreen implements MinecraftPrevi
             screen.closeStudioSelector();
             screen.clearStudioResourcePanelWidgets();
         }
-        if (studioResourcePanel != null) {
-            studioResourcePanel.container().clearWidgets();
-        }
-        studioResourcePanelWidgets.clear();
-        studioResourcePanelKey = "";
-        studioResourcePanelInputs.clear();
-        studioResourcePanelToggles.clear();
+        clearStudioResourcePanelWidgets();
     }
 
     protected void beforeStudioDocumentSelection() {
@@ -4450,14 +4387,9 @@ public class StudioScreen extends StudioInfiniteScreen implements MinecraftPrevi
         if (studioMode && studioContentBrowser != null && Widget.dispatchMouseDragged(studioContentBrowser, event)) {
             return true;
         }
+        if (dispatchSidePanelMouseDragged(event, studioResourcePanel)) return true;
         ReSyncStudioView view = activeStudioView();
-        if (view != null) {
-            if (activeStudioViewUsesResourcePanel() && studioResourcePanel != null && Widget.dispatchMouseDragged(studioResourcePanel.container(), event)) {
-                return true;
-            }
-            return view.mouseDragged(event);
-        }
-        return studioResourcePanel != null && Widget.dispatchMouseDragged(studioResourcePanel.container(), event);
+        return view != null && view.mouseDragged(event);
     }
 
     protected boolean handleStudioWorkspaceMouseClicked(double mouseX, double mouseY, int button) {
@@ -4490,16 +4422,15 @@ public class StudioScreen extends StudioInfiniteScreen implements MinecraftPrevi
             return true;
         }
         ReSyncStudioView view = activeStudioView();
-        if (view != null) {
-            if (activeStudioViewUsesResourcePanel() && studioResourcePanel != null && Widget.dispatchMouseClicked(studioResourcePanel.container(), event)) {
-                view.clearFocus();
-                return true;
-            }
-            setFocusedWidget(null);
-            boolean handled = view.mouseClicked(event);
-            return handled || (event.button() == ReMouseButton.RIGHT && !activeStudioDocumentUsesFlowGraphCanvas());
+        if (dispatchSidePanelMouseClicked(event, studioResourcePanel)) {
+            if (view != null) view.clearFocus();
+            return true;
         }
-        boolean handled = studioResourcePanel != null && Widget.dispatchMouseClicked(studioResourcePanel.container(), event);
+        boolean handled = false;
+        if (view != null) {
+            setFocusedWidget(null);
+            handled = view.mouseClicked(event);
+        }
         return handled || (event.button() == ReMouseButton.RIGHT && !activeStudioDocumentUsesFlowGraphCanvas());
     }
 
@@ -4542,14 +4473,9 @@ public class StudioScreen extends StudioInfiniteScreen implements MinecraftPrevi
         if (studioMode && studioContentBrowser != null && Widget.dispatchMouseReleased(studioContentBrowser, event)) {
             return true;
         }
+        if (dispatchSidePanelMouseReleased(event, studioResourcePanel)) return true;
         ReSyncStudioView view = activeStudioView();
-        if (view != null) {
-            if (activeStudioViewUsesResourcePanel() && studioResourcePanel != null && Widget.dispatchMouseReleased(studioResourcePanel.container(), event)) {
-                return true;
-            }
-            return view.mouseReleased(event);
-        }
-        return studioResourcePanel != null && Widget.dispatchMouseReleased(studioResourcePanel.container(), event);
+        return view != null && view.mouseReleased(event);
     }
 
     public void beginStudioResourceDrag(ReSyncResourceDragPayload payload, AnimatedWidget transition, int grabX, int grabY) {
@@ -4658,14 +4584,9 @@ public class StudioScreen extends StudioInfiniteScreen implements MinecraftPrevi
         if (studioMode && studioContentBrowser != null && Widget.dispatchKeyPressed(studioContentBrowser, event)) {
             return true;
         }
+        if (dispatchSidePanelKeyPressed(event, studioResourcePanel)) return true;
         ReSyncStudioView view = activeStudioView();
-        if (view != null) {
-            if (activeStudioViewUsesResourcePanel() && studioResourcePanel != null && studioResourcePanel.isVisible() && Widget.dispatchKeyPressed(studioResourcePanel.container(), event)) {
-                return true;
-            }
-            return view.keyPressed(event);
-        }
-        return studioResourcePanel != null && studioResourcePanel.isVisible() && Widget.dispatchKeyPressed(studioResourcePanel.container(), event);
+        return view != null && view.keyPressed(event);
     }
 
     protected boolean handleStudioWorkspaceCharTyped(char chr, int modifiers) {
@@ -4690,14 +4611,9 @@ public class StudioScreen extends StudioInfiniteScreen implements MinecraftPrevi
         if (studioMode && studioContentBrowser != null && Widget.dispatchTextInput(studioContentBrowser, event)) {
             return true;
         }
+        if (dispatchSidePanelTextInput(event, studioResourcePanel)) return true;
         ReSyncStudioView view = activeStudioView();
-        if (view != null) {
-            if (activeStudioViewUsesResourcePanel() && studioResourcePanel != null && studioResourcePanel.isVisible() && Widget.dispatchTextInput(studioResourcePanel.container(), event)) {
-                return true;
-            }
-            return view.textInput(event);
-        }
-        return studioResourcePanel != null && studioResourcePanel.isVisible() && Widget.dispatchTextInput(studioResourcePanel.container(), event);
+        return view != null && view.textInput(event);
     }
 
     protected boolean handleStudioWorkspaceMouseScrolled(double mouseX, double mouseY, double horizontalAmount, double verticalAmount) {
@@ -4718,14 +4634,9 @@ public class StudioScreen extends StudioInfiniteScreen implements MinecraftPrevi
         if (studioMode && studioContentBrowser != null && Widget.dispatchMouseScrolled(studioContentBrowser, event)) {
             return true;
         }
+        if (dispatchSidePanelMouseScrolled(event, studioResourcePanel)) return true;
         ReSyncStudioView view = activeStudioView();
-        if (view != null) {
-            if (activeStudioViewUsesResourcePanel() && studioResourcePanel != null && studioResourcePanel.isVisible() && Widget.dispatchMouseScrolled(studioResourcePanel.container(), event)) {
-                return true;
-            }
-            return view.mouseScrolled(event);
-        }
-        return studioResourcePanel != null && studioResourcePanel.isVisible() && Widget.dispatchMouseScrolled(studioResourcePanel.container(), event);
+        return view != null && view.mouseScrolled(event);
     }
 
     protected boolean handleStudioHudMouseClicked(double mouseX, double mouseY, int button) {

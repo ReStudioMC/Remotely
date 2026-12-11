@@ -87,11 +87,6 @@ public class TradeDesignerScreen extends FocusedJsonResourceDesignerScreen imple
     }
 
     @Override
-    protected boolean resourcePanelSaveButtonVisible() {
-        return false;
-    }
-
-    @Override
     protected void renderResourcePreview(IDrawContext context, int previewX, int previewY, int previewWidth, int previewHeight, int mouseX, int mouseY, int text, int muted) {
         renderTradeRealPreview(context, previewX, previewY, previewWidth, previewHeight, text, muted);
         drawTradeControls(context, mouseX, mouseY);
@@ -103,12 +98,22 @@ public class TradeDesignerScreen extends FocusedJsonResourceDesignerScreen imple
     }
 
     @Override
+    protected boolean editorUsesDisplayName() {
+        return true;
+    }
+
+    @Override
+    protected String fieldLabel(String field) {
+        return "displayName".equals(field) ? "Merchant Name" : super.fieldLabel(field);
+    }
+
+    @Override
     protected List<ResourcePanelSection> editorSections(List<String> fields) {
         return appendRemainingSections(List.of(
-            new ResourcePanelSection("", fields.stream().filter(field -> List.of("displayName", "profession", "villagerType", "level").contains(field)).toList()),
-            new ResourcePanelSection("", fields.stream().filter(field -> List.of("maxUses", "restockTicks", "lootTable").contains(field)).toList()),
-            new ResourcePanelSection("Trade " + (selectedTradeOfferIndex() + 1), fields.stream().filter(field -> field.startsWith("offers.")).toList()),
-            new ResourcePanelSection("", fields.stream().filter(field -> field.startsWith("hooks.")).toList())
+            new ResourcePanelSection("Villager", fields.stream().filter(field -> List.of("displayName", "profession", "villagerType", "level").contains(field)).toList()),
+            new ResourcePanelSection("Stock", fields.stream().filter(field -> List.of("maxUses", "restockTicks", "lootTable").contains(field)).toList()),
+            new ResourcePanelSection("Selected Trade", fields.stream().filter(field -> field.startsWith("offers.")).toList(), true),
+            new ResourcePanelSection("Actions", fields.stream().filter(field -> field.startsWith("hooks.")).toList())
         ), fields);
     }
 
@@ -207,11 +212,6 @@ public class TradeDesignerScreen extends FocusedJsonResourceDesignerScreen imple
     @Override
     protected String defaultFunctionInputContext() {
         return "trade";
-    }
-
-    @Override
-    protected String resourceSummary() {
-        return firstFilled(jsonPathText("profession"), "Trade");
     }
 
     @Override

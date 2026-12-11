@@ -3,7 +3,6 @@ package redxax.oxy.remotely.flow.ui.studio;
 import restudio.rebase.ui.widgets.editor.CodeEditorWidget;
 import restudio.rebase.ui.widgets.editor.TextAreaWidget;
 import restudio.rescreen.platform.IDrawContext;
-import restudio.rescreen.render.PaintFragment;
 import restudio.rescreen.platform.input.ReKey;
 import restudio.rescreen.platform.input.ReKeyEvent;
 import restudio.rescreen.platform.input.ReModifierState;
@@ -17,9 +16,7 @@ import restudio.rescreen.ui.widgets.TextInputWidget;
 
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Map;
 import java.util.Objects;
-import java.util.WeakHashMap;
 import java.util.function.BiPredicate;
 import java.util.function.Consumer;
 import java.util.function.LongSupplier;
@@ -28,6 +25,8 @@ import java.util.function.Supplier;
 public class StudioInfiniteScreen extends InfiniteScreen {
     private static final int DEFAULT_HISTORY_LIMIT = 50;
     private final List<StudioScreen.History<?>> histories = new ArrayList<>();
+    private StudioPanel documentInspector;
+    private String documentTitle = "";
 
     protected <T> StudioScreen.History<T> history(Supplier<T> snapshotSupplier, Consumer<T> restoreConsumer) {
         return history(snapshotSupplier, restoreConsumer, DEFAULT_HISTORY_LIMIT);
@@ -86,6 +85,17 @@ public class StudioInfiniteScreen extends InfiniteScreen {
 
     protected StudioPanel leftStudioPanel(String id) {
         return studioPanel(id).left();
+    }
+
+    protected void titleStudioInspector(StudioPanel panel, String fallback, String iconPath) {
+        documentInspector = panel;
+        panel.title(documentTitle.isBlank() ? fallback : documentTitle, iconPath);
+    }
+
+    void studioDocumentTitle(String title) {
+        if (documentTitle.equals(title)) return;
+        documentTitle = title;
+        if (documentInspector != null && !title.isBlank()) documentInspector.title(title);
     }
 
     protected int studioPanelTop() {
@@ -186,47 +196,24 @@ public class StudioInfiniteScreen extends InfiniteScreen {
         }
     }
 
-    private static final class PanelPaint {
-        final PaintFragment header = new PaintFragment();
-        long frame = -1;
-        long revision;
-    }
-
-    private final Map<SidePanel, PanelPaint> panelPaint = new WeakHashMap<>();
-
     protected void prepareStudioPanel(SidePanel panel, IDrawContext context, int mouseX, int mouseY, float delta) {
         prepareStudioPanel(panel, context, mouseX, mouseY, delta, null);
     }
 
     protected void prepareStudioPanel(SidePanel panel, IDrawContext context, int mouseX, int mouseY, float delta, Runnable layout) {
-        if (panel == null) return;
-        PanelPaint paint = panelPaint.computeIfAbsent(panel, ignored -> new PanelPaint());
-        long frame = ScreenManager.getInstance().frameRevision();
-        if (frame == 0 || paint.frame != frame) {
-            paint.frame = frame;
-            panel.update();
-            if (layout != null) layout.run();
-            paint.revision++;
-        }
-        panel.container().advanceOwner(this, null, context, mouseX, mouseY, delta);
-        paint.header.prepare(context, paint.revision, 0, 0, width, height, target -> panel.renderHeader(target, mouseX, mouseY));
+        if (panel != null) panel.prepareOwnerPaint(context, mouseX, mouseY, delta, layout);
     }
 
     protected void prepareStudioPanel(StudioPanel panel, IDrawContext context, int mouseX, int mouseY, float delta) {
-        if (panel == null) return;
-        panel.layout();
-        prepareStudioPanel(panel.sidePanel(), context, mouseX, mouseY, delta);
+        if (panel != null) panel.prepareOwnerPaint(context, mouseX, mouseY, delta);
     }
 
     protected void paintStudioPanel(SidePanel panel, IDrawContext context, int mouseX, int mouseY, float delta) {
-        if (panel == null) return;
-        panel.container().submitPrepared(context, mouseX, mouseY, delta);
-        PanelPaint paint = panelPaint.get(panel);
-        if (paint != null) context.drawFragment(paint.header, 0, 0);
+        if (panel != null) panel.paintPrepared(context, mouseX, mouseY, delta);
     }
 
     protected void paintStudioPanel(StudioPanel panel, IDrawContext context, int mouseX, int mouseY, float delta) {
-        if (panel != null) paintStudioPanel(panel.sidePanel(), context, mouseX, mouseY, delta);
+        if (panel != null) panel.paintPrepared(context, mouseX, mouseY, delta);
     }
 
     protected void renderStudioPanelHints(SidePanel panel, IDrawContext context) {
@@ -246,12 +233,5 @@ public class StudioInfiniteScreen extends InfiniteScreen {
         prepareStudioPanel(panel, context, mouseX, mouseY, delta);
         paintStudioPanel(panel, context, mouseX, mouseY, delta);
         if (!isRecordingOwner()) renderStudioPanelHints(panel, context);
-    }
-
-    @Override
-    public void removed() {
-        for (PanelPaint paint : panelPaint.values()) paint.header.clear();
-        panelPaint.clear();
-        super.removed();
     }
 }

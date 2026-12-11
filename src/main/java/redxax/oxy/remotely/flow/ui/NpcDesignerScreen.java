@@ -100,13 +100,19 @@ public class NpcDesignerScreen extends FocusedJsonResourceDesignerScreen {
     }
 
     @Override
-    protected boolean resourcePanelSummaryVisible() {
-        return false;
+    protected boolean editorUsesDisplayName() {
+        return true;
     }
 
     @Override
-    protected boolean resourcePanelSaveButtonVisible() {
-        return false;
+    protected List<ResourcePanelSection> editorSections(List<String> fields) {
+        return appendRemainingSections(List.of(
+            new ResourcePanelSection("Appearance", fields.stream().filter(field -> List.of("displayName", "nametag", "entityType", "skin.username").contains(field)).toList(), true),
+            new ResourcePanelSection("Behavior", fields.stream().filter(field -> List.of("ai", "gravity", "invulnerable", "followPlayer", "followRange", "hooks.damageAction").contains(field)).toList()),
+            new ResourcePanelSection("Links", List.of("links")),
+            new ResourcePanelSection("Interaction", List.of("hooks.interactAction", "hooks.rightClickAction", "hooks.leftClickAction")),
+            new ResourcePanelSection("Lifecycle", List.of("hooks.spawnAction", "hooks.deathAction", "hooks.despawnAction"))
+        ), fields);
     }
 
     @Override
@@ -196,6 +202,7 @@ public class NpcDesignerScreen extends FocusedJsonResourceDesignerScreen {
     @Override
     protected String fieldLabel(String field) {
         return switch (field) {
+            case "displayName" -> "NPC Name";
             case "skin.username" -> "Username";
             case "nametag" -> "Hologram";
             default -> super.fieldLabel(field);
@@ -271,11 +278,6 @@ public class NpcDesignerScreen extends FocusedJsonResourceDesignerScreen {
     @Override
     protected String defaultFunctionInputContext() {
         return "npc";
-    }
-
-    @Override
-    protected String resourceSummary() {
-        return firstFilled(jsonPathText("entityType"), "NPC");
     }
 
     @Override

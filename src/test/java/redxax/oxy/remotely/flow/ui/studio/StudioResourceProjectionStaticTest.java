@@ -107,7 +107,6 @@ class StudioResourceProjectionStaticTest {
         assertTrue(subResources.contains("case AutomationDefinitionDraft.TIMER -> \"history.png\""));
         assertTrue(subResources.contains("case AutomationDefinitionDraft.SCHEDULE -> \"calendar.png\""));
         assertTrue(content.contains("return \"content.png\""));
-        assertTrue(content.contains(".iconPath(\"flow.png\")"));
         assertTrue(graph.contains("return studioMode ? \"ReSync.png\" : \"flow.png\""));
         assertTrue(marketplace.contains("return \"content.png\""));
         assertFalse(studio.contains("customContentIconPath"));

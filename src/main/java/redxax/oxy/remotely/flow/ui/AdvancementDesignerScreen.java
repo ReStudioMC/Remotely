@@ -40,17 +40,16 @@ import redxax.restudio.Remodel.minecraft.MinecraftRenderItem;
 import restudio.rescreen.render.TextRenderer;
 import restudio.rescreen.ui.core.Screen;
 import restudio.rescreen.ui.core.ScreenManager;
+import restudio.rescreen.ui.core.Widget;
 import restudio.rescreen.ui.desktop.DesktopWindowBehaviorProvider;
-import restudio.rescreen.ui.rescreen.Container;
+import restudio.rescreen.ui.rescreen.PanelContent;
 import restudio.rescreen.ui.rescreen.SidePanel;
 import restudio.rescreen.ui.widgets.AnimatedButton;
 import restudio.rescreen.ui.widgets.IconButton;
-import restudio.rescreen.ui.widgets.AnimatedWidget;
 import restudio.rescreen.ui.widgets.CompactBindingWidget;
 import restudio.rescreen.ui.widgets.DropDownWidget;
 import restudio.rescreen.ui.widgets.ItemSelectorWidget;
 import restudio.rescreen.ui.widgets.TextInputWidget;
-import restudio.rescreen.ui.widgets.TitledRowWidget;
 import restudio.rescreen.ui.widgets.ToggleWidget;
 import restudio.rescreen.util.Identifier;
 import restudio.rescreen.util.Notification;
@@ -64,7 +63,9 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Locale;
 import java.util.Set;
+import java.util.function.BiConsumer;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.function.Supplier;
 
 import static restudio.rescreen.config.Config.desktopMode;
@@ -127,15 +128,10 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
         treeDraft.markMutation();
         if (oldId.equals(ReSyncResourceType.ADVANCEMENT_TREE.extractId(tree))) {
             ReSyncResourceType.ADVANCEMENT_TREE.applyRename(tree, newId);
+            refreshInspectorTitle();
         }
     }
 
-    private final List<DropDownWidget<String>> panelDropdowns = new ArrayList<>();
-    private final List<AnimatedWidget> inspectorPanelWidgets = new ArrayList<>();
-    private final List<AnimatedWidget> logicPanelWidgets = new ArrayList<>();
-    private final List<AnimatedWidget> rootMetaPanelWidgets = new ArrayList<>();
-    private final List<AnimatedWidget> dynamicPanelWidgets = new ArrayList<>();
-    private final List<DynamicPanelMount> pendingDynamicPanelMounts = new ArrayList<>();
     private StudioPanel inspectorPanel;
     private SidePanel inspector;
     private ItemSelectorWidget activeSearchSelector;
@@ -145,19 +141,21 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
     private String activeSelectorCatalogSource;
     private boolean activeSelectorUsesRecipeCatalog;
     private String lastInspectorNode = "";
-    private String lastDynamicStructure = "";
-    private CompactBindingWidget dynamicCompletionBinding;
-    private TitledRowWidget dynamicCompletionRow;
-    private CompactBindingWidget dynamicPredicateBinding;
-    private TitledRowWidget dynamicPredicateRow;
-    private TextInputWidget dynamicXpInput;
-    private TextInputWidget dynamicLootInput;
-    private TextInputWidget dynamicRecipesInput;
-    private CompactBindingWidget dynamicRunBinding;
-    private TitledRowWidget dynamicRunRow;
+    private InspectorLayout inspectorLayout;
+    private List<PanelContent.Entry> treeEntries = List.of();
+    private PanelContent.Category displayOptions;
+    private List<PanelContent.Entry> advancementEntries;
+    private PanelContent.Entry nodeIdEntry;
+    private PanelContent.Entry completionEntry;
+    private PanelContent.Entry predicateEntry;
+    private PanelContent.Entry onCompleteEntry;
+    private List<RewardInput> rewardInputs;
+    private List<PanelContent.Entry> rewardEntries;
+    private CompactBindingWidget completionBinding;
+    private CompactBindingWidget predicateBinding;
+    private CompactBindingWidget runBinding;
     private AnimatedButton backgroundButton;
     private ToggleWidget enabledToggle;
-    private TextInputWidget treeNameInput;
     private TextInputWidget nodeIdInput;
     private TextInputWidget titleInput;
     private TextInputWidget descriptionInput;
@@ -169,25 +167,6 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
     private ToggleWidget showToastToggle;
     private ToggleWidget announceChatToggle;
     private ToggleWidget hiddenToggle;
-    private DropDownWidget<String> parentDropdown;
-    private DropDownWidget<String> completionSourceDropdown;
-    private DropDownWidget<String> rewardTypeDropdown;
-    private DropDownWidget<String> onCompleteTypeDropdown;
-    private TitledRowWidget backgroundRow;
-    private TitledRowWidget treeNameRow;
-    private TitledRowWidget nodeIdRow;
-    private TitledRowWidget enabledRow;
-    private TitledRowWidget titleRow;
-    private TitledRowWidget descriptionRow;
-    private TitledRowWidget iconRow;
-    private TitledRowWidget frameRow;
-    private TitledRowWidget showToastRow;
-    private TitledRowWidget announceChatRow;
-    private TitledRowWidget hiddenRow;
-    private TitledRowWidget parentRow;
-    private TitledRowWidget completionSourceRow;
-    private TitledRowWidget rewardTypeRow;
-    private TitledRowWidget onCompleteTypeRow;
     private String selectedNode = "root";
     private String draggedNode;
     private String dragTargetNode;
@@ -203,7 +182,6 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
     private boolean closeCompleted;
     private boolean studioCloseNotified;
     private Runnable studioCloseHandler;
-    private boolean collectingDynamicPanelMounts;
 
     @Override
     public JsonObject collaborationDocument() {
@@ -318,7 +296,10 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
     private record TooltipLayout(String id, JsonObject node, int nodeX, int nodeY, int boxX, int titleY, int boxWidth, int titleHeight, int descriptionY, int descriptionTextY, int descriptionHeight, boolean flippedLeft, List<String> titleLines, List<String> descriptionLines) {
     }
 
-    private record DynamicPanelMount(AnimatedWidget anchor, AnimatedWidget widget) {
+    private record InspectorLayout(boolean root, boolean child, boolean predicate) {
+    }
+
+    private record RewardInput(PanelContent.Entry entry, TextInputWidget input, Function<JsonObject, String> read) {
     }
 
     private record LayoutNode(String id, JsonObject node, String parentId, List<LayoutNode> children, int depth, int x, float y, int childIndex, LayoutNode parent, LayoutNode previousSibling) {
@@ -445,9 +426,9 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
     }
 
     private boolean hasFlowBinding(String flowId) {
-        return dynamicCompletionBinding != null && dynamicCompletionBinding.referencesTarget(flowId)
-            || dynamicPredicateBinding != null && dynamicPredicateBinding.referencesTarget(flowId)
-            || dynamicRunBinding != null && dynamicRunBinding.referencesTarget(flowId);
+        return completionBinding != null && completionBinding.referencesTarget(flowId)
+            || predicateBinding != null && predicateBinding.referencesTarget(flowId)
+            || runBinding != null && runBinding.referencesTarget(flowId);
     }
 
     @Override
@@ -497,24 +478,23 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
         }
     }
 
-    private void refreshDynamicBindings() {
-        refreshDynamicBindings(null);
-    }
-
     private void refreshDynamicBindings(String flowId) {
-        if (dynamicCompletionBinding != null) {
-            if (flowId == null || dynamicCompletionBinding.referencesTarget(flowId)) {
-                dynamicCompletionBinding.refresh();
+        if (inspectorLayout == null || !inspectorLayout.child()) {
+            return;
+        }
+        if (completionBinding != null) {
+            if (flowId == null || completionBinding.referencesTarget(flowId)) {
+                completionBinding.refresh();
             }
         }
-        if (dynamicPredicateBinding != null) {
-            if (flowId == null || dynamicPredicateBinding.referencesTarget(flowId)) {
-                dynamicPredicateBinding.refresh();
+        if (inspectorLayout.predicate() && predicateBinding != null) {
+            if (flowId == null || predicateBinding.referencesTarget(flowId)) {
+                predicateBinding.refresh();
             }
         }
-        if (dynamicRunBinding != null) {
-            if (flowId == null || dynamicRunBinding.referencesTarget(flowId)) {
-                dynamicRunBinding.refresh();
+        if (runBinding != null) {
+            if (flowId == null || runBinding.referencesTarget(flowId)) {
+                runBinding.refresh();
             }
         }
     }
@@ -754,19 +734,9 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
                 return true;
             }
         }
-        for (DropDownWidget<String> dropdown : panelDropdowns) {
-            if (dropdown.isExpanded() && dropdown.isMouseOver(event.x(), event.y())) {
-                dropdown.mouseScrolled(event.retarget(dropdown, event.x(), event.y()));
-                return true;
-            }
-        }
-        if (inspector != null && inspector.isVisible()) {
-            if (inspector.mouseScrolled(event.retarget(inspector, event.x(), event.y()))) {
-                return true;
-            }
-            if (inspector.isMouseOver(event.x(), event.y())) {
-                return true;
-            }
+        if (inspector != null && (dispatchSidePanelMouseScrolled(event, inspector)
+            || isSidePanelShown(inspector) && inspector.isMouseOver(event.x(), event.y()))) {
+            return true;
         }
         if (super.mouseScrolled(event)) {
             return true;
@@ -912,9 +882,6 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
     }
 
     private void updateInspectorLayout() {
-        if (inspector == null) {
-            return;
-        }
         if (inspectorPanel != null) {
             inspectorPanel.layout();
         }
@@ -928,7 +895,14 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
             inspectorPanel.padding(panelState.padding());
         }
         if (titleInput == null) {
-            buildInspectorWidgets(inspector.container(), inspectorPanel.rowWidth());
+            buildInspectorWidgets(inspectorPanel.rowWidth());
+        }
+    }
+
+    private void refreshInspectorTitle() {
+        if (inspectorPanel != null) {
+            String name = ReSyncResourceType.ADVANCEMENT_TREE.extractName(tree);
+            titleStudioInspector(inspectorPanel, name.isBlank() ? text(tree, "id") : name, ResourceIcons.forType(ReSyncResourceType.ADVANCEMENT_TREE.typeId()));
         }
     }
 
@@ -949,27 +923,16 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
             commitNodeId(previousNode);
         }
         inspectorEditNodeId = selectedNode;
-        Container container = inspector.container();
-        float scrollOffset = container.getScrollOffset();
-        int rowWidth = inspectorPanel != null ? inspectorPanel.rowWidth() : panelState.rowWidth(inspector);
         boolean nodeChanged = !selectedNode.equals(previousNode);
         syncingInspector = true;
         try {
-            syncInspectorValues(rowWidth, nodeChanged);
-            syncInspectorRowStructure(container);
-            String structure = dynamicStructureKey();
-            boolean dynamicMissing = !"root".equals(selectedNode) && dynamicCompletionBinding == null;
-            if (dynamicMissing || !structure.equals(lastDynamicStructure)) {
-                rebuildDynamicSection(container, rowWidth);
-                lastDynamicStructure = structure;
-            } else if (nodeChanged) {
-                syncDynamicFieldValues();
-            }
+            refreshInspectorTitle();
+            syncInspectorValues(nodeChanged);
+            refreshInspectorLogic(nodeChanged);
         } finally {
             syncingInspector = false;
         }
         lastInspectorNode = selectedNode;
-        container.setTargetScrollOffset(scrollOffset);
     }
 
     private String pendingNodeId(String nodeId) {
@@ -989,126 +952,79 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
         renameNodeId(nodeId, nextId);
     }
 
-    private void buildInspectorWidgets(Container container, int rowWidth) {
-        JsonObject root = nodes().has("root") ? nodes().getAsJsonObject("root") : null;
-        treeNameInput = panelState.input("Asset Name", text(tree, "displayName"), this::updateTreeName);
-        treeNameInput.setWidth(rowWidth - 8);
-        treeNameRow = panelState.row("Asset Name", treeNameInput, rowWidth, advancementPanelDescription("Asset Name"));
-        addInspectorWidget(container, treeNameRow);
-        rootMetaPanelWidgets.add(treeNameRow);
-
-        if (root != null) {
+    private void buildInspectorWidgets(int rowWidth) {
+        if (nodeById("root") != null) {
             backgroundButton = searchableButton(this::backgroundOptions, () -> backgroundMaterial(optionalObject(nodeById("root"), "display")), BLOCK_CATALOG, rowWidth - 8, value -> {
-                JsonObject rootNode = nodes().has("root") ? nodes().getAsJsonObject("root") : null;
-                if (rootNode != null && isRealOption(value)) {
+                if (nodeById("root") != null && isRealOption(value)) {
                     updateNodeProperty("root", true, "background", new JsonPrimitive(materialToBackgroundTexture(value)),
                         new JsonPrimitive(normalizeBackgroundValue("")));
                 }
             });
-            backgroundRow = panelState.row("Background", backgroundButton, rowWidth, advancementPanelDescription("Background"));
-            addInspectorWidget(container, backgroundRow);
-            rootMetaPanelWidgets.add(backgroundRow);
+            treeEntries = List.of(inspectorEntry("Background", backgroundButton, rowWidth));
         }
 
         enabledToggle = toggleWidget(true, value -> updateNodeProperty(inspectorEditNodeId, false, "enabled",
             new JsonPrimitive(value), new JsonPrimitive(true)));
-        enabledRow = panelState.row("Enabled", enabledToggle, rowWidth, advancementPanelDescription("Enabled"));
-        addInspectorWidget(container, enabledRow);
-
         nodeIdInput = panelState.input("Node ID", selectedNode, value -> {
             if (!syncingInspector) {
                 treeDraft.markMutation();
             }
         });
-        nodeIdInput.setWidth(rowWidth - 8);
-        nodeIdRow = panelState.row("Node ID", nodeIdInput, rowWidth, advancementPanelDescription("Node ID"));
-        addInspectorWidget(container, nodeIdRow);
-        logicPanelWidgets.add(nodeIdRow);
-
-        parentDropdown = structuralDropdown(parentChoices(), "root", value ->
-            updateNodeProperty(inspectorEditNodeId, false, "parent", new JsonPrimitive(value), new JsonPrimitive("root")), rowWidth - 8, false);
-        parentRow = panelState.row("Parent", parentDropdown, rowWidth, advancementPanelDescription("Parent"));
-        addInspectorWidget(container, parentRow);
-        logicPanelWidgets.add(parentRow);
+        nodeIdEntry = inspectorEntry("Node ID", nodeIdInput, rowWidth);
 
         titleInput = panelState.input("Title", "", value ->
             updateNodeProperty(inspectorEditNodeId, true, "title", new JsonPrimitive(value), new JsonPrimitive("")));
-        titleInput.setWidth(rowWidth - 8);
-        titleRow = panelState.row("Title", titleInput, rowWidth, advancementPanelDescription("Title"));
-        addInspectorWidget(container, titleRow);
-
         descriptionInput = panelState.input("Description", "", value ->
             updateNodeProperty(inspectorEditNodeId, true, "description", new JsonPrimitive(value), new JsonPrimitive("")));
-        descriptionInput.setWidth(rowWidth - 8);
-        descriptionRow = panelState.row("Description", descriptionInput, rowWidth, advancementPanelDescription("Description"));
-        addInspectorWidget(container, descriptionRow);
-
         iconButton = searchableRecipeItemButton(() -> text(optionalObject(nodeById(inspectorEditNodeId), "display"), "icon"),
             rowWidth - 8, value -> updateNodeProperty(inspectorEditNodeId, true, "icon",
                 new JsonPrimitive(value), new JsonPrimitive("minecraft:stone")));
-        iconRow = panelState.row("Icon", iconButton, rowWidth, advancementPanelDescription("Icon"));
-        addInspectorWidget(container, iconRow);
+        advancementEntries = List.of(
+            inspectorEntry("Enabled", enabledToggle, rowWidth),
+            inspectorEntry("Title", titleInput, rowWidth),
+            inspectorEntry("Description", descriptionInput, rowWidth),
+            inspectorEntry("Icon", iconButton, rowWidth)
+        );
 
-        frameDropdown = structuralDropdown(List.of("task", "goal", "challenge"), "task", value ->
-            updateNodeProperty(inspectorEditNodeId, true, "frame", new JsonPrimitive(value), new JsonPrimitive("task")), rowWidth - 8, false);
-        frameRow = panelState.row("Frame", frameDropdown, rowWidth, advancementPanelDescription("Frame"));
-        addInspectorWidget(container, frameRow);
-
+        frameDropdown = inspectorDropdown(List.of("task", "goal", "challenge"), "task", rowWidth - 8, value ->
+            updateNodeProperty(inspectorEditNodeId, true, "frame", new JsonPrimitive(value), new JsonPrimitive("task")));
         showToastToggle = toggleWidget(true, value -> updateNodeProperty(inspectorEditNodeId, true, "showToast",
             new JsonPrimitive(value), new JsonPrimitive(true)));
-        showToastRow = panelState.row("Show Toast", showToastToggle, rowWidth, advancementPanelDescription("Show Toast"));
-        addInspectorWidget(container, showToastRow);
-
         announceChatToggle = toggleWidget(false, value -> updateNodeProperty(inspectorEditNodeId, true, "announceToChat",
             new JsonPrimitive(value), new JsonPrimitive(false)));
-        announceChatRow = panelState.row("Announce Chat", announceChatToggle, rowWidth, advancementPanelDescription("Announce Chat"));
-        addInspectorWidget(container, announceChatRow);
-
         hiddenToggle = toggleWidget(false, value -> updateNodeProperty(inspectorEditNodeId, true, "hidden",
             new JsonPrimitive(value), new JsonPrimitive(false)));
-        hiddenRow = panelState.row("Hidden", hiddenToggle, rowWidth, advancementPanelDescription("Hidden"));
-        addInspectorWidget(container, hiddenRow);
+        displayOptions = new PanelContent.Category("Display Options", List.of(
+            inspectorEntry("Frame", frameDropdown, rowWidth),
+            inspectorEntry("Show Toast", showToastToggle, rowWidth),
+            inspectorEntry("Announce Chat", announceChatToggle, rowWidth),
+            inspectorEntry("Hidden", hiddenToggle, rowWidth)
+        ));
 
-        completionSourceDropdown = structuralDropdown(List.of("Manual", "Flow", "Function", "Command", "Event"), "Manual", value -> {
-            if (syncingInspector) {
-                return;
-            }
-            JsonObject node = nodeById(inspectorEditNodeId);
-            if (node != null) {
-                snapshot();
-                updateCompletionSource(node, value);
-            }
-        }, rowWidth - 8, true);
-        completionSourceRow = panelState.row("Completion Source", completionSourceDropdown, rowWidth, advancementPanelDescription("Completion Source"));
+        completionBinding = buildCompletionBinding(rowWidth);
+        predicateBinding = buildPredicateBinding(rowWidth);
+        runBinding = buildRunBinding(rowWidth);
+        completionEntry = inspectorEntry("Trigger", completionBinding, rowWidth);
+        ReSyncStudioPanelState.identify(completionBinding, "field:completion");
+        predicateEntry = inspectorEntry("Predicate", predicateBinding, rowWidth);
+        onCompleteEntry = inspectorEntry("On Complete", runBinding, rowWidth);
 
-        rewardTypeDropdown = structuralDropdown(List.of("None", "Experience", "Loot", "Recipe"), "None", value -> {
-            if (syncingInspector) {
-                return;
-            }
-            JsonObject node = nodeById(inspectorEditNodeId);
-            if (node != null) {
-                snapshot();
-                updateRewardType(node, value);
-            }
-        }, rowWidth - 8, true);
-        rewardTypeRow = panelState.row("Reward", rewardTypeDropdown, rowWidth, advancementPanelDescription("Reward"));
-        addInspectorWidget(container, rewardTypeRow);
-        logicPanelWidgets.add(rewardTypeRow);
-
-        onCompleteTypeDropdown = structuralDropdown(List.of("None", "Run Flow", "Run Function", "Run Command"), "None", value -> {
-            if (syncingInspector) {
-                return;
-            }
-            JsonObject node = nodeById(inspectorEditNodeId);
-            if (node != null) {
-                snapshot();
-                updateOnCompleteType(node, value);
-            }
-        }, rowWidth - 8, true);
-        onCompleteTypeRow = panelState.row("On Complete", onCompleteTypeDropdown, rowWidth, advancementPanelDescription("On Complete"));
+        rewardInputs = List.of(
+            rewardInput("Experience Points", rowWidth, node -> rewardValue(node, "experience"),
+                (node, value) -> updateRewardNumber(node, "experience", value)),
+            rewardInput("Loot Tables", rowWidth, node -> rewardArray(node, "loot"),
+                (node, value) -> updateRewardArray(node, "loot", value)),
+            rewardInput("Recipes", rowWidth, node -> rewardArray(node, "recipes"),
+                (node, value) -> updateRewardArray(node, "recipes", value))
+        );
+        rewardEntries = rewardInputs.stream().map(RewardInput::entry).toList();
     }
 
-    private void syncInspectorValues(int rowWidth, boolean nodeChanged) {
+    private PanelContent.Entry inspectorEntry(String label, Widget widget, int width) {
+        return new PanelContent.Entry(panelState.row(label, widget, width, advancementPanelDescription(label)));
+    }
+
+    private void syncInspectorValues(boolean nodeChanged) {
         JsonObject node = nodeById(inspectorEditNodeId);
         if (node == null) {
             return;
@@ -1116,9 +1032,6 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
         JsonObject display = optionalObject(node, "display");
         if (enabledToggle != null) {
             enabledToggle.setValue(bool(node, "enabled", true));
-        }
-        if (treeNameInput != null && (nodeChanged || !treeNameInput.isFocused())) {
-            treeNameInput.setText(text(tree, "displayName"));
         }
         if (nodeIdInput != null && (nodeChanged || !nodeIdInput.isFocused())) {
             nodeIdInput.setText(inspectorEditNodeId);
@@ -1149,113 +1062,25 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
         if (hiddenToggle != null) {
             hiddenToggle.setValue(bool(display, "hidden", false));
         }
-        JsonObject root = nodes().has("root") ? nodes().getAsJsonObject("root") : null;
-        if (backgroundButton != null && root != null) {
-            JsonObject rootDisplay = optionalObject(root, "display");
-            backgroundButton.setMessage(resolveSelectedOption(normalizedOptions(backgroundOptions(), backgroundMaterial(rootDisplay)), backgroundMaterial(rootDisplay)));
-        }
-        if (!"root".equals(selectedNode)) {
-            refreshStructuralDropdown(parentDropdown, parentChoices(), parentValue(node));
-            refreshStructuralDropdown(completionSourceDropdown, List.of("Manual", "Flow", "Function", "Command", "Event"), completionSource(node));
-            refreshStructuralDropdown(rewardTypeDropdown, List.of("None", "Experience", "Loot", "Recipe"), rewardType(node));
-            refreshStructuralDropdown(onCompleteTypeDropdown, List.of("None", "Run Flow", "Run Function", "Run Command"), onCompleteType(node));
-        }
-        int fieldWidth = rowWidth - 8;
-        if (titleInput != null) {
-            titleInput.setWidth(fieldWidth);
-        }
-        if (descriptionInput != null) {
-            descriptionInput.setWidth(fieldWidth);
-        }
-        if (treeNameInput != null) {
-            treeNameInput.setWidth(fieldWidth);
-        }
-        if (nodeIdInput != null) {
-            nodeIdInput.setWidth(fieldWidth);
-        }
-        if (backgroundButton != null) {
-            backgroundButton.setSize(fieldWidth, ReSyncStudioPanelState.FIELD_HEIGHT);
-        }
-        if (iconButton != null) {
-            iconButton.setSize(fieldWidth, ReSyncStudioPanelState.FIELD_HEIGHT);
-        }
-    }
-
-    private void updateLogicSectionVisibility() {
-        if (inspector != null) {
-            syncInspectorRowStructure(inspector.container());
-        }
-    }
-
-    private void updateRootMetaVisibility() {
-        if (inspector != null) {
-            syncInspectorRowStructure(inspector.container());
-        }
-    }
-
-    private void syncInspectorRowStructure(Container container) {
-        boolean showLogic = nodeById(inspectorEditNodeId) != null && !"root".equals(inspectorEditNodeId);
-        boolean showRootMeta = "root".equals(inspectorEditNodeId);
-        for (AnimatedWidget widget : inspectorPanelWidgets) {
-            boolean shouldShow = shouldShowInspectorRow(widget, showLogic, showRootMeta);
-            boolean mounted = container.getWidgets().contains(widget);
-            widget.setVisible(shouldShow);
-            if (shouldShow && !mounted) {
-                mountInspectorWidget(container, widget);
-            } else if (!shouldShow && mounted) {
-                container.removeWidget(widget);
+        if ("root".equals(inspectorEditNodeId)) {
+            if (backgroundButton != null) {
+                String background = backgroundMaterial(display);
+                backgroundButton.setMessage(resolveSelectedOption(normalizedOptions(backgroundOptions(), background), background));
             }
-        }
-    }
-
-    private boolean shouldShowInspectorRow(AnimatedWidget widget, boolean showLogic, boolean showRootMeta) {
-        if (widget == parentRow || widget == completionSourceRow || widget == onCompleteTypeRow) {
-            return false;
-        }
-        if (rootMetaPanelWidgets.contains(widget)) {
-            return showRootMeta;
-        }
-        if (logicPanelWidgets.contains(widget)) {
-            return showLogic;
-        }
-        return true;
-    }
-
-    private void mountInspectorWidget(Container container, AnimatedWidget widget) {
-        List<AnimatedWidget> mounted = container.getWidgets();
-        int desiredIndex = inspectorPanelWidgets.indexOf(widget);
-        int insertIndex = mounted.size();
-        for (int i = desiredIndex + 1; i < inspectorPanelWidgets.size(); i++) {
-            int nextIndex = mounted.indexOf(inspectorPanelWidgets.get(i));
-            if (nextIndex >= 0) {
-                insertIndex = nextIndex;
-                break;
-            }
-        }
-        if (insertIndex == mounted.size()) {
-            for (int i = desiredIndex - 1; i >= 0; i--) {
-                int previousIndex = mounted.indexOf(inspectorPanelWidgets.get(i));
-                if (previousIndex >= 0) {
-                    insertIndex = previousIndex + 1;
-                    break;
+        } else {
+            for (RewardInput reward : rewardInputs) {
+                if (nodeChanged || !reward.input().isFocused()) {
+                    reward.input().setText(reward.read().apply(node));
                 }
             }
-        }
-        ReSyncStudioPanelState.disableEntrance(widget);
-        if (inspectorPanel != null) {
-            inspectorPanel.mountWidget(widget, insertIndex);
-        } else {
-            container.addWidget(widget, insertIndex);
         }
     }
 
     private String advancementPanelDescription(String label) {
         return switch (label) {
-            case "Asset Name" -> "Remotely asset name.\nUsed by project views.\nDoes not appear in Minecraft advancements.";
             case "Background" -> "Background of the advancement screen.\nJust a cool cosmetic.";
             case "Enabled" -> "Export state for this node.\nOn: included in generated advancement data.\nOff: kept in the designer only.";
             case "Node ID" -> "Minecraft advancement ID used in grant and revoke commands.\nUse lowercase letters, numbers, dots, dashes, or underscores.";
-            case "Parent" -> "Parent advancement link.\nControls tree placement and when the child becomes visible in Minecraft.";
             case "Title" -> "Advancement display title.\nShown in the advancement screen, tooltip, and completion toast.";
             case "Description" -> "Advancement display description.\nShown below the title in the tooltip.\nDescribe the exact player objective.";
             case "Icon" -> "Item icon for this advancement.";
@@ -1263,142 +1088,77 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
             case "Show Toast" -> "Completion toast flag.\nOn: show the top-right Minecraft toast.\nOff: complete silently unless another action sends feedback.";
             case "Announce Chat" -> "Chat announcement flag.\nOn: announce completion to players.\nOff: keep completion out of chat.";
             case "Hidden" -> "Hidden advancement flag.\nHidden nodes stay invisible until completed.\nThey can still be granted normally.";
-            case "Completion Source" -> "Completion driver.\nManual: external grant only.\nFlow: selected flow grants or validates it.\nCommand: command hook grants it.\nEvent: event criterion plus optional predicate.";
-            case "Reward" -> "Vanilla reward type.";
+            case "Trigger" -> "Completion driver.\nManual: external grant only.\nFlow: selected flow grants or validates it.\nCommand: command hook grants it.\nEvent: event criterion plus optional predicate.";
             case "On Complete" -> "Extra ReSync action after completion.\nSeparate from vanilla advancement rewards.";
-            case "Completion Flow" -> "Flow used for completion.\nSelect a flow that runs in the expected player/event context.";
-            case "Completion Function" -> "Function used for completion.\nReturns true when the advancement should complete.";
-            case "Completion Command" -> "Command hook for completion.";
-            case "Event" -> "Criterion trigger event.\nThe advancement listens for this event before optional predicate checks.";
-            case "Target" -> "Optional event target.\nUse it for practical goals like an item, block, entity, recipe, biome, world, effect, or permission.";
-            case "Predicate Flow" -> "Optional event filter flow.\nReturn success only when the event data matches the requirement.";
-            case "Predicate Function" -> "Optional event filter function.\nUse declared inputs and a boolean output.";
-            case "XP" -> "Vanilla experience reward.\nNumber of XP points granted on completion.";
+            case "Predicate" -> "Optional event filter function.\nUse declared inputs and a boolean output.";
+            case "Experience Points" -> "Experience Granted On Completion.";
             case "Loot Tables" -> "Vanilla loot table rewards.\nComma-separated ids.\nFormat: namespace:path/to/table.";
             case "Recipes" -> "Vanilla recipe unlock rewards.\nComma-separated recipe ids.\nFormat: namespace:path/to/recipe.";
-            case "Run Flow" -> "Flow executed after completion.\nTypical targets: custom rewards, messages, or follow-up logic.";
-            case "Run Function" -> "Function executed after completion.\nUse it for reusable rewards and messages.";
-            case "Run Command" -> "Commands executed after completion.\nMultiple commands: one command per line.";
             default -> "";
         };
     }
 
-    private String dynamicStructureKey() {
+    private void refreshInspectorLogic() {
+        refreshInspectorLogic(false);
+    }
+
+    private void refreshInspectorLogic(boolean nodeChanged) {
+        if (inspectorPanel == null) {
+            return;
+        }
         JsonObject node = currentNode();
-        if (node == null || "root".equals(selectedNode)) {
-            return "root";
-        }
-        return rewardType(node);
-    }
-
-    private void applyDynamicStructure() {
-        if (inspector == null) {
-            return;
-        }
-        Container container = inspector.container();
-        float scrollOffset = container.getScrollOffset();
-        int rowWidth = inspectorPanel != null ? inspectorPanel.rowWidth() : panelState.rowWidth(inspector);
-        rebuildDynamicSection(container, rowWidth);
-        lastDynamicStructure = dynamicStructureKey();
-        syncDynamicFieldValues();
-        container.setTargetScrollOffset(scrollOffset);
-    }
-
-    private void refreshDynamicSection() {
-        if (inspector == null) {
-            return;
-        }
-        Container container = inspector.container();
-        float scrollOffset = container.getScrollOffset();
-        syncDynamicFieldValues();
-        container.setTargetScrollOffset(scrollOffset);
-    }
-
-    private void rebuildDynamicSection(Container container, int rowWidth) {
-        List<AnimatedWidget> previousDynamicWidgets = prepareDynamicPanelWidgets();
-        clearDynamicFieldRefs();
-        JsonObject node = currentNode();
-        if (node == null || "root".equals(selectedNode)) {
-            mountDynamicPanelWidgets(container, previousDynamicWidgets);
-            return;
-        }
-        collectingDynamicPanelMounts = true;
-        try {
-            String source = completionSource(node);
-            dynamicCompletionBinding = insertCompletionBinding(container, nodeIdRow, rowWidth);
-            if ("Event".equals(source)) {
-                dynamicPredicateBinding = insertPredicateBinding(container, dynamicCompletionRow, rowWidth);
+        boolean root = "root".equals(inspectorEditNodeId);
+        boolean hasLogic = !root && node != null;
+        boolean predicate = hasLogic && "Event".equals(completionSource(node));
+        if (nodeChanged) {
+            completionBinding.refreshContext();
+            predicateBinding.refreshContext();
+            runBinding.refreshContext();
+        } else if (hasLogic) {
+            completionBinding.refresh();
+            if (predicate) {
+                predicateBinding.refresh();
             }
-            String reward = rewardType(node);
-            switch (reward) {
-                case "Experience" ->
-                        dynamicXpInput = insertTextRow(container, rewardTypeRow, "XP", rewardValue(node, "experience"), rowWidth, value -> {
-                            JsonObject current = currentNode();
-                            if (current != null) {
-                                updateRewardNumber(current, "experience", value);
-                            }
-                        });
-                case "Loot" ->
-                        dynamicLootInput = insertTextRow(container, rewardTypeRow, "Loot Tables", rewardArray(node, "loot"), rowWidth, value -> {
-                            JsonObject current = currentNode();
-                            if (current != null) {
-                                updateRewardArray(current, "loot", value);
-                            }
-                        });
-                case "Recipe" ->
-                        dynamicRecipesInput = insertTextRow(container, rewardTypeRow, "Recipes", rewardArray(node, "recipes"), rowWidth, value -> {
-                            JsonObject current = currentNode();
-                            if (current != null) {
-                                updateRewardArray(current, "recipes", value);
-                            }
-                        });
+            runBinding.refresh();
+        }
+        InspectorLayout next = new InspectorLayout(root, hasLogic, predicate);
+        if (!next.equals(inspectorLayout)) {
+            publishInspector(next);
+            inspectorLayout = next;
+        }
+    }
+
+    private void publishInspector(InspectorLayout layout) {
+        List<PanelContent.Item> content = new ArrayList<>();
+        content.add(new PanelContent.Category("Tree", treeEntries, true, layout.root() && !treeEntries.isEmpty()));
+        List<PanelContent.Entry> entries = new ArrayList<>();
+        if (layout.child()) {
+            entries.add(nodeIdEntry);
+        }
+        entries.addAll(advancementEntries);
+        content.add(new PanelContent.Category("Advancement", entries, true));
+        content.add(displayOptions);
+        List<PanelContent.Entry> completion = layout.predicate()
+            ? List.of(completionEntry, predicateEntry, onCompleteEntry)
+            : List.of(completionEntry, onCompleteEntry);
+        content.add(new PanelContent.Category("Completion", completion, false, layout.child()));
+        content.add(new PanelContent.Category("Rewards", rewardEntries, false, layout.child()));
+        inspectorPanel.setContent(content);
+    }
+
+    private RewardInput rewardInput(String label, int width, Function<JsonObject, String> read, BiConsumer<JsonObject, String> write) {
+        TextInputWidget input = panelState.input(label, "", value -> {
+            JsonObject node = currentNode();
+            if (!syncingInspector && node != null) {
+                snapshot();
+                write.accept(node, value);
             }
-            dynamicRunBinding = insertRunBinding(container, rewardTypeRow, rowWidth);
-        } finally {
-            collectingDynamicPanelMounts = false;
-        }
-        mountDynamicPanelWidgets(container, previousDynamicWidgets);
+        });
+        return new RewardInput(inspectorEntry(label, input, width), input, read);
     }
 
-    private void syncDynamicFieldValues() {
-        JsonObject node = currentNode();
-        if (node == null || "root".equals(selectedNode)) {
-            return;
-        }
-        if (dynamicCompletionBinding != null) {
-            dynamicCompletionBinding.refresh();
-        }
-        if (dynamicPredicateBinding != null) {
-            dynamicPredicateBinding.refresh();
-        }
-        if (dynamicXpInput != null && !dynamicXpInput.isFocused()) {
-            dynamicXpInput.setText(rewardValue(node, "experience"));
-        }
-        if (dynamicLootInput != null && !dynamicLootInput.isFocused()) {
-            dynamicLootInput.setText(rewardArray(node, "loot"));
-        }
-        if (dynamicRecipesInput != null && !dynamicRecipesInput.isFocused()) {
-            dynamicRecipesInput.setText(rewardArray(node, "recipes"));
-        }
-        if (dynamicRunBinding != null) {
-            dynamicRunBinding.refresh();
-        }
-    }
-
-    private void clearDynamicFieldRefs() {
-        dynamicXpInput = null;
-        dynamicLootInput = null;
-        dynamicRecipesInput = null;
-        dynamicCompletionBinding = null;
-        dynamicCompletionRow = null;
-        dynamicPredicateBinding = null;
-        dynamicPredicateRow = null;
-        dynamicRunBinding = null;
-        dynamicRunRow = null;
-    }
-
-    private CompactBindingWidget insertCompletionBinding(Container container, AnimatedWidget anchor, int width) {
-        CompactBindingWidget widget = new CompactBindingWidget.Builder(
+    private CompactBindingWidget buildCompletionBinding(int width) {
+        return new CompactBindingWidget.Builder(
             this,
             List.of("Manual", "Flow", "Function", "Command", "Event"),
             () -> completionSource(currentNode()),
@@ -1407,8 +1167,7 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
                 if (current != null) {
                     snapshot();
                     updateCompletionSource(current, mode);
-                    syncCompletionDependentRows();
-                    refreshDynamicSection();
+                    refreshInspectorLogic();
                 }
             },
             () -> {
@@ -1447,13 +1206,13 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
                 snapshot();
                 if ("Function".equals(mode)) {
                     updateQuestCompletionPredicateFunction(current, value);
-                    refreshDynamicSection();
+                    refreshInspectorLogic();
                 } else if ("Flow".equals(mode)) {
                     updateQuestCompletionString(current, "flowId", value);
-                    refreshDynamicSection();
+                    refreshInspectorLogic();
                 } else if ("Event".equals(mode)) {
                     updateFirstCriterionTrigger(current, value);
-                    refreshDynamicSection();
+                    refreshInspectorLogic();
                 }
             },
             this::completionBindingInputs,
@@ -1464,34 +1223,13 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
                 String mode = current != null ? completionSource(current) : "Manual";
                 return "Function".equals(mode) || "Flow".equals(mode);
             }, this::createCompletionBindingTarget)
-            .animationKey("advancement.completion")
             .size(width, 18)
             .entranceAnimation(false)
             .build();
-        dynamicCompletionRow = panelState.row("Completion", widget, width, advancementPanelDescription("Completion Source"));
-        insertDynamicAfter(container, anchor, dynamicCompletionRow);
-        return widget;
     }
 
-    private void syncCompletionDependentRows() {
-        if (inspectorPanel == null || inspector == null) {
-            return;
-        }
-        Container container = inspector.container();
-        boolean needsPredicate = "Event".equals(completionSource(currentNode()));
-        if (needsPredicate && dynamicPredicateBinding == null) {
-            dynamicPredicateBinding = insertPredicateBinding(container, dynamicCompletionRow, inspectorPanel.rowWidth());
-        } else if (!needsPredicate && dynamicPredicateRow != null) {
-            inspectorPanel.unmountWidget(dynamicPredicateRow);
-            dynamicPanelWidgets.remove(dynamicPredicateRow);
-            dynamicPredicateBinding = null;
-            dynamicPredicateRow = null;
-        }
-        lastDynamicStructure = dynamicStructureKey();
-    }
-
-    private CompactBindingWidget insertPredicateBinding(Container container, AnimatedWidget anchor, int width) {
-        CompactBindingWidget widget = new CompactBindingWidget.Builder(
+    private CompactBindingWidget buildPredicateBinding(int width) {
+        return new CompactBindingWidget.Builder(
             this,
             CompactBindingSupport.PREDICATE_MODES,
             () -> predicateMode(currentNode()),
@@ -1511,7 +1249,7 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
                     predicate.addProperty("functionId", "");
                     firstCriterion(current).add("predicate", predicate);
                 }
-                refreshDynamicSection();
+                refreshInspectorLogic();
             },
             () -> "Function".equals(predicateMode(currentNode())) ? functionOptions() : List.of("none"),
             () -> {
@@ -1529,24 +1267,20 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
                 snapshot();
                 if ("Function".equals(predicateMode(current))) {
                     updateFirstCriterionPredicateFunction(current, value);
-                    refreshDynamicSection();
+                    refreshInspectorLogic();
                 }
             },
             () -> functionBindingInputs(currentCriterionPredicateCall(), CompactBindingSupport.playerPredicateShape()),
             () -> openPredicateBinding()
         )
             .createAction("Create New", () -> "Function".equals(predicateMode(currentNode())), this::createPredicateBindingTarget)
-            .animationKey("advancement.predicate")
             .size(width, 18)
             .entranceAnimation(false)
             .build();
-        dynamicPredicateRow = panelState.row("Predicate", widget, width, advancementPanelDescription("Predicate Function"));
-        insertDynamicAfter(container, anchor, dynamicPredicateRow);
-        return widget;
     }
 
-    private CompactBindingWidget insertRunBinding(Container container, AnimatedWidget anchor, int width) {
-        CompactBindingWidget widget = new CompactBindingWidget.Builder(
+    private CompactBindingWidget buildRunBinding(int width) {
+        return new CompactBindingWidget.Builder(
             this,
             List.of("None", "Run Flow", "Run Function", "Run Command"),
             () -> onCompleteType(currentNode()),
@@ -1555,7 +1289,7 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
                 if (current != null) {
                     snapshot();
                     updateOnCompleteType(current, mode);
-                    refreshDynamicSection();
+                    refreshInspectorLogic();
                 }
             },
             () -> {
@@ -1581,22 +1315,18 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
                 snapshot();
                 if ("Run Function".equals(mode)) {
                     updateCompletionFunction(current, value);
-                    refreshDynamicSection();
+                    refreshInspectorLogic();
                 } else if ("Run Flow".equals(mode)) {
                     updateCompletionString(current, "flowId", value);
-                    refreshDynamicSection();
+                    refreshInspectorLogic();
                 }
             },
             this::runBindingInputs, this::openRunBinding
         )
             .createAction("Create New", () -> "Run Function".equals(onCompleteType(currentNode())) || "Run Flow".equals(onCompleteType(currentNode())), this::createRunBindingTarget)
-            .animationKey("advancement.run")
             .size(width, 18)
             .entranceAnimation(false)
             .build();
-        dynamicRunRow = panelState.row("On Complete", widget, width, advancementPanelDescription("On Complete"));
-        insertDynamicAfter(container, anchor, dynamicRunRow);
-        return widget;
     }
 
     private String predicateMode(JsonObject node) {
@@ -1810,7 +1540,7 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
                     snapshot();
                     normalizeBindingFunction(id, CompactBindingSupport.playerPredicateShape());
                     updateQuestCompletionPredicateFunction(current, id);
-                    refreshDynamicSection();
+                    refreshInspectorLogic();
                     openGraphResource(id, ReSyncResourceType.FUNCTION);
                 }
             });
@@ -1820,7 +1550,7 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
                 if (current != null) {
                     snapshot();
                     updateQuestCompletionString(current, "flowId", id);
-                    refreshDynamicSection();
+                    refreshInspectorLogic();
                     openGraphResource(id, ReSyncResourceType.FLOW);
                 }
             });
@@ -1840,7 +1570,7 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
                     snapshot();
                     normalizeBindingFunction(id, CompactBindingSupport.playerPredicateShape());
                     updateFirstCriterionPredicateFunction(current, id);
-                    refreshDynamicSection();
+                    refreshInspectorLogic();
                     openGraphResource(id, ReSyncResourceType.FUNCTION);
                 }
             });
@@ -1860,7 +1590,7 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
                     snapshot();
                     normalizeBindingFunction(id, CompactBindingSupport.playerActionShape());
                     updateCompletionFunction(current, id);
-                    refreshDynamicSection();
+                    refreshInspectorLogic();
                     openGraphResource(id, ReSyncResourceType.FUNCTION);
                 }
             });
@@ -1870,7 +1600,7 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
                 if (current != null) {
                     snapshot();
                     updateCompletionString(current, "flowId", id);
-                    refreshDynamicSection();
+                    refreshInspectorLogic();
                     openGraphResource(id, ReSyncResourceType.FLOW);
                 }
             });
@@ -1910,50 +1640,6 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
         if (manager != null && serverId != null) {
             manager.openGraphEditor(serverId, null, type, flowId);
         }
-    }
-
-    private TitledRowWidget insertSearchableTitledRow(Container container, AnimatedWidget anchor, String label, Supplier<List<String>> choicesSupplier, String catalogSource, Supplier<String> selectedSupplier, int width, Consumer<AnimatedButton> buttonConsumer, Consumer<String> onChange) {
-        AnimatedButton button = searchableButton(choicesSupplier, selectedSupplier, catalogSource, width - 8, onChange);
-        TitledRowWidget row = panelState.row(label, button, width, advancementPanelDescription(label));
-        insertDynamicAfter(container, anchor, row);
-        if (buttonConsumer != null) {
-            buttonConsumer.accept(button);
-        }
-        return row;
-    }
-
-    private AnimatedWidget insertFunctionInputRows(Container container, AnimatedWidget anchor, Supplier<JsonObject> callSupplier, int width) {
-        JsonObject call = callSupplier != null ? callSupplier.get() : null;
-        FlowGraph function = selectedFunction(text(call, "functionId"));
-        if (function == null || function.getFunctionInputs() == null || function.getFunctionInputs().isEmpty()) {
-            return anchor;
-        }
-        AnimatedWidget currentAnchor = anchor;
-        for (FlowGraph.FunctionParameter input : function.getFunctionInputs()) {
-            if (input == null || input.getName() == null || input.getName().isBlank()) {
-                continue;
-            }
-            currentAnchor = insertFunctionInputRow(container, currentAnchor, callSupplier, input, width);
-        }
-        return currentAnchor;
-    }
-
-    private AnimatedWidget insertFunctionInputRow(Container container, AnimatedWidget anchor, Supplier<JsonObject> callSupplier, FlowGraph.FunctionParameter input, int width) {
-        String label = functionInputLabel(input.getName());
-        String optionsSource = input.getOptionsSource();
-        List<String> options = functionInputOptions(input);
-        if (optionsSource != null && !optionsSource.isBlank() || !options.isEmpty()) {
-            TitledRowWidget row = insertSearchableTitledRow(container, anchor, label, () -> functionInputOptions(input), optionsSource, () -> functionInputValue(callSupplier.get(), input), width, null, value -> updateFunctionInput(callSupplier.get(), input, value));
-            return row;
-        }
-        TextInputWidget inputWidget = panelState.input(label, functionInputValue(callSupplier.get(), input), value -> {
-            snapshot();
-            updateFunctionInput(callSupplier.get(), input, value);
-        });
-        inputWidget.setWidth(width - 8);
-        TitledRowWidget row = panelState.row(label, inputWidget, width, advancementPanelDescription("Function Input"));
-        insertDynamicAfter(container, anchor, row);
-        return row;
     }
 
     private List<String> functionInputOptions(FlowGraph.FunctionParameter input) {
@@ -2012,98 +1698,6 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
     private String functionInputLabel(String name) {
         String cleaned = name == null ? "" : name.replace('_', ' ').trim();
         return cleaned.isBlank() ? "Input" : Character.toUpperCase(cleaned.charAt(0)) + cleaned.substring(1);
-    }
-
-    private TextInputWidget insertTextRow(Container container, AnimatedWidget anchor, String label, String value, int width, Consumer<String> onChange) {
-        TextInputWidget input = panelState.input(label, value, next -> {
-            snapshot();
-            onChange.accept(next);
-        });
-        input.setWidth(width - 8);
-        TitledRowWidget row = panelState.row(label, input, width, advancementPanelDescription(label));
-        insertDynamicAfter(container, anchor, row);
-        return input;
-    }
-
-    private void insertDynamicAfter(Container container, AnimatedWidget anchor, AnimatedWidget widget) {
-        if (anchor == null) {
-            addDynamicInspectorWidget(container, widget);
-            return;
-        }
-        ReSyncStudioPanelState.disableEntrance(widget);
-        dynamicPanelWidgets.add(widget);
-        if (collectingDynamicPanelMounts) {
-            pendingDynamicPanelMounts.add(new DynamicPanelMount(anchor, widget));
-            return;
-        }
-        mountDynamicWidgetAfter(container, anchor, widget);
-    }
-
-    private void mountDynamicWidgetAfter(Container container, AnimatedWidget anchor, AnimatedWidget widget) {
-        List<AnimatedWidget> mounted = container.getWidgets();
-        int index = mounted.indexOf(anchor);
-        if (index < 0) {
-            addDynamicInspectorWidget(container, widget);
-            return;
-        }
-        int insertIndex = index + 1;
-        while (insertIndex < mounted.size() && dynamicPanelWidgets.contains(mounted.get(insertIndex))) {
-            insertIndex++;
-        }
-        container.addWidget(widget, insertIndex);
-    }
-
-    private List<AnimatedWidget> prepareDynamicPanelWidgets() {
-        List<AnimatedWidget> previousWidgets = new ArrayList<>(dynamicPanelWidgets);
-        dynamicPanelWidgets.clear();
-        pendingDynamicPanelMounts.clear();
-        panelDropdowns.removeIf(dropdown -> dropdown != frameDropdown
-            && dropdown != parentDropdown
-            && dropdown != completionSourceDropdown
-            && dropdown != rewardTypeDropdown
-            && dropdown != onCompleteTypeDropdown);
-        return previousWidgets;
-    }
-
-    private void mountDynamicPanelWidgets(Container container, List<AnimatedWidget> previousDynamicWidgets) {
-        List<AnimatedWidget> desired = container.getWidgets();
-        desired.removeAll(previousDynamicWidgets);
-        for (DynamicPanelMount mount : pendingDynamicPanelMounts) {
-            int insertIndex = desired.indexOf(mount.anchor());
-            if (insertIndex < 0) {
-                desired.add(mount.widget());
-                continue;
-            }
-            insertIndex++;
-            while (insertIndex < desired.size() && dynamicPanelWidgets.contains(desired.get(insertIndex))) {
-                insertIndex++;
-            }
-            desired.add(insertIndex, mount.widget());
-        }
-        container.replaceWidgets(desired);
-        pendingDynamicPanelMounts.clear();
-    }
-
-    private void addInspectorWidget(Container container, AnimatedWidget widget) {
-        ReSyncStudioPanelState.disableEntrance(widget);
-        if (!inspectorPanelWidgets.contains(widget)) {
-            inspectorPanelWidgets.add(widget);
-        }
-        container.addWidget(widget);
-    }
-
-    private void addDynamicInspectorWidget(Container container, AnimatedWidget widget) {
-        ReSyncStudioPanelState.disableEntrance(widget);
-        dynamicPanelWidgets.add(widget);
-        if (collectingDynamicPanelMounts) {
-            pendingDynamicPanelMounts.add(new DynamicPanelMount(null, widget));
-            return;
-        }
-        if (inspectorPanel != null) {
-            inspectorPanel.mountWidget(widget);
-        } else {
-            container.addWidget(widget);
-        }
     }
 
     private JsonObject nodeById(String nodeId) {
@@ -2304,55 +1898,18 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
             .orElse(value);
     }
 
-    private DropDownWidget<String> createDynamicDropdown(List<String> options, String selected, int width, Consumer<String> onChange) {
-        List<String> safeOptions = options == null || options.isEmpty() ? List.of("") : options;
-        String selectedValue = selected != null && safeOptions.contains(selected) ? selected : safeOptions.getFirst();
-        DropDownWidget<String> dropdown = new DropDownWidget.Builder<>(safeOptions)
-            .selectedItem(selectedValue)
-            .size(width - 8, ReSyncStudioPanelState.FIELD_HEIGHT)
-            .maxVisibleItems(8)
-            .entranceAnimation(false)
-            .onSelectionChanged(value -> {
-                if (syncingInspector) {
-                    return;
-                }
-                snapshot();
-                onChange.accept(value);
-            })
-            .build();
-        panelDropdowns.add(dropdown);
-        return dropdown;
-    }
-
-    private DropDownWidget<String> structuralDropdown(List<String> options, String selected, Consumer<String> onChange, int width, boolean rebuildDynamic) {
-        List<String> safeOptions = options == null || options.isEmpty() ? List.of("") : options;
-        String selectedValue = selected != null && safeOptions.contains(selected) ? selected : safeOptions.getFirst();
-        DropDownWidget<String> dropdown = new DropDownWidget.Builder<>(safeOptions)
-            .selectedItem(selectedValue)
+    private DropDownWidget<String> inspectorDropdown(List<String> options, String selected, int width, Consumer<String> onChange) {
+        return new DropDownWidget.Builder<>(options)
+            .selectedItem(selected)
             .size(width, ReSyncStudioPanelState.FIELD_HEIGHT)
             .maxVisibleItems(8)
             .entranceAnimation(false)
             .onSelectionChanged(value -> {
-                if (syncingInspector) {
-                    return;
-                }
-                onChange.accept(value);
-                if (rebuildDynamic) {
-                    applyDynamicStructure();
+                if (!syncingInspector) {
+                    onChange.accept(value);
                 }
             })
             .build();
-        panelDropdowns.add(dropdown);
-        return dropdown;
-    }
-
-    private void refreshStructuralDropdown(DropDownWidget<String> dropdown, List<String> options, String selected) {
-        if (dropdown == null) {
-            return;
-        }
-        List<String> safeOptions = options == null || options.isEmpty() ? List.of("") : options;
-        String selectedValue = selected != null && safeOptions.contains(selected) ? selected : safeOptions.getFirst();
-        dropdown.setItems(safeOptions, selectedValue);
     }
 
     private ToggleWidget toggleWidget(boolean value, Consumer<Boolean> onChange) {
@@ -2544,7 +2101,6 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
         ensureRequirements(node, "requirement");
         nodes().add(id, node);
         lastInspectorNode = "";
-        lastDynamicStructure = "";
         refreshJson();
         selectNode(id);
     }
@@ -2573,7 +2129,6 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
             }
         }
         lastInspectorNode = "";
-        lastDynamicStructure = "";
         refreshJson();
         selectNode("root");
     }
@@ -2612,17 +2167,14 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
         String currentInspectorNode = inspectorEditNodeId;
         String currentNodeIdText = pendingNodeIdText();
         String currentLastInspectorNode = lastInspectorNode;
-        String currentLastDynamicStructure = lastDynamicStructure;
         try {
             tree = replacement;
             lastInspectorNode = "";
-            lastDynamicStructure = "";
             applyInspectorSelection();
             restorePendingNodeIdText(currentInspectorNode, currentNodeIdText);
         } catch (RuntimeException | Error exception) {
             tree = currentTree;
             lastInspectorNode = currentLastInspectorNode;
-            lastDynamicStructure = currentLastDynamicStructure;
             throw exception;
         }
     }
@@ -2771,7 +2323,6 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
             selectedNode = nodes().has("root") || nodes().isEmpty() ? "root" : nodes().keySet().iterator().next();
         }
         lastInspectorNode = "";
-        lastDynamicStructure = "";
         refreshJson();
         applyInspectorSelection();
         restorePendingNodeIdText(currentInspectorNode, currentNodeIdText);
@@ -2818,31 +2369,6 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
             target.add("nodes", new JsonObject());
         }
         return target.getAsJsonObject("nodes");
-    }
-
-    private List<String> parentOptions() {
-        List<String> options = new ArrayList<>();
-        FlowManager manager = FlowManager.getInstance();
-        if (manager != null && serverId != null) {
-            for (Map.Entry<String, JsonObject> entry : manager.getJsonResourcesForServer(serverId, ReSyncResourceType.ADVANCEMENT_TREE).entrySet()) {
-                JsonObject resourceNodes = entry.getValue().has("nodes") && entry.getValue().get("nodes").isJsonObject() ? entry.getValue().getAsJsonObject("nodes") : new JsonObject();
-                for (String nodeId : resourceNodes.keySet()) {
-                    options.add(entry.getKey().equals(text(tree, "id")) ? nodeId : entry.getKey() + "/" + nodeId);
-                }
-            }
-        }
-        if (options.isEmpty()) {
-            options.addAll(nodes().keySet());
-        }
-        options.remove(selectedNode);
-        return options.stream().distinct().sorted(String.CASE_INSENSITIVE_ORDER).toList();
-    }
-
-    private List<String> parentChoices() {
-        List<String> options = new ArrayList<>();
-        options.add("root");
-        options.addAll(parentOptions());
-        return options.stream().distinct().sorted(String.CASE_INSENSITIVE_ORDER).toList();
     }
 
     private String parentValue(JsonObject node) {
@@ -2940,19 +2466,6 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
             return null;
         }
         return CompactBindingSupport.selectedFunction(serverId, functionId, shape);
-    }
-
-    private void updateTreeName(String value) {
-        if (syncingInspector || value.equals(text(tree, "displayName")) || treeDraft.defer(() -> updateTreeName(value))) {
-            return;
-        }
-        snapshot();
-        JsonObject saved = history.savedSnapshot();
-        if (value.isEmpty() && saved != null && !saved.has("displayName")) {
-            tree.remove("displayName");
-        } else {
-            tree.addProperty("displayName", value);
-        }
     }
 
     private void updateNodeProperty(String nodeId, boolean displayField, String key, JsonElement value, JsonElement implicit) {
@@ -3310,16 +2823,6 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
         removeIfEmpty(node, "rewards");
     }
 
-    private void updateRewardString(JsonObject node, String key, String value) {
-        JsonObject rewards = object(node, "rewards");
-        if (value == null || value.isBlank()) {
-            rewards.remove(key);
-            removeIfEmpty(node, "rewards");
-            return;
-        }
-        rewards.addProperty(key, value.trim());
-    }
-
     private void updateRewardNumber(JsonObject node, String key, String value) {
         JsonObject rewards = object(node, "rewards");
         if (value == null || value.isBlank()) {
@@ -3330,38 +2833,6 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
         try {
             rewards.addProperty(key, Integer.parseInt(value.trim()));
         } catch (NumberFormatException ignored) {
-        }
-    }
-
-    private String rewardType(JsonObject node) {
-        JsonObject rewards = optionalObject(node, "rewards");
-        if (!text(rewards, "experience").isBlank()) {
-            return "Experience";
-        }
-        if (rewards != null && rewards.has("loot")) {
-            return "Loot";
-        }
-        if (rewards != null && rewards.has("recipes")) {
-            return "Recipe";
-        }
-        return "None";
-    }
-
-    private void updateRewardType(JsonObject node, String value) {
-        if ("None".equals(value)) {
-            node.remove("rewards");
-            return;
-        }
-        JsonObject rewards = object(node, "rewards");
-        rewards.remove("experience");
-        rewards.remove("loot");
-        rewards.remove("recipes");
-        rewards.remove("function");
-        switch (value) {
-            case "Experience" -> rewards.addProperty("experience", 0);
-            case "Loot" -> rewards.add("loot", new JsonArray());
-            case "Recipe" -> rewards.add("recipes", new JsonArray());
-            default -> removeIfEmpty(node, "rewards");
         }
     }
 

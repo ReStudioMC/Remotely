@@ -89,6 +89,8 @@ public class WorldDesignerScreen extends StudioScreen implements DesktopWindowBe
     private final List<AnimatedWidget> groupWidgets = new ArrayList<>();
     private boolean showingGroups;
     private MountableButtonWidget worldSummary;
+    private final SquareButtonWidget saveWorldAction = new SquareButtonWidget.Builder().imagePath("save.png").hint("Save")
+        .accentType(ThemeManager.getAccent("nice")).entranceAnimation(false).onClick(this::requestStudioSave).build();
     private Setting savedGroups;
     private final Map<String, MountableButtonWidget> groupRows = new LinkedHashMap<>();
     private final VersionedEditorDraft<JsonObject> worldDraft;
@@ -446,7 +448,8 @@ public class WorldDesignerScreen extends StudioScreen implements DesktopWindowBe
 
     @Override
     public List<AnimatedWidget> getStudioHeaderButtons() {
-        return List.of();
+        saveWorldAction.setActive(detailForm != null);
+        return List.of(saveWorldAction);
     }
 
     @Override
@@ -739,11 +742,8 @@ public class WorldDesignerScreen extends StudioScreen implements DesktopWindowBe
         MountableButtonWidget generatorMetric = message("Generator", "", "resources.png");
 
         worldSummary = message(worldName, "", "earth.png");
-        SquareButtonWidget saveButton = new SquareButtonWidget.Builder().imagePath("save.png").hint("Save")
-            .accentType(ThemeManager.getAccent("nice")).entranceAnimation(false).onClick(this::saveCurrentWorld).build();
         actionsButton = new SquareButtonWidget.Builder().imagePath("ContextMenu.png").hint("World Actions")
             .entranceAnimation(false).onClick(this::showCurrentWorldActionsMenu).build();
-        worldSummary.addMountedWidget(saveButton);
         worldSummary.addMountedWidget(actionsButton);
         addWorldWidget(worldSummary);
         Setting overview = worldCard("Overview");

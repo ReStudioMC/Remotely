@@ -567,6 +567,8 @@ class GraphEditorInputRoutingBehaviorTest {
 
         private void installHeaderButtons() {
             createHeaderButtons();
+            header().replaceRightButtons(getStudioHeaderButtons());
+            header().build();
         }
 
         private ContextMenuWidget openMenu(int x, int y, Runnable action) {

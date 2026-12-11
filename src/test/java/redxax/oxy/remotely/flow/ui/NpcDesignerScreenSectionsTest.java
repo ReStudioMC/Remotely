@@ -28,18 +28,21 @@ class NpcDesignerScreenSectionsTest {
     }
 
     @Test
-    void showsNpcFieldsWithoutSectionHeadingsOrLegacySpawnFields() {
+    void groupsNpcFieldsAndKeepsActionsCollapsed() {
         JsonObject resource = new JsonObject();
         resource.addProperty("entityType", "player");
         resource.addProperty("ai", true);
         TestNpcDesigner designer = new TestNpcDesigner(new StudioScreen(), resource);
         try {
-            assertEquals(List.of(""), designer.sectionTitles());
-            assertEquals(designer.fields(), designer.sectionFields(""));
+            assertEquals(List.of("Appearance", "Behavior", "Links", "Interaction", "Lifecycle"), designer.sectionTitles());
+            assertEquals(List.of("Appearance"), designer.initiallyOpenSections());
+            assertEquals(List.of("links"), designer.sectionFields("Links"));
+            assertEquals(List.of("hooks.interactAction", "hooks.rightClickAction", "hooks.leftClickAction"), designer.sectionFields("Interaction"));
+            assertEquals(List.of("hooks.spawnAction", "hooks.deathAction", "hooks.despawnAction"), designer.sectionFields("Lifecycle"));
+            assertTrue(designer.sectionFields("Behavior").contains("hooks.damageAction"));
             assertTrue(designer.fields().containsAll(List.of("displayName", "nametag", "entityType", "skin.username", "gravity", "invulnerable", "followPlayer", "followRange", "links",
                 "hooks.spawnAction", "hooks.interactAction", "hooks.rightClickAction", "hooks.leftClickAction", "hooks.damageAction", "hooks.deathAction", "hooks.despawnAction")));
             assertFalse(designer.fields().stream().anyMatch(List.of("dialog", "tradeProfile", "lootTable")::contains));
-            assertFalse(designer.resourcePanelSummaryVisible());
             assertFalse(designer.fields().stream().anyMatch(field -> field.startsWith("spawnMode") || field.startsWith("location.")));
             designer.sanitizeLegacyResourceFields();
             assertFalse(resource.get("ai").getAsBoolean());
@@ -77,6 +80,10 @@ class NpcDesignerScreenSectionsTest {
 
         private List<String> sectionTitles() {
             return editorSections(fields()).stream().map(ResourcePanelSection::title).toList();
+        }
+
+        private List<String> initiallyOpenSections() {
+            return editorSections(fields()).stream().filter(ResourcePanelSection::initiallyOpen).map(ResourcePanelSection::title).toList();
         }
 
         private List<String> sectionFields(String title) {

@@ -66,6 +66,14 @@ public class TextTemplateDesignerScreen extends FocusedJsonResourceDesignerScree
     }
 
     @Override
+    protected List<ResourcePanelSection> editorSections(List<String> fields) {
+        return List.of(
+            new ResourcePanelSection("", List.of("kind")),
+            new ResourcePanelSection("Animation", fields.stream().filter(field -> !field.equals("kind")).toList(), true)
+        );
+    }
+
+    @Override
     protected boolean customDropdownField(String field) {
         return "kind".equals(field) || "mode".equals(field);
     }
@@ -187,15 +195,6 @@ public class TextTemplateDesignerScreen extends FocusedJsonResourceDesignerScree
                 resource.add("frames", frames);
             }
         }
-    }
-
-    @Override
-    protected String resourceSummary() {
-        return switch (jsonText("kind").toLowerCase(Locale.ROOT)) {
-            case "list" -> listValues().size() + " Values";
-            case "map" -> mapEntries().size() + " Entries";
-            default -> firstFilled(jsonText("text"), "Animation");
-        };
     }
 
     @Override

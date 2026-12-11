@@ -2,6 +2,7 @@ package redxax.oxy.remotely.ui.collaboration;
 
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
+import restudio.rescreen.ui.rescreen.PanelContent.Entry;
 import restudio.rescreen.ui.collaboration.CollaborationPresentation;
 import org.junit.jupiter.api.Test;
 import redxax.oxy.remotely.flow.ui.studio.ReSyncStudioPanelState;
@@ -309,8 +310,8 @@ class DesignerCollaborationAuthorityTest {
         AnimatedButton remoteWorld = button("World");
         ReSyncStudioPanelState.identify(sourceWorld, "resource-field:world");
         ReSyncStudioPanelState.identify(remoteWorld, "resource-field:world");
-        senderPanel.setWidgets(List.of(optional, sourceWorld));
-        receiverPanel.setWidgets(List.of(remoteWorld));
+        senderPanel.setContent(List.of(new Entry(optional), new Entry(sourceWorld)));
+        receiverPanel.setContent(List.of(new Entry(remoteWorld)));
 
         JsonArray path = CollaborationPresentation.path(sender, sourceWorld);
 
@@ -332,8 +333,8 @@ class DesignerCollaborationAuthorityTest {
         DropDownWidget<String> remote = dropdown();
         ReSyncStudioPanelState.identify(source, "resource-field:type");
         ReSyncStudioPanelState.identify(remote, "resource-field:type");
-        senderPanel.setWidgets(List.of(source));
-        receiverPanel.setWidgets(List.of(remote));
+        senderPanel.setContent(List.of(new Entry(source)));
+        receiverPanel.setContent(List.of(new Entry(remote)));
         source.onClick(source.getX() + 1, source.getY() + 1, 0);
 
         JsonObject states = CollaborationPresentation.widgetStates(sender);
@@ -359,8 +360,8 @@ class DesignerCollaborationAuthorityTest {
         TextInputWidget remoteInput = input();
         TitledRowWidget sourceWorld = row("World", sourceInput);
         TitledRowWidget remoteWorld = row("World", remoteInput);
-        senderPanel.setWidgets(List.of(row("Optional", input()), sourceWorld));
-        receiverPanel.setWidgets(List.of(remoteWorld));
+        senderPanel.setContent(List.of(new Entry(row("Optional", input())), new Entry(sourceWorld)));
+        receiverPanel.setContent(List.of(new Entry(remoteWorld)));
         sourceWorld.setFocused(true);
         sourceInput.setFocused(true);
 
@@ -493,8 +494,8 @@ class DesignerCollaborationAuthorityTest {
         showImmediately(receiverPanel);
         TextInputWidget source = input();
         TextInputWidget remote = input();
-        senderPanel.setWidgets(List.of(row("Name", source)));
-        receiverPanel.setWidgets(List.of(row("Name", remote)));
+        senderPanel.setContent(List.of(new Entry(row("Name", source))));
+        receiverPanel.setContent(List.of(new Entry(row("Name", remote))));
         source.setText("Selected Name");
         source.selectAll();
         source.setFocused(true);
@@ -519,8 +520,8 @@ class DesignerCollaborationAuthorityTest {
         TextInputWidget remoteInput = input();
         ReorderableWidget<RowWidget> source = reorderable(sourceInput);
         ReorderableWidget<RowWidget> remote = reorderable(remoteInput);
-        senderPanel.setWidgets(List.of(new TitledRowWidget.Builder().title("Paths").size(180, 34).addWidget(source).build()));
-        receiverPanel.setWidgets(List.of(new TitledRowWidget.Builder().title("Paths").size(180, 34).addWidget(remote).build()));
+        senderPanel.setContent(List.of(new Entry(new TitledRowWidget.Builder().title("Paths").size(180, 34).addWidget(source).build())));
+        receiverPanel.setContent(List.of(new Entry(new TitledRowWidget.Builder().title("Paths").size(180, 34).addWidget(remote).build())));
         sourceInput.setFocused(true);
 
         JsonArray path = CollaborationPresentation.path(sender, sourceInput);

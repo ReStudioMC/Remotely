@@ -10,6 +10,7 @@ import restudio.rescreen.theme.ThemeManager;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class LootTableDesignerScreenVaultTest {
@@ -29,6 +30,7 @@ class LootTableDesignerScreenVaultTest {
     @Test
     void vaultTriggerUsesModeSpecificKeysAndTargetSelector() {
         JsonObject resource = new JsonObject();
+        resource.addProperty("displayName", "Existing Loot");
         JsonObject trigger = new JsonObject();
         trigger.addProperty("event", "vault_open");
         trigger.addProperty("target", "normal");
@@ -41,11 +43,13 @@ class LootTableDesignerScreenVaultTest {
             assertEquals(List.of("normal", "ominous", "any"), designer.targetOptions());
             assertTrue(designer.targetIsDropdown());
             assertTrue(designer.fields().contains("trigger.tool"));
+            assertFalse(designer.fields().contains("displayName"));
 
             designer.selectTarget("ominous");
             assertEquals("minecraft:ominous_trial_key", designer.triggerTool());
             designer.selectTarget("any");
             assertEquals("", designer.triggerTool());
+            assertEquals("Existing Loot", resource.get("displayName").getAsString());
         } finally {
             designer.closed();
         }

@@ -120,7 +120,7 @@ class ContentDesignerRawInputBehaviorTest {
     @Test
     void contentPanelKeepsControlsAndScrollWhenItsStructureIsUnchanged() throws Exception {
         Screen host = new Screen();
-        host.resize(1000, 360);
+        host.resize(1000, 300);
         FlowGraph graph = CustomContentGraphAdapter.createContentGraph("panel-test", "item", "Panel Test");
         ContentDesignerScreen designer = new ContentDesignerScreen("panel-test", graph, host);
         ScreenBackedStudioView view = new ScreenBackedStudioView(host, designer);

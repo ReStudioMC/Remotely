@@ -5,9 +5,12 @@ import org.junit.jupiter.api.Test;
 import redxax.oxy.remotely.test.TestDrawContext;
 import restudio.rescreen.platform.IDrawContext;
 import restudio.rescreen.theme.ThemeManager;
+import restudio.rescreen.ui.rescreen.PanelContent.Entry;
 import restudio.rescreen.ui.core.Screen;
 import restudio.rescreen.ui.core.ScreenOverlayWidget;
 import restudio.rescreen.ui.widgets.AnimatedWidget;
+
+import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
@@ -25,7 +28,7 @@ class StudioScreenOverlayOwnershipTest {
         panel.sidePanel().animation(false);
         panel.show();
         ProbeOverlay overlay = new ProbeOverlay();
-        panel.mountWidget(overlay);
+        panel.setContent(List.of(new Entry(overlay)));
         panel.sidePanel().update();
 
         host.activate(panel, new ScreenBackedStudioView(host, new SharedPanelScreen()));

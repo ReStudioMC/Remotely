@@ -42,6 +42,7 @@ import restudio.rescreen.ui.core.Screen;
 import restudio.rescreen.ui.core.ScreenManager;
 import restudio.rescreen.ui.desktop.DesktopWindowBehaviorProvider;
 import restudio.rescreen.ui.rescreen.Container;
+import restudio.rescreen.ui.rescreen.PanelContent;
 import restudio.rescreen.ui.rescreen.SidePanel;
 import restudio.rescreen.ui.rescreen.layout.FreeLayout;
 import restudio.rescreen.ui.widgets.AnimatedWidget;
@@ -137,6 +138,10 @@ public class GuiDesignerScreen extends StudioScreen implements DesktopWindowBeha
         guiDraft.markMutation();
         if (oldId.equals(gui.getId())) {
             ReSyncResourceType.GUI.applyRename(gui, newId);
+            if (guiTitleInput != null && !guiTitleInput.isFocused()) {
+                guiTitleInput.setText(gui.getTitle());
+            }
+            refreshInspectorTitle();
         }
     }
 
@@ -167,7 +172,7 @@ public class GuiDesignerScreen extends StudioScreen implements DesktopWindowBeha
 
     private ToggleWidget placeToggle;
     private ToggleWidget extendInventoryToggle;
-    private final List<AnimatedWidget> inspectorDynamicWidgets = new ArrayList<>();
+    private PanelContent.Category inspectorFields;
     private boolean placeMode;
     private boolean draggingPlacement;
     private GuiElement dragResizeElement;
@@ -862,23 +867,22 @@ public class GuiDesignerScreen extends StudioScreen implements DesktopWindowBeha
     }
 
     private void buildInspectorPanel() {
-        if (inspectorPanel == null) {
+        if (inspectorStudioPanel == null) {
             return;
         }
-        Container container = inspectorPanel.container();
-        float scrollOffset = container.getScrollOffset();
-        ensureInspectorBase(container);
-        rebuildInspectorItemSection(container);
-        container.updateWidgetPositions();
-        container.setTargetScrollOffset(scrollOffset);
+        refreshInspectorTitle();
+        if (inspectorFields != null && selectedElement == lastInspectorElement) {
+            refreshInspectorItem();
+            return;
+        }
+        int rowWidth = inspectorRowWidth();
+        if (inspectorFields == null) {
+            inspectorFields = buildInspectorFields(rowWidth);
+        }
+        rebuildInspectorItemSection(rowWidth);
     }
 
-    private void ensureInspectorBase(Container container) {
-        if (guiTitleInput != null && guiRowsSelect != null && extendInventoryToggle != null) {
-            return;
-        }
-        inspectorDynamicWidgets.clear();
-        int rowWidth = inspectorRowWidth();
+    private PanelContent.Category buildInspectorFields(int rowWidth) {
         guiTitleInput = new TextInputWidget.Builder()
             .text(gui.getTitle() != null ? gui.getTitle() : "")
             .placeholder("Title")
@@ -886,8 +890,6 @@ public class GuiDesignerScreen extends StudioScreen implements DesktopWindowBeha
             .size(rowWidth, ReSyncStudioPanelState.FIELD_HEIGHT)
             .onChange(this::updateGuiTitle)
             .build();
-        disableEntrance(guiTitleInput);
-        container.addWidget(panelState.row("Title", guiTitleInput, rowWidth, guiPanelDescription("Title")));
 
         List<Integer> rowOptions = List.of(1, 2, 3, 4, 5, 6);
         guiRowsSelect = new DropDownWidget.Builder<>(rowOptions)
@@ -897,8 +899,6 @@ public class GuiDesignerScreen extends StudioScreen implements DesktopWindowBeha
             .onSelectionChanged(this::updateRows)
             .entranceAnimation(false)
             .build();
-        disableEntrance(guiRowsSelect);
-        container.addWidget(panelState.row("Rows", guiRowsSelect, rowWidth, guiPanelDescription("Rows")));
 
         extendInventoryToggle = new ToggleWidget.Builder()
             .label("Player Inventory")
@@ -907,29 +907,37 @@ public class GuiDesignerScreen extends StudioScreen implements DesktopWindowBeha
             .onChange(this::setExtendInventoryMode)
             .entranceAnimation(false)
             .build();
-        disableEntrance(extendInventoryToggle);
-        container.addWidget(panelState.row("Inventory", extendInventoryToggle, rowWidth, guiPanelDescription("Inventory")));
+        return new PanelContent.Category("Layout", List.of(
+            new PanelContent.Entry(panelState.row("Title", guiTitleInput, rowWidth, guiPanelDescription("Title"))),
+            new PanelContent.Entry(panelState.row("Rows", guiRowsSelect, rowWidth, guiPanelDescription("Rows"))),
+            new PanelContent.Entry(panelState.row("Inventory", extendInventoryToggle, rowWidth, guiPanelDescription("Inventory")))
+        ), true);
     }
 
-    private void rebuildInspectorItemSection(Container container) {
-        if (selectedElement == lastInspectorElement && !inspectorDynamicWidgets.isEmpty()) {
-            if (materialButton != null) {
-                refreshMaterialSelector();
-            }
-            if (flowSelector != null) {
-                refreshFlowSelector();
-            }
-            if (actionBinding != null) {
-                actionBinding.refresh();
-            }
-            if (guiSelector != null) {
-                refreshGuiSelector();
-            }
-            return;
+    private void refreshInspectorTitle() {
+        if (inspectorStudioPanel != null) {
+            String title = gui.getTitle();
+            titleStudioInspector(inspectorStudioPanel, title == null || title.isBlank() ? gui.getId() : title, ResourceIcons.forType(ReSyncResourceType.GUI.typeId()));
         }
+    }
+
+    private void refreshInspectorItem() {
+        if (materialButton != null) {
+            refreshMaterialSelector();
+        }
+        if (flowSelector != null) {
+            refreshFlowSelector();
+        }
+        if (actionBinding != null) {
+            actionBinding.refresh();
+        }
+        if (guiSelector != null) {
+            refreshGuiSelector();
+        }
+    }
+
+    private void rebuildInspectorItemSection(int rowWidth) {
         lastInspectorElement = selectedElement;
-        int dynamicStartIndex = Math.max(0, container.getWidgets().size() - inspectorDynamicWidgets.size());
-        inspectorDynamicWidgets.clear();
         materialButton = null;
         materialPopup = null;
         materialSelectorRevision = Long.MIN_VALUE;
@@ -940,14 +948,14 @@ public class GuiDesignerScreen extends StudioScreen implements DesktopWindowBeha
         commandInput = null;
         actionBinding = null;
 
-        int rowWidth = inspectorRowWidth();
         if (selectedElement == null) {
-            AnimatedButton hint = panelState.hint("Select Item", rowWidth);
-            insertInspectorDynamic(container, hint);
-            container.replaceWidgetsFromIndex(dynamicStartIndex, inspectorDynamicWidgets);
+            inspectorStudioPanel.setContent(List.of(inspectorFields,
+                new PanelContent.Category("Selected Item", List.of(), true, false),
+                new PanelContent.Entry(panelState.hint("Select Item", rowWidth))));
             return;
         }
 
+        List<PanelContent.Entry> rows = new ArrayList<>();
         GuiElement inspectedElement = selectedElement;
         Visual visual = ensureVisual(inspectedElement);
         if (!preserveInspectorActionMode) {
@@ -963,7 +971,7 @@ public class GuiDesignerScreen extends StudioScreen implements DesktopWindowBeha
             .build();
         disableEntrance(slotsInput);
         AnimatedWidget slotsRow = panelState.row("Slots", slotsInput, rowWidth, guiPanelDescription("Slots"));
-        insertInspectorDynamic(container, slotsRow);
+        rows.add(new PanelContent.Entry(slotsRow));
 
         TextInputWidget nameInput = new TextInputWidget.Builder()
             .text(visual.getName() != null ? visual.getName() : "")
@@ -977,7 +985,7 @@ public class GuiDesignerScreen extends StudioScreen implements DesktopWindowBeha
             .build();
         disableEntrance(nameInput);
         AnimatedWidget nameRow = panelState.row("Name", nameInput, rowWidth, guiPanelDescription("Name"));
-        insertInspectorDynamic(container, nameRow);
+        rows.add(new PanelContent.Entry(nameRow));
 
         materialButton = new IconButton.Builder()
             .label("")
@@ -988,9 +996,9 @@ public class GuiDesignerScreen extends StudioScreen implements DesktopWindowBeha
             .build();
         disableEntrance(materialButton);
         AnimatedWidget materialRow = panelState.row("Material", materialButton, rowWidth, guiPanelDescription("Material"));
-        insertInspectorDynamic(container, materialRow);
+        rows.add(new PanelContent.Entry(materialRow));
 
-        buildActionEditor(container, rowWidth);
+        rows.add(new PanelContent.Entry(buildActionEditor(rowWidth)));
 
         TextInputWidget modelInput = new TextInputWidget.Builder()
             .text(visual.getModelData() != null ? String.valueOf(visual.getModelData()) : "")
@@ -1001,7 +1009,7 @@ public class GuiDesignerScreen extends StudioScreen implements DesktopWindowBeha
             .build();
         disableEntrance(modelInput);
         AnimatedWidget modelRow = panelState.row("Model Data", modelInput, rowWidth, guiPanelDescription("Model Data"));
-        insertInspectorDynamic(container, modelRow);
+        rows.add(new PanelContent.Entry(modelRow));
 
         String loreText = visual.getLore() != null ? String.join("\n", visual.getLore()) : "";
         TextAreaWidget loreInput = new TextAreaWidget.Builder()
@@ -1013,7 +1021,7 @@ public class GuiDesignerScreen extends StudioScreen implements DesktopWindowBeha
         disableEntrance(loreInput);
         AnimatedWidget loreRow = panelState.row("Lore", loreInput, rowWidth, guiPanelDescription("Lore"));
         loreRow.setHeight(88);
-        insertInspectorDynamic(container, loreRow);
+        rows.add(new PanelContent.Entry(loreRow));
 
         AnimatedButton removeButton = new AnimatedButton.Builder()
             .label("Remove Item")
@@ -1023,8 +1031,9 @@ public class GuiDesignerScreen extends StudioScreen implements DesktopWindowBeha
             .onClick(() -> removeElement(selectedElement))
             .build();
         disableEntrance(removeButton);
-        insertInspectorDynamic(container, removeButton);
-        container.replaceWidgetsFromIndex(dynamicStartIndex, inspectorDynamicWidgets);
+        rows.add(new PanelContent.Entry(removeButton));
+        inspectorStudioPanel.setContent(List.of(inspectorFields,
+            new PanelContent.Category("Selected Item", rows, true)));
         if (materialButton != null) {
             refreshMaterialSelector();
         }
@@ -1041,7 +1050,7 @@ public class GuiDesignerScreen extends StudioScreen implements DesktopWindowBeha
         }
     }
 
-    private void buildActionEditor(Container container, int rowWidth) {
+    private AnimatedWidget buildActionEditor(int rowWidth) {
         actionBinding = new CompactBindingWidget.Builder(
             this,
             ACTION_MODE_OPTIONS,
@@ -1054,13 +1063,10 @@ public class GuiDesignerScreen extends StudioScreen implements DesktopWindowBeha
             this::openSelectedActionTarget
         )
             .createAction("Create New", () -> inspectorActionMode == GuiActionMode.FLOWS || inspectorActionMode == GuiActionMode.FUNCTIONS || inspectorActionMode == GuiActionMode.MENUS, this::createActionBindingTarget)
-            .animationKey("gui.action")
             .size(rowWidth, 18)
             .entranceAnimation(false)
             .build();
-        disableEntrance(actionBinding);
-        AnimatedWidget actionRow = panelState.row("Action", actionBinding, rowWidth, guiPanelDescription("Action"));
-        insertInspectorDynamic(container, actionRow);
+        return panelState.row("Action", actionBinding, rowWidth, guiPanelDescription("Action"));
     }
 
     private String actionBindingMode() {
@@ -1390,16 +1396,8 @@ public class GuiDesignerScreen extends StudioScreen implements DesktopWindowBeha
         };
     }
 
-    private void insertInspectorDynamic(Container container, AnimatedWidget widget) {
-        ReSyncStudioPanelState.disableEntrance(widget);
-        inspectorDynamicWidgets.add(widget);
-    }
-
     private int inspectorRowWidth() {
-        if (inspectorPanel == null) {
-            return Math.max(ReSyncStudioPanelState.MIN_ROW_WIDTH, ReSyncStudioPanelState.DEFAULT_WIDTH - panelState.padding() * 2);
-        }
-        return inspectorStudioPanel != null ? inspectorStudioPanel.rowWidth() : Math.max(ReSyncStudioPanelState.MIN_ROW_WIDTH, inspectorPanel.getDesiredWidth() - panelState.padding() * 2);
+        return inspectorStudioPanel != null ? inspectorStudioPanel.rowWidth() : panelState.rowWidth();
     }
 
     private List<String> materialOptions() {
@@ -1913,6 +1911,7 @@ public class GuiDesignerScreen extends StudioScreen implements DesktopWindowBeha
                 if (materialButton != null) {
                     materialButton.setAccent(ThemeManager.getAccent("danger"));
                     materialButton.setHint(diagnostic.message() + "\n" + diagnostic.remediation());
+                    inspectorStudioPanel.reveal(materialButton);
                 }
                 break;
             } catch (NumberFormatException ignored) {
@@ -2331,6 +2330,7 @@ public class GuiDesignerScreen extends StudioScreen implements DesktopWindowBeha
         }
         captureSnapshot();
         gui.setTitle(next.isEmpty() ? blankRepresentation(storedText(collaborationBaseline(), "title")) : next);
+        refreshInspectorTitle();
     }
 
     private void updateVisualName(GuiElement element, String name) {

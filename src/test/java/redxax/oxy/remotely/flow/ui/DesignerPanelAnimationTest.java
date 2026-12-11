@@ -61,16 +61,16 @@ class DesignerPanelAnimationTest {
             designer.init();
             SidePanel inspector = value(designer, "inspector", SidePanel.class);
             set(inspector, "animatedWidth", 0.0F);
-            updateLayout(designer, true);
+            updateDialogLayout(designer);
             int initialWidth = value(designer, "previewWidth", Integer.class);
             int initialY = value(designer, "previewY", Integer.class);
 
             set(inspector, "animatedWidth", 240.0F);
-            updateLayout(designer, false);
+            updateDialogLayout(designer);
             assertEquals(initialWidth - 240, value(designer, "previewWidth", Integer.class));
 
             designer.header().offset(0, designer.header().getOffsetY() == 0 ? -designer.header().headerSize : 0);
-            updateLayout(designer, false);
+            updateDialogLayout(designer);
             assertEquals(initialY, value(designer, "previewY", Integer.class));
         } finally {
             designer.removed();
@@ -149,6 +149,12 @@ class DesignerPanelAnimationTest {
         Method method = designer.getClass().getDeclaredMethod("updateLayout", boolean.class);
         method.setAccessible(true);
         method.invoke(designer, force);
+    }
+
+    private static void updateDialogLayout(DialogDesignerScreen designer) throws Exception {
+        Method method = DialogDesignerScreen.class.getDeclaredMethod("updateLayout");
+        method.setAccessible(true);
+        method.invoke(designer);
     }
 
     private static int invokeInt(Object target, String name) throws Exception {

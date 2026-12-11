@@ -52,8 +52,16 @@ public class MotdDesignerScreen extends FocusedJsonResourceDesignerScreen {
     }
 
     @Override
-    protected void appendResourcePanelWidgets(List<AnimatedWidget> widgets, int rowWidth) {
-        widgets.add(motdIconUploadRow(rowWidth));
+    protected List<ResourcePanelSection> editorSections(List<String> fields) {
+        return List.of(
+            new ResourcePanelSection("Message", List.of("motdText", "priority"), true),
+            new ResourcePanelSection("Player Count", fields.stream().filter(field -> !field.equals("motdText") && !field.equals("priority")).toList())
+        );
+    }
+
+    @Override
+    protected List<AnimatedWidget> extraResourcePanelWidgets(int rowWidth) {
+        return List.of(motdIconUploadRow(rowWidth));
     }
 
     @Override
@@ -115,11 +123,6 @@ public class MotdDesignerScreen extends FocusedJsonResourceDesignerScreen {
             resource.remove("onlinePlayers");
             resource.remove("maxPlayers");
         }
-    }
-
-    @Override
-    protected String resourceSummary() {
-        return firstFilled(jsonPathText("motdText"), "Server List");
     }
 
     @Override

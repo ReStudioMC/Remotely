@@ -51,6 +51,10 @@ public class ScreenBackedStudioView implements ReSyncStudioView, ReSyncCollabora
         return screen;
     }
 
+    void documentTitle(String title) {
+        if (screen instanceof StudioInfiniteScreen designer) designer.studioDocumentTitle(title);
+    }
+
     public boolean fullEditor() {
         return fullEditor;
     }
