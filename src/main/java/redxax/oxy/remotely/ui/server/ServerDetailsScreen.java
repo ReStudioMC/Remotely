@@ -2860,12 +2860,12 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
                 lifecycle.notifyStopRequested();
                 operationId = screenHost().activeOperationId(context.instance);
             }
-            if (operationId.isBlank()) operationId = screenHost().requestStop(context.instance);
-            screenHost().setState(context.instance, ServerScreenHost.ServerState.STOPPING);
             if (localTerminal) {
                 updateStartButton(context, info);
                 return;
             }
+            if (operationId.isBlank()) operationId = screenHost().requestStop(context.instance);
+            screenHost().setState(context.instance, ServerScreenHost.ServerState.STOPPING);
             Async<Void> operation = screenHost().stopServer(remotelyClient.getApiClient(), context.instance);
             String requestedOperationId = operationId;
             ServerScreenHost.ServerState priorState = state;
@@ -2963,10 +2963,14 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
                     stopping = true;
                     return;
                 }
-                if (!stopping || nextState != ServerScreenHost.ServerState.STOPPED && nextState != ServerScreenHost.ServerState.CRASHED) return;
-                screenHost().removeStateListener(context.instance, this);
-                restartListeners.remove(key);
-                screenHost().application().execute(() -> startInstance(context, info));
+                if (!stopping) return;
+                boolean stopped = nextState == ServerScreenHost.ServerState.STOPPED || nextState == ServerScreenHost.ServerState.CRASHED;
+                if (!stopped && nextState != ServerScreenHost.ServerState.RUNNING && nextState != ServerScreenHost.ServerState.STARTING) return;
+                screenHost().application().execute(() -> {
+                    if (!restartListeners.remove(key, this)) return;
+                    screenHost().removeStateListener(context.instance, this);
+                    if (stopped) startInstance(context, info);
+                });
             }
         };
         restartListeners.put(key, listener);
@@ -2979,12 +2983,12 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
             lifecycle.notifyStopRequested();
             operationId = screenHost().activeOperationId(context.instance);
         }
-        if (operationId.isBlank()) operationId = screenHost().requestStop(context.instance);
-        screenHost().setState(context.instance, ServerScreenHost.ServerState.STOPPING);
         if (localTerminal) {
             updateStartButton(context, info);
             return;
         }
+        if (operationId.isBlank()) operationId = screenHost().requestStop(context.instance);
+        screenHost().setState(context.instance, ServerScreenHost.ServerState.STOPPING);
         String requestedOperationId = operationId;
         screenHost().stopServer(remotelyClient.getApiClient(), context.instance).whenComplete((ignored, failure) -> {
             screenHost().application().execute(() -> {
@@ -3218,10 +3222,13 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         String requestedOperationId = operationId;
         screenHost().killServer(remotelyClient.getApiClient(), context.instance).whenComplete((ignored, failure) ->
                 screenHost().application().execute(() -> {
-                    if (failure != null && currentLifecycleOperation(context, info, requestedOperationId)) {
+                    boolean local = screenHost().isLocal(context.instance);
+                    if (failure != null && (local ? isServerContextAvailable(context, info) : currentLifecycleOperation(context, info, requestedOperationId))) {
                         clearKillConfirmation(context.instance);
-                        screenHost().restoreRunning(context.instance, requestedOperationId, message(failure));
-                        screenHost().setState(context.instance, ServerScreenHost.ServerState.RUNNING);
+                        if (!local) {
+                            screenHost().restoreRunning(context.instance, requestedOperationId, message(failure));
+                            screenHost().setState(context.instance, ServerScreenHost.ServerState.RUNNING);
+                        }
                         screenHost().application().notify("Server Kill Failed", message(failure), ReSyncNotificationLevel.ERROR, failure);
                     }
                     updateStartButton(context, info);
@@ -3544,26 +3551,22 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
     private void proceedWithServerStart(TabContext context, TerminalSession info){
         if (context == null || context.instance == null) return;
         if (!canContinueServerStart(context, info)) return;
-        ServerModels.ClientServerView server = screenHost().serverView(context.instance);
         TerminalWidget terminal = info == null ? null : info.getTerminalWidget();
-        if (screenHost().isLocal(context.instance) && info != null && server != null) {
-            terminal = recreateLocalTerminal(context, info, server);
-        }
         ServerTerminalLifecycle lifecycle = terminal instanceof ServerTerminalLifecycle value ? value : null;
         if (!screenHost().isLocal(context.instance)) screenHost().prepareTerminalStart(terminal);
         String operationId = screenHost().activeOperationId(context.instance);
         if (lifecycle != null) {
             lifecycle.notifyStartRequested();
+            if (screenHost().isLocal(context.instance)) {
+                updateStartButton(context, info);
+                return;
+            }
             String activeOperationId = screenHost().activeOperationId(context.instance);
             if (activeOperationId != null && !activeOperationId.isBlank()) operationId = activeOperationId;
         }
         if (operationId.isBlank()) operationId = screenHost().requestStart(context.instance);
         screenHost().setState(context.instance, ServerScreenHost.ServerState.STARTING);
         String requestedOperationId = operationId;
-        if (screenHost().isLocal(context.instance) && terminal != null) {
-            updateStartButton(context, info);
-            return;
-        }
         screenHost().startServer(remotelyClient.getApiClient(), context.instance).whenComplete((ignored, failure) ->
                 screenHost().application().execute(() -> {
                     if (failure != null && currentLifecycleOperation(context, info, requestedOperationId)) {
@@ -3575,12 +3578,6 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
                     }
                     updateStartButton(context, info);
                 }));
-    }
-
-    private TerminalWidget recreateLocalTerminal(TabContext context, TerminalSession info, ServerModels.ClientServerView server) {
-        TerminalWidget terminal = info.getTerminalWidget();
-        if (terminal != null && info.current()) terminal.stopProcess();
-        return terminal;
     }
 
     private Object ensureSidecar(){

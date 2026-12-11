@@ -2149,6 +2149,15 @@ public final class DesktopServerHost implements ServerScreenHost {
     @Override
     public Async<Void> killServer(RemotelyServerApi api, Object value) {
         Instance instance = instance(value);
+        if (instance != null && isLocalInstance(instance)) {
+            String operationId = LifecycleManager.activeOperationId(instance);
+            if (LifecycleManager.isActiveOperation(instance, operationId, InstanceOperation.Type.STOP)) {
+                return JvmAsyncBridge.fromFuture(CompletableFuture.runAsync(() -> {
+                    try { LocalServerControllerClient.kill(instance, operationId); }
+                    catch (IOException failure) { throw new CompletionException(failure); }
+                }, Executors.IO));
+            }
+        }
         return instance == null ? ServerScreenHost.super.killServer(api, value) : DesktopServerUiCapabilities.desktop().setPower(instance, "kill");
     }
 

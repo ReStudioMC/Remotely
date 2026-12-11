@@ -669,7 +669,7 @@ public class ServerTerminal extends TerminalWidget implements ServerTerminalLife
         broadcastNotice("Stop Requested...");
         broadcastNotice("Waiting For Shutdown...");
         state = "stopping";
-        setObservedState(ServerScreenHost.ServerState.STOPPING);
+        if (!platform.replacesStatusPolling()) setObservedState(ServerScreenHost.ServerState.STOPPING);
         platform.stopRequested(this);
     }
 
@@ -686,7 +686,7 @@ public class ServerTerminal extends TerminalWidget implements ServerTerminalLife
 
     private void onTerminalOutput(String message) {
         if (!current()) return;
-        if (!platform.followsServerState()) return;
+        if (!platform.followsServerState() || platform.replacesStatusPolling()) return;
         if (message == null || !message.contains("Server is offline.")) return;
         if (desiredPower == DesiredPower.STOPPED || explicitDisconnect) {
             forceStoppedView = true;
@@ -877,7 +877,7 @@ public class ServerTerminal extends TerminalWidget implements ServerTerminalLife
             return;
         }
         if ("offline".equals(normalized) || "stopped".equals(normalized) || "crashed".equals(normalized)) {
-            desiredPower = "crashed".equals(normalized) && host.terminalRestartsOnCrash(api, server)
+            desiredPower = "crashed".equals(normalized) && !platform.replacesStatusPolling() && host.terminalRestartsOnCrash(api, server)
                     ? DesiredPower.RUNNING : DesiredPower.STOPPED;
             explicitDisconnect = desiredPower == DesiredPower.STOPPED;
             forceStoppedView = explicitDisconnect;

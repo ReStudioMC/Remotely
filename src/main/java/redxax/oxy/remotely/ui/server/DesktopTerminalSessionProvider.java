@@ -30,7 +30,8 @@ public final class DesktopTerminalSessionProvider implements TerminalSessionProv
         if (isLocal()) {
             TerminalSession session = TerminalProcessManager.openServerSession(instance, resolved, serverProcess);
             if (session == null) {
-                throw new IllegalStateException(serverProcess ? "Server Process Could Not Start" : "Server Process Is Not Running");
+                if (!serverProcess) throw new TerminalSessionProvider.Pending();
+                throw new IllegalStateException("Server Process Could Not Start");
             }
             return session;
         }
