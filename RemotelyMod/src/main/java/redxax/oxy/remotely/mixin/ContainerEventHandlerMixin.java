@@ -143,10 +143,10 @@ public interface ContainerEventHandlerMixin {
         }
         //#if MC < 1.21.6
         //$$ double sf = RematrixScale.managerInputScale(Minecraft.getInstance());
-        ScreenManager manager = ScreenManager.getInstance();
-        if (manager.mouseScrolledPinnedInGame(ReInputEventFactory.scrollEvent(this, manager.getDesktopWindowsOverlay(), mouseX * sf, mouseY * sf, horizontalAmount, verticalAmount, remotely$currentModifiers()))) {
-            cir.setReturnValue(true);
-        }
+        //$$ ScreenManager manager = ScreenManager.getInstance();
+        //$$ if (manager.mouseScrolledPinnedInGame(ReInputEventFactory.scrollEvent(this, manager.getDesktopWindowsOverlay(), mouseX * sf, mouseY * sf, horizontalAmount, verticalAmount, remotely$currentModifiers()))) {
+        //$$     cir.setReturnValue(true);
+        //$$ }
         //#endif
     }
     //#else
