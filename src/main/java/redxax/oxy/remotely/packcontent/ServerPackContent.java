@@ -114,6 +114,7 @@ public final class ServerPackContent implements MinecraftRenderScope {
     private long providerRevision = Long.MIN_VALUE;
     private long baseRevision = Long.MIN_VALUE;
     private long revision = 1;
+    private long assetRevision = 1;
     private long contentRevision = 1;
     private long generation = 1;
     private long residentBytes;
@@ -164,6 +165,19 @@ public final class ServerPackContent implements MinecraftRenderScope {
         return new Lease(scope);
     }
 
+    static void refreshAll() {
+        List<ServerPackContent> scopes;
+        synchronized (OWNERS) {
+            scopes = OWNERS.values().stream().flatMap(servers -> servers.values().stream()).toList();
+        }
+        scopes.forEach(ServerPackContent::requestRefresh);
+        FrameSchedule.request();
+    }
+
+    private synchronized void requestRefresh() {
+        providerRevision = Long.MIN_VALUE;
+    }
+
     public static final class Lease implements AutoCloseable {
         private ServerPackContent scope;
         private Lease(ServerPackContent scope) { this.scope = scope; }
@@ -172,7 +186,7 @@ public final class ServerPackContent implements MinecraftRenderScope {
             ServerPackContent current;
             synchronized (this) { current = scope; }
             if (current == null) return;
-            synchronized (current) { current.providerRevision = Long.MIN_VALUE; }
+            current.requestRefresh();
             current.refresh();
         }
         @Override public void close() {
@@ -321,6 +335,8 @@ public final class ServerPackContent implements MinecraftRenderScope {
                 fontPixels = 0;
                 fontRevision++;
                 fontNames = null;
+                contentRevision++;
+                assetRevision++;
             }
             connection = next;
             catalogRevision = catalog;
@@ -331,7 +347,6 @@ public final class ServerPackContent implements MinecraftRenderScope {
             projections.clear();
             textures.clear();
             texts.clear();
-            if (assetsChanged) contentRevision++;
             revision++;
             if (!packChanged) return;
             generation++;
@@ -421,7 +436,7 @@ public final class ServerPackContent implements MinecraftRenderScope {
                 if (closed || generation != ticket) return;
                 sources = List.copyOf(found);
                 discovering = false;
-                revision++;
+                advanceAssetReadiness();
             }
             drain();
             for (PackSources.Entry entry : providers.providers()) dispatch(() -> {
@@ -690,7 +705,7 @@ public final class ServerPackContent implements MinecraftRenderScope {
                 if (closed || generation != ticket) return;
                 loading--;
                 settled.add(path);
-                revision++;
+                advanceAssetReadiness();
                 if (asset != null && residentBytes + asset.value.size() <= MAX_RESIDENT_BYTES) {
                     admitted.put(path, asset);
                     residentBytes += asset.value.size();
@@ -709,6 +724,7 @@ public final class ServerPackContent implements MinecraftRenderScope {
             asset.imageRequested = true;
             if (residentImageCost + stagingImageCost + asset.imageCost() > MAX_IMAGE_COST) {
                 asset.imageSettled = true;
+                advanceAssetReadiness();
                 diagnose(ticket, "", path, new IllegalStateException("Pack Images Exceeded The Preview Budget"));
                 return;
             }
@@ -745,7 +761,7 @@ public final class ServerPackContent implements MinecraftRenderScope {
                 Asset asset = load.asset;
                 if (closed || generation != ticket || admitted.get(path) != asset) return;
                 asset.imageSettled = true;
-                revision++;
+                advanceAssetReadiness();
                 if (image != null) {
                     Identifier id = Identifier.generatedImage("server-pack", imageOwner + "/" + ticket + "/" + path);
                     try {
@@ -797,7 +813,7 @@ public final class ServerPackContent implements MinecraftRenderScope {
             fontBytes = 0;
             residentImageCost = 0;
             cancelled = retireImageLoads();
-            revision++;
+            advanceAssetReadiness();
         }
         cancelled.forEach(Async::cancel);
     }
@@ -880,12 +896,17 @@ public final class ServerPackContent implements MinecraftRenderScope {
             requested.clear();
             issue = message;
             if (diagnostics.size() < 32) diagnostics.add(new PackContentDiagnostic("", workspace.asString(), failureMessage(failure)));
-            revision++;
+            advanceAssetReadiness();
         }
         ReLog.logger(LogTypes.FILESYSTEM).source(LogSource.server(serverId, serverId)).component(ServerPackContent.class)
             .with("path", workspace.asString()).warn("Pack Assets Could Not Load", failure);
         cancelled.forEach(Async::cancel);
         ScreenManager.getInstance().execute(() -> host.application().notify("Pack Assets Unavailable", issue(), ReSyncNotificationLevel.WARN));
+    }
+
+    private void advanceAssetReadiness() {
+        assetRevision++;
+        revision++;
     }
 
     private static boolean validPath(String path) {
@@ -1008,8 +1029,14 @@ public final class ServerPackContent implements MinecraftRenderScope {
         }
         @Override public long contentRevision() { return ServerPackContent.this.contentRevision(); }
         @Override public long revision() {
-            long content = ServerPackContent.this.revision();
-            return content * 31 + (base == null ? 0 : base.revision());
+            refresh();
+            long readiness;
+            MinecraftGameAssets fallback;
+            synchronized (ServerPackContent.this) {
+                readiness = assetRevision;
+                fallback = base;
+            }
+            return readiness * 31 + (fallback == null ? 0 : fallback.revision());
         }
         @Override public byte[] readBytes(MinecraftAssetReference reference) throws IOException {
             return read(reference, false);

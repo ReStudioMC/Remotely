@@ -7760,7 +7760,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             widget.refreshOptionCatalog(sourceId);
         }
         refreshItemComponentEditorCatalog();
-        refreshStudioCatalogDocuments(sourceId);
+        refreshStudioCatalogDocuments();
     }
 
     private void onWorldSnapshotRefreshed() {

@@ -61,6 +61,7 @@ public final class RemotelyPackContentIntegration {
     }
 
     public static Async<Integer> refreshAllInstances() {
+        ServerPackContent.refreshAll();
         List<Instance> instances = knownInstances();
         List<Async<Void>> refreshes = new ArrayList<>();
         for (Instance instance : instances) {
