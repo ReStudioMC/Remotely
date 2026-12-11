@@ -1861,18 +1861,6 @@ public class ContentDesignerScreen extends GraphEditorScreen implements StudioSe
         return left;
     }
 
-    @Override
-    protected int viewportFitWidth() {
-        int fitWidth = super.viewportFitWidth();
-        if (attributePanel != null && attributePanel.isLeftAnchored()) {
-            fitWidth -= attributePanel.layoutWidth(8);
-        }
-        if (contentPanel != null) {
-            fitWidth -= contentPanel.layoutWidth(8);
-        }
-        return Math.max(1, fitWidth);
-    }
-
     private void addLogicRows(Container container, String type, int rowWidth) {
         MountableButtonWidget selectedRow = new MountableButtonWidget.Builder(eventTitle(selectedBranch))
             .description(actionSummary(selectedBranch))
