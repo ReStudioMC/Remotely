@@ -54,6 +54,7 @@ import restudio.rebase.collaboration.ServerCollaborationClient;
 import restudio.rebase.collaboration.ControllerCollaborationOwner;
 import restudio.rebase.collaboration.LoadingCollaborationOwner;
 import restudio.rebase.controller.ControllerAssociation;
+import restudio.rebase.controller.ControllerFeature;
 import restudio.rebase.controller.ControllerProducts;
 import restudio.rebase.controller.ControllerProjection;
 import restudio.rebase.controller.ControllerLocalWorkspace;
@@ -729,11 +730,13 @@ public final class DesktopServerHost implements ServerScreenHost {
         ControllerUiAccess access = backend == null ? null : backend.getFeature(ControllerUiAccess.class).orElse(null);
         try {
             watchControllerOwner(instance, access);
-            if (composition != null && access != null && instance.isServer() && access.owner("collaboration") != ControllerOwner.CLIENT) {
+            if (composition != null && access != null && instance.isServer()) {
+                ControllerOwner owner = collaborationOwner(access);
+                if (owner == null || owner == ControllerOwner.CLIENT) return;
                 ControllerAssociation association = access.binding().association();
                 if (association.state() == ControllerAssociation.State.LINKED && association.ownerId().equals(composition.accountSubject().get())) controllerOwner(instance, access, composition);
             }
-        } catch (ControllerProjection.Unavailable reconnecting) {
+        } catch (ControllerProjection.Unavailable | ControllerProjection.WorkspaceUnavailable reconnecting) {
             return;
         } catch (RuntimeException failure) {
             ReLog.logger(LogTypes.APPLICATION).component(DesktopServerHost.class).warn("Collaboration View Refresh Failed", failure);
@@ -785,8 +788,14 @@ public final class DesktopServerHost implements ServerScreenHost {
         if (source.isBlank()) return ServerCollaborationSettingsProvider.unavailable();
         ServerBackend backend = instance.currentBackend();
         ControllerUiAccess access = backend == null ? null : backend.getFeature(ControllerUiAccess.class).orElse(null);
-        if (access != null && access.owner("collaboration") != ControllerOwner.CLIENT) {
-            return controllerOwner(instance, access, composition);
+        if (access != null) {
+            try {
+                ControllerOwner owner = collaborationOwner(access);
+                if (owner == null) return ServerCollaborationSettingsProvider.unavailable("This Controller Does Not Support Collaboration");
+                if (owner != ControllerOwner.CLIENT) return controllerOwner(instance, access, composition);
+            } catch (ControllerProjection.Unavailable | ControllerProjection.WorkspaceUnavailable reconnecting) {
+                return ServerCollaborationSettingsProvider.unavailable("The Controller Connection Is Not Ready");
+            }
         }
         if (isSshInstance(instance)) return ServerCollaborationSettingsProvider.unavailable("Connect This Server To Its Controller First");
         LocalSharing waiting;
@@ -877,7 +886,9 @@ public final class DesktopServerHost implements ServerScreenHost {
         if (backend == null) return;
         ControllerUiAccess access = backend.getFeature(ControllerUiAccess.class).orElse(null);
         try {
-            if (access != null && access.owner("collaboration") != ControllerOwner.CLIENT) {
+            ControllerOwner owner = access == null ? ControllerOwner.CLIENT : collaborationOwner(access);
+            if (owner == null) return;
+            if (owner != ControllerOwner.CLIENT) {
                 ControllerBinding binding = access.binding();
                 ControllerAssociation association = binding.association();
                 if (association.state() != ControllerAssociation.State.LINKED || !association.ownerId().equals(composition.accountSubject().get())) return;
@@ -889,13 +900,20 @@ public final class DesktopServerHost implements ServerScreenHost {
                 controllerOwner(selected, access, composition);
                 return;
             }
-        } catch (ControllerProjection.Unavailable reconnecting) {
+        } catch (ControllerProjection.Unavailable | ControllerProjection.WorkspaceUnavailable reconnecting) {
             return;
         }
         if (isSshInstance(selected)) return;
         if (composition.resourceId(source).isBlank()) return;
         composition.owner(source, selected);
         if (composition.runtime() == null || composition.runtime().collaboration(composition.resourceId(source)) == null) waitingCollaboration(composition, selected, source);
+    }
+
+    private static ControllerOwner collaborationOwner(ControllerUiAccess access) {
+        for (ControllerFeature feature : access.features()) {
+            if ("collaboration".equals(feature.id())) return feature.owner();
+        }
+        return null;
     }
 
     private ServerCollaborationSettingsProvider waitingCollaboration(CollaborationComposition composition, Instance instance, String source) {
