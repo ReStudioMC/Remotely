@@ -513,11 +513,16 @@ public class GuiDesignerScreen extends StudioScreen implements DesktopWindowBeha
     }
 
     @Override
+    public Kind minecraftPreviewBackground() {
+        return forceSuperScreen ? Kind.CONTAINER : null;
+    }
+
+    @Override
     public void renderBackground(IDrawContext context, int mouseX, int mouseY, float delta) {
-        if (forceSuperScreen) {
-            MinecraftScreenDarkening.renderContainer(context, width, height);
-        } else {
+        if (!forceSuperScreen) {
             super.renderBackground(context, mouseX, mouseY, delta);
+        } else if (!client.runtime().hasMinecraftPanoramaBackground()) {
+            MinecraftScreenDarkening.renderContainer(context, width, height);
         }
         renderGuiPreview(context);
     }

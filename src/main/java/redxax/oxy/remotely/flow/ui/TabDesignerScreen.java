@@ -414,6 +414,11 @@ public class TabDesignerScreen extends StudioScreen implements DesktopWindowBeha
     }
 
     @Override
+    public Kind minecraftPreviewBackground() {
+        return forceSuperScreen ? Kind.HUD : null;
+    }
+
+    @Override
     public void renderBackground(IDrawContext context, int mouseX, int mouseY, float delta) {
         if (!forceSuperScreen) {
             super.renderBackground(context, mouseX, mouseY, delta);

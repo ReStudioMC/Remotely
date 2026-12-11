@@ -40,6 +40,7 @@ import redxax.oxy.remotely.flow.ui.DialogDesignerScreen;
 import redxax.oxy.remotely.flow.ui.GraphEditorScreen;
 import redxax.oxy.remotely.flow.ui.GuiDesignerScreen;
 import redxax.oxy.remotely.flow.ui.ManagedResourceDesignerScreen;
+import redxax.oxy.remotely.flow.ui.MinecraftPreviewBackground;
 import redxax.oxy.remotely.flow.ui.ResourceDesigners;
 import redxax.oxy.remotely.flow.ui.ResourceIcons;
 import restudio.resync.flow.identity.ServerResourceLocator;
@@ -122,7 +123,7 @@ import java.util.stream.Collectors;
 import static restudio.rescreen.config.Config.deltaTime;
 import static restudio.rescreen.render.TextRenderer.tr;
 
-public class StudioScreen extends StudioInfiniteScreen {
+public class StudioScreen extends StudioInfiniteScreen implements MinecraftPreviewBackground {
     private static final BrowserWork.Executor STUDIO_RESOURCE_OPENS = BrowserWork.executor();
     private final PaintFragment studioOverlayPaint = new PaintFragment();
     private final PaintFragment studioLivePaint = new PaintFragment();
@@ -3093,6 +3094,15 @@ public class StudioScreen extends StudioInfiniteScreen {
 
     protected ReSyncStudioView activeStudioView() {
         return studioMode && activeStudioDocument != null ? activeStudioDocument.view() : null;
+    }
+
+    @Override
+    public Kind minecraftPreviewBackground() {
+        if (shouldForceSuperScreen() && activeStudioView() instanceof ScreenBackedStudioView view && view.fullEditor()
+            && view.screen() instanceof MinecraftPreviewBackground preview) {
+            return preview.minecraftPreviewBackground();
+        }
+        return null;
     }
 
     protected Screen activeStudioViewScreen() {

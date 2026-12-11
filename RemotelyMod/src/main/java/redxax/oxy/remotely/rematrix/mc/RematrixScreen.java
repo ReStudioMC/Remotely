@@ -20,6 +20,8 @@ import net.minecraft.client.input.MouseButtonEvent;
 //#endif
 import net.minecraft.network.chat.Component;
 import redxax.oxy.remotely.adapters.MinecraftDrawContextAdapter;
+import redxax.oxy.remotely.flow.ui.MinecraftPreviewBackground;
+import redxax.oxy.remotely.flow.ui.MinecraftPreviewBackground.Kind;
 import redxax.oxy.remotely.host.MinecraftMouseInput;
 import restudio.rescreen.config.Config;
 import restudio.rescreen.Main;
@@ -100,7 +102,35 @@ public class RematrixScreen extends Screen {
         sm.filesDropped(new ReDropEvent(this, libScreen, System.nanoTime(), sm.inputState().modifiers(), paths));
     }
 
+    private Kind previewBackground() {
+        return Minecraft.getInstance().level != null && sm.getCurrentScreen() instanceof MinecraftPreviewBackground preview
+                ? preview.minecraftPreviewBackground() : null;
+    }
+
     //#if MC >= 26.1
+    @Override
+    //#if MC26_4 >= 5
+    //$$ public void extractBackground(GuiGraphicsExtractor graphics) {
+    //#else
+    public void extractBackground(GuiGraphicsExtractor graphics, int mouseX, int mouseY, float tickDelta) {
+    //#endif
+        Kind preview = previewBackground();
+        if (preview == Kind.CONTAINER) extractTransparentBackground(graphics);
+        else if (preview != Kind.HUD) {
+            //#if MC26_4 >= 5
+            //$$ super.extractBackground(graphics);
+            //#else
+            super.extractBackground(graphics, mouseX, mouseY, tickDelta);
+            //#endif
+            return;
+        }
+        //#if MC >= 26.2
+        minecraft.gui.hud.extractDeferredSubtitles();
+        //#else
+        //$$ minecraft.gui.extractDeferredSubtitles();
+        //#endif
+    }
+
     @Override
     //#if MC26_4 >= 5
     //$$ public void extractRenderState(GuiGraphicsExtractor guiGraphics) {
@@ -148,14 +178,21 @@ public class RematrixScreen extends Screen {
     //#if MC >= 1.20.6
     //$$ @Override
     //$$ public void renderBackground(GuiGraphics guiGraphics, int mouseX, int mouseY, float tickDelta) {
-    //$$     if (Minecraft.getInstance().level == null) {
+    //$$     Kind preview = previewBackground();
+    //$$     if (preview == Kind.CONTAINER) renderTransparentBackground(guiGraphics);
+    //$$     else if (preview != Kind.HUD && (preview != null || Minecraft.getInstance().level == null)) {
     //$$         super.renderBackground(guiGraphics, mouseX, mouseY, tickDelta);
+    //$$         return;
     //$$     }
+    //#if MC >= 1.21.9
+    //$$     if (preview != null) minecraft.gui.renderDeferredSubtitles();
+    //#endif
     //$$ }
     //#else
     //$$ @Override
     //$$ public void renderBackground(GuiGraphics guiGraphics) {
-    //$$     if (Minecraft.getInstance().level == null) {
+    //$$     Kind preview = previewBackground();
+    //$$     if (preview != Kind.HUD && (preview != null || Minecraft.getInstance().level == null)) {
     //$$         super.renderBackground(guiGraphics);
     //$$     }
     //$$ }

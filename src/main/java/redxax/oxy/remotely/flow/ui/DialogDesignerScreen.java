@@ -405,11 +405,16 @@ public class DialogDesignerScreen extends StudioScreen implements DesktopWindowB
     }
 
     @Override
+    public Kind minecraftPreviewBackground() {
+        return forceSuperScreen ? Kind.DIALOG : null;
+    }
+
+    @Override
     public void renderBackground(IDrawContext context, int mouseX, int mouseY, float delta) {
-        if (forceSuperScreen) {
-            MinecraftScreenDarkening.renderLight(context, width, height);
-        } else {
+        if (!forceSuperScreen) {
             super.renderBackground(context, mouseX, mouseY, delta);
+        } else if (!client.runtime().hasMinecraftPanoramaBackground()) {
+            MinecraftScreenDarkening.renderLight(context, width, height);
         }
         drawPreview(context, mouseX, mouseY);
     }

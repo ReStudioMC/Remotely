@@ -590,11 +590,16 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
     }
 
     @Override
+    public Kind minecraftPreviewBackground() {
+        return forceSuperScreen ? Kind.ADVANCEMENTS : null;
+    }
+
+    @Override
     public void renderBackground(IDrawContext context, int mouseX, int mouseY, float delta) {
-        if (forceSuperScreen) {
-            MinecraftScreenDarkening.renderLight(context, width, height);
-        } else {
+        if (!forceSuperScreen) {
             super.renderBackground(context, mouseX, mouseY, delta);
+        } else if (!client.runtime().hasMinecraftPanoramaBackground()) {
+            MinecraftScreenDarkening.renderLight(context, width, height);
         }
         int windowX = advancementWindowX();
         int windowY = advancementWindowY();
