@@ -1276,11 +1276,19 @@ final class AgentTranscript extends AnimatedWidget implements WidgetComposite, W
                 ContextMenuWidget.Builder menu = new ContextMenuWidget.Builder(screen).addItem("Copy", () -> {
                     if (current(owner, stamp)) ClipboardUtils.setClipboard(copied);
                 }, "Copy Message");
-                for (int index = 0; index < blocks.size(); index++) {
-                    String block = blocks.get(index);
-                    menu.addItem(blocks.size() == 1 ? "Copy Code" : "Copy Code " + (index + 1), () -> {
-                        if (current(owner, stamp)) ClipboardUtils.setClipboard(block);
+                if (blocks.size() == 1) {
+                    menu.addItem("Copy Code", () -> {
+                        if (current(owner, stamp)) ClipboardUtils.setClipboard(blocks.getFirst());
                     }, "Copy Code");
+                } else if (!blocks.isEmpty()) {
+                    menu.addSubmenu("Copy Code", "copy.png", code -> {
+                        for (int index = 0; index < blocks.size(); index++) {
+                            String block = blocks.get(index);
+                            code.addItem("Code Block " + (index + 1), () -> {
+                                if (current(owner, stamp)) ClipboardUtils.setClipboard(block);
+                            }, "Copy Code");
+                        }
+                    }, "Choose A Code Block To Copy");
                 }
                 screen.showContextMenu(event.x(), event.y(), menu);
                 return true;

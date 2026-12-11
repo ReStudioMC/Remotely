@@ -613,16 +613,18 @@ public class WorldDesignerScreen extends StudioScreen implements DesktopWindowBe
             .addIconItem("World Map", "map.png", () -> manager.openWorldMap(serverId, null, worldName), "")
             .addIconItem("Inventory Groups", "resources.png", this::showInventoryGroupsPopup, "")
             .addIconItem("World History", "history.png", () -> manager.requestWorldAuditSnapshot(serverId), "")
-            .addIconItem(loaded ? "Unload World" : "Load World", loaded ? "hide.png" : "add.png", () -> {
-                if (loaded) {
-                    showWorldUnloadPopup(worldName);
-                } else {
-                    manager.loadWorld(serverId, worldName);
-                }
-            }, "")
-            .addIconItem("Clone World", "copy.png", () -> showCloneWorldPopup(worldName), "")
-            .addIconItem("Purge Entities", "delete.png", () -> showWorldPurgePopup(worldName), "", ThemeManager.getAccent("calm"))
-            .addIconItem("Delete World", "delete.png", () -> WorldResourceCreator.showDeletePopup(this, serverId, worldName, this::refreshDetails), "", ThemeManager.getAccent("danger"));
+            .addSubmenu("Manage World", "settings.png", worldActions -> worldActions
+                    .addIconItem(loaded ? "Unload World" : "Load World", loaded ? "hide.png" : "add.png", () -> {
+                        if (loaded) {
+                            showWorldUnloadPopup(worldName);
+                        } else {
+                            manager.loadWorld(serverId, worldName);
+                        }
+                    }, "")
+                    .addIconItem("Clone World", "copy.png", () -> showCloneWorldPopup(worldName), "")
+                    .addIconItem("Purge Entities", "delete.png", () -> showWorldPurgePopup(worldName), "", ThemeManager.getAccent("calm"))
+                    .addIconItem("Delete World", "delete.png", () -> WorldResourceCreator.showDeletePopup(this, serverId, worldName, this::refreshDetails),
+                            "", ThemeManager.getAccent("danger")), "Load, Clone, Clean Up Or Delete This World");
         if (actionsButton != null) {
             showContextMenu(actionsButton.getX(), actionsButton.getY() + actionsButton.getHeight() + 2, builder);
             return;

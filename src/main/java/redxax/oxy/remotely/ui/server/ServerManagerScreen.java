@@ -97,14 +97,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
     protected HttpTransport desktopWeatherTransport() { return serverHost().weatherTransport(); }
     private final RemotelyClient remotelyClient;
     private ServerScreenHost cachedServerHost;
-    private PopupWidget createChoicePopup;
-    private PopupWidget addServerPopup;
-    private IconButton createServerButton;
-    private IconButton createNetworkButton;
-    private IconButton emptyServerButton;
-    private IconButton modpackServerButton;
-    private IconButton relaunchedSyncServerButton;
-    private IconButton importServerButton;
+    private CreationChoices creationChoices;
     private PopupWidget remoteHostTypePopup;
     private PopupWidget remoteHostPopup;
     private PopupWidget controllerPairing;
@@ -557,7 +550,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
     }
 
     protected void setupNoServersOverlay(Container overlayContainer) {
-        localNoServersIcon = new IconMessage(width / 2 - 32, height / 4, 64, 64, "Welcome To Remotely!\nI Guess We're Locally Now...\nClick Create To Start!\n\n\n Quick Tips:\nMiddle Click To Close Tabs\nSign In To Report Bugs & Give Feedback\nThere's A Very Powerfull Desktop Mode In The Settings!", "remotely.png");
+        localNoServersIcon = new IconMessage(width / 2 - 32, height / 4, 64, 64, "No Local Servers\nChoose Create To Start", "remotely.png");
         reactorsNoServersIcon = new IconMessage(width / 2 - 32, height / 4, 64, 64,
             "Reactor By ReStudio\nHigh-End & Affordable\nHosting For Everyone.\nOrder And Control Your\nServer Right Here & Now!", "Reactor.png");
         collaborationNoServersIcon = new IconMessage(width / 2 - 32, height / 4, 64, 64, "No ReCollab Servers\nPaired And Shared Servers Appear Here", "ReCollab.png");
@@ -1679,7 +1672,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
             }
         }
         toKeep = collapseServerGroups(toKeep, instances, context, existingGroups);
-        toKeep = DesktopLayout.retainOrder(targetContainer.getWidgets(), toKeep, this::desktopWidgetKey);
+        toKeep = DesktopLayout.retainOrder(targetContainer.getWidgets(), withPackCards(tab, toKeep), this::desktopWidgetKey);
 
         boolean isPteroTab = tabData instanceof ServerScreenHost.HostView host && host.panel();
         boolean collaboration = "RECOLLAB_MARKER".equals(tabData);
@@ -1699,7 +1692,6 @@ public class ServerManagerScreen extends DesktopShellScreen {
         String gridContext = "remotely:" + hostTabKey(tabData);
         if ("RESTUDIO_MARKER".equals(tabData) || "RECOLLAB_MARKER".equals(tabData)) gridContext += ":" + accountKey(serverHost().accountIdentity());
         toKeep = desktopWidgets(targetContainer, config, gridContext, this::desktopWidgetKey, toKeep, !isPteroTab && !collaboration ? "create" : null);
-        toKeep = withPackCards(tab, toKeep);
         contextMenuRequestGeneration++;
         targetContainer.replaceWidgets(toKeep);
         if (tabData == null) {
@@ -1783,7 +1775,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
         if (container == null || !isCurrentTab(tab)) return;
         List<AnimatedWidget> current = container.getWidgets();
         List<AnimatedWidget> normal = current.stream().filter(widget -> !isPackCard(widget)).toList();
-        List<AnimatedWidget> next = withPackCards(tab, normal);
+        List<AnimatedWidget> next = DesktopLayout.retainOrder(current, withPackCards(tab, normal), this::desktopWidgetKey);
         if (!current.equals(next)) {
             boolean removed = next.stream().filter(ServerManagerScreen::isPackCard).count() < current.stream().filter(ServerManagerScreen::isPackCard).count();
             container.replaceWidgets(next);
@@ -1834,8 +1826,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
         list.cards = cards;
         if (cards.isEmpty()) return widgets;
         List<AnimatedWidget> withInstalls = new ArrayList<>(widgets);
-        int at = !widgets.isEmpty() && "create".equals(desktopWidgetKey(widgets.getFirst())) ? 1 : 0;
-        withInstalls.addAll(at, cards.values());
+        withInstalls.addAll(cards.values());
         return withInstalls;
     }
 
@@ -2256,7 +2247,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
         if (widget instanceof DesktopGroupWidget<?> group) return "group:" + group.getGroup().id();
         if (widget instanceof DesktopIconWidget<?> icon && icon.getItem() instanceof ServerModels.ClientServerView server) return "server:" + getWidgetKey(server);
         if (widget instanceof DesktopIconWidget<?> icon && icon.getItem() instanceof PackDraft draft) return "install:" + draft.id();
-        return "create";
+        return widget instanceof DesktopIconWidget<?> icon && icon.getItem() == null ? "create" : null;
     }
 
     private String getWidgetKey(ServerModels.ClientServerView inst) {
@@ -2431,6 +2422,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
     }
 
     private void onHostTabSelected(TabsManager.Tab tab) {
+        if (creationChoices != null) disposeContextMenu(creationChoices.menu);
         startSources().changed();
         currentServerViews = List.of();
         updateNoServersOverlayVisibility(false);
@@ -2693,7 +2685,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
                     return;
                 }
                 playSound(Sound.CREATE);
-                showCreateChoice();
+                showCreateChoice(widget);
             } else {
                 openServerScreen(widget.getItem());
             }
@@ -2742,7 +2734,6 @@ public class ServerManagerScreen extends DesktopShellScreen {
         }
         builder.addHeaderButton("ReSync.png", () -> host.openReSyncStudio(this, server), "ReSync");
         if (network != null) {
-            builder.addIconItem(network.name(), "network.png", () -> openNetworkOverview(network), network.status());
             addManagedNetworkActions(builder, network);
         } else if (remotelyClient.getNetworkManager() != null && isVelocityProxy(server)) {
             builder.addIconItem("Import Network", "merge.png", () -> scanNetworkForAdoption(server), "Scan Velocity Without Changes");
@@ -2890,13 +2881,21 @@ public class ServerManagerScreen extends DesktopShellScreen {
 
     private void addManagedNetworkActions(ContextMenuWidget.Builder builder, ServerScreenHost.NetworkView network) {
         ServerScreenHost.NetworkJobView latestJob = serverHost().latestNetworkJob(network);
-        if (latestJob != null && latestJob.canResume()) {
-            builder.addHeaderButton("reload.png", () -> resumeNetworkJob(network), "Resume Network", ThemeManager.getAccent("calm"));
+        boolean canResume = latestJob != null && latestJob.canResume();
+        boolean canRollback = latestJob != null && latestJob.canRollback() && latestJob.interruptedOrFailed();
+        if (!canResume && !canRollback) {
+            builder.addIconItem(network.name(), "network.png", () -> openNetworkOverview(network), network.status());
+            return;
         }
-        if (latestJob != null && latestJob.canRollback()
-                && latestJob.interruptedOrFailed()) {
-            builder.addHeaderButton("history.png", () -> rollbackNetworkJob(network), "Rollback Network", ThemeManager.getAccent("danger"));
-        }
+        builder.addSubmenu(network.name(), "network.png", page -> {
+            page.addIconItem("Open Network", "network.png", () -> openNetworkOverview(network), network.status());
+            if (canResume) {
+                page.addIconItem("Resume Network", "reload.png", () -> resumeNetworkJob(network), "Resume Network", ThemeManager.getAccent("calm"));
+            }
+            if (canRollback) {
+                page.addIconItem("Rollback Network", "history.png", () -> rollbackNetworkJob(network), "Rollback Network", ThemeManager.getAccent("danger"));
+            }
+        }, network.status());
     }
 
     private List<ServerModels.ClientServerView> selectedServerInstances(DesktopIconWidget<ServerModels.ClientServerView> clickedWidget) {
@@ -3504,119 +3503,95 @@ public class ServerManagerScreen extends DesktopShellScreen {
     }
 
     private void createPopups() {
-        createChoicePopup();
-        createAddServerPopup();
+        creationChoices = new CreationChoices();
         createRemoteHostPopup();
         ensureReactorPlanSelectionCardsCreated();
     }
 
-    private void createChoicePopup() {
-        PopupWidget.Builder builder = new PopupWidget.Builder("Create").width(180);
-        createServerButton = new IconButton.Builder().size(160, 34).label("Server").hint("Create, Install, Or Import A Server").imagePath("server.png").iconSize(32).iconPadding(2).centered(true).onClick(() -> {
-            createChoicePopup.hide();
-            showServerCreationOptions();
-        }).build();
-        createNetworkButton = new IconButton.Builder().size(160, 34).label("Network").hint("Create A Proxy And Managed Servers").imagePath("network.png").iconSize(32).iconPadding(2).centered(true).onClick(() -> {
-            createChoicePopup.hide();
-            List<ServerModels.ClientServerView> selected = serverWidgets(activeContainer.getSelectedWidgets().stream()).toList();
-            openNetworkCreationFromSelection(selected);
-        }).build();
-        builder.addRow("creationTypes", "", createServerButton, createNetworkButton);
-        createChoicePopup = builder.build();
-        createChoicePopup.hide();
-        addDrawableChild(createChoicePopup);
+    private void showCreateChoice() {
+        showCreateChoice(null);
     }
 
-    private void showCreateChoice() {
+    private void showCreateChoice(AnimatedWidget source) {
         if (tabs().getActiveTab() != null && "RECOLLAB_MARKER".equals(tabs().getActiveTab().getData())) return;
         updateManagerActionControls();
-        createChoicePopup.setX((width - createChoicePopup.getWidth()) / 2);
-        createChoicePopup.setY((height - createChoicePopup.getHeight()) / 2);
-        createChoicePopup.show();
+        creationChoices.open(source);
     }
 
-    private void showServerCreationOptions() {
-        updateManagerActionControls();
-        Object data = tabs().getActiveTab() == null ? null : tabs().getActiveTab().getData();
-        boolean isPanelTab = data instanceof ServerScreenHost.HostView host && host.panel();
-        addServerPopup.setRowVisibility("createServerRow", !isPanelTab);
-        addServerPopup.setRowVisibility("modpackServerRow", !isPanelTab);
-        addServerPopup.setRowVisibility("relaunchedSyncServerRow", !isPanelTab);
-        addServerPopup.setRowVisibility("importServerRow", !isPanelTab);
-        addServerPopup.setRowVisibility("pairServerControllerRow", remotelyClient.collaboration() != null);
-        addServerPopup.setX((width - addServerPopup.getWidth()) / 2);
-        addServerPopup.setY((height - addServerPopup.getHeight()) / 2);
-        addServerPopup.show();
-    }
-
-    private void createAddServerPopup() {
-        PopupWidget.Builder builder = new PopupWidget.Builder("Create Server")
-            .width(260);
-
-        emptyServerButton = new IconButton.Builder()
-            .label(("Create And Customize An Empty Server"))
-            .imagePath("create.png")
-            .accentType(ThemeManager.getAccent("nice"))
-            .onClick(() -> {
-                Object data = (tabs().getActiveTab() != null) ? tabs().getActiveTab().getData() : null;
-                if ("RESTUDIO_MARKER".equals(data)) {
-                    ResourcePoolScreen.openCreate(this, remotelyClient);
-                } else if (data instanceof ServerScreenHost.HostView host && host.panel()) {
+    private final class CreationChoices {
+        private final IconButton network = button("Network", "network.png", () -> {
+            List<ServerModels.ClientServerView> selected = serverWidgets(activeContainer.getSelectedWidgets().stream()).toList();
+            choose(() -> openNetworkCreationFromSelection(selected));
+        });
+        private final IconButton empty = button("New Server", "create.png", () -> {
+            Object target = target();
+            choose(() -> {
+                if ("RESTUDIO_MARKER".equals(target)) {
+                    ResourcePoolScreen.openCreate(ServerManagerScreen.this, remotelyClient);
+                } else if (target instanceof ServerScreenHost.HostView host && host.panel()) {
                     new Notification("Server Creation Managed By Panel", "Create Servers In Your Panel", Notification.Type.WARN);
                 } else {
-                    serverHost().createServer(this, data instanceof ServerScreenHost.HostView host ? host : null);
+                    serverHost().createServer(ServerManagerScreen.this, target instanceof ServerScreenHost.HostView host ? host : null);
                 }
-                addServerPopup.hide();
-            })
-            .build();
-
-        modpackServerButton = new IconButton.Builder()
-            .label(("Browse For Online Modpacks"))
-            .imagePath("download.png")
-            .accentType(ThemeManager.getAccent("calm"))
-            .enableGradient(true)
-            .onClick(() -> {
-                addServerPopup.hide();
-                openModpackInstallation();
-            })
-            .build();
-
-        relaunchedSyncServerButton = new IconButton.Builder()
-            .label("Sync From Relaunched")
-            .imagePath("miniRelaunched.png")
-            .accentType(ThemeManager.getAccent("danger"))
-            .onClick(() -> {
-                addServerPopup.hide();
-                Object data = tabs().getActiveTab() == null ? null : tabs().getActiveTab().getData();
-                ServerScreenHost.HostView host = data instanceof ServerScreenHost.HostView value ? value : null;
-                serverHost().createServerFromRelaunched(this, host, "RESTUDIO_MARKER".equals(data));
-            })
-            .build();
-
-        importServerButton = new IconButton.Builder()
-            .label(("Import Existing Server"))
-            .imagePath("explorer.png")
-            .onClick(() -> {
-                addServerPopup.hide();
-                Object data = tabs().getActiveTab() == null ? null : tabs().getActiveTab().getData();
-                if ("RESTUDIO_MARKER".equals(data)) remotelyClient.serverImports().open(this);
+            });
+        });
+        private final IconButton modpacks = button("Browse Modpacks", "download.png", () -> choose(ServerManagerScreen.this::openModpackInstallation));
+        private final IconButton sync = button("Sync From Relaunched", "miniRelaunched.png", () -> {
+            Object target = target();
+            ServerScreenHost.HostView host = target instanceof ServerScreenHost.HostView value ? value : null;
+            choose(() -> serverHost().createServerFromRelaunched(ServerManagerScreen.this, host, "RESTUDIO_MARKER".equals(target)));
+        });
+        private final IconButton importServer = button("Import", "explorer.png", () -> {
+            boolean hosted = "RESTUDIO_MARKER".equals(target());
+            choose(() -> {
+                if (hosted) remotelyClient.serverImports().open(ServerManagerScreen.this);
                 else openImportFileExplorer();
-            })
-            .build();
+            });
+        });
+        private final IconButton server = MorphChoice.submenu("Server", "server.png", page -> page
+                .addIconItem(empty.getMessage(), empty, null)
+                .addIconItem(modpacks.getMessage(), modpacks, null)
+                .addIconItem(sync.getMessage(), sync, null)
+                .addIconItem(importServer.getMessage(), importServer, null));
+        private final ContextMenuWidget menu;
 
-        builder.addRow("createServerRow", "", emptyServerButton);
-        builder.addRow("modpackServerRow", "", modpackServerButton);
-        builder.addRow("relaunchedSyncServerRow", "", relaunchedSyncServerButton);
-        builder.addRow("importServerRow", "", importServerButton);
-        if (remotelyClient.collaboration() != null) builder.addRow("pairServerControllerRow", "", new IconButton.Builder()
-                .label("Pair RemotelyLink").imagePath("ReCollab.png").onClick(() -> {
-                    addServerPopup.hide();
-                    openPluginPairing();
-                }).build());
+        private CreationChoices() {
+            server.setOnClick(() -> update(target()));
+            menu = new ContextMenuWidget.Builder(ServerManagerScreen.this)
+                    .addIconItem(server.getMessage(), server, null)
+                    .addIconItem(network.getMessage(), network, null)
+                    .build();
+            menu.setOpenSound(false);
+        }
 
-        addServerPopup = builder.build();
-        addServerPopup.hide();
-        addDrawableChild(addServerPopup);
+        private void open(AnimatedWidget source) {
+            showContextMenu(source, server, menu);
+        }
+
+        private void choose(Runnable action) {
+            menu.hide();
+            action.run();
+        }
+
+        private void update(Object target) {
+            boolean panel = target instanceof ServerScreenHost.HostView host && host.panel();
+            server.setActive(!panel);
+            server.setHint(panel ? "Create Servers In Your Panel" : "Create, Install Or Import A Server");
+            applyManagerAction(network, ServerScreenHost.Action.NETWORK_CREATE, target, "Create A Proxy And Managed Servers");
+            applyManagerAction(empty, ServerScreenHost.Action.CREATE_SERVER, target, "Create And Customize An Empty Server");
+            applyManagerAction(modpacks, ServerScreenHost.Action.MODPACK_SERVER, target, "Browse For Online Modpacks");
+            applyManagerAction(sync, ServerScreenHost.Action.RELAUNCHED_SYNC_SERVER, target, "Sync From Relaunched");
+            applyManagerAction(importServer, ServerScreenHost.Action.IMPORT_SERVER, target, "Choose Files To Import");
+        }
+
+        private Object target() {
+            TabsManager.Tab tab = tabs().getActiveTab();
+            return tab == null ? null : tab.getData();
+        }
+
+        private IconButton button(String label, String image, Runnable action) {
+            return new MorphChoice(label, image, action);
+        }
     }
 
     private void openPluginPairing() {
@@ -3627,11 +3602,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
 
     private void updateManagerActionControls() {
         Object target = tabs().getActiveTab() == null ? null : tabs().getActiveTab().getData();
-        applyManagerAction(createNetworkButton, ServerScreenHost.Action.NETWORK_CREATE, target, "Create A Proxy And Managed Servers");
-        applyManagerAction(emptyServerButton, ServerScreenHost.Action.CREATE_SERVER, target, "Create And Customize An Empty Server");
-        applyManagerAction(modpackServerButton, ServerScreenHost.Action.MODPACK_SERVER, target, "Browse For Online Modpacks");
-        applyManagerAction(relaunchedSyncServerButton, ServerScreenHost.Action.RELAUNCHED_SYNC_SERVER, target, "Sync From Relaunched");
-        applyManagerAction(importServerButton, ServerScreenHost.Action.IMPORT_SERVER, target, "Import Existing Server");
+        if (creationChoices != null) creationChoices.update(target);
         if (tabs().getPlusButton() != null) {
             applyManagerAction(tabs().getPlusButton(), ServerScreenHost.Action.REMOTE_HOST, target, "Add Remote Host");
         }
@@ -4797,6 +4768,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
 
     @Override
     public void removed() {
+        if (creationChoices != null) disposeContextMenu(creationChoices.menu);
         if (serverHost().controllerSshHostSetup()) {
             closeRemoteHostPopup();
             clearRemoteHostKey();
@@ -4849,6 +4821,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
 
     @Override
     public void onSuspended() {
+        if (creationChoices != null) disposeContextMenu(creationChoices.menu);
         watchStatus(false);
         StartSources sources = searchSources;
         searchSources = null;

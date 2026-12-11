@@ -758,9 +758,17 @@ final class ServerDevelopmentPanel {
         GitChangesTreeWidget.Capabilities gitCapabilities = gitCapabilities();
         if (gitCapabilities.allows(Capability.BRANCHES)) menu.addIconItem("Branches", "graph.png", this::showGitBranches, "Checkout Branch");
         if (gitCapabilities.allows(Capability.HISTORY)) menu.addIconItem("Git Log", "history.png", this::showGitLog, "Commit Log");
-        if (gitCapabilities.allows(Capability.STASH)) menu.addIconItem("Stashes", "backup.png", this::showGitStashes, "Browse Stashes");
-        if (gitCapabilities.allows(Capability.POP_STASH)) menu.addIconItem("Pop Stash", "unmerge.png", () -> runGitOperation(gitJobs == null ? null : gitJobs.popStash(), "Stash Popped", "Pop Stash Failed"), "Apply Latest Stash");
-        if (gitCapabilities.allows(Capability.STASH)) menu.addIconItem("Drop Stash", "delete.png", this::showDropStash, "Delete A Stash");
+        boolean canPopStash = gitCapabilities.allows(Capability.POP_STASH);
+        Runnable popStash = () -> runGitOperation(gitJobs == null ? null : gitJobs.popStash(), "Stash Popped", "Pop Stash Failed");
+        if (gitCapabilities.allows(Capability.STASH)) {
+            menu.addSubmenu("Stashes", "backup.png", stashes -> {
+                stashes.addIconItem("Browse Stashes", "backup.png", this::showGitStashes, "Browse Stashes");
+                if (canPopStash) stashes.addIconItem("Pop Stash", "unmerge.png", popStash, "Apply Latest Stash");
+                stashes.addIconItem("Drop Stash", "delete.png", this::showDropStash, "Delete A Stash");
+            }, "Browse, Apply Or Delete Stashes");
+        } else if (canPopStash) {
+            menu.addIconItem("Pop Stash", "unmerge.png", popStash, "Apply Latest Stash");
+        }
         GitChangesTreeWidget.RepositoryChanges repository = gitRepository();
         if (repository != null && gitCapabilities.allows(Capability.PULL)) menu.addIconItem("Pull", "download.png", () -> runGitOperation(repository.api().pull(), "Pulled", "Pull Failed"), "Pull Changes");
         if (repository != null && gitCapabilities.allows(Capability.PUSH)) menu.addIconItem("Push", "upload.png", () -> runGitOperation(repository.api().push(), "Pushed", "Push Failed"), "Push Changes");

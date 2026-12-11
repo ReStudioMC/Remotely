@@ -460,25 +460,39 @@ public class PlayersContainer extends SelectableContainer implements WidgetClean
             .addHeaderButton(new IconButton.Builder().imagePath("close.png").hint("Ban Selected")
                     .onClick(() -> showBanMultiPopup(players)).active(controller.canExecutePlayerAction("ban")).build())
             .addHeaderButton(new IconButton.Builder().imagePath("heart.png").hint("Unban Selected")
-                    .onClick(() -> unbanSelected(players)).active(controller.canExecutePlayerAction("unban")).build())
-            .addHeaderButton(new IconButton.Builder().imagePath("op.png").hint("Toggle Op Selected")
-                    .onClick(() -> toggleOpSelected(players)).active(controller.canExecutePlayerAction("op")).build());
+                    .onClick(() -> unbanSelected(players)).active(controller.canExecutePlayerAction("unban")).build());
 
+        IconButton operator = playerAction("op.png", "Toggle Op Selected", "op", () -> toggleOpSelected(players));
         if (controller.isWhitelistEnabled()) {
-            builder.addHeaderButton(new IconButton.Builder().imagePath("start.png").hint("Whitelist Selected")
-                    .onClick(() -> controller.setWhitelisted(players, true)).active(controller.canExecutePlayerAction("whitelist")).build());
-            builder.addHeaderButton(new IconButton.Builder().imagePath("stop.png").hint("Unwhitelist Selected")
-                    .onClick(() -> controller.setWhitelisted(players, false)).active(controller.canExecutePlayerAction("unwhitelist")).build());
+            builder.addSubmenu("Access", "op.png", access -> access
+                    .addIconItem("Toggle Op Selected", operator, null)
+                    .addIconItem("Whitelist Selected", playerAction("start.png", "Whitelist Selected", "whitelist",
+                            () -> controller.setWhitelisted(players, true)), null)
+                    .addIconItem("Unwhitelist Selected", playerAction("stop.png", "Unwhitelist Selected", "unwhitelist",
+                            () -> controller.setWhitelisted(players, false)), null), "Manage Operator And Whitelist Access");
+        } else {
+            builder.addHeaderButton(operator);
         }
 
         List<PlayerAction> actions = controller.getPlayerActions();
-        if (actions != null) {
-            for (PlayerAction action : actions) {
-                builder.addHeaderButton(new IconButton.Builder().imagePath(action.icon).hint(action.name)
-                        .onClick(() -> showCustomActionMultiPopup(action, players)).active(controller.canExecutePlayerAction("command")).build());
-            }
+        if (actions != null && actions.size() == 1) {
+            PlayerAction action = actions.getFirst();
+            builder.addHeaderButton(playerAction(action.icon, action.name, "command", () -> showCustomActionMultiPopup(action, players)));
+        } else if (actions != null && !actions.isEmpty()) {
+            builder.addSubmenu("Custom Actions", "terminal.png", custom -> {
+                for (PlayerAction action : actions) {
+                    String label = action.name == null || action.name.isBlank() ? "Custom Action" : action.name;
+                    custom.addIconItem(label, playerAction(action.icon, label, "command",
+                            () -> showCustomActionMultiPopup(action, players)), null);
+                }
+            }, "Run A Custom Action For The Selected Players");
         }
         host.showContextMenu((int) mouseX, (int) mouseY, builder);
+    }
+
+    private IconButton playerAction(String icon, String hint, String capability, Runnable action) {
+        return new IconButton.Builder().imagePath(icon).hint(hint)
+                .onClick(action).active(controller.canExecutePlayerAction(capability)).build();
     }
 
     private void kickSelected(List<UnifiedPlayer> players) {
