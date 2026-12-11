@@ -2,6 +2,7 @@ package redxax.oxy.remotely.mixin;
 
 import com.mojang.blaze3d.platform.InputConstants;
 import net.minecraft.client.KeyboardHandler;
+import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
 //#if MC >= 1.21.9 || MC >= 26.1
 import net.minecraft.client.input.CharacterEvent;
@@ -15,7 +16,6 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import redxax.oxy.remotely.RemotelyClient;
 import redxax.oxy.remotely.adapters.ReScreenWrapper;
 import redxax.oxy.remotely.config.Config;
-import redxax.oxy.remotely.rematrix.mc.RematrixScreen;
 import redxax.oxy.remotely.resync.bridge.ReSyncVanillaBridgeManager;
 import redxax.oxy.remotely.util.InitializationManager;
 import restudio.rescreen.platform.input.ReInputEventFactory;
@@ -43,21 +43,36 @@ public class KeyboardMixin {
     private long remotely$skipToggleCharUntil;
 
     @Unique
-    private boolean remotely$shouldToggle(int key, int modifiers) {
-        ReKeyEvent event = remotely$keyEvent(key, modifiers);
-        return event.modifiers().alt() && !event.modifiers().shift() && !event.modifiers().control() && event.key() == ReKey.X;
+    private boolean remotely$handleToggle(int action, int key, int modifiers) {
+        if (key != InputConstants.KEY_X) return false;
+        if (action == InputConstants.PRESS) {
+            //#if MC >= 26.3
+            remotely$toggleDown = (modifiers & InputConstants.MOD_ALT) != 0
+                && (modifiers & (InputConstants.MOD_SHIFT | InputConstants.MOD_CONTROL)) == 0;
+            //#else
+            //$$ var state = GlfwInputTranslator.modifiers(modifiers);
+            //$$ remotely$toggleDown = state.alt() && !state.shift() && !state.control();
+            //#endif
+            if (!remotely$toggleDown) return false;
+            remotely$toggleScreen();
+            remotely$skipNextToggleChar();
+        } else if (!remotely$toggleDown) {
+            return false;
+        } else if (action == InputConstants.RELEASE) {
+            remotely$toggleDown = false;
+        }
+        for (KeyMapping mapping : client.options.keyMappings) {
+            if (mapping.saveString().equals("key.keyboard.x")) mapping.setDown(false);
+        }
+        return true;
     }
 
     @Unique
     private boolean remotely$shouldOpenReSync(int key, int modifiers) {
+        if (key == InputConstants.KEY_X) return false;
         ReKeyEvent event = remotely$keyEvent(key, modifiers);
         ReKey configuredKey = GlfwInputTranslator.key(Config.resyncKeyCode);
         return event.modifiers().alt() && !event.modifiers().shift() && !event.modifiers().control() && event.key() == configuredKey;
-    }
-
-    @Unique
-    private boolean remotely$isToggleKey(int key) {
-        return remotely$keyEvent(key, 0).key() == ReKey.X;
     }
 
     @Unique
@@ -71,35 +86,16 @@ public class KeyboardMixin {
     }
 
     @Unique
-    private boolean remotely$toggleScreen() {
+    private void remotely$toggleScreen() {
         if (!InitializationManager.isReady()) {
             InitializationManager.openServerManager();
-            return true;
+            return;
         }
+        if (ReScreenWrapper.toggleScreen() || RemotelyClient.INSTANCE == null) return;
         //#if MC >= 26.2
-        if (client.gui.screen() instanceof RematrixScreen) {
-            return ReScreenWrapper.toggleScreen();
-        }
-        if (ReScreenWrapper.toggleScreen()) {
-            return true;
-        }
-        if (RemotelyClient.INSTANCE == null) {
-            return false;
-        }
         RemotelyClient.INSTANCE.openServerManager(client.gui.screen());
-        return true;
         //#else
-        //$$ if (client.screen instanceof RematrixScreen) {
-        //$$     return ReScreenWrapper.toggleScreen();
-        //$$ }
-        //$$ if (ReScreenWrapper.toggleScreen()) {
-        //$$     return true;
-        //$$ }
-        //$$ if (RemotelyClient.INSTANCE == null) {
-        //$$     return false;
-        //$$ }
         //$$ RemotelyClient.INSTANCE.openServerManager(client.screen);
-        //$$ return true;
         //#endif
     }
 
@@ -119,20 +115,11 @@ public class KeyboardMixin {
     @Inject(method = "keyPress", at = @At("HEAD"), cancellable = true)
     //#if MC >= 1.21.9 || MC >= 26.1
     private void onKey(long l, int i, KeyEvent keyEvent, CallbackInfo ci) {
-        if (!InitializationManager.isReady()) {
-            if (remotely$requestStartup(i, keyEvent.key(), keyEvent.modifiers())) ci.cancel();
-            return;
-        }
-        if (remotely$shouldToggle(keyEvent.key(), keyEvent.modifiers())) {
-            if (i == InputConstants.PRESS) {
-                remotely$toggleDown = remotely$toggleScreen();
-                remotely$skipNextToggleChar();
-            } else if (i == InputConstants.RELEASE) {
-                remotely$toggleDown = false;
-            }
+        if (remotely$handleToggle(i, keyEvent.key(), keyEvent.modifiers())) {
             ci.cancel();
             return;
         }
+        if (!InitializationManager.isReady()) return;
         if (remotely$shouldOpenReSync(keyEvent.key(), keyEvent.modifiers())) {
             if (i == InputConstants.RELEASE) {
                 remotely$resyncKeyDown = false;
@@ -142,13 +129,6 @@ public class KeyboardMixin {
             if (!remotely$resyncKeyDown) {
                 remotely$resyncKeyDown = true;
                 ReSyncVanillaBridgeManager.getInstance().openStudioFromKey();
-            }
-            ci.cancel();
-            return;
-        }
-        if (remotely$toggleDown && remotely$isToggleKey(keyEvent.key())) {
-            if (i == InputConstants.RELEASE) {
-                remotely$toggleDown = false;
             }
             ci.cancel();
             return;
@@ -176,20 +156,11 @@ public class KeyboardMixin {
     }
     //#else
     //$$ private void onKey(long l, int i, int j, int k, int m, CallbackInfo ci) {
-    //$$     if (!InitializationManager.isReady()) {
-    //$$         if (remotely$requestStartup(k, i, m)) ci.cancel();
-    //$$         return;
-    //$$     }
-    //$$     if (remotely$shouldToggle(i, m)) {
-    //$$         if (k == InputConstants.PRESS) {
-    //$$             remotely$toggleDown = remotely$toggleScreen();
-    //$$             remotely$skipNextToggleChar();
-    //$$         } else if (k == InputConstants.RELEASE) {
-    //$$             remotely$toggleDown = false;
-    //$$         }
+    //$$     if (remotely$handleToggle(k, i, m)) {
     //$$         ci.cancel();
     //$$         return;
     //$$     }
+    //$$     if (!InitializationManager.isReady()) return;
     //$$     if (remotely$shouldOpenReSync(i, m)) {
     //$$         if (k == InputConstants.RELEASE) {
     //$$             remotely$resyncKeyDown = false;
@@ -199,13 +170,6 @@ public class KeyboardMixin {
     //$$         if (!remotely$resyncKeyDown) {
     //$$             remotely$resyncKeyDown = true;
     //$$             ReSyncVanillaBridgeManager.getInstance().openStudioFromKey();
-    //$$         }
-    //$$         ci.cancel();
-    //$$         return;
-    //$$     }
-    //$$     if (remotely$toggleDown && remotely$isToggleKey(i)) {
-    //$$         if (k == InputConstants.RELEASE) {
-    //$$             remotely$toggleDown = false;
     //$$         }
     //$$         ci.cancel();
     //$$         return;
@@ -233,16 +197,6 @@ public class KeyboardMixin {
             return manager.keyPressedPinnedInGame(ReInputEventFactory.keyPressed(this, manager.getDesktopWindowsOverlay(), key, scanCode, modifiers, action == InputConstants.REPEAT));
         }
         return false;
-    }
-
-    @Unique
-    private boolean remotely$requestStartup(int action, int key, int modifiers) {
-        if (!remotely$shouldToggle(key, modifiers)) return false;
-        if (action == InputConstants.PRESS) {
-            InitializationManager.openServerManager();
-            remotely$skipNextToggleChar();
-        }
-        return true;
     }
 
     @Inject(method = "charTyped", at = @At("HEAD"), cancellable = true)
