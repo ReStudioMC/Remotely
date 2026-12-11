@@ -84,6 +84,16 @@ public final class ResourcePoolController {
                         List<ResourcePoolModels.Allocation> allocations, Map<UUID, ResourcePoolModels.Progress> progress) {
             this(pool, drafts, allocations, progress, PageState.empty(), PageState.empty());
         }
+
+        boolean pending() {
+            return drafts.stream().anyMatch(draft -> draft.state() == ResourcePoolModels.DraftState.ACTIVATING)
+                    || allocations.stream().anyMatch(allocation -> allocation.state() == ResourcePoolModels.AllocationState.PENDING
+                    || allocation.state() == ResourcePoolModels.AllocationState.DISABLE_PENDING
+                    || allocation.serverState() == ResourcePoolModels.ServerState.DELETION_PENDING
+                    || allocation.serverState() == ResourcePoolModels.ServerState.LIFECYCLE_PENDING
+                    || allocation.serverState() == ResourcePoolModels.ServerState.CANCELLATION_PENDING)
+                    || progress.values().stream().anyMatch(value -> value.operation().state() == ResourcePoolModels.OperationState.PENDING);
+        }
     }
 
     public record Snapshot(String accountId, List<PoolView> pools, List<ResourcePoolModels.Offer> offers,
@@ -118,22 +128,7 @@ public final class ResourcePoolController {
                     || purchase.status() == ResourcePoolModels.PurchaseState.NEEDS_REVIEW)) {
                 return true;
             }
-            for (PoolView view : pools) {
-                if (view.drafts().stream().anyMatch(draft -> draft.state() == ResourcePoolModels.DraftState.ACTIVATING)) {
-                    return true;
-                }
-                if (view.allocations().stream().anyMatch(allocation -> allocation.state() == ResourcePoolModels.AllocationState.PENDING
-                        || allocation.state() == ResourcePoolModels.AllocationState.DISABLE_PENDING
-                        || allocation.serverState() == ResourcePoolModels.ServerState.DELETION_PENDING
-                        || allocation.serverState() == ResourcePoolModels.ServerState.LIFECYCLE_PENDING
-                        || allocation.serverState() == ResourcePoolModels.ServerState.CANCELLATION_PENDING)) {
-                    return true;
-                }
-                if (view.progress().values().stream().anyMatch(progress -> progress.operation().state() == ResourcePoolModels.OperationState.PENDING)) {
-                    return true;
-                }
-            }
-            return false;
+            return pools.stream().anyMatch(PoolView::pending);
         }
     }
 

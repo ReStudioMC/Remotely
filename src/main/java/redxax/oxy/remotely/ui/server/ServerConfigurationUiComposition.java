@@ -29,18 +29,18 @@ import restudio.rebase.resource.ResourcePoolModels;
 import restudio.rebase.resource.ServerImportModels;
 import restudio.rebase.util.ReStudioJavaRuntimeResolver;
 import restudio.rescreen.config.Config;
+import restudio.rescreen.theme.ThemeManager;
 import restudio.rescreen.ui.core.Screen;
 import restudio.rescreen.ui.rescreen.ReScreen;
 import restudio.rescreen.ui.settings.Setting;
 import restudio.rescreen.ui.widgets.DoubleSliderWidget;
+import restudio.rescreen.ui.widgets.IconButton;
 import restudio.rescreen.ui.widgets.MountableButtonWidget;
 import restudio.rescreen.ui.widgets.PopupWidget;
 import restudio.rescreen.ui.widgets.TextInputWidget;
 import restudio.rescreen.ui.widgets.ScrollSelectorWidget;
 
-import java.math.BigDecimal;
 import java.math.BigInteger;
-import java.math.RoundingMode;
 import java.util.ArrayList;
 import java.util.EnumMap;
 import java.util.LinkedHashMap;
@@ -52,6 +52,10 @@ import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 
 public final class ServerConfigurationUiComposition {
+    private static final BigInteger MIB_PER_GIB = BigInteger.valueOf(1024);
+    private static final List<PoolAllocationEditor.Resource> CREATION_RESOURCES = List.of(
+            PoolAllocationEditor.Resource.RAM, PoolAllocationEditor.Resource.CPU, PoolAllocationEditor.Resource.DISK);
+
     private ServerConfigurationUiComposition() {
     }
 
@@ -83,8 +87,11 @@ public final class ServerConfigurationUiComposition {
                 .options(profileChoices.stream().map(ProfileChoice::label).toList())
                 .selectedIndex(profileIndex(profileChoices, remoteVariables.get("VERSION"))).size(200, 20).build() : null;
         if (profile != null) profile.setActive(!profileChoices.isEmpty());
-        PoolCreationPreview preview = state.resourcePoolCreation()
-                ? state.poolPreview() == null ? new PoolCreationPreview(state.poolView(), state.poolOptions(), state.poolShares()) : state.poolPreview() : null;
+        PoolCreationPreview preview;
+        if (!state.resourcePoolCreation()) preview = null;
+        else if (state.poolPreview() != null) preview = state.poolPreview();
+        else if (owner instanceof ServerConfigurationScreen) preview = new PoolCreationPreview(state.poolView(), state.poolOptions());
+        else preview = new PoolCreationPreview(state.poolView(), state.poolOptions(), state.poolShares());
         VersionSettingsController version = new VersionSettingsController(platform.versionTarget(), platform.versionCatalog());
         if (state.editMode() && !state.restudioBackend()) {
             version.preserveExistingSelection();
@@ -293,120 +300,193 @@ public final class ServerConfigurationUiComposition {
 
     private static Supplier<List<Setting>> poolSettings(ReScreen screen, PoolCreationPreview preview,
                                                         List<Runnable> cleanup) {
-        ResourcePoolScreen resources = screen instanceof ServerConfigurationScreen creation ? creation.poolResources() : null;
+        ServerConfigurationScreen creation = screen instanceof ServerConfigurationScreen owner ? owner : null;
+        ResourcePoolScreen resources = creation == null ? null : creation.poolResources();
         PoolAllocationEditor editor = resources == null ? null : resources.poolEditor(preview.view().pool().id());
         ResourceAllocationBarWidget ramBar = new ResourceAllocationBarWidget(preview, editor, PoolAllocationEditor.Resource.RAM,
-                id -> screen instanceof ServerConfigurationScreen creation ? creation.poolServerName(id) : id);
+                id -> creation == null ? id : creation.poolServerName(id));
         ResourceAllocationBarWidget cpuBar = new ResourceAllocationBarWidget(preview, editor, PoolAllocationEditor.Resource.CPU,
-                id -> screen instanceof ServerConfigurationScreen creation ? creation.poolServerName(id) : id);
+                id -> creation == null ? id : creation.poolServerName(id));
         ResourceAllocationBarWidget diskBar = new ResourceAllocationBarWidget(preview, editor, PoolAllocationEditor.Resource.DISK,
-                id -> screen instanceof ServerConfigurationScreen creation ? creation.poolServerName(id) : id);
-        Runnable[] updateEditor = {() -> {}};
-        Runnable refreshBars = () -> {
-            if (editor != null) {
-                for (PoolAllocationEditor.Resource resource : List.of(PoolAllocationEditor.Resource.RAM,
-                        PoolAllocationEditor.Resource.CPU, PoolAllocationEditor.Resource.DISK)) {
-                    preview.limit(resource, editor.previewAvailable(resource));
+                id -> creation == null ? id : creation.poolServerName(id));
+        List<ResourceAllocationBarWidget> bars = List.of(ramBar, cpuBar, diskBar);
+        boolean[] poolAvailable = {true};
+        BooleanSupplier editable = () -> poolAvailable[0] && (creation == null || !creation.poolCreationInFlight())
+                && (resources == null || !resources.applyingChanges());
+        List<CreationControl> controls = CREATION_RESOURCES.stream().map(resource -> creationSlider(preview, resource, editor, editable)).toList();
+        IconButton submit = new IconButton.Builder().size(120, 20).label("Create Server").imagePath("checkmark.png")
+                .accentType(ThemeManager.getAccent("nice")).autoWidthOnTextChange(true)
+                .onClick(creation == null ? null : creation::submitPoolCreation).build();
+        submit.setVisible(creation != null);
+        MountableButtonWidget newServer = new MountableButtonWidget.Builder("New Server Resources").addWidget(submit).build();
+        newServer.setCursorHoverReactive(false);
+        MountableButtonWidget existingEditor = editor == null ? null : new MountableButtonWidget.Builder("Server Changes").build();
+        Setting capacity = new Setting.Builder("Pool Capacity").build();
+        Setting.Builder allocation = new Setting.Builder("New Server Resources");
+        allocation.addRow(new PopupWidget.PopupRow.Builder("", newServer).minHeight(30).build());
+        controls.forEach(control -> allocation.addRow("", control.row()));
+        Setting serverResources = allocation.build();
+        boolean[] refreshing = {false};
+        Runnable refresh = () -> {
+            if (refreshing[0] || !poolAvailable[0]) return;
+            refreshing[0] = true;
+            try {
+                if (editor != null) {
+                    boolean planning = editor.hasChanges() || resources.applyingChanges() || creation != null && creation.poolCreationInFlight();
+                    for (PoolAllocationEditor.Resource resource : CREATION_RESOURCES) {
+                        preview.limit(resource, editor.previewAvailable(resource));
+                        preview.planLimit(resource, planning ? editor.availableAfterChanges(resource) : null);
+                    }
+                    editor.hold(preview.allocated(PoolAllocationEditor.Resource.RAM),
+                            preview.allocated(PoolAllocationEditor.Resource.CPU), preview.allocated(PoolAllocationEditor.Resource.DISK));
+                    updateExistingServerRow(existingEditor, resources, editor);
                 }
-                editor.hold(preview.reserved(PoolAllocationEditor.Resource.RAM),
-                        preview.reserved(PoolAllocationEditor.Resource.CPU), preview.reserved(PoolAllocationEditor.Resource.DISK));
-            }
-            ramBar.refresh();
-            cpuBar.refresh();
-            diskBar.refresh();
-            updateEditor[0].run();
-        };
-        Runnable refreshAndUpdate = () -> {
-            refreshBars.run();
-            if (resources != null) {
-                resources.refreshBars(preview.view().pool().id());
-                resources.updateChangeActions();
+                bars.forEach(ResourceAllocationBarWidget::refresh);
+                controls.forEach(control -> control.refresh().run());
+                updateCapacityStatus(newServer, submit, preview, creation, resources, editor, !editable.getAsBoolean());
+            } finally {
+                refreshing[0] = false;
             }
         };
-        CreationControl ram = creationSlider(preview, PoolAllocationEditor.Resource.RAM, refreshAndUpdate);
-        CreationControl cpu = creationSlider(preview, PoolAllocationEditor.Resource.CPU, refreshAndUpdate);
-        CreationControl disk = creationSlider(preview, PoolAllocationEditor.Resource.DISK, refreshAndUpdate);
-        List<CreationControl> controls = List.of(ram, cpu, disk);
-        ramBar.onChange(ram.refresh());
-        cpuBar.onChange(cpu.refresh());
-        diskBar.onChange(disk.refresh());
-        MountableButtonWidget editRow = null;
+        cleanup.add(preview.watch(refresh));
         if (editor != null) {
-            editRow = new MountableButtonWidget.Builder("Server Changes").build();
-            MountableButtonWidget row = editRow;
-            updateEditor[0] = () -> {
-                ResourcePoolModels.Allocation selected = editor.selected();
-                boolean restart = selected != null && selected.state() == ResourcePoolModels.AllocationState.PENDING
-                        && new BigInteger(selected.desired().ramMiB())
-                        .compareTo(new BigInteger(selected.effective().ramMiB())) < 0;
-                String detail = resources.applyingChanges() ? "Applying Server Changes"
-                        : editor.busy() ? "Applying Resource Change"
-                        : restart ? "RAM Becomes Free After A Stop Or Restart • Refresh To Check Capacity"
-                        : editor.submitted() ? "Waiting For Updated Pool Capacity • Refresh To Check"
-                        : selected != null && editor.waitingForCapacity(selected.serverId())
-                        ? "Waiting For Free Capacity • Apply Reductions And Refresh"
-                        : editor.changed() ? "RAM " + editor.value(PoolAllocationEditor.Resource.RAM) + " MiB • CPU "
-                        + editor.value(PoolAllocationEditor.Resource.CPU) + "% • Disk "
-                        + editor.value(PoolAllocationEditor.Resource.DISK) + " MiB"
-                        : editor.hasChanges() ? "Use Apply All Or Discard In Pool Capacity"
-                        : "Drag An Existing Server Divider To Preview A Change";
-                row.setDescription(detail + (editor.changeCount() > 1 ? " • " + editor.changeCount() + " Server Previews" : ""));
-            };
-            refreshBars.run();
-            Runnable unwatch = resources.watchPool(preview.view().pool().id(), view -> {
+            for (ResourceAllocationBarWidget bar : bars) {
+                bar.editable(editable);
+                bar.onServerEdit((left, right) -> {
+                    resources.refreshBars(preview.view().pool().id());
+                    resources.updateChangeActions();
+                });
+            }
+            cleanup.add(resources.watchPool(preview.view().pool().id(), view -> {
                 if (view == null) {
-                    row.setDescription("Resource Pool Is Unavailable");
-                    return;
+                    poolAvailable[0] = false;
+                    submit.setActive(false);
+                    newServer.setName("Resource Pool Is Unavailable");
+                    newServer.setDescription("Refresh Pool Capacity Or Reopen Server Creation");
+                } else if (!poolAvailable[0] || !preview.view().equals(view)) {
+                    poolAvailable[0] = true;
+                    editor.accept(view);
+                    preview.accept(view);
+                    bars.forEach(bar -> bar.setAllocations(view.allocations()));
+                    refresh.run();
                 }
-                preview.accept(view);
-                editor.accept(view);
-                ramBar.setAllocations(view.allocations());
-                cpuBar.setAllocations(view.allocations());
-                diskBar.setAllocations(view.allocations());
-                ram.refresh().run();
-                cpu.refresh().run();
-                disk.refresh().run();
-                refreshBars.run();
-            });
-            cleanup.add(unwatch);
-            cleanup.add(resources.watchChanges(refreshBars));
+            }));
+            cleanup.add(resources.watchChanges(refresh));
             cleanup.add(() -> editor.hold(BigInteger.ZERO, BigInteger.ZERO, BigInteger.ZERO));
+            capacity.addTitleAction("Refresh", resources::refreshPool, "Refresh Pool Capacity", PopupWidget.TitleActionRole.SECONDARY);
+            capacity.addTitleAction("Discard", () -> {
+                if (resources.hasChanges(preview.view().pool().id())) resources.discardChanges(preview.view().pool().id());
+            }, "Discard All Resource Previews", PopupWidget.TitleActionRole.SECONDARY);
         }
-        MountableButtonWidget existingEditor = editRow;
-        List<Setting> poolSettings = new ArrayList<>();
-        return () -> {
-            if (!poolSettings.isEmpty()) return List.copyOf(poolSettings);
-            Setting capacity = new Setting.Builder("Pool Capacity").build();
-            if (resources != null && editor != null) {
-                capacity.addTitleAction("Refresh", resources::refreshPool, "Refresh Pool Capacity", PopupWidget.TitleActionRole.SECONDARY);
-                capacity.addTitleAction("Discard", () -> {
-                    if (resources.hasChanges(preview.view().pool().id())) resources.discardChanges(preview.view().pool().id());
-                }, "Discard All Resource Previews", PopupWidget.TitleActionRole.SECONDARY);
-                capacity.addTitleAction("Apply All", () -> {
-                    if (resources.canApplyChanges(preview.view().pool().id())) resources.applyChanges(preview.view().pool().id());
-                }, "Apply All Previewed Server Changes", PopupWidget.TitleActionRole.PRIMARY);
+        for (ResourceAllocationBarWidget bar : bars) {
+            bar.setDetailedLabels(true);
+            bar.setHeight(18);
+            capacity.addRow(new PopupWidget.PopupRow.Builder("", bar).minHeight(18).build());
+        }
+        if (existingEditor != null) capacity.addRow(new PopupWidget.PopupRow.Builder("", existingEditor).minHeight(24).build());
+        capacity.fitContentHeight();
+        serverResources.setChanges(new Setting.Changes() {
+            @Override
+            public String validate() {
+                if (!poolAvailable[0]) return "Resource Pool Is Unavailable";
+                return CREATION_RESOURCES.stream().filter(resource -> !preview.canPlan(resource))
+                        .map(resource -> "Free " + capacityText(preview.installerMinimum(resource).subtract(preview.planningAvailable(resource)), resource)
+                                + " More " + resourceTitle(resource) + " To Create The Server").findFirst()
+                        .orElseGet(() -> controls.stream().map(control -> control.failure().get()).filter(value -> !value.isBlank()).findFirst().orElse(""));
             }
-            for (ResourceAllocationBarWidget bar : List.of(ramBar, cpuBar, diskBar)) {
-                bar.setHeight(18);
-                capacity.addRow(new PopupWidget.PopupRow.Builder("", bar).minHeight(18).build());
+        });
+        List<Setting> poolSettings = List.of(serverResources, capacity);
+        return () -> poolSettings;
+    }
+
+    private static void updateCapacityStatus(MountableButtonWidget row, IconButton submit, PoolCreationPreview preview,
+                                             ServerConfigurationScreen creation, ResourcePoolScreen resources,
+                                             PoolAllocationEditor editor, boolean busy) {
+        List<ResourcePoolModels.Allocation> donors = creation == null ? List.of() : creation.poolRamReleaseDonors();
+        if (!donors.isEmpty()) {
+            ResourcePoolModels.Allocation donor = donors.getFirst();
+            String name = resources.poolServerName(donor.serverId());
+            row.setName(donors.size() == 1 ? "Waiting For RAM From " + name : "Waiting For RAM From " + donors.size() + " Servers");
+            row.setDescription("The New Server Starts Automatically Once RAM Is Free");
+            submit.setMessage("Stop " + name);
+            submit.setIcon("stop.png");
+            submit.setOnClick(() -> resources.stopForRamRelease(donor, creation.poolCreationSettings()));
+            submit.setActive(true);
+            return;
+        }
+        List<PoolAllocationEditor.Resource> missing = CREATION_RESOURCES.stream().filter(resource -> !preview.canAllocate(resource)
+                || preview.plannedReservation(resource).compareTo(preview.available(resource)) > 0).toList();
+        boolean hasPreviews = editor != null && editor.hasChanges();
+        boolean pending = busy || editor != null && editor.hasPending();
+        boolean ready = creation != null && creation.canSubmitPoolCreation();
+        submit.setIcon("checkmark.png");
+        submit.setOnClick(creation == null ? null : creation::submitPoolCreation);
+        submit.setMessage(pending ? "Creating Server" : hasPreviews ? "Apply And Create Server" : "Create Server");
+        submit.setActive(ready && !pending && preview.planPossible() && (!hasPreviews || resources.canApplyChanges(preview.view().pool().id())));
+        if (missing.isEmpty() && !hasPreviews && !pending) {
+            row.setName("Capacity Ready");
+            row.setDescription("");
+            return;
+        }
+
+        List<String> toRelease = new ArrayList<>();
+        List<String> moreNeeded = new ArrayList<>();
+        boolean ramMayNeedRestart = false;
+        for (PoolAllocationEditor.Resource resource : missing) {
+            BigInteger available = preview.available(resource);
+            BigInteger projected = editor == null ? available : editor.availableAfterChanges(resource);
+            if (projected.compareTo(available) > 0) {
+                toRelease.add(capacityText(projected, resource) + " " + resourceTitle(resource));
+                ramMayNeedRestart |= resource == PoolAllocationEditor.Resource.RAM;
             }
-            if (existingEditor != null) capacity.addRow(new PopupWidget.PopupRow.Builder("", existingEditor).minHeight(24).build());
-            capacity.fitContentHeight();
-            Setting.Builder allocation = new Setting.Builder("Server Resources");
-            allocation.addRow("", ram.row());
-            allocation.addRow("", cpu.row());
-            allocation.addRow("", disk.row());
-            Setting serverResources = allocation.build();
-            serverResources.setChanges(new Setting.Changes() {
-                @Override
-                public String validate() {
-                    return controls.stream().map(control -> control.failure().get()).filter(value -> !value.isBlank()).findFirst().orElse("");
-                }
-            });
-            poolSettings.add(capacity);
-            poolSettings.add(serverResources);
-            return List.copyOf(poolSettings);
-        };
+            BigInteger shortfall = preview.installerMinimum(resource).subtract(projected);
+            if (editor != null) shortfall = shortfall.add(editor.deficitAfterChanges(resource));
+            if (shortfall.signum() > 0) moreNeeded.add(capacityText(shortfall, resource) + " " + resourceTitle(resource));
+        }
+        String forecast = toRelease.isEmpty() ? "" : "Projected Free  " + String.join(" • ", toRelease)
+                + (ramMayNeedRestart ? "  •  RAM May Stay Reserved Until The Server Stops" : "");
+        String shortfall = moreNeeded.isEmpty() ? "" : "Still Needed  " + String.join(" • ", moreNeeded);
+        List<String> restart = missing.contains(PoolAllocationEditor.Resource.RAM) && resources != null
+                ? preview.view().allocations().stream().filter(ResourcePoolScreen::ramReleaseNeedsStop)
+                .map(allocation -> resources.poolServerName(allocation.serverId())).toList() : List.of();
+        if (!restart.isEmpty()) {
+            row.setName(restart.size() == 1 ? "Stop Or Restart " + restart.getFirst() : "Stop Or Restart Servers To Release RAM");
+            row.setDescription(restart.size() == 1 ? "RAM Becomes Free After The Server Stops"
+                    : String.join(" • ", restart) + " Must Stop Before Their RAM Becomes Free");
+        } else if (pending || !hasPreviews && !toRelease.isEmpty()) {
+            row.setName(pending ? "Creating Server" : "Waiting For Capacity To Be Released");
+            row.setDescription(forecast.isEmpty() ? "Pool Capacity Updates As Changes Take Effect" : forecast);
+        } else if (hasPreviews) {
+            row.setName(preview.planPossible() ? "Ready To Apply And Create" : "More Capacity Still Needed");
+            if (forecast.isEmpty()) row.setDescription(shortfall.isEmpty() ? "Server Changes Are Applied Before Creation" : shortfall);
+            else row.setDescription(shortfall.isEmpty() ? forecast : forecast + "  •  " + shortfall);
+        } else {
+            row.setName("Free Up Pool Capacity To Create This Server");
+            row.setDescription("Reduce An Existing Server’s Allocation In Pool Capacity To Free Space For The New Server");
+        }
+    }
+
+    private static void updateExistingServerRow(MountableButtonWidget row, ResourcePoolScreen resources, PoolAllocationEditor editor) {
+        List<PoolAllocationEditor.Change> changes = editor.changes();
+        if (changes.isEmpty()) {
+            row.setName("Existing Servers");
+            row.setDescription("Drag A Server’s Divider To Change Its Allocation");
+            return;
+        }
+        ResourcePoolModels.Allocation selected = editor.selected();
+        String serverId = selected != null && editor.changed(selected.serverId()) ? selected.serverId() : changes.getFirst().serverId();
+        ResourcePoolModels.Allocation allocation = editor.allocation(serverId);
+        String name = resources.poolServerName(serverId);
+        row.setName((resources.applyingChanges() ? "Applying Changes For " : "Preview For ") + name
+                + (changes.size() > 1 ? " • " + changes.size() + " Servers Edited" : ""));
+        List<String> values = new ArrayList<>();
+        for (PoolAllocationEditor.Resource resource : CREATION_RESOURCES) {
+            BigInteger before = editor.originalValue(serverId, resource);
+            BigInteger after = editor.allocation(allocation, resource);
+            if (!before.equals(after)) values.add(resourceTitle(resource) + " " + capacityText(before, resource)
+                    + " → " + capacityText(after, resource));
+        }
+        row.setDescription(String.join(" • ", values));
     }
 
     private static Supplier<List<Setting>> sharedPoolSettings(PoolCreationPreview preview, List<Runnable> cleanup) {
@@ -415,7 +495,7 @@ public final class ServerConfigurationUiComposition {
         Setting.Builder resources = new Setting.Builder("Server Resources");
         for (PoolAllocationEditor.Resource resource : List.of(PoolAllocationEditor.Resource.RAM, PoolAllocationEditor.Resource.CPU, PoolAllocationEditor.Resource.DISK)) {
             initial.put(resource, preview.value(resource));
-            CreationControl control = creationSlider(preview, resource, () -> {});
+            CreationControl control = creationSlider(preview, resource, null, () -> true);
             controls.add(control);
             resources.addRow("", control.row());
         }
@@ -467,38 +547,54 @@ public final class ServerConfigurationUiComposition {
     }
 
     private static CreationControl creationSlider(PoolCreationPreview preview, PoolAllocationEditor.Resource resource,
-                                                 Runnable refresh) {
-        String title = switch (resource) {
-            case RAM -> "RAM";
-            case CPU -> "CPU";
-            case DISK -> "Disk";
-            case BACKUP -> "Backup Storage";
-        };
-        DoubleSliderWidget slider = new DoubleSliderWidget.Builder().size(230, 20)
+                                                  PoolAllocationEditor editor, BooleanSupplier editable) {
+        String title = resourceTitle(resource);
+        boolean cpu = resource == PoolAllocationEditor.Resource.CPU;
+        DoubleSliderWidget slider = new DoubleSliderWidget.Builder().size(230, 20).standardDrag(true).textEditing(false)
                 .value(preview.fraction(resource)).label(capacityText(preview.value(resource), resource))
                 .fineStep(precision(preview, resource))
-                .hint("Drag To Change The Server Allocation • Shift Drag For 1 MiB Or 1% Steps").build();
+                .hint("Drag To Change " + title + " • Shift Drag For " + (cpu ? "1%" : "1 MiB") + " Steps").build();
         TextInputWidget input = new TextInputWidget.Builder().text(preview.value(resource).toString())
-                .numericOnly(true).size(72, 20).build();
+                .numericOnly(true).size(72, 20).hint("Enter " + title + " In " + (cpu ? "Percent" : "MiB")).build();
         MountableButtonWidget row = new MountableButtonWidget.Builder(title).addWidget(slider).addWidget(input).build();
+        row.onLayoutChanged.add(widget -> {
+            int space = Math.clamp(widget.getWidth() - input.getWidth() - 112, 40, 230);
+            if (slider.getWidth() != space) slider.setWidth(space);
+        });
         boolean[] editing = {false};
         Runnable update = () -> {
-            refresh.run();
-            slider.label = capacityText(preview.value(resource), resource);
+            BigInteger value = preview.value(resource);
+            BigInteger requested = preview.requested(resource);
+            BigInteger available = preview.available(resource);
+            slider.setLabel(capacityText(value, resource));
             slider.setValue(preview.fraction(resource));
-            slider.setFineStep(precision(preview, resource));
-            if (!input.isFocused() && !editing[0]) input.setText(preview.value(resource).toString());
-            boolean available = preview.available(resource).compareTo(PoolCreationPreview.minimum(resource)) >= 0;
-            boolean editable = preview.editLimit(resource).compareTo(PoolCreationPreview.minimum(resource)) >= 0;
-            slider.setActive(editable);
-            input.setActive(editable);
-            String setup = (resource == PoolAllocationEditor.Resource.RAM || resource == PoolAllocationEditor.Resource.CPU)
-                    && preview.reserved(resource).compareTo(preview.value(resource)) > 0
-                    ? " • " + capacityText(preview.reserved(resource), resource) + " During Setup" : "";
-            row.setDescription((available ? capacityText(preview.free(resource), resource) + " Free After Creation" : "No Capacity Available") + setup
-                    + (resource == PoolAllocationEditor.Resource.DISK ? " • Server Files And Backups Share This Limit" : ""));
+            double step = precision(preview, resource);
+            slider.setFineStep(step);
+            if (!input.isFocused() && !editing[0]) input.setText(value.toString());
+            boolean canEdit = editable.getAsBoolean();
+            slider.setActive(canEdit && step > 0);
+            input.setActive(canEdit && preview.editLimit(resource).compareTo(PoolCreationPreview.minimum(resource)) >= 0);
+            if (!preview.canAllocate(resource)) {
+                BigInteger projected = preview.planningAvailable(resource);
+                BigInteger deficit = editor == null ? BigInteger.ZERO : editor.deficitAfterChanges(resource);
+                String release = projected.compareTo(available) > 0 ? capacityText(projected, resource) + " Projected Free • " : "";
+                if (deficit.signum() > 0) release = capacityText(deficit, resource)
+                        + (editor.hasChanges() ? " Projected Over Limit • " : " Over Pool Limit • ");
+                row.setDescription(capacityText(available, resource) + " Free Now • " + release
+                        + capacityText(preview.installerMinimum(resource), resource) + " Required");
+            } else if (preview.plannedReservation(resource).compareTo(available) > 0) {
+                row.setDescription(capacityText(available, resource) + " Free Now • " + capacityText(preview.planningAvailable(resource), resource)
+                        + " Projected Free");
+            } else if (requested.compareTo(preview.planningAvailable(resource)) > 0) {
+                row.setDescription(capacityText(available, resource) + " Available • " + capacityText(requested, resource) + " Requested");
+            } else {
+                String setup = preview.reserved(resource).compareTo(value) > 0
+                        ? " • " + capacityText(preview.reserved(resource), resource) + " During Setup" : "";
+                row.setDescription(capacityText(preview.free(resource), resource) + " Free After Creation" + setup);
+            }
         };
         slider.onChange = () -> {
+            if (!editable.getAsBoolean()) return;
             preview.propose(resource, slider.getValue());
             input.setFocused(false);
             update.run();
@@ -506,13 +602,14 @@ public final class ServerConfigurationUiComposition {
         Supplier<String> failure = () -> {
             try {
                 BigInteger value = new BigInteger(input.getText().trim());
-                return value.compareTo(PoolCreationPreview.minimum(resource)) < 0 || value.compareTo(preview.available(resource)) > 0
+                return value.compareTo(PoolCreationPreview.minimum(resource)) < 0 || value.compareTo(preview.planningAvailable(resource)) > 0
                         ? "Set " + title + " Within Available Capacity" : "";
             } catch (NumberFormatException invalid) {
                 return "Enter A Whole " + title + " Value";
             }
         };
         input.onChange = () -> {
+            if (!editable.getAsBoolean()) return;
             editing[0] = true;
             try {
                 if (!preview.set(resource, new BigInteger(input.getText().trim()))) {
@@ -536,27 +633,17 @@ public final class ServerConfigurationUiComposition {
             input.setFocused(false);
             update.run();
         };
-        slider.setTextCommitHandler(text -> {
-            try {
-                if (preview.set(resource, parseCapacity(text, resource))) update.run();
-                else row.setDescription("Enter A Value Within Available Capacity");
-            } catch (NumberFormatException | ArithmeticException error) {
-                row.setDescription("Enter A Whole MiB Or CPU Percent Value");
-            }
-        });
         update.run();
         return new CreationControl(row, update, failure);
     }
 
-    private static BigInteger parseCapacity(String text, PoolAllocationEditor.Resource resource) {
-        String value = text.trim().toLowerCase(Locale.ROOT).replace(" ", "");
-        if (resource == PoolAllocationEditor.Resource.CPU) return new BigInteger(value.replace("%", ""));
-        if (value.endsWith("gib")) {
-            return new BigDecimal(value.substring(0, value.length() - 3)).multiply(BigDecimal.valueOf(1024))
-                    .toBigIntegerExact();
-        }
-        if (value.endsWith("mib")) value = value.substring(0, value.length() - 3);
-        return new BigInteger(value);
+    private static String resourceTitle(PoolAllocationEditor.Resource resource) {
+        return switch (resource) {
+            case RAM -> "RAM";
+            case CPU -> "CPU";
+            case DISK -> "Disk";
+            case BACKUP -> "Backup Storage";
+        };
     }
 
     private static double precision(PoolCreationPreview preview, PoolAllocationEditor.Resource resource) {
@@ -566,9 +653,8 @@ public final class ServerConfigurationUiComposition {
 
     private static String capacityText(BigInteger value, PoolAllocationEditor.Resource resource) {
         if (resource == PoolAllocationEditor.Resource.CPU) return value + "%";
-        if (value.compareTo(BigInteger.valueOf(1024)) < 0) return value + " MiB";
-        return new BigDecimal(value).divide(BigDecimal.valueOf(1024), 1, RoundingMode.HALF_UP)
-                .stripTrailingZeros().toPlainString() + " GiB";
+        if (value.signum() > 0 && value.mod(MIB_PER_GIB).signum() == 0) return value.divide(MIB_PER_GIB) + " GiB";
+        return value + " MiB";
     }
 
     private record CreationControl(MountableButtonWidget row, Runnable refresh, Supplier<String> failure) {

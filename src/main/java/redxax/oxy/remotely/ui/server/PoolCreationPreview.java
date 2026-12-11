@@ -14,8 +14,10 @@ public final class PoolCreationPreview {
     private static final BigInteger MINIMUM = BigInteger.ONE;
 
     private ResourcePoolController.PoolView view;
+    private final boolean preserveRequests;
     private final EnumMap<PoolAllocationEditor.Resource, BigInteger> otherValues = new EnumMap<>(PoolAllocationEditor.Resource.class);
     private final EnumMap<PoolAllocationEditor.Resource, BigInteger> capacityLimits = new EnumMap<>(PoolAllocationEditor.Resource.class);
+    private final EnumMap<PoolAllocationEditor.Resource, BigInteger> planLimits = new EnumMap<>(PoolAllocationEditor.Resource.class);
     private final EnumMap<PoolAllocationEditor.Resource, BigInteger> availableValues = new EnumMap<>(PoolAllocationEditor.Resource.class);
     private final EnumMap<PoolAllocationEditor.Resource, BigInteger> committedValues = new EnumMap<>(PoolAllocationEditor.Resource.class);
     private final EnumMap<PoolAllocationEditor.Resource, BigInteger> totalValues = new EnumMap<>(PoolAllocationEditor.Resource.class);
@@ -28,11 +30,17 @@ public final class PoolCreationPreview {
     private Runnable allocationChanged;
 
     PoolCreationPreview(ResourcePoolController.PoolView view, ResourcePoolModels.DraftOptions options) {
-        this(view, options, 1);
+        this(view, options, 1, true);
     }
 
     PoolCreationPreview(ResourcePoolController.PoolView view, ResourcePoolModels.DraftOptions options, int shares) {
+        this(view, options, shares, false);
+    }
+
+    private PoolCreationPreview(ResourcePoolController.PoolView view, ResourcePoolModels.DraftOptions options,
+                                int shares, boolean preserveRequests) {
         this.view = Objects.requireNonNull(view, "view");
+        this.preserveRequests = preserveRequests;
         if (shares < 1) throw new IllegalArgumentException("Pool Shares Must Be Positive");
         readBalance();
         updateOther();
@@ -41,7 +49,7 @@ public final class PoolCreationPreview {
         installerCpu = BigInteger.valueOf(Math.max(1, options.minimumInstallerCpuPercent()));
         ram = initial(PoolAllocationEditor.Resource.RAM, BigInteger.valueOf(2048), shares);
         cpu = initial(PoolAllocationEditor.Resource.CPU, BigInteger.valueOf(200), shares);
-        disk = initial(PoolAllocationEditor.Resource.DISK, BigInteger.valueOf(10240), shares);
+        disk = initial(PoolAllocationEditor.Resource.DISK, BigInteger.valueOf(preserveRequests ? 20480 : 10240), shares);
     }
 
     PoolCreationPreview(ResourcePoolController.PoolView view) {
@@ -68,12 +76,14 @@ public final class PoolCreationPreview {
         if (view.equals(next)) return;
         view = next;
         capacityLimits.clear();
+        planLimits.clear();
         readBalance();
         updateOther();
-        for (PoolAllocationEditor.Resource resource : PoolAllocationEditor.Resource.values()) {
-            BigInteger available = available(resource);
-            BigInteger current = value(resource);
-            if (current.compareTo(available) > 0) set(resource, available);
+        if (!preserveRequests) {
+            for (PoolAllocationEditor.Resource resource : PoolAllocationEditor.Resource.values()) {
+                BigInteger available = available(resource);
+                if (value(resource).compareTo(available) > 0) set(resource, available);
+            }
         }
         notifyChanged();
     }
@@ -88,6 +98,11 @@ public final class PoolCreationPreview {
     }
 
     BigInteger value(PoolAllocationEditor.Resource resource) {
+        BigInteger amount = requested(resource);
+        return preserveRequests ? amount.min(planningAvailable(resource)) : amount;
+    }
+
+    BigInteger requested(PoolAllocationEditor.Resource resource) {
         return switch (resource) {
             case RAM -> ram;
             case CPU -> cpu;
@@ -101,6 +116,17 @@ public final class PoolCreationPreview {
         return reported.min(capacityLimits.getOrDefault(resource, reported));
     }
 
+    void planLimit(PoolAllocationEditor.Resource resource, BigInteger capacity) {
+        if (!preserveRequests) return;
+        BigInteger limit = capacity == null ? null : capacity.max(BigInteger.ZERO);
+        BigInteger previous = limit == null ? planLimits.remove(resource) : planLimits.put(resource, limit);
+        if (!Objects.equals(previous, limit)) notifyChanged();
+    }
+
+    BigInteger planningAvailable(PoolAllocationEditor.Resource resource) {
+        return available(resource).max(planLimits.getOrDefault(resource, BigInteger.ZERO));
+    }
+
     void limit(PoolAllocationEditor.Resource resource, BigInteger capacity) {
         limit(resource, capacity, true);
     }
@@ -109,7 +135,7 @@ public final class PoolCreationPreview {
         BigInteger next = Objects.requireNonNull(capacity, "capacity").max(BigInteger.ZERO);
         BigInteger previous = capacityLimits.put(resource, next);
         if (!clamp) return;
-        if (value(resource).compareTo(available(resource)) > 0) set(resource, available(resource));
+        if (!preserveRequests && value(resource).compareTo(available(resource)) > 0) set(resource, available(resource));
         else if (!next.equals(previous)) notifyChanged();
     }
 
@@ -142,11 +168,30 @@ public final class PoolCreationPreview {
 
     BigInteger reserved(PoolAllocationEditor.Resource resource) {
         return switch (resource) {
-            case RAM -> ram.max(installerRam);
-            case CPU -> cpu.max(installerCpu);
-            case DISK -> disk;
-            case BACKUP -> BigInteger.ZERO;
+            case RAM -> value(resource).max(installerRam);
+            case CPU -> value(resource).max(installerCpu);
+            case DISK, BACKUP -> value(resource);
         };
+    }
+
+    BigInteger allocated(PoolAllocationEditor.Resource resource) {
+        return reserved(resource).min(available(resource));
+    }
+
+    BigInteger plannedReservation(PoolAllocationEditor.Resource resource) {
+        return reserved(resource).min(planningAvailable(resource));
+    }
+
+    BigInteger planningFree(PoolAllocationEditor.Resource resource) {
+        return planningAvailable(resource).subtract(plannedReservation(resource));
+    }
+
+    boolean canAllocate(PoolAllocationEditor.Resource resource) {
+        return available(resource).compareTo(installerMinimum(resource)) >= 0;
+    }
+
+    boolean canPlan(PoolAllocationEditor.Resource resource) {
+        return planningAvailable(resource).compareTo(installerMinimum(resource)) >= 0;
     }
 
     BigInteger installerMinimum(PoolAllocationEditor.Resource resource) {
@@ -187,9 +232,17 @@ public final class PoolCreationPreview {
     }
 
     boolean possible() {
-        if (ram.signum() <= 0 || cpu.signum() <= 0 || disk.signum() <= 0) return false;
+        return fits(false);
+    }
+
+    boolean planPossible() {
+        return fits(true);
+    }
+
+    private boolean fits(boolean planning) {
         for (PoolAllocationEditor.Resource resource : PoolAllocationEditor.Resource.values()) {
-            if (reserved(resource).compareTo(available(resource)) > 0) return false;
+            BigInteger capacity = planning ? planningAvailable(resource) : available(resource);
+            if (value(resource).compareTo(minimum(resource)) < 0 || reserved(resource).compareTo(capacity) > 0) return false;
         }
         return true;
     }
@@ -201,18 +254,18 @@ public final class PoolCreationPreview {
         BigInteger span = available.subtract(minimum);
         BigInteger amount = new BigDecimal(span).multiply(BigDecimal.valueOf(Math.clamp(fraction, 0, 1)))
                 .setScale(0, RoundingMode.HALF_UP).toBigInteger().add(minimum).min(available);
-        set(resource, amount);
+        if (!amount.equals(value(resource))) set(resource, amount);
     }
 
     boolean set(PoolAllocationEditor.Resource resource, BigInteger amount) {
         Objects.requireNonNull(amount, "amount");
         if (resource == PoolAllocationEditor.Resource.BACKUP) return amount.signum() == 0;
-        BigInteger available = available(resource);
+        BigInteger available = planningAvailable(resource);
         boolean reduction = allocationChanged != null && amount.compareTo(value(resource)) < 0;
         if (amount.signum() < 0 || amount.compareTo(available) > 0 && !reduction
                 || allocationChanged != null && amount.compareTo(minimum(resource)) < 0
                 || available.signum() > 0 && amount.compareTo(minimum(resource)) < 0) return false;
-        if (value(resource).equals(amount)) return true;
+        if (requested(resource).equals(amount)) return true;
         switch (resource) {
             case RAM -> ram = amount;
             case CPU -> cpu = amount;
@@ -232,10 +285,11 @@ public final class PoolCreationPreview {
     }
 
     BigInteger editLimit(PoolAllocationEditor.Resource resource) {
-        return allocationChanged == null ? available(resource) : available(resource).max(value(resource));
+        return allocationChanged == null ? planningAvailable(resource) : available(resource).max(value(resource));
     }
 
     private BigInteger initial(PoolAllocationEditor.Resource resource, BigInteger recommended, int shares) {
+        if (preserveRequests) return recommended;
         BigInteger available = available(resource).divide(BigInteger.valueOf(shares));
         return available.signum() == 0 ? BigInteger.ZERO : available.min(recommended);
     }

@@ -29,6 +29,9 @@ class PoolAllocationEditorTest {
         assertFalse(editor.beginIndependent("first"));
         assertFalse(editor.hasPending());
 
+        assertTrue(editor.propose(PoolAllocationEditor.Resource.RAM, BigInteger.ZERO));
+        assertFalse(editor.hasChanges());
+        assertTrue(editor.propose(PoolAllocationEditor.Resource.RAM, BigInteger.valueOf(4096)));
         assertTrue(editor.propose(PoolAllocationEditor.Resource.CPU, BigInteger.valueOf(200)));
         assertTrue(editor.changes().getFirst().missing().isEmpty());
         assertTrue(editor.beginIndependent("first"));
@@ -315,16 +318,27 @@ class PoolAllocationEditorTest {
         PoolAllocationEditor editor = new PoolAllocationEditor();
         editor.accept(view(poolId, List.of(first, second), "3072", "300", "3072", "300", "0", "0"));
 
-        assertTrue(editor.propose(PoolAllocationEditor.Resource.RAM, new BigInteger("1024")));
+        assertTrue(editor.propose(PoolAllocationEditor.Resource.RAM, BigInteger.valueOf(1024)));
+        assertEquals(BigInteger.ZERO, editor.previewAvailable(PoolAllocationEditor.Resource.RAM));
+        assertEquals(BigInteger.valueOf(1024), editor.availableAfterChanges(PoolAllocationEditor.Resource.RAM));
+        editor.discardAll();
+        assertEquals(new BigInteger("-2047"), editor.transfer(PoolAllocationEditor.Resource.RAM, "first", "second", new BigInteger("-3000")));
+        assertEquals(BigInteger.ONE, editor.allocation(first, PoolAllocationEditor.Resource.RAM));
+        assertEquals(new BigInteger("3071"), editor.allocation(second, PoolAllocationEditor.Resource.RAM));
+        assertEquals(new BigInteger("2047"), editor.transfer(PoolAllocationEditor.Resource.RAM, "first", "second", new BigInteger("2047")));
+        assertFalse(editor.hasChanges());
+        assertEquals(new BigInteger("-1024"), editor.transfer(PoolAllocationEditor.Resource.RAM, "first", "second", new BigInteger("-1024")));
+        assertEquals(2, editor.changeCount());
         PoolAllocationEditor.Change reduction = editor.changes().getFirst();
         editor.select("second");
         assertEquals(new BigInteger("2048"), editor.limit(PoolAllocationEditor.Resource.RAM));
-        assertTrue(editor.propose(PoolAllocationEditor.Resource.RAM, new BigInteger("2048")));
+        assertEquals(new BigInteger("2048"), editor.value(PoolAllocationEditor.Resource.RAM));
         assertEquals(BigInteger.ZERO, editor.pendingRelease(PoolAllocationEditor.Resource.RAM));
         assertTrue(editor.waitingForCapacity("second"));
         assertFalse(editor.canApply());
         editor.select("first");
         assertTrue(editor.canApply());
+        assertFalse(ResourcePoolScreen.ramReleaseNeedsStop(first));
 
         ResourcePoolModels.Compute reduced = new ResourcePoolModels.Compute("1024", "200");
         ResourcePoolModels.Allocation pending = new ResourcePoolModels.Allocation("first", poolId, "node", "2",
@@ -333,6 +347,7 @@ class PoolAllocationEditorTest {
         editor.accept(view(poolId, List.of(pending, second), "3072", "300", "3072", "300", "0", "0"));
         assertTrue(editor.applied(reduction));
         assertFalse(editor.reductionSettled(reduction));
+        assertTrue(ResourcePoolScreen.ramReleaseNeedsStop(pending));
         editor.select("second");
         assertEquals(new BigInteger("2048"), editor.value(PoolAllocationEditor.Resource.RAM));
         assertTrue(editor.waitingForCapacity("second"));
@@ -340,6 +355,7 @@ class PoolAllocationEditorTest {
         ResourcePoolModels.Allocation settled = allocation(poolId, "first", "2", "1024", "200", "1024", "200");
         editor.accept(view(poolId, List.of(settled, second), "3072", "300", "2048", "300", "1024", "0"));
         assertTrue(editor.reductionSettled(reduction));
+        assertFalse(ResourcePoolScreen.ramReleaseNeedsStop(settled));
         assertFalse(editor.waitingForCapacity("second"));
         assertTrue(editor.canApply());
     }
@@ -486,6 +502,8 @@ class PoolAllocationEditorTest {
 
         assertTrue(editor.propose(PoolAllocationEditor.Resource.RAM, new BigInteger("1024")));
         assertEquals(BigInteger.ZERO, editor.previewAvailable(PoolAllocationEditor.Resource.RAM));
+        assertEquals(BigInteger.ZERO, editor.availableAfterChanges(PoolAllocationEditor.Resource.RAM));
+        assertEquals(BigInteger.valueOf(1024), editor.deficitAfterChanges(PoolAllocationEditor.Resource.RAM));
     }
 
     @Test

@@ -29,6 +29,7 @@ import restudio.rebase.backend.FileSpace;
 import restudio.rebase.backend.RemoteFileSystemProvider;
 import restudio.rebase.backend.RemotePath;
 import restudio.rescreen.config.Config;
+import restudio.rescreen.platform.TaskScheduler;
 import restudio.rescreen.platform.input.ReKey;
 import restudio.rescreen.platform.input.ReKeyEvent;
 import restudio.rescreen.ui.core.Screen;
@@ -111,6 +112,9 @@ public class ServerConfigurationScreen extends ReScreen {
     private IconButton poolConfigurationRetry;
     private boolean poolOptionsReady;
     private boolean poolSettingsReady;
+    private boolean poolCreationReady;
+    private Async<Void> poolCapacityWait;
+    private List<ResourcePoolModels.Allocation> deferredRamDonors;
     private boolean poolOptionsLoading;
     private boolean poolSettingsLoading;
     private String poolOptionsFailure = "";
@@ -332,6 +336,29 @@ public class ServerConfigurationScreen extends ReScreen {
         return parent instanceof ResourcePoolScreen resources ? resources : null;
     }
 
+    ReScreen poolCreationSettings() {
+        return settingsScreen;
+    }
+
+    List<ResourcePoolModels.Allocation> poolRamReleaseDonors() {
+        ResourcePoolScreen resources = poolResources();
+        if (!creationInFlight || resources == null || poolCreation == null) return List.of();
+        return deferredRamDonors == null ? resources.ramReleaseDonors(poolCreation.poolId()) : deferredRamDonors;
+    }
+
+    boolean poolCreationInFlight() {
+        return creationInFlight;
+    }
+
+    boolean canSubmitPoolCreation() {
+        return poolCreation != null && settingsScreen != null && configurationUi != null && !creationInFlight
+                && currentPoolCreation(poolOwner) && poolOptionsReady && poolSettingsReady;
+    }
+
+    void submitPoolCreation() {
+        if (canSubmitPoolCreation()) settingsScreen.saveSettings();
+    }
+
     @Override
     public void init() {
         super.init();
@@ -473,15 +500,25 @@ public class ServerConfigurationScreen extends ReScreen {
     private void updatePoolConfiguration() {
         if (poolConfigurationSetting == null) return;
         boolean current = currentPoolCreation(poolOwner);
+        boolean ready = current && poolOptionsReady && poolSettingsReady;
+        ResourcePoolScreen resources = poolResources();
         String failure = !current ? "Account Changed. Reopen Server Creation" : !poolOptionsFailure.isBlank() ? poolOptionsFailure : poolSettingsFailure;
         poolConfigurationStatus.setDescription(!failure.isBlank() ? failure : poolOptionsLoading && poolSettingsLoading
                 ? "Loading Server Images And Software Settings" : poolOptionsLoading ? "Loading Server Images" : "Loading Software Settings");
-        poolConfigurationSetting.setVisible(!current || !poolOptionsReady || !poolSettingsReady);
+        poolConfigurationSetting.setVisible(!ready);
         poolConfigurationSetting.setRowVisibility("retry", current && !failure.isBlank());
         poolConfigurationRetry.setActive(current && !poolOptionsLoading && !poolSettingsLoading);
         if (settingsScreen != null) {
             var save = settingsScreen.header().getButtonByImagePath("checkmark.png");
-            if (save != null) save.setActive(current && poolOptionsReady && poolSettingsReady && !creationInFlight);
+            if (save != null) {
+                boolean staged = resources != null && resources.hasChanges(poolCreation.poolId());
+                save.setActive(canSubmitPoolCreation());
+                save.setHint(staged ? "Apply Changes And Create Server" : "Create Server");
+            }
+        }
+        if (poolCreationReady != ready) {
+            poolCreationReady = ready;
+            if (resources != null) resources.updateChangeActions();
         }
     }
 
@@ -655,7 +692,10 @@ public class ServerConfigurationScreen extends ReScreen {
             }
         }
         List<Runnable> cleanupActions = new ArrayList<>();
-        cleanupActions.add(() -> screenClosed = true);
+        cleanupActions.add(() -> {
+            screenClosed = true;
+            if (poolCapacityWait != null) poolCapacityWait.cancel();
+        });
         cleanupActions.add(() -> { if (storageBreakdownController != null) storageBreakdownController.close(); });
         if (isEditMode && isReStudioBackend && serverIdentifier != null && !serverIdentifier.isBlank()) {
             ServerSubdomainSettingsController subdomain = new ServerSubdomainSettingsController(remotelyClient, serverIdentifier, false);
@@ -1107,81 +1147,48 @@ public class ServerConfigurationScreen extends ReScreen {
     }
 
     private void createPoolServer() {
-        if (configurationUi == null || creationInFlight || screenClosed) {
-            return;
-        }
-        PoolOwner captured = poolOwner;
-        if (!currentPoolCreation(captured) || !poolOptionsReady || !poolSettingsReady) {
+        if (!canSubmitPoolCreation()) {
             updatePoolConfiguration();
             return;
         }
-        PoolAllocationEditor editor = parent instanceof ResourcePoolScreen resources
-                ? resources.poolEditor(poolCreation.poolId()) : null;
-        if (editor != null && (editor.hasChanges() || editor.hasPending())) {
-            new Notification("Existing Server Change Pending", editor.hasChanges()
-                    ? "Apply Or Reset The Resource Change Before Creating This Server"
-                    : "Wait For Updated Pool Capacity Before Creating This Server", Notification.Type.WARN);
+        PoolOwner captured = poolOwner;
+        ResourcePoolScreen resources = poolResources();
+        UUID poolId = poolCreation.poolId();
+        PoolAllocationEditor editor = resources == null ? null : resources.poolEditor(poolId);
+        if (editor == null) {
+            new Notification("Resource Pool Unavailable", "Refresh Pool Capacity And Try Again", Notification.Type.WARN);
             return;
         }
-        creationInFlight = true;
+        List<PoolAllocationEditor.Change> changes = editor.changes();
+        if (editor.hasPending() || resources.applyingChanges() || !changes.isEmpty() && !resources.canApplyChanges(poolId)) {
+            new Notification("Server Changes Pending", "Check The Existing Server Changes Before Creating This Server", Notification.Type.WARN);
+            return;
+        }
         ServerScreenHost.PoolResources limits = configurationUi.poolResources().get();
-        if ("0".equals(limits.runtimeRamMiB()) || "0".equals(limits.runtimeCpuPercent())
-                || "0".equals(limits.diskMiB())) {
-            creationInFlight = false;
-            new Notification("Not Enough Pool Capacity", "Add Free RAM, CPU, And Disk Before Creating A Server", Notification.Type.WARN);
-            return;
-        }
-        ResourcePoolController.PoolView pool = parent instanceof ResourcePoolScreen resources
-                ? resources.poolView(poolCreation.poolId()) : null;
-        if (pool == null || new BigInteger(limits.installerRamMiB()).compareTo(
-                new BigInteger(pool.pool().balance().available().ramMiB())) > 0
-                || new BigInteger(limits.installerCpuPercent()).compareTo(
-                new BigInteger(pool.pool().balance().available().cpuQuotaPercent())) > 0) {
-            creationInFlight = false;
-            new Notification("Not Enough Pool Capacity", "Setup Needs More Free RAM Or CPU", Notification.Type.WARN);
+        try {
+            if (!fitsPoolCreation(limits, editor.view(), changes.isEmpty() ? null : editor)) {
+                new Notification("Not Enough Pool Capacity", "Choose RAM, CPU And Disk That Fit After The Server Changes", Notification.Type.WARN);
+                return;
+            }
+        } catch (IllegalArgumentException failure) {
+            new Notification("Check Server Resources", failure.getMessage(), Notification.Type.WARN);
             return;
         }
         Map<String, String> files;
         try {
             files = initialFiles();
         } catch (IOException failure) {
-            creationInFlight = false;
             if (serverImport != null) remotelyClient.serverImports().submissionFailed(serverImport, failure);
             else Notification.error("Server Creation Failed", configurationFailureMessage(failure), failure);
             return;
         }
-        ResourcePoolController controller = parent instanceof ResourcePoolScreen resourceScreen
-                ? resourceScreen.controller() : null;
-        if (controller == null) {
-            creationInFlight = false;
-            new Notification("Server Draft Unavailable", "Resource Pool Session Is Unavailable", Notification.Type.ERROR);
-            return;
-        }
+        ResourcePoolController controller = resources.controller();
+        String name = tempInstance.name();
+        String subdomain = configurationUi.subdomain().get();
+        Map<String, String> settings = new LinkedHashMap<>(remoteVariables);
+        setPoolCreationInFlight(resources, true);
         if (serverImport != null) {
-            Async<Void> admission;
-            try {
-                admission = remotelyClient.serverImports().submit(poolCreation, serverImport, tempInstance.name(), limits,
-                        new LinkedHashMap<>(remoteVariables), files, configurationUi.subdomain().get());
-            } catch (RuntimeException failure) {
-                creationInFlight = false;
-                remotelyClient.serverImports().submissionFailed(serverImport, failure);
-                return;
-            }
-            admission.whenComplete((ignored, failure) -> ScreenManager.getInstance().execute(() -> {
-                if (!currentPoolCreation(captured)) {
-                    return;
-                }
-                if (failure != null && !remotelyClient.serverImports().submitted(poolCreation)) {
-                    creationInFlight = false;
-                    remotelyClient.serverImports().submissionFailed(serverImport, failure);
-                    updatePoolConfiguration();
-                    return;
-                }
-                if (!screenClosed) {
-                    settingsCleanup.run();
-                    close();
-                }
-            }));
+            submitPoolImport(resources, captured, changes, serverImport, name, limits, settings, files, subdomain);
             return;
         }
         Notification notice = new Notification.Builder().message("Creating Server").description(tempInstance.name())
@@ -1191,57 +1198,282 @@ public class ServerConfigurationScreen extends ReScreen {
             ResourcePoolModels.DraftModpack modpack = modpackSelection == null ? null : new ResourcePoolModels.DraftModpack(
                     modpackSelection.name(), modpackSelection.provider(), modpackSelection.projectId(), modpackSelection.versionId(),
                     modpackSelection.versionNumber(), modpackSelection.downloadUrl(), modpackSelection.minecraftVersion(), modpackSelection.software());
-            request = controller.createDraft(poolCreation, tempInstance.name(), limits,
-                    new LinkedHashMap<>(remoteVariables), files, modpack, configurationUi.subdomain().get());
+            request = controller.createDraft(poolCreation, name, limits, settings, files, modpack, subdomain);
         } catch (RuntimeException failure) {
-            creationInFlight = false;
+            setPoolCreationInFlight(resources, false);
             notice.update().message("Server Draft Invalid").description(ResourcePoolController.message(failure)).cause(failure)
                     .type(Notification.Type.ERROR).loading(false).autoSlideOut(true).commit();
             return;
         }
         request.whenComplete((draft, failure) -> ScreenManager.getInstance().execute(() -> {
             if (!currentPoolCreation(captured)) {
-                creationInFlight = false;
+                setPoolCreationInFlight(resources, false);
                 notice.update().message("Server Creation Paused").description("Open Server Drafts From The Original Account To Review This Request")
                         .type(Notification.Type.WARN).loading(false).autoSlideOut(true).commit();
                 return;
             }
             if (failure != null) {
-                creationInFlight = false;
+                setPoolCreationInFlight(resources, false);
                 notice.update().message("Server Creation Needs Attention").description(ResourcePoolController.message(failure)).cause(failure)
                         .type(Notification.Type.ERROR).loading(false).autoSlideOut(true).commit();
                 return;
             }
-            notice.update().message("Allocating Server").description(draft.metadata().name()).commit();
-            controller.activate(draft, limits).whenComplete((activated, activationFailure) -> ScreenManager.getInstance().execute(() -> {
-                creationInFlight = false;
+            if (draft.state() != ResourcePoolModels.DraftState.DRAFT) {
+                activatePoolDraft(resources, captured, draft, limits, notice);
+                return;
+            }
+            confirmPoolCapacity(resources, captured, changes, limits, notice).whenComplete((ignored, changeFailure) -> ScreenManager.getInstance().execute(() -> {
                 if (!currentPoolCreation(captured)) {
-                    notice.update().message("Server Creation Submitted").description("Open Server Drafts From The Original Account To Review The Outcome")
-                            .type(Notification.Type.INFO).loading(false).autoSlideOut(true).commit();
+                    setPoolCreationInFlight(resources, false);
+                    notice.update().message("Server Draft Saved").description("Open Server Drafts From The Original Account To Continue")
+                            .action(null).type(Notification.Type.WARN).loading(false).autoSlideOut(true).commit();
                     return;
                 }
-                if (activationFailure != null) {
-                    String failureMessage = ResourcePoolController.message(activationFailure);
-                    String description = failureMessage.contains("Server Address Is Unavailable")
-                            ? "No Free Server Address Is Available. Your Draft Is Saved. Contact Support To Add An Address."
-                            : failureMessage + ". Open Server Drafts To Retry Activation.";
-                    notice.update().message("Server Draft Needs Attention")
-                            .description(description).cause(activationFailure)
-                            .type(Notification.Type.ERROR).loading(false).autoSlideOut(true).commit();
+                if (changeFailure != null) {
+                    setPoolCreationInFlight(resources, false);
+                    notice.update().message("Server Draft Saved").description(ResourcePoolController.message(changeFailure)
+                                    + ". Open Server Drafts To Continue Once Capacity Is Free.")
+                            .action(null).cause(changeFailure).type(Notification.Type.WARN).loading(false).autoSlideOut(true).commit();
                     return;
                 }
-                boolean active = activated.state() == ResourcePoolModels.DraftState.ACTIVE;
-                boolean review = activated.state() == ResourcePoolModels.DraftState.UNKNOWN;
-                notice.update().message(active ? "Server Created" : review ? "Activation Needs Review" : "Activation Submitted")
-                        .description(review ? activated.reason() == null ? "Setup Did Not Complete" : activated.reason()
-                                : activated.metadata().name())
-                        .type(active ? Notification.Type.SUCCESS : review ? Notification.Type.WARN : Notification.Type.INFO)
-                        .loading(false).autoSlideOut(true).commit();
-                if (!screenClosed) {
-                    settingsCleanup.run();
-                    close();
-                }
+                activatePoolDraft(resources, captured, draft, limits, notice);
             }));
+        }));
+    }
+
+    private void setPoolCreationInFlight(ResourcePoolScreen resources, boolean inFlight) {
+        creationInFlight = inFlight;
+        resources.updateChangeActions();
+        if (!screenClosed) updatePoolConfiguration();
+    }
+
+    private Async<Void> confirmPoolCapacity(ResourcePoolScreen resources, PoolOwner captured, List<PoolAllocationEditor.Change> changes,
+                                           ServerScreenHost.PoolResources limits, Notification notice) {
+        UUID poolId = poolCreation.poolId();
+        if (!currentPoolCreation(captured)) return Async.failed(new IllegalStateException("Server Creation Is No Longer Open"));
+        PoolAllocationEditor editor = resources.poolEditor(poolId);
+        if (editor == null) return Async.failed(new IllegalStateException("Resource Pool Is Unavailable"));
+        if (!editor.changes().equals(changes)) return Async.failed(new IllegalStateException("Existing Server Previews Changed Before Applying"));
+        Async<Void> applied;
+        if (changes.isEmpty()) applied = Async.completed(null);
+        else applied = resources.applyChanges(poolId, notice, settingsScreen);
+        return applied.thenCompose(ignored -> awaitPoolCapacity(resources, captured, changes, limits, notice));
+    }
+
+    private Async<Void> awaitPoolCapacity(ResourcePoolScreen resources, PoolOwner captured, List<PoolAllocationEditor.Change> changes,
+                                           ServerScreenHost.PoolResources limits, Notification notice) {
+        UUID poolId = poolCreation.poolId();
+        if (!currentPoolCreation(captured)) return Async.failed(new IllegalStateException("Server Creation Is No Longer Open"));
+        ResourcePoolController.PoolView pool = resources.poolView(poolId);
+        if (fitsPoolCreation(limits, pool, null)) return Async.completed(null);
+        if (pool == null || changes.isEmpty()) return Async.failed(new IllegalStateException("The Allocation Still Needs More Confirmed Pool Capacity"));
+
+        Map<String, PoolAllocationEditor.Change> submitted = new HashMap<>();
+        for (PoolAllocationEditor.Change change : changes) submitted.put(change.serverId(), change);
+        Map<UUID, PoolAllocationEditor.Change> pending = new HashMap<>();
+        for (ResourcePoolModels.Allocation allocation : pool.allocations()) {
+            PoolAllocationEditor.Change change = submitted.get(allocation.serverId());
+            if (change != null && pendingAssignment(pool, allocation, change) != null) {
+                pending.put(allocation.currentRequestId(), change);
+            }
+        }
+        PoolCapacity required = requiredPoolCapacity(limits);
+        if (!pendingPoolCapacity(pool, pending).covers(required)) {
+            return Async.failed(new IllegalStateException("The Allocation Still Needs More Confirmed Pool Capacity"));
+        }
+
+        Async<Void> waiting = Async.pending();
+        TaskScheduler.ScheduledTask timeout;
+        try {
+            timeout = remotelyClient.getComposition().scheduler().schedule(() -> ScreenManager.getInstance().execute(() ->
+                    waiting.fail(new IllegalStateException("The Existing Servers Have Not Released The Required Capacity"))), Duration.ofMinutes(5));
+        } catch (RuntimeException failure) {
+            return Async.failed(failure);
+        }
+        poolCapacityWait = waiting;
+        Runnable unwatch = resources.watchPool(poolId, view -> {
+            if (!currentPoolCreation(captured) || view == null) {
+                waiting.fail(new IllegalStateException("Resource Pool Is No Longer Available"));
+            } else if (availablePoolCapacity(view).covers(required)) {
+                waiting.complete(null);
+            } else if (!pendingPoolCapacity(view, pending).covers(required)) {
+                waiting.fail(new IllegalStateException("The Existing Server Changes Did Not Release The Required Capacity"));
+            } else {
+                List<ResourcePoolModels.Allocation> donors = ramReleaseDonors(view, pending, required.ram());
+                if (donors.equals(deferredRamDonors)) return;
+                deferredRamDonors = donors;
+                resources.updateChangeActions();
+                if (notice == null) return;
+                if (donors.isEmpty()) {
+                    notice.update().action(null).message("Waiting For Pool Capacity")
+                            .description("Server Creation Continues Automatically When Enough Capacity Is Free")
+                            .type(Notification.Type.INFO).loading(false).commit();
+                } else {
+                    resources.showRamRelease(notice, donors, "Server Creation Continues Automatically When RAM Is Free", settingsScreen);
+                }
+            }
+        });
+        waiting.whenComplete((ignored, failure) -> {
+            timeout.cancel();
+            unwatch.run();
+            if (poolCapacityWait == waiting) {
+                poolCapacityWait = null;
+                deferredRamDonors = null;
+            }
+        });
+        return waiting;
+    }
+
+    private static List<ResourcePoolModels.Allocation> ramReleaseDonors(ResourcePoolController.PoolView pool,
+            Map<UUID, PoolAllocationEditor.Change> pending, BigInteger requiredRam) {
+        if (new BigInteger(pool.pool().balance().available().ramMiB()).compareTo(requiredRam) >= 0) return List.of();
+        return pool.allocations().stream().filter(allocation -> {
+            PoolAllocationEditor.Change change = pending.get(allocation.currentRequestId());
+            return change != null && pendingAssignment(pool, allocation, change) != null
+                    && new BigInteger(allocation.effective().ramMiB()).compareTo(change.ram()) > 0;
+        }).toList();
+    }
+
+    private static ResourcePoolModels.Operation pendingAssignment(ResourcePoolController.PoolView pool, ResourcePoolModels.Allocation allocation,
+                                                                  PoolAllocationEditor.Change change) {
+        UUID request = allocation.currentRequestId();
+        if (request == null || allocation.state() != ResourcePoolModels.AllocationState.PENDING
+                || allocation.serverState() != ResourcePoolModels.ServerState.ACTIVE
+                || !allocation.serverId().equals(change.serverId()) || allocation.revision().equals(change.revision())) return null;
+        ResourcePoolModels.Progress progress = pool.progress().get(request);
+        if (progress == null) return null;
+        ResourcePoolModels.Operation operation = progress.operation();
+        return operation.requestId().equals(request) && operation.action() == ResourcePoolModels.Action.ASSIGN
+                && operation.serverId().equals(allocation.serverId()) && operation.allocationRevision().equals(allocation.revision())
+                && operation.nodeId().equals(allocation.nodeId()) && operation.desired().equals(allocation.desired())
+                && (operation.state() == ResourcePoolModels.OperationState.PENDING || operation.state() == ResourcePoolModels.OperationState.SETTLED)
+                && new BigInteger(operation.desired().ramMiB()).equals(change.ram())
+                && new BigInteger(operation.desired().cpuQuotaPercent()).equals(change.cpu())
+                && new BigInteger(operation.retained().diskMiB()).equals(change.disk()) ? operation : null;
+    }
+
+    private static PoolCapacity pendingPoolCapacity(ResourcePoolController.PoolView pool, Map<UUID, PoolAllocationEditor.Change> pending) {
+        PoolCapacity available = availablePoolCapacity(pool);
+        ResourcePoolModels.Resources deficit = pool.pool().balance().deficit();
+        BigInteger ram = available.ram().subtract(new BigInteger(deficit.ramMiB()));
+        BigInteger cpu = available.cpu().subtract(new BigInteger(deficit.cpuQuotaPercent()));
+        BigInteger disk = available.disk().subtract(new BigInteger(deficit.diskMiB()));
+        for (ResourcePoolModels.Allocation allocation : pool.allocations()) {
+            PoolAllocationEditor.Change change = pending.get(allocation.currentRequestId());
+            if (change == null || pendingAssignment(pool, allocation, change) == null) continue;
+            ram = ram.add(new BigInteger(allocation.reserved().ramMiB()).subtract(change.ram()).max(BigInteger.ZERO));
+            cpu = cpu.add(new BigInteger(allocation.reserved().cpuQuotaPercent()).subtract(change.cpu()).max(BigInteger.ZERO));
+            disk = disk.add(new BigInteger(allocation.retained().diskMiB()).subtract(change.disk()).max(BigInteger.ZERO));
+        }
+        return new PoolCapacity(ram, cpu, disk);
+    }
+
+    private static boolean fitsPoolCreation(ServerScreenHost.PoolResources limits, ResourcePoolController.PoolView pool,
+                                             PoolAllocationEditor projection) {
+        if (pool == null) return false;
+        PoolCapacity available = projection == null ? availablePoolCapacity(pool) : new PoolCapacity(
+                projection.availableAfterChanges(PoolAllocationEditor.Resource.RAM),
+                projection.availableAfterChanges(PoolAllocationEditor.Resource.CPU),
+                projection.availableAfterChanges(PoolAllocationEditor.Resource.DISK));
+        return available.covers(requiredPoolCapacity(limits));
+    }
+
+    private static PoolCapacity availablePoolCapacity(ResourcePoolController.PoolView pool) {
+        ResourcePoolModels.Resources available = pool.pool().balance().available();
+        return new PoolCapacity(new BigInteger(available.ramMiB()), new BigInteger(available.cpuQuotaPercent()), new BigInteger(available.diskMiB()));
+    }
+
+    private static PoolCapacity requiredPoolCapacity(ServerScreenHost.PoolResources limits) {
+        BigInteger ram = positivePoolAmount(limits.installerRamMiB()).max(positivePoolAmount(limits.runtimeRamMiB()));
+        BigInteger cpu = positivePoolAmount(limits.installerCpuPercent()).max(positivePoolAmount(limits.runtimeCpuPercent()));
+        BigInteger disk = positivePoolAmount(limits.diskMiB()).add(new BigInteger(limits.backupMiB()));
+        return new PoolCapacity(ram, cpu, disk);
+    }
+
+    private record PoolCapacity(BigInteger ram, BigInteger cpu, BigInteger disk) {
+        private boolean covers(PoolCapacity required) {
+            return ram.compareTo(required.ram) >= 0 && cpu.compareTo(required.cpu) >= 0 && disk.compareTo(required.disk) >= 0;
+        }
+    }
+
+    private static BigInteger positivePoolAmount(String amount) {
+        if (!amount.matches("[1-9][0-9]*")) throw new IllegalArgumentException("Set Positive RAM, CPU And Disk Amounts Before Creating The Server");
+        return new BigInteger(amount);
+    }
+
+    private void submitPoolImport(ResourcePoolScreen resources, PoolOwner captured, List<PoolAllocationEditor.Change> changes, SourceSelection source,
+                                  String name, ServerScreenHost.PoolResources limits, Map<String, String> settings, Map<String, String> files, String subdomain) {
+        confirmPoolCapacity(resources, captured, changes, limits, null).whenComplete((ignored, changeFailure) -> ScreenManager.getInstance().execute(() -> {
+            if (!currentPoolCreation(captured)) {
+                setPoolCreationInFlight(resources, false);
+                return;
+            }
+            if (changeFailure != null) {
+                setPoolCreationInFlight(resources, false);
+                remotelyClient.serverImports().submissionFailed(source, changeFailure);
+                return;
+            }
+            Async<Void> admission;
+            try {
+                if (!fitsPoolCreation(limits, resources.poolView(poolCreation.poolId()), null)) {
+                    throw new IllegalStateException("The Allocation Still Needs More Confirmed Pool Capacity");
+                }
+                admission = remotelyClient.serverImports().submit(poolCreation, source, name, limits, settings, files, subdomain);
+            } catch (RuntimeException failure) {
+                setPoolCreationInFlight(resources, false);
+                remotelyClient.serverImports().submissionFailed(source, failure);
+                return;
+            }
+            admission.whenComplete((submitted, failure) -> ScreenManager.getInstance().execute(() -> {
+                setPoolCreationInFlight(resources, false);
+                if (!currentPoolCreation(captured)) return;
+                if (failure != null && !remotelyClient.serverImports().submitted(poolCreation)) {
+                    remotelyClient.serverImports().submissionFailed(source, failure);
+                    return;
+                }
+                settingsCleanup.run();
+                close();
+            }));
+        }));
+    }
+
+    private void activatePoolDraft(ResourcePoolScreen resources, PoolOwner captured, ResourcePoolModels.Draft draft,
+                                   ServerScreenHost.PoolResources limits, Notification notice) {
+        notice.update().action(null).message("Allocating Server").description(draft.metadata().name()).type(Notification.Type.INFO).loading(true).commit();
+        Async<ResourcePoolModels.Draft> activation;
+        try {
+            if (draft.state() == ResourcePoolModels.DraftState.DRAFT && !fitsPoolCreation(limits, resources.poolView(draft.poolId()), null)) {
+                throw new IllegalStateException("The Allocation Still Needs More Confirmed Pool Capacity");
+            }
+            activation = resources.controller().activate(draft, limits);
+        } catch (RuntimeException failure) {
+            activation = Async.failed(failure);
+        }
+        activation.whenComplete((activated, failure) -> ScreenManager.getInstance().execute(() -> {
+            setPoolCreationInFlight(resources, false);
+            if (!currentPoolCreation(captured)) {
+                notice.update().message("Server Creation Submitted").description("Open Server Drafts From The Original Account To Review The Outcome")
+                        .type(Notification.Type.INFO).loading(false).autoSlideOut(true).commit();
+                return;
+            }
+            if (failure != null) {
+                String failureMessage = ResourcePoolController.message(failure);
+                String description = failureMessage.contains("Server Address Is Unavailable")
+                        ? "No Free Server Address Is Available. Your Draft Is Saved. Contact Support To Add An Address."
+                        : failureMessage + ". Open Server Drafts To Retry Activation.";
+                notice.update().message("Server Draft Needs Attention").description(description).cause(failure)
+                        .type(Notification.Type.ERROR).loading(false).autoSlideOut(true).commit();
+                return;
+            }
+            boolean active = activated.state() == ResourcePoolModels.DraftState.ACTIVE;
+            boolean review = activated.state() == ResourcePoolModels.DraftState.UNKNOWN;
+            notice.update().message(active ? "Server Created" : review ? "Activation Needs Review" : "Activation Submitted")
+                    .description(review ? activated.reason() == null ? "Setup Did Not Complete" : activated.reason()
+                            : activated.metadata().name())
+                    .type(active ? Notification.Type.SUCCESS : review ? Notification.Type.WARN : Notification.Type.INFO)
+                    .loading(false).autoSlideOut(true).commit();
+            settingsCleanup.run();
+            close();
         }));
     }
 
@@ -1642,6 +1874,7 @@ public class ServerConfigurationScreen extends ReScreen {
 
     public void close() {
         screenClosed = true;
+        if (poolCapacityWait != null) poolCapacityWait.cancel();
         if (poolCreation != null || parent instanceof ResourcePoolScreen) {
             ScreenManager.getInstance().goBack(settingsScreen == null ? this : settingsScreen, parent);
         } else {

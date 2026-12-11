@@ -2,10 +2,12 @@ package redxax.oxy.remotely.ui.server;
 
 import restudio.rebase.resource.ResourcePoolModels;
 import restudio.rebase.storage.StorageBreakdownController;
+import restudio.rescreen.platform.IDrawContext;
 import restudio.rescreen.platform.input.ReMouseButton;
 import restudio.rescreen.platform.input.ReMouseEvent;
 import restudio.rescreen.theme.Accent;
 import restudio.rescreen.theme.ThemeColor;
+import restudio.rescreen.ui.MouseCursor;
 import restudio.rescreen.ui.widgets.ResourceBarWidget;
 import restudio.rescreen.util.Identifier;
 
@@ -19,12 +21,14 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.BiConsumer;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
 final class ResourceAllocationBarWidget extends ResourceBarWidget implements StorageBreakdownController.StorageBar {
+    private static final int DIVIDER_RADIUS = 7;
     private static final Identifier RAM_ICON = Identifier.image("textures/icons/ram.png");
     private static final Identifier CPU_ICON = Identifier.image("textures/icons/cpu.png");
     private static final Identifier DISK_ICON = Identifier.image("textures/icons/disk.png");
@@ -32,6 +36,12 @@ final class ResourceAllocationBarWidget extends ResourceBarWidget implements Sto
     record HoveredServer(String serverId, Accent accent) {}
 
     record StoragePart(String name, long bytes) {}
+
+    private record Divider(ResourcePoolModels.Allocation left, ResourcePoolModels.Allocation right) {}
+
+    private record DividerHit(Divider divider, double distance) {}
+
+    private record ServerDrag(Divider divider, AmountDrag position) {}
 
     private final PoolAllocationEditor editor;
     private final PoolCreationPreview creation;
@@ -47,14 +57,58 @@ final class ResourceAllocationBarWidget extends ResourceBarWidget implements Sto
     private final Function<String, String> names;
     private Runnable onChange = () -> {};
     private Consumer<HoveredServer> onHover = ignored -> {};
+    private Consumer<String> onServerClick = ignored -> {};
+    private BiConsumer<String, String> onServerEdit = (left, right) -> {};
     private HoveredSegment lastHover;
     private HoveredServer lastHoveredServer;
     private boolean dragging;
-    private String draggedServerId;
+    private boolean editableDivider;
+    private ServerDrag serverDrag;
+    private AmountDrag creationDrag;
+    private int creationIndex = -1;
+    private int freeIndex = -1;
+    private String creationHint = "";
+    private String pressedServer;
+    private double pressX;
+    private double pressY;
     private String draggedPreviewId;
     private BigInteger dragBase = BigInteger.ZERO;
     private BigInteger dragStartValue = BigInteger.ZERO;
     private double dragStartX;
+
+    private static final class AmountDrag {
+        private final BigDecimal capacity;
+        private final BigDecimal width;
+        private boolean fine;
+        private double lastX;
+        private double anchorX;
+        private BigInteger anchorValue;
+
+        private AmountDrag(BigInteger capacity, int width, double mouseX, BigInteger value, boolean fine) {
+            this.capacity = new BigDecimal(capacity);
+            this.width = BigDecimal.valueOf(width);
+            this.fine = fine;
+            lastX = mouseX;
+            anchor(mouseX, value);
+        }
+
+        private BigInteger amount(double mouseX, boolean fine, BigInteger current) {
+            if (this.fine != fine) {
+                anchor(lastX, current);
+                this.fine = fine;
+            }
+            lastX = mouseX;
+            double distance = mouseX - anchorX;
+            BigInteger change = fine ? BigInteger.valueOf(Math.round(distance))
+                    : capacity.multiply(BigDecimal.valueOf(distance)).divide(width, 0, RoundingMode.HALF_UP).toBigInteger();
+            return anchorValue.add(change);
+        }
+
+        private void anchor(double mouseX, BigInteger value) {
+            anchorX = mouseX;
+            anchorValue = value;
+        }
+    }
 
     ResourceAllocationBarWidget(PoolAllocationEditor editor, PoolAllocationEditor.Resource resource,
                                 List<ResourcePoolModels.Allocation> allocations, Function<String, String> names) {
@@ -103,9 +157,7 @@ final class ResourceAllocationBarWidget extends ResourceBarWidget implements Sto
 
     void setNetwork(NetworkPoolBudget budget) {
         if (network != budget) {
-            dragging = false;
-            draggedPreviewId = null;
-            setImmediate(false);
+            stopDrag();
             network = budget;
         }
         refresh();
@@ -195,6 +247,7 @@ final class ResourceAllocationBarWidget extends ResourceBarWidget implements Sto
         List<Segment> next = new ArrayList<>(allocations.size() + 3);
         ResourcePoolController.PoolView view = creation == null ? editor.view() : creation.view();
         if (accentView != view) {
+            if (creation != null && dragging) stopDrag();
             Map<String, Integer> nextIndexes = new HashMap<>();
             view.allocations().stream().map(ResourcePoolModels.Allocation::serverId).sorted()
                     .forEach(serverId -> nextIndexes.put(serverId, nextIndexes.size()));
@@ -227,6 +280,8 @@ final class ResourceAllocationBarWidget extends ResourceBarWidget implements Sto
             };
             if (allocation.serverState() != ResourcePoolModels.ServerState.ACTIVE) {
                 status = ResourcePoolController.lifecycleMessage(allocation);
+            } else if (poolChart() && allocation.editable() && !amount.equals(allocationAmount(allocation, resource))) {
+                status = "Preview";
             }
             next.add(serverPart(allocation.serverId(), names.apply(allocation.serverId()), amount,
                     accentIndexes.getOrDefault(allocation.serverId(), i), status,
@@ -259,22 +314,57 @@ final class ResourceAllocationBarWidget extends ResourceBarWidget implements Sto
                 Style.theme(ThemeColor.elementHoverBackground, ThemeColor.innerBorder, ThemeColor.inClickableBackground, ThemeColor.globalOuterBorder),
                 "", false, false, ""));
         BigInteger pendingRelease = editor == null ? BigInteger.ZERO : editor.pendingRelease(resource);
-        if (pendingRelease.signum() > 0) {
-            next.add(new Segment("pending-release", "Pending Release", pendingRelease,
-                    Style.theme(ThemeColor.elementHoverBackground, ThemeColor.elementHoverBorder, ThemeColor.elementBackground, ThemeColor.globalOuterBorder),
-                    "Not Free Yet", false, restartRelease, ""));
+        if (creation == null && pendingRelease.signum() > 0) {
+            next.add(releasePart(pendingRelease, restartRelease));
             used = used.add(pendingRelease);
         }
         if (creation != null) {
-            BigInteger requested = creation.reserved(resource);
-            next.add(new Segment("new-server", "New Server", requested, Style.namedAccent("nice"), "Preview", false, false, "Drag To Allocate"));
-            used = used.add(requested);
+            BigInteger available = creation.available(resource);
+            BigInteger allocated = creation.allocated(resource);
+            BigInteger planned = creation.plannedReservation(resource);
+            BigInteger waiting = planned.subtract(allocated);
+            BigInteger runtime = creation.value(resource);
+            BigInteger setup = creation.installerMinimum(resource);
+            BigInteger planLimit = creation.planningAvailable(resource);
+            String amounts = "New Server " + title(resource) + " " + planned + unit(resource) + " • " + available + unit(resource) + " Available Now";
+            if (planLimit.compareTo(available) > 0) amounts += " • " + planLimit + unit(resource) + " Projected Free";
+            String requirement = "Setup Needs " + setup + unit(resource);
+            creationHint = creation.canPlan(resource) ? amounts : amounts + " • " + requirement;
+            String status = !creation.canPlan(resource) ? requirement : planned.compareTo(runtime) > 0 ? "Runtime " + runtime + unit(resource) : "Preview";
+            String drag = planLimit.compareTo(creationMinimum()) > 0 ? "Drag Right Divider To Adjust • Shift Drag For Fine Steps" : "";
+            creationIndex = next.size();
+            next.add(new Segment("new-server", "New Server", allocated, Style.namedAccent("nice"), status,
+                    false, false, waiting.signum() > 0 ? "" : drag));
+            if (waiting.signum() > 0) {
+                creationIndex = next.size();
+                next.add(new Segment("planned-server", allocated.signum() == 0 ? "New Server" : "Planned", waiting, Style.namedAccent("warning"),
+                        "Pending Release", false, restartRelease, drag));
+            }
+            used = used.add(planned);
+            pendingRelease = pendingRelease.subtract(waiting).max(BigInteger.ZERO);
         }
         BigInteger free = creation == null ? editor.previewAvailable(resource) : creation.free(resource);
-        BigInteger scale = (creation == null ? editor.total(resource) : creation.total(resource)).max(used.add(free)).max(BigInteger.ONE);
-        BigInteger unavailable = scale.subtract(used).subtract(free).max(BigInteger.ZERO);
-        next.add(freePart(free, creation == null ? "" : "Drag To Allocate"));
+        freeIndex = next.size();
+        next.add(freePart(free, creation == null || free.signum() == 0 ? "" : "Click To Allocate"));
+        used = used.add(free);
+        if (creation != null) {
+            BigInteger futureFree = creation.planningFree(resource).subtract(free).max(BigInteger.ZERO);
+            if (futureFree.signum() > 0) {
+                freeIndex = next.size();
+                next.add(new Segment("future-free", "Projected Free", futureFree, releaseStyle(),
+                        "Pending Release", false, restartRelease, "Click To Allocate"));
+                used = used.add(futureFree);
+            }
+            BigInteger remainingRelease = pendingRelease.subtract(futureFree).max(BigInteger.ZERO);
+            if (remainingRelease.signum() > 0) {
+                next.add(releasePart(remainingRelease, restartRelease));
+                used = used.add(remainingRelease);
+            }
+        }
+        BigInteger scale = (creation == null ? editor.total(resource) : creation.total(resource)).max(used).max(BigInteger.ONE);
+        BigInteger unavailable = scale.subtract(used).max(BigInteger.ZERO);
         next.add(unavailablePart(unavailable));
+        if (poolChart()) addPoolHints(next);
         setSegments(next, scale);
     }
 
@@ -300,6 +390,17 @@ final class ResourceAllocationBarWidget extends ResourceBarWidget implements Sto
         return new Segment("free", "Free", amount,
                 Style.theme(ThemeColor.inClickableBackground, ThemeColor.inClickableBorder, ThemeColor.inClickableBackground, ThemeColor.globalOuterBorder),
                 "Available Now", false, false, hint);
+    }
+
+    private Segment releasePart(BigInteger amount, boolean restartRequired) {
+        boolean planned = creation != null && editor.hasChanges() && !editor.locked();
+        String name = creation == null ? "Pending Release" : planned ? "To Be Released" : "Release Pending";
+        String status = planned ? "Apply Server Changes To Start The Release" : "Existing Allocation Awaiting Release";
+        return new Segment("pending-release", name, amount, releaseStyle(), status, false, restartRequired, "");
+    }
+
+    private static Style releaseStyle() {
+        return Style.theme(ThemeColor.elementHoverBackground, ThemeColor.elementHoverBorder, ThemeColor.elementBackground, ThemeColor.globalOuterBorder);
     }
 
     private static Segment unavailablePart(BigInteger amount) {
@@ -333,6 +434,7 @@ final class ResourceAllocationBarWidget extends ResourceBarWidget implements Sto
         allocations = ordered(next);
         updateEditableServers();
         refresh();
+        if (poolChart() && serverDrag != null && !dividerStillMatches(serverDrag.divider())) stopDrag();
     }
 
     private void updateEditableServers() {
@@ -343,8 +445,36 @@ final class ResourceAllocationBarWidget extends ResourceBarWidget implements Sto
 
     private Segment serverPart(String serverId, String name, BigInteger amount, int index, String status, boolean disabled, boolean restartRequired) {
         String key = serverId == null ? "storage:" + name : "server:" + serverId;
-        String hint = serverId != null && editor != null && editableServers.contains(serverId) ? "Drag Divider To Preview" : "";
+        String hint = creation != null && editor != null && serverId != null && editableServers.contains(serverId) ? "Drag Divider To Preview" : "";
         return new Segment(key, name, amount, Style.accent(index), status, disabled, restartRequired, hint);
+    }
+
+    private boolean poolChart() {
+        return editor != null && creation == null;
+    }
+
+    private void addPoolHints(List<Segment> parts) {
+        editableDivider = false;
+        Segment right = null;
+        for (int index = parts.size() - 1; index >= 0; index--) {
+            Segment part = parts.get(index);
+            if (part.amount().signum() == 0) continue;
+            String id = serverId(part);
+            if (id != null && editor.allocation(id) != null) {
+                Divider divider = divider(part, right);
+                editableDivider |= divider != null;
+                String hint = divider == null ? "Click To Open Server"
+                        : divider.right() == null ? "Click To Open Server • Drag Right Edge To Adjust"
+                        : "Click To Open Server • Drag Right Divider To Move Resources To Or From " + right.name();
+                parts.set(index, new Segment(part.key(), part.name(), part.amount(), part.style(), part.status(),
+                        part.disabled(), part.restartRequired(), hint));
+            }
+            right = part;
+        }
+    }
+
+    boolean hasEditableDivider() {
+        return editableDivider;
     }
 
     private static String serverId(Segment segment) {
@@ -353,6 +483,7 @@ final class ResourceAllocationBarWidget extends ResourceBarWidget implements Sto
 
     private void initializeHover() {
         setOnHover(hover -> {
+            if (creation != null && hover == null) setHint(creationHint);
             if (lastHover != hover) {
                 lastHover = hover;
                 String serverId = hover == null ? null : serverId(hover.segment());
@@ -370,6 +501,25 @@ final class ResourceAllocationBarWidget extends ResourceBarWidget implements Sto
         onHover = action == null ? ignored -> {} : action;
     }
 
+    void onServerClick(Consumer<String> action) {
+        onServerClick = action == null ? ignored -> {} : action;
+    }
+
+    void onServerEdit(BiConsumer<String, String> action) {
+        onServerEdit = action == null ? (left, right) -> {} : action;
+    }
+
+    @Override
+    public void updateInteraction(IDrawContext context, int mouseX, int mouseY) {
+        if (poolChart()) setCursorHoverReactive(editable.getAsBoolean() && serverAt(mouseX, mouseY) != null);
+        super.updateInteraction(context, mouseX, mouseY);
+        if ((poolChart() || creation != null) && editable.getAsBoolean()
+                && (serverDrag != null || creationDrag != null
+                || isHovered() && (creationHandleDistance(mouseX) < DIVIDER_RADIUS || serverDivider(mouseX) != null))) {
+            MouseCursor.reportResizeMode(MouseCursor.ResizeMode.HORIZONTAL, getPriority());
+        }
+    }
+
     @Override
     public boolean mouseClicked(ReMouseEvent event) {
         if (event.button() != ReMouseButton.LEFT || !isMouseOver(event.x(), event.y())) {
@@ -377,30 +527,50 @@ final class ResourceAllocationBarWidget extends ResourceBarWidget implements Sto
         }
         if (!editable.getAsBoolean()) return super.mouseClicked(event);
         if (network != null) return startNetworkDrag(event.x()) ? event.finish(true) : super.mouseClicked(event);
-        if (startServerDrag(event.x())) return event.finish(true);
-        if (creation == null || creation.available(resource).compareTo(PoolCreationPreview.minimum(resource)) < 0) {
-            return super.mouseClicked(event);
+        DividerHit divider = serverDivider(event.x());
+        if (poolChart()) {
+            pressedServer = serverAt(event.x(), event.y());
+            pressX = event.x();
+            pressY = event.y();
+            if (divider != null) startServerDrag(divider.divider(), event.x(), event.modifiers().shift());
+            return event.finish(divider != null || pressedServer != null || super.mouseClicked(event));
         }
-        int left = chartLeft();
-        List<Segment> parts = segments();
-        int newIndex = -1;
-        int freeIndex = -1;
-        for (int i = 0; i < parts.size(); i++) {
-            if ("New Server".equals(parts.get(i).name())) newIndex = i;
-            if ("Free".equals(parts.get(i).name())) freeIndex = i;
+        double creationDistance = creationHandleDistance(event.x());
+        if (creationDistance < DIVIDER_RADIUS && (divider == null || creationDistance <= divider.distance())) {
+            startCreationDrag(event.x(), event.modifiers().shift(), false);
+            return event.finish(true);
         }
-        if (newIndex < 0 || freeIndex < 0) return super.mouseClicked(event);
-        double first = (newIndex == 0 ? left : boundaryAt(newIndex - 1)) - 6;
-        double last = boundaryAt(freeIndex) + 2;
-        if (event.x() < first || event.x() > last) return super.mouseClicked(event);
-        dragBase = parts.subList(0, newIndex).stream().map(Segment::amount).reduce(BigInteger.ZERO, BigInteger::add);
-        dragStartValue = creation.value(resource);
-        dragStartX = event.x();
-        draggedServerId = null;
+        if (divider != null) {
+            startServerDrag(divider.divider(), event.x(), event.modifiers().shift());
+            return event.finish(true);
+        }
+        if (creation != null && creation.planningFree(resource).signum() > 0 && creation.canPlan(resource)
+                && chartWidth() > 0 && event.x() >= boundaryAt(creationIndex) && event.x() < boundaryAt(freeIndex)) {
+            startCreationDrag(event.x(), event.modifiers().shift(), !event.modifiers().shift());
+            return event.finish(true);
+        }
+        return super.mouseClicked(event);
+    }
+
+    private BigInteger creationMinimum() {
+        return PoolCreationPreview.minimum(resource).max(creation.installerMinimum(resource));
+    }
+
+    private int chartWidth() {
+        return getX() + getWidth() - 1 - chartLeft();
+    }
+
+    private double creationHandleDistance(double mouseX) {
+        if (creation == null || creationIndex < 0 || chartWidth() <= 0 || mouseX < chartLeft()
+                || creation.planningAvailable(resource).compareTo(creationMinimum()) <= 0) return Double.POSITIVE_INFINITY;
+        return Math.abs(mouseX - boundaryAt(creationIndex));
+    }
+
+    private void startCreationDrag(double mouseX, boolean fine, boolean seek) {
+        double anchor = seek ? boundaryAt(creationIndex) : mouseX;
+        creationDrag = new AmountDrag(capacity(), chartWidth(), anchor, creation.plannedReservation(resource), fine);
         dragging = true;
-        setImmediate(true);
-        if (!event.modifiers().shift()) moveBoundary(event.x(), false);
-        return event.finish(true);
+        if (seek) moveCreationBoundary(mouseX, false);
     }
 
     private boolean startNetworkDrag(double mouseX) {
@@ -429,65 +599,140 @@ final class ResourceAllocationBarWidget extends ResourceBarWidget implements Sto
         return true;
     }
 
-    private boolean startServerDrag(double mouseX) {
-        if (editor == null || editor.locked()) return false;
-        int bestIndex = -1;
-        double nearest = 7;
-        List<Segment> parts = segments();
-        for (int i = 0; i < parts.size(); i++) {
-            Segment part = parts.get(i);
-            if (serverId(part) == null || part.amount().signum() <= 0) continue;
-            double distance = Math.abs(mouseX - boundaryAt(i));
-            if (distance < nearest) {
-                nearest = distance;
-                bestIndex = i;
-            }
+    private void startServerDrag(Divider divider, double mouseX, boolean fine) {
+        BigInteger amount;
+        if (divider.right() != null) {
+            amount = editor.allocation(divider.left(), resource);
+        } else {
+            ResourcePoolModels.Allocation selected = editor.selected();
+            editor.select(divider.left().serverId());
+            amount = editor.value(resource);
+            if (selected != null) editor.select(selected.serverId());
         }
-        if (bestIndex < 0) return false;
-        String serverId = serverId(parts.get(bestIndex));
-        ResourcePoolController.PoolView view = creation == null ? editor.view() : creation.view();
-        ResourcePoolModels.Allocation allocation = view.allocations().stream()
-                .filter(value -> value.serverId().equals(serverId)).findFirst().orElse(null);
-        if (allocation == null || !allocation.editable()) return false;
-        if (editor.busy(serverId) || editor.submitted(serverId)) return false;
-        if (editor.selected() == null || !editor.selected().serverId().equals(serverId)) editor.select(serverId);
-        draggedServerId = serverId;
-        dragBase = parts.subList(0, bestIndex).stream().map(Segment::amount).reduce(BigInteger.ZERO, BigInteger::add);
-        dragStartValue = editor.value(resource);
-        dragStartX = mouseX;
+        serverDrag = new ServerDrag(divider, new AmountDrag(capacity(), chartWidth(), mouseX, amount, fine));
         dragging = true;
-        setImmediate(true);
-        onChange.run();
-        return true;
+    }
+
+    private boolean dividerStillMatches(Divider started) {
+        List<Segment> parts = segments();
+        Segment right = null;
+        for (int index = parts.size() - 1; index >= 0; index--) {
+            Segment part = parts.get(index);
+            if (part.amount().signum() == 0) continue;
+            if (started.left().serverId().equals(serverId(part))) {
+                Divider current = divider(part, right);
+                return current != null && sameRevision(started.left(), current.left()) && sameRevision(started.right(), current.right());
+            }
+            right = part;
+        }
+        return false;
+    }
+
+    private DividerHit serverDivider(double mouseX) {
+        int left = chartLeft();
+        if (editor == null || editor.locked() || mouseX < left || chartWidth() <= 0) return null;
+        Divider target = null;
+        Segment right = null;
+        double nearest = DIVIDER_RADIUS;
+        List<Segment> parts = segments();
+        for (int i = parts.size() - 1; i >= 0; i--) {
+            Segment part = parts.get(i);
+            if (part.amount().signum() == 0) continue;
+            int end = boundaryAt(i);
+            int start = i == 0 ? left : boundaryAt(i - 1);
+            double distance = Math.abs(mouseX - end);
+            if (end > start && distance < nearest) {
+                Divider candidate = divider(part, right);
+                if (candidate != null || poolChart()) {
+                    nearest = distance;
+                    target = candidate;
+                }
+            }
+            right = part;
+        }
+        return target == null ? null : new DividerHit(target, nearest);
+    }
+
+    private Divider divider(Segment left, Segment right) {
+        String id = serverId(left);
+        if (id == null || editor.locked() || !editableServers.contains(id) || editor.busy(id) || editor.submitted(id)) return null;
+        ResourcePoolModels.Allocation allocation = editor.allocation(id);
+        if (allocation == null || !allocation.editable()) return null;
+        if (!poolChart()) return new Divider(allocation, null);
+        if (allocation.state() != ResourcePoolModels.AllocationState.ACTIVE) return null;
+        if (right == null || right.key().equals("free") || right.key().equals("pending-release") || right.key().equals("unavailable")) {
+            boolean adjustable = left.amount().compareTo(BigInteger.ONE) > 0
+                    || editor.previewAvailable(resource).signum() > 0 || editor.pendingRelease(resource).signum() > 0;
+            return adjustable ? new Divider(allocation, null) : null;
+        }
+        String adjacent = serverId(right);
+        return adjacent != null && editor.canTransfer(resource, id, adjacent) ? new Divider(allocation, editor.allocation(adjacent)) : null;
+    }
+
+    private String serverAt(double mouseX, double mouseY) {
+        HoveredSegment hovered = segmentAt(mouseX, mouseY);
+        String id = hovered == null ? null : serverId(hovered.segment());
+        return id != null && editor.allocation(id) != null ? id : null;
     }
 
     @Override
     public boolean mouseDragged(ReMouseEvent event) {
-        if (!dragging || event.button() != ReMouseButton.LEFT || !editable.getAsBoolean()) return super.mouseDragged(event);
+        if (event.button() != ReMouseButton.LEFT || !editable.getAsBoolean()) return super.mouseDragged(event);
+        if (pressedServer != null) {
+            double horizontalThreshold = dragging ? .5 : 4;
+            if (Math.abs(event.x() - pressX) < horizontalThreshold && Math.abs(event.y() - pressY) < 4) return event.finish(true);
+            pressedServer = null;
+        }
+        if (!dragging) return super.mouseDragged(event);
         moveBoundary(event.x(), event.modifiers().shift());
         return event.finish(true);
     }
 
     @Override
     public boolean mouseReleased(ReMouseEvent event) {
-        if (!dragging) return super.mouseReleased(event);
-        dragging = false;
-        setImmediate(false);
-        draggedServerId = null;
-        draggedPreviewId = null;
+        if (event.button() != ReMouseButton.LEFT || !dragging && pressedServer == null) return super.mouseReleased(event);
+        releaseGesture(event.x(), event.y());
         return event.finish(true);
     }
 
     @Override
     public void onRelease(double mouseX, double mouseY) {
-        dragging = false;
-        setImmediate(false);
-        draggedServerId = null;
-        draggedPreviewId = null;
+        releaseGesture(mouseX, mouseY);
         super.onRelease(mouseX, mouseY);
     }
 
+    private void releaseGesture(double mouseX, double mouseY) {
+        String serverId = pressedServer;
+        double horizontalThreshold = dragging ? .5 : 4;
+        stopDrag();
+        if (serverId != null && isVisible() && editable.getAsBoolean() && Math.abs(mouseX - pressX) < horizontalThreshold
+                && Math.abs(mouseY - pressY) < 4 && serverId.equals(serverAt(mouseX, mouseY))) onServerClick.accept(serverId);
+    }
+
+    @Override
+    public void cleanup() {
+        stopDrag();
+        super.cleanup();
+    }
+
+    private void stopDrag() {
+        dragging = false;
+        setImmediate(false);
+        serverDrag = null;
+        creationDrag = null;
+        draggedPreviewId = null;
+        pressedServer = null;
+    }
+
     private void moveBoundary(double mouseX, boolean fine) {
+        if (serverDrag != null) {
+            moveServerBoundary(serverDrag, mouseX, fine);
+            return;
+        }
+        if (creationDrag != null) {
+            moveCreationBoundary(mouseX, fine);
+            return;
+        }
         int left = chartLeft();
         int span = Math.max(1, getX() + getWidth() - 1 - left);
         BigInteger amount = fine ? dragStartValue.add(BigInteger.valueOf(Math.round(mouseX - dragStartX)))
@@ -502,14 +747,67 @@ final class ResourceAllocationBarWidget extends ResourceBarWidget implements Sto
                 refresh();
                 onChange.run();
             }
-        } else if (draggedServerId != null) {
-            if (editor.selected() == null || !draggedServerId.equals(editor.selected().serverId())) return;
-            BigInteger previous = editor.value(resource);
-            if (editor.propose(resource, amount) && !previous.equals(editor.value(resource))) onChange.run();
-        } else if (creation != null) {
-            BigInteger previous = creation.value(resource);
-            BigInteger bounded = amount.max(PoolCreationPreview.minimum(resource)).min(creation.available(resource));
-            if (creation.set(resource, bounded) && !previous.equals(creation.value(resource))) onChange.run();
+        }
+    }
+
+    private void moveCreationBoundary(double mouseX, boolean fine) {
+        BigInteger limit = creation.planningAvailable(resource);
+        BigInteger floor = creationMinimum();
+        if (limit.compareTo(floor) < 0) {
+            stopDrag();
+            return;
+        }
+        BigInteger previous = creation.plannedReservation(resource);
+        BigInteger amount = creationDrag.amount(mouseX, fine, previous);
+        BigInteger bounded = amount.max(floor).min(limit);
+        if (!bounded.equals(amount)) creationDrag.anchor(mouseX, bounded);
+        if (!bounded.equals(previous)) {
+            setImmediate(true);
+            if (creation.set(resource, bounded)) onChange.run();
+        }
+    }
+
+    private void moveServerBoundary(ServerDrag drag, double mouseX, boolean fine) {
+        ResourcePoolModels.Allocation left = drag.divider().left();
+        ResourcePoolModels.Allocation right = drag.divider().right();
+        if (!canContinue(left) || right != null && (!canContinue(right) || !editor.canTransfer(resource, left.serverId(), right.serverId()))) {
+            stopDrag();
+            return;
+        }
+        if (right != null) {
+            BigInteger previous = editor.allocation(left, resource);
+            BigInteger amount = drag.position().amount(mouseX, fine, previous);
+            BigInteger movement = editor.transfer(resource, left.serverId(), right.serverId(), amount.subtract(previous));
+            serverMoved(drag, mouseX, previous, amount, previous.add(movement));
+            return;
+        }
+        ResourcePoolModels.Allocation selected = editor.selected();
+        editor.select(left.serverId());
+        BigInteger previous = editor.value(resource);
+        BigInteger amount = drag.position().amount(mouseX, fine, previous);
+        BigInteger accepted = !amount.equals(previous) && editor.propose(resource, amount) ? editor.value(resource) : previous;
+        if ((poolChart() || previous.equals(accepted)) && selected != null) editor.select(selected.serverId());
+        serverMoved(drag, mouseX, previous, amount, accepted);
+    }
+
+    private boolean canContinue(ResourcePoolModels.Allocation started) {
+        String id = started.serverId();
+        ResourcePoolModels.Allocation current = editor.allocation(id);
+        return sameRevision(started, current) && current.editable() && !editor.locked() && !editor.busy(id) && !editor.submitted(id);
+    }
+
+    private static boolean sameRevision(ResourcePoolModels.Allocation first, ResourcePoolModels.Allocation second) {
+        return first == second || first != null && second != null && first.serverId().equals(second.serverId())
+                && first.revision().equals(second.revision()) && first.state() == second.state();
+    }
+
+    private void serverMoved(ServerDrag drag, double mouseX, BigInteger previous, BigInteger amount, BigInteger accepted) {
+        if (!amount.equals(accepted)) drag.position().anchor(mouseX, accepted);
+        if (!previous.equals(accepted)) {
+            setImmediate(true);
+            ResourcePoolModels.Allocation right = drag.divider().right();
+            onServerEdit.accept(drag.divider().left().serverId(), right == null ? null : right.serverId());
+            if (!poolChart()) onChange.run();
         }
     }
 

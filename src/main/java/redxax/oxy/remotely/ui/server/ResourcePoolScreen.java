@@ -4,6 +4,8 @@ import redxax.oxy.remotely.RemotelyClient;
 import restudio.rebase.resource.ResourcePoolModels;
 import restudio.rebase.resource.ServerImportSource.SourceSelection;
 import restudio.rebase.ui.widgets.ExternalLinkActions;
+import restudio.rebase.ui.widgets.LifecycleButtonWidget;
+import restudio.rebase.ui.widgets.LifecycleButtonWidget;
 import restudio.rebase.ui.screens.feedback.CreateFeedbackPopup;
 import restudio.rebase.resource.marketplace.HostedModpackSelection;
 import restudio.rebase.restudio.api.models.ServerModels;
@@ -41,6 +43,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 
 public final class ResourcePoolScreen extends ReScreen {
@@ -77,7 +80,11 @@ public final class ResourcePoolScreen extends ReScreen {
     private String changeFailure;
     private Notification.Type changeFailureType;
     private long changeRun;
+    private Async<Void> changeResult;
     private Notification changeNotice;
+    private boolean callerOwnsChangeNotice;
+    private ReScreen changePopupHost;
+    private List<ResourcePoolModels.Allocation> changeRamDonors = List.of();
     private Map<String, String> serverNames = Map.of();
     private Map<String, ServerModels.ClientServerView> serverViews = Map.of();
     private boolean serverNamesLoaded;
@@ -259,20 +266,82 @@ public final class ResourcePoolScreen extends ReScreen {
 
     boolean canApplyChanges(UUID poolId) {
         PoolAllocationEditor editor = editors.get(poolId);
-        return editor != null && editor.hasChanges() && !applyingChanges() && !editor.hasPending();
+        return editor != null && editor.hasChanges() && !applyingChanges() && editors.values().stream().noneMatch(PoolAllocationEditor::hasPending)
+                && (editor.allocation(expandedServerId) == null || !invalidValues(expandedServerId));
     }
 
     boolean applyingChanges() {
-        return changeNotice != null;
+        return changeResult != null;
+    }
+
+    List<ResourcePoolModels.Allocation> ramReleaseDonors(UUID poolId) {
+        return changeRamDonors.stream().filter(allocation -> poolId.equals(allocation.poolId())).toList();
+    }
+
+    static boolean ramReleaseNeedsStop(ResourcePoolModels.Allocation allocation) {
+        return allocation != null && allocation.serverState() == ResourcePoolModels.ServerState.ACTIVE
+                && allocation.state() == ResourcePoolModels.AllocationState.PENDING
+                && PoolAllocationEditor.number(allocation.desired().ramMiB()).compareTo(
+                PoolAllocationEditor.number(allocation.effective().ramMiB())) < 0;
+    }
+
+    void showRamRelease(Notification notice, List<ResourcePoolModels.Allocation> donors, String next, ReScreen popupHost) {
+        String title = donors.size() == 1 ? "Stop " + serverName(donors.getFirst().serverId()) + " To Release RAM"
+                : "Stop " + donors.size() + " Servers To Release RAM";
+        Notification.Updater update = notice.update().action((Runnable) null).message(title).description(next)
+                .type(Notification.Type.WARN).loading(false).autoSlideOut(false);
+        for (ResourcePoolModels.Allocation donor : donors) {
+            String label = donors.size() == 1 ? "Stop Server" : "Stop " + serverName(donor.serverId());
+            update.action(label, () -> stopForRamRelease(donor, popupHost));
+        }
+        update.commit();
+    }
+
+    void stopForRamRelease(ResourcePoolModels.Allocation donor, ReScreen popupHost) {
+        String account = controller.snapshot().accountId();
+        BooleanSupplier current = () -> {
+            if (popupHost == null || !ScreenManager.getInstance().isScreenActive(popupHost)
+                    || account.isBlank() || !account.equals(accountId()) || !account.equals(controller.snapshot().accountId())) return false;
+            ResourcePoolController.PoolView pool = poolView(donor.poolId());
+            return pool != null && pool.allocations().stream().anyMatch(allocation -> allocation.serverId().equals(donor.serverId())
+                    && allocation.revision().equals(donor.revision()) && Objects.equals(allocation.currentRequestId(), donor.currentRequestId())
+                    && ramReleaseNeedsStop(allocation));
+        };
+        if (!current.getAsBoolean()) return;
+        ServerModels.ClientServerView server = serverViews.get(donor.serverId());
+        if (server != null) {
+            requestStopForRamRelease(server, popupHost, current);
+            return;
+        }
+        host().restudioServers().whenComplete((servers, failure) -> host().application().execute(() -> {
+            if (!current.getAsBoolean()) return;
+            ServerModels.ClientServerView match = failure == null && servers != null ? servers.stream()
+                    .filter(value -> value != null && donor.serverId().equals(value.identifier)).findFirst().orElse(null) : null;
+            if (match == null) {
+                new Notification("Server Stop Unavailable", "Find " + serverName(donor.serverId()) + " In Server Manager To Stop Or Restart It", Notification.Type.WARN);
+                return;
+            }
+            requestStopForRamRelease(match, popupHost, current);
+        }));
+    }
+
+    private void requestStopForRamRelease(ServerModels.ClientServerView server, ReScreen popupHost, BooleanSupplier current) {
+        remotelyClient.getComposition().startSources(remotelyClient).requestLifecycle(server, LifecycleButtonWidget.Operation.STOP, popupHost, current);
     }
 
     void updateChangeActions() {
+        boolean invalid = invalidValues(expandedServerId);
         if (applyChanges != null) applyChanges.setActive(!applyingChanges() && editors.values().stream().noneMatch(PoolAllocationEditor::hasPending)
-                && editorValidity.values().stream().allMatch(values -> values[0] && values[1] && values[2])
+                && !invalid
                 && editors.values().stream().anyMatch(PoolAllocationEditor::hasChanges));
         if (discardChanges != null) discardChanges.setActive(!applyingChanges()
-                && editors.values().stream().anyMatch(PoolAllocationEditor::hasChanges));
+                && (invalid || editors.values().stream().anyMatch(PoolAllocationEditor::hasChanges)));
         for (Runnable listener : List.copyOf(changeWatches)) listener.run();
+    }
+
+    private boolean invalidValues(String serverId) {
+        boolean[] valid = editorValidity.get(serverId);
+        return valid != null && (!valid[0] || !valid[1] || !valid[2]);
     }
 
     String poolServerName(String serverId) {
@@ -300,13 +369,15 @@ public final class ResourcePoolScreen extends ReScreen {
         observedAccount = accountId();
         observedAuthenticated = identity.authenticated();
         applyChanges = new IconButton.Builder().size(18, 18)
-                .imagePath("checkmark.png").hint("Apply All Previewed Server Changes")
+                .imagePath("checkmark.png").label("Apply Changes").autoWidthOnTextChange(true)
+                .hint("Apply All Previewed Server Changes")
                 .onClick(() -> applyChanges(null)).build();
         discardChanges = new IconButton.Builder().size(18, 18)
-                .imagePath("delete.png").hint("Discard All Resource Previews")
+                .imagePath("delete.png").label("Discard Previews").autoWidthOnTextChange(true)
+                .hint("Discard All Resource Previews")
                 .onClick(() -> discardChanges(null)).build();
-        header().addLeft("close.png", this::close, "Back")
-                .addRight(discardChanges).addRight(applyChanges)
+        header().addRight("close.png", this::close, "Back")
+                .addRight(applyChanges).addRight(discardChanges)
                 .addRight("reload.png", this::refreshPool, "Refresh")
                 .build();
         updateChangeActions();
@@ -327,7 +398,7 @@ public final class ResourcePoolScreen extends ReScreen {
                         .filter(view -> view.pool().id().equals(watch.poolId())).findFirst().orElse(null) : null);
             }
             display(snapshot);
-            if (!pendingChanges.isEmpty()) advanceChanges();
+            if (applyingChanges()) advanceChanges();
             updateChangeActions();
             continueCreation(snapshot);
         }));
@@ -629,6 +700,9 @@ public final class ResourcePoolScreen extends ReScreen {
         private final MountableButtonWidget expand;
         private final MountableButtonWidget create;
         private final MountableButtonWidget empty;
+        private final MountableButtonWidget guide = new MountableButtonWidget.Builder("Available Now").build();
+        private ResourcePoolModels.Resources shownAvailable;
+        private String availableText = "";
         private final List<ResourceAllocationBarWidget> bars;
 
         private PoolBoard(PoolAllocationEditor editor) {
@@ -639,12 +713,14 @@ public final class ResourcePoolScreen extends ReScreen {
                     new ResourceAllocationBarWidget(editor, PoolAllocationEditor.Resource.DISK, List.of(), ResourcePoolScreen.this::serverName));
             for (ResourceAllocationBarWidget bar : bars) {
                 bar.onHover(hover -> highlightServer(bar, hover));
-                bar.onChange(() -> barEdited(editor));
+                bar.onServerEdit((left, right) -> barEdited(editor, left, right));
+                bar.onServerClick(this::openServer);
                 addAllocationBar(capacity, bar);
             }
             poolBars.put(poolId, bars);
-            addSettingRow(capacity, new MountableButtonWidget.Builder("Allocation Key")
-                    .description("Hover For Capacity • Hatched: Disabled Disk • *: Stop Or Restart To Free RAM").build());
+            guide.setCursorHoverReactive(false);
+            guide.setHint("Hatched Disk Is Reserved By A Disabled Server • * Stop Or Restart To Release RAM");
+            addSettingRow(capacity, guide);
             capacity.fitContentHeight();
             create = new MountableButtonWidget.Builder(serverImport != null ? "Import Server" : modpack == null ? "Create Server" : "Create Modpack Server")
                     .description(serverImport != null ? serverImport.source().name() : modpack == null ? "Allocate Resources From This Pool" : modpack.name()).onClick(() -> create(poolId)).build();
@@ -704,6 +780,40 @@ public final class ResourcePoolScreen extends ReScreen {
             }
             drafts.setRows(pendingRows);
             drafts.fitContentHeight();
+            updateGuide();
+        }
+
+        private void updateGuide() {
+            ResourcePoolModels.Resources available = editor.view().pool().balance().available();
+            if (!available.equals(shownAvailable)) {
+                shownAvailable = available;
+                availableText = available.ramMiB() + " MiB RAM • " + available.cpuQuotaPercent() + "% CPU • " + available.diskMiB() + " MiB Disk";
+            }
+            int count = editor.changeCount();
+            if (count == 0) {
+                guide.setName("Available Now • " + availableText);
+                if (bars.stream().anyMatch(ResourceAllocationBarWidget::hasEditableDivider)) {
+                    guide.setDescription("Drag A Divider To Move Resources • Click A Server For Exact Values");
+                } else {
+                    guide.setDescription(editor.view().allocations().isEmpty() ? "" : "Click A Server To View Its Allocation");
+                }
+            } else {
+                guide.setName(count == 1 ? "1 Server Change Previewed" : count + " Server Changes Previewed");
+                guide.setDescription(editor.independentCapacity() ? "Apply Changes To Save" : "Apply Changes • Increases Wait For Capacity To Be Released");
+            }
+        }
+
+        private void openServer(String serverId) {
+            ResourcePoolModels.Allocation allocation = editor.allocation(serverId);
+            MountableButtonWidget row = serverRows.get(serverId);
+            if (allocation == null || row == null) return;
+            Setting section = allocation.state() == ResourcePoolModels.AllocationState.DISABLED ? inactive : servers;
+            PopupWidget.PopupRow item = settingRows.get(row);
+            if (item == null || section.rowOffset(item) < 0) return;
+            if (section.isCollapsed) section.collapse(false);
+            if (!serverId.equals(expandedServerId)) selectServer(editor, serverId);
+            int offset = section.rowOffset(item);
+            if (offset >= 0) content.scrollToWidget(section, offset, section.rowHeight(item));
         }
     }
 
@@ -751,39 +861,37 @@ public final class ResourcePoolScreen extends ReScreen {
                     .description("Retained Backups Remain Visible Until Cleanup Is Confirmed").build());
         }
         List<AnimatedWidget> rows = new ArrayList<>();
-        if (editor.limit(PoolAllocationEditor.Resource.RAM).signum() > 0
-                    && editor.limit(PoolAllocationEditor.Resource.CPU).signum() > 0
-                    && editor.limit(PoolAllocationEditor.Resource.DISK).signum() > 0
-                    && (selected.state() == ResourcePoolModels.AllocationState.ACTIVE
-                    || selected.state() == ResourcePoolModels.AllocationState.DISABLED)) {
-                IconButton disable = selected.state() == ResourcePoolModels.AllocationState.ACTIVE
-                        ? new IconButton.Builder().size(90, 20).label("Disable")
-                        .imagePath("delete.png").autoWidthOnTextChange(true)
-                        .onClick(() -> { if (editor.selected() != null) disable(editor.selected()); }).build() : null;
-                boolean[] valid = {true, true, true};
-                editorValidity.put(selected.serverId(), valid);
-                List<Runnable> sync = new ArrayList<>();
-                if (selected.state() == ResourcePoolModels.AllocationState.DISABLED) {
-                    rows.add(new MountableButtonWidget.Builder("Enable Server")
-                            .description("Set RAM And CPU Above Zero Before Applying Changes").build());
-                }
-                rows.add(allocationControl(editor, PoolAllocationEditor.Resource.RAM, 0, disable, valid, refreshBars, sync));
-                rows.add(allocationControl(editor, PoolAllocationEditor.Resource.CPU, 1, disable, valid, refreshBars, sync));
-                rows.add(allocationControl(editor, PoolAllocationEditor.Resource.DISK, 2, disable, valid, refreshBars, sync));
-                sync.add(() -> updateActions(editor, disable));
-                editorSync.put(selected.serverId(), sync);
-                updateActions(editor, disable);
-                if (disable != null) rows.add(new MountableButtonWidget.Builder("Actions").addWidget(disable).build());
-            } else if (selected.state() == ResourcePoolModels.AllocationState.PENDING) {
-                boolean waitingForRestart = new BigInteger(selected.desired().ramMiB())
-                        .compareTo(new BigInteger(selected.effective().ramMiB())) < 0;
-                rows.add(new MountableButtonWidget.Builder("Resource Change Pending")
-                        .description(waitingForRestart ? "RAM Reduction Waits For A Stop Or Restart"
-                                : "Provider Is Applying This Change").build());
-            } else {
-                rows.add(new MountableButtonWidget.Builder("No Resources Assigned")
-                        .description("This Server Has No Adjustable Allocation").build());
+        if (selected.editable()) {
+            IconButton disable = selected.state() == ResourcePoolModels.AllocationState.ACTIVE
+                    ? new IconButton.Builder().size(90, 20).label("Disable")
+                    .imagePath("delete.png").autoWidthOnTextChange(true)
+                    .onClick(() -> {
+                        if (editingServer(editor, selected.serverId()) && !editor.changed()) disable(editor.selected());
+                    }).build() : null;
+            boolean[] valid = {true, true, true};
+            editorValidity.put(selected.serverId(), valid);
+            List<Runnable> sync = new ArrayList<>();
+            if (selected.state() == ResourcePoolModels.AllocationState.DISABLED) {
+                rows.add(new MountableButtonWidget.Builder("Enable Server")
+                        .description("Set RAM And CPU Above Zero Before Applying Changes").build());
             }
+            rows.add(allocationControl(editor, PoolAllocationEditor.Resource.RAM, 0, disable, valid, refreshBars, sync));
+            rows.add(allocationControl(editor, PoolAllocationEditor.Resource.CPU, 1, disable, valid, refreshBars, sync));
+            rows.add(allocationControl(editor, PoolAllocationEditor.Resource.DISK, 2, disable, valid, refreshBars, sync));
+            sync.add(() -> updateActions(editor, disable));
+            editorSync.put(selected.serverId(), sync);
+            updateActions(editor, disable);
+            if (disable != null) rows.add(new MountableButtonWidget.Builder("Actions").addWidget(disable).build());
+        } else if (selected.state() == ResourcePoolModels.AllocationState.PENDING) {
+            boolean waitingForRestart = new BigInteger(selected.desired().ramMiB())
+                    .compareTo(new BigInteger(selected.effective().ramMiB())) < 0;
+            rows.add(new MountableButtonWidget.Builder("Resource Change Pending")
+                    .description(waitingForRestart ? "RAM Reduction Waits For A Stop Or Restart"
+                            : "Provider Is Applying This Change").build());
+        } else {
+            rows.add(new MountableButtonWidget.Builder("No Resources Assigned")
+                    .description("This Server Has No Adjustable Allocation").build());
+        }
         if (selected.state() == ResourcePoolModels.AllocationState.DISABLED) {
             String serverId = selected.serverId();
             IconButton delete = new IconButton.Builder().size(90, 20).label("Delete Permanently")
@@ -833,67 +941,110 @@ public final class ResourcePoolScreen extends ReScreen {
     private MountableButtonWidget allocationControl(PoolAllocationEditor editor, PoolAllocationEditor.Resource resource,
                                                     int index, IconButton disable,
                                                     boolean[] valid, Runnable refreshBars, List<Runnable> sync) {
-        BigInteger limit = editor.limit(resource);
-        TextInputWidget input = new TextInputWidget.Builder()
-                .text(editor.value(resource).toString()).numericOnly(true).size(64, 20).build();
-        DoubleSliderWidget slider = new DoubleSliderWidget.Builder()
-                .size(Math.min(230, Math.max(90, rowWidth() - 165)), 20)
-                .label(editor.value(resource).toString()).value(ratio(editor.value(resource), limit))
-                .fineStep(limit.signum() <= 0 ? 0 : 1.0 / limit.doubleValue())
-                .hint("Drag To Preview A Resource Change • Shift Drag For 1 MiB Or 1% Steps").build();
-        boolean[] syncing = {false};
-        sync.add(() -> {
-            syncing[0] = true;
-            String value = editor.value(resource).toString();
-            input.setText(value);
-            slider.label = value;
-            slider.setValue(ratio(editor.value(resource), editor.limit(resource)));
-            slider.setFineStep(editor.limit(resource).signum() <= 0 ? 0 : 1.0 / editor.limit(resource).doubleValue());
-            valid[index] = true;
-            syncing[0] = false;
-        });
-        slider.onChange = () -> {
-            if (syncing[0]) return;
-            if (editor.propose(resource, amount(slider.getValue(), editor.limit(resource)))) {
-                slider.label = editor.value(resource).toString();
-                slider.setValue(ratio(editor.value(resource), editor.limit(resource)));
-                syncing[0] = true;
-                input.setText(slider.label);
-                syncing[0] = false;
-                valid[index] = true;
-            }
-            updateActions(editor, disable);
-            refreshBars.run();
-        };
-        input.onChange = () -> {
-            if (syncing[0]) return;
-            try {
-                BigInteger value = new BigInteger(input.getText().trim());
-                valid[index] = value.signum() > 0 && value.compareTo(editor.limit(resource)) <= 0 && editor.propose(resource, value);
-                if (valid[index]) {
-                    slider.setValue(ratio(editor.value(resource), editor.limit(resource)));
-                    slider.label = editor.value(resource).toString();
-                }
-            } catch (NumberFormatException failure) {
-                valid[index] = false;
-            }
-            updateActions(editor, disable);
-            refreshBars.run();
-        };
-        String label = switch (resource) {
+        String serverId = editor.selected().serverId();
+        String title = switch (resource) {
             case RAM -> "RAM";
             case CPU -> "CPU";
             case DISK -> "Disk";
             case BACKUP -> "Backup Storage";
         };
-        return new MountableButtonWidget.Builder(label).description("Drag Or Enter A Value")
-                .addWidget(slider).addWidget(input).build();
+        String unit = resource == PoolAllocationEditor.Resource.CPU ? "%" : " MiB";
+        TextInputWidget input = new TextInputWidget.Builder()
+                .numericOnly(true).size(68, 20).hint("Enter " + title + " In " + (unit.equals("%") ? "Percent" : "MiB")).build();
+        DoubleSliderWidget slider = new DoubleSliderWidget.Builder()
+                .size(230, 20)
+                .standardDrag(true).textEditing(false)
+                .hint("Drag To Preview • Shift Drag For " + (unit.equals("%") ? "1%" : "1 MiB") + " Steps"
+                        + (resource == PoolAllocationEditor.Resource.DISK ? " • Stop The Server Before Reducing Disk" : "")).build();
+        MountableButtonWidget row = new MountableButtonWidget.Builder(title).addWidget(slider).addWidget(input).build();
+        row.onLayoutChanged.add(widget -> {
+            int space = Math.clamp(widget.getWidth() - input.getWidth() - 100, 40, 230);
+            if (slider.getWidth() != space) slider.setWidth(space);
+        });
+        BigInteger[] baseline = {editor.value(resource)};
+        Runnable update = () -> {
+            BigInteger minimum = editor.minimum(resource);
+            BigInteger limit = editor.limit(resource);
+            BigInteger span = limit.subtract(minimum);
+            BigInteger value = editor.value(resource);
+            slider.setLabel(value + unit);
+            slider.setValue(ratio(value.subtract(minimum).max(BigInteger.ZERO), span));
+            slider.setFineStep(span.signum() > 0 ? 1.0 / span.doubleValue() : 0);
+            boolean available = limit.signum() > 0;
+            boolean editable = available && editor.editable();
+            slider.setActive(editable && span.signum() > 0);
+            input.setActive(editable);
+            String range = minimum + " To " + limit + unit;
+            if (!available) row.setDescription("No Capacity Available");
+            else if (!valid[index]) row.setDescription("Enter " + range);
+            else if (editor.available(resource).signum() == 0 && value.equals(limit)) row.setDescription("Pool Fully Allocated • " + range);
+            else row.setDescription(range);
+        };
+        Runnable reset = () -> {
+            if (editor.selected() == null || !serverId.equals(editor.selected().serverId())) return;
+            baseline[0] = editor.value(resource);
+            input.setText(baseline[0].toString());
+            valid[index] = true;
+            update.run();
+        };
+        sync.add(reset);
+        input.addOnFocusedChanged((widget, focused) -> {
+            if (focused && valid[index] && editingServer(editor, serverId)) baseline[0] = editor.value(resource);
+        });
+        slider.onChange = () -> {
+            if (!editingServer(editor, serverId)) return;
+            BigInteger previous = editor.value(resource);
+            BigInteger minimum = editor.minimum(resource);
+            BigInteger span = editor.limit(resource).subtract(minimum);
+            if (editor.propose(resource, minimum.add(amount(slider.getValue(), span)))) reset.run();
+            else update.run();
+            allocationEdited(editor, serverId, disable, refreshBars, !previous.equals(editor.value(resource)));
+        };
+        input.onChange = () -> {
+            if (!editingServer(editor, serverId)) return;
+            BigInteger previous = editor.value(resource);
+            try {
+                BigInteger value = new BigInteger(input.getText().trim());
+                valid[index] = value.compareTo(editor.minimum(resource)) >= 0
+                        && value.compareTo(editor.limit(resource)) <= 0 && editor.propose(resource, value);
+            } catch (NumberFormatException failure) {
+                valid[index] = false;
+            }
+            if (!valid[index] && !previous.equals(baseline[0])) editor.propose(resource, baseline[0]);
+            update.run();
+            allocationEdited(editor, serverId, disable, refreshBars, !previous.equals(editor.value(resource)));
+        };
+        input.onEnter = () -> {
+            if (valid[index] && editingServer(editor, serverId)) reset.run();
+        };
+        input.onEscape = () -> {
+            if (!editingServer(editor, serverId)) return;
+            BigInteger previous = editor.value(resource);
+            editor.propose(resource, baseline[0]);
+            reset.run();
+            allocationEdited(editor, serverId, disable, refreshBars, !previous.equals(editor.value(resource)));
+        };
+        reset.run();
+        return row;
+    }
+
+    private boolean editingServer(PoolAllocationEditor editor, String serverId) {
+        return serverId.equals(expandedServerId) && editor.selected() != null
+                && serverId.equals(editor.selected().serverId()) && editor.editable();
+    }
+
+    private void allocationEdited(PoolAllocationEditor editor, String serverId, IconButton disable, Runnable refreshBars, boolean changed) {
+        if (changed) {
+            MountableButtonWidget server = serverRows.get(serverId);
+            if (server != null) server.setDescription(serverSummary(editor, editor.selected()));
+            refreshBars.run();
+        }
+        updateActions(editor, disable);
+        updateChangeActions();
     }
 
     private static void updateActions(PoolAllocationEditor editor, IconButton disable) {
-        if (disable != null) disable.setActive(editor.selected() != null && editor.selected().state() == ResourcePoolModels.AllocationState.ACTIVE
-                && editor.selected().editable()
-                && !editor.locked() && !editor.busy() && !editor.submitted() && !editor.changed());
+        if (disable != null) disable.setActive(editor.editable() && !editor.changed());
     }
 
     private static void addSettingRow(Setting setting, AnimatedWidget row) {
@@ -920,6 +1071,7 @@ public final class ResourcePoolScreen extends ReScreen {
         editor.select(serverId);
         expandedServerId = expanded ? serverId : "";
         setServerExpanded(editor, serverId, expanded);
+        updateChangeActions();
     }
 
     private void setServerExpanded(PoolAllocationEditor editor, String serverId, boolean expanded) {
@@ -937,7 +1089,7 @@ public final class ResourcePoolScreen extends ReScreen {
                 row.setEmbeddedBody(editorRows(editor, () -> refreshBars(editor.view().pool().id())), true);
             } else {
                 row.setEmbeddedBody(null, true);
-                if (previous != null && !previous.equals(allocation)) syncEditor(serverId);
+                syncEditor(serverId);
             }
             editorAllocations.put(serverId, allocation);
         } else {
@@ -947,22 +1099,29 @@ public final class ResourcePoolScreen extends ReScreen {
 
     void refreshBars(UUID poolId) {
         poolBars.getOrDefault(poolId, List.of()).forEach(ResourceAllocationBarWidget::refresh);
+        PoolBoard board = poolBoards.get(poolId);
+        if (board != null) board.updateGuide();
     }
 
     private void updateAllocationRows(PoolAllocationEditor editor) {
         for (ResourcePoolModels.Allocation allocation : editor.view().allocations()) {
-            MountableButtonWidget row = serverRows.get(allocation.serverId());
-            if (row != null) {
-                row.setDescription(serverSummary(editor, allocation));
-                ResourcePoolModels.Allocation previous = editorAllocations.get(allocation.serverId());
-                if (allocation.serverId().equals(expandedServerId) && previous != null && row.hasEmbeddedBody()
-                        && (previous.state() != allocation.state() || previous.serverState() != allocation.serverState()
-                        || cleanupPending(previous) != cleanupPending(allocation))) {
-                    setServerExpanded(editor, allocation.serverId(), true);
-                }
-            }
+            updateAllocationRow(editor, allocation);
         }
         updateChangeActions();
+    }
+
+    private void updateAllocationRow(PoolAllocationEditor editor, ResourcePoolModels.Allocation allocation) {
+        if (allocation == null) return;
+        String id = allocation.serverId();
+        MountableButtonWidget row = serverRows.get(id);
+        if (row == null) return;
+        row.setDescription(serverSummary(editor, allocation));
+        ResourcePoolModels.Allocation previous = editorAllocations.get(id);
+        if (id.equals(expandedServerId) && previous != null && row.hasEmbeddedBody()
+                && (previous.state() != allocation.state() || previous.serverState() != allocation.serverState()
+                || cleanupPending(previous) != cleanupPending(allocation))) {
+            setServerExpanded(editor, id, true);
+        }
     }
 
     private static String serverSummary(PoolAllocationEditor editor, ResourcePoolModels.Allocation allocation) {
@@ -992,19 +1151,15 @@ public final class ResourcePoolScreen extends ReScreen {
                 + editor.allocation(allocation, PoolAllocationEditor.Resource.DISK) + " MiB Disk" + status;
     }
 
-    private void barEdited(PoolAllocationEditor editor) {
+    private void barEdited(PoolAllocationEditor editor, String left, String right) {
         ResourcePoolModels.Allocation selected = editor.selected();
-        if (selected == null) return;
-        String serverId = selected.serverId();
-        if (!serverId.equals(expandedServerId)) {
-            MountableButtonWidget previous = serverRows.get(expandedServerId);
-            if (previous != null) previous.setEmbeddedBody(null, false);
-            expandedServerId = serverId;
+        if (selected != null && selected.serverId().equals(expandedServerId)) {
+            syncEditor(expandedServerId);
         }
-        setServerExpanded(editor, serverId, true);
-        syncEditor(serverId);
         refreshBars(editor.view().pool().id());
-        updateAllocationRows(editor);
+        updateAllocationRow(editor, editor.allocation(left));
+        if (right != null) updateAllocationRow(editor, editor.allocation(right));
+        updateChangeActions();
     }
 
     private void highlightServer(ResourceAllocationBarWidget bar, ResourceAllocationBarWidget.HoveredServer hover) {
@@ -1543,32 +1698,44 @@ public final class ResourcePoolScreen extends ReScreen {
         ScreenManager.getInstance().navigate(this, new ServerConfigurationScreen(this, remotelyClient, controller.begin(poolId), modpack, serverImport));
     }
 
-    void applyChanges(UUID poolId) {
-        if (applyingChanges() || editors.values().stream().anyMatch(PoolAllocationEditor::hasPending)) return;
+    Async<Void> applyChanges(UUID poolId) {
+        return applyChanges(poolId, null, this);
+    }
+
+    Async<Void> applyChanges(UUID poolId, Notification notice, ReScreen popupHost) {
+        if (closed && !handoff) return Async.failed(new IllegalStateException("Reopen Resources To Apply Changes"));
+        String account = controller.snapshot().accountId();
+        if (account.isBlank() || !account.equals(accountId())) {
+            return Async.failed(new IllegalStateException("Refresh Resources For The Current Account"));
+        }
+        if (applyingChanges() || editors.values().stream().anyMatch(PoolAllocationEditor::hasPending)) {
+            return Async.failed(new IllegalStateException("Wait For Pending Server Changes Before Applying New Changes"));
+        }
+        PoolAllocationEditor editor = poolId == null ? null : editors.get(poolId);
+        if (poolId != null && (editor == null || poolView(poolId) == null)) {
+            return Async.failed(new IllegalStateException("Refresh Resources To Find This Pool Again"));
+        }
+        if ((poolId == null || editor != null && editor.allocation(expandedServerId) != null) && invalidValues(expandedServerId)) {
+            return Async.failed(new IllegalStateException("Correct The Invalid Server Resource Values Before Applying Changes"));
+        }
         List<PendingChange> changes = new ArrayList<>();
-        editors.forEach((id, editor) -> {
-            if (poolId == null || poolId.equals(id)) editor.changes().forEach(change -> changes.add(new PendingChange(id, change)));
+        editors.forEach((id, poolEditor) -> {
+            if (poolId == null || poolId.equals(id)) poolEditor.changes().forEach(change -> changes.add(new PendingChange(id, change)));
         });
-        if (changes.isEmpty()) return;
+        if (changes.isEmpty()) return Async.completed(null);
         for (PendingChange pending : changes) {
             List<PoolAllocationEditor.Resource> missing = pending.change().missing();
             if (!missing.isEmpty()) {
                 String fields = String.join(" And ", missing.stream().map(resource -> resource == PoolAllocationEditor.Resource.DISK
                         ? "Disk" : resource.name()).toList());
-                new Notification("Check Resource Values", "Set " + fields + " Above Zero For "
-                        + serverName(pending.change().serverId()), Notification.Type.WARN);
-                return;
-            }
-            boolean[] valid = editorValidity.get(pending.change().serverId());
-            if (valid != null && (!valid[0] || !valid[1] || !valid[2])) {
-                new Notification("Check Resource Values", "Enter Valid Values For "
-                        + serverName(pending.change().serverId()), Notification.Type.WARN);
-                return;
+                String message = "Set " + fields + " Above Zero For " + serverName(pending.change().serverId());
+                new Notification("Check Resource Values", message, Notification.Type.WARN);
+                return Async.failed(new IllegalArgumentException(message));
             }
         }
         changes.sort(Comparator.comparing((PendingChange pending) -> pending.change().reduction()).reversed()
                 .thenComparing(pending -> pending.poolId().toString()).thenComparing(pending -> pending.change().serverId()));
-        changeAccount = controller.snapshot().accountId();
+        changeAccount = account;
         changeRun++;
         changeWaiting = false;
         reductionWaiting = false;
@@ -1577,9 +1744,16 @@ public final class ResourcePoolScreen extends ReScreen {
         reductionsInFlight = 0;
         pendingChanges.addAll(changes);
         changes.forEach(change -> editors.get(change.poolId()).lock(true));
-        changeNotice = new Notification("Applying Resource Changes", changes.size() + " Server Changes Queued", Notification.Type.INFO);
+        syncEditor(expandedServerId);
+        Async<Void> result = Async.pending();
+        changeResult = result;
+        callerOwnsChangeNotice = notice != null;
+        changePopupHost = popupHost;
+        changeNotice = notice == null ? new Notification("Applying Resource Changes", changes.size() + " Server Changes Queued", Notification.Type.INFO)
+                : notice;
         updateChangeActions();
         advanceChanges();
+        return result;
     }
 
     void discardChanges(UUID poolId) {
@@ -1596,17 +1770,17 @@ public final class ResourcePoolScreen extends ReScreen {
     }
 
     private void advanceChanges() {
-        if (closed && !handoff) return;
+        if (!applyingChanges() || closed && !handoff) return;
         if (changeFailure != null) {
             if (changesInFlight == 0) finishChanges(changeFailure, changeFailureType);
             return;
         }
-        if (pendingChanges.isEmpty()) {
-            if (changesInFlight == 0 && changeNotice != null) stopChanges("All Server Changes Submitted", Notification.Type.SUCCESS);
+        if (!currentChangeAccount()) {
+            stopChanges("Account Changed While Applying Resources", Notification.Type.ERROR);
             return;
         }
-        if (!changeAccount.equals(controller.snapshot().accountId())) {
-            stopChanges("Account Changed", Notification.Type.ERROR);
+        if (pendingChanges.isEmpty()) {
+            if (changesInFlight == 0) stopChanges("All Server Changes Submitted", Notification.Type.SUCCESS);
             return;
         }
         for (PendingChange pending : pendingChanges) {
@@ -1640,8 +1814,12 @@ public final class ResourcePoolScreen extends ReScreen {
         if (!reductionsPending && reductionWaiting) {
             reductionWaiting = false;
             changeWaiting = false;
+            changeRamDonors = List.of();
         }
+        long run = changeRun;
         for (PendingChange pending : List.copyOf(pendingChanges)) {
+            if (run != changeRun || changeFailure != null) return;
+            if (!pendingChanges.contains(pending)) continue;
             if (changesInFlight >= MAX_PARALLEL_CHANGES) return;
             PoolAllocationEditor editor = editors.get(pending.poolId());
             if (editor.pending(pending.change(), pending.requestId)) continue;
@@ -1659,7 +1837,7 @@ public final class ResourcePoolScreen extends ReScreen {
             submitChange(pending, editor);
             if (pendingChanges.isEmpty()) return;
         }
-        if (changesInFlight > 0) return;
+        if (run != changeRun || changeFailure != null || changesInFlight > 0) return;
         if (reductionsPending) {
             boolean unreleased = pendingChanges.stream().filter(pending -> pending.change().reduction()).anyMatch(pending -> {
                 PoolAllocationEditor editor = editors.get(pending.poolId());
@@ -1672,12 +1850,25 @@ public final class ResourcePoolScreen extends ReScreen {
                 stopChanges("A Reduction Did Not Release Its Resources. Refresh And Review The Pool", Notification.Type.WARN);
                 return;
             }
-            if (!changeWaiting) {
+            List<ResourcePoolModels.Allocation> ramDonors = new ArrayList<>();
+            for (PendingChange pending : pendingChanges) {
+                if (!pending.change().reduction()) continue;
+                PoolAllocationEditor editor = editors.get(pending.poolId());
+                ResourcePoolModels.Allocation allocation = editor.allocation(pending.change().serverId());
+                if (editor.pending(pending.change(), pending.requestId) && ramReleaseNeedsStop(allocation)) ramDonors.add(allocation);
+            }
+            if (!changeWaiting || !changeRamDonors.equals(ramDonors)) {
                 changeWaiting = true;
                 reductionWaiting = true;
-                changeNotice.update().message("Waiting For Reductions To Settle")
-                        .description("Server Increases Resume After Released Resources Are Available")
-                        .type(Notification.Type.INFO).loading(false).commit();
+                changeRamDonors = List.copyOf(ramDonors);
+                String next = callerOwnsChangeNotice ? "Server Creation Continues Automatically When Capacity Is Free"
+                        : "The Remaining Changes Continue Automatically";
+                if (ramDonors.isEmpty()) {
+                    changeNotice.update().action((Runnable) null).message("Waiting For Capacity")
+                            .description(next).type(Notification.Type.INFO).loading(false).autoSlideOut(false).commit();
+                } else {
+                    showRamRelease(changeNotice, ramDonors, next, changePopupHost);
+                }
             }
             return;
         }
@@ -1688,9 +1879,17 @@ public final class ResourcePoolScreen extends ReScreen {
             stopChanges("Refresh The Pool And Review Remaining Changes", Notification.Type.WARN);
             return;
         }
+        ResourcePoolController.Snapshot snapshot = controller.snapshot();
+        if (pendingChanges.stream().anyMatch(pending -> !editors.get(pending.poolId()).view().pending()
+                && snapshot.purchases().stream().noneMatch(purchase -> pending.poolId().equals(purchase.poolId())
+                && (purchase.status() == ResourcePoolModels.PurchaseState.PENDING
+                || purchase.status() == ResourcePoolModels.PurchaseState.NEEDS_REVIEW)))) {
+            stopChanges("Remaining Previews Need Free Capacity. Apply Reductions Before Increases", Notification.Type.WARN);
+            return;
+        }
         if (!changeWaiting) {
             changeWaiting = true;
-            changeNotice.update().message("Waiting For Free Capacity")
+            changeNotice.update().action((Runnable) null).message("Waiting For Free Capacity")
                     .description("Remaining Changes Resume When Capacity Becomes Free")
                     .type(Notification.Type.INFO).loading(false).commit();
         }
@@ -1708,7 +1907,7 @@ public final class ResourcePoolScreen extends ReScreen {
         changesInFlight++;
         if (change.reduction()) reductionsInFlight++;
         changeWaiting = false;
-        changeNotice.update().message("Applying Resource Changes")
+        changeNotice.update().action((Runnable) null).message("Applying Resource Changes")
                 .description("Updating " + serverName(change.serverId())).type(Notification.Type.INFO).loading(true).commit();
         if (editor.selected() != null) syncEditor(editor.selected().serverId());
         updateAllocationRows(editor);
@@ -1717,18 +1916,23 @@ public final class ResourcePoolScreen extends ReScreen {
             controller.assign(allocation, change.ram().toString(), change.cpu().toString(), change.disk().toString(),
                             requestId -> pending.requestId = requestId)
                     .whenComplete((progress, failure) -> host().application().execute(() -> {
+                        if (run != changeRun) return;
+                        boolean current = currentChangeAccount();
                         boolean accepted = failure == null && progress != null
                                 && progress.operation().state() != ResourcePoolModels.OperationState.UNKNOWN;
                         editor.finish(change.serverId(), accepted);
-                        if (run != changeRun) return;
                         changesInFlight--;
                         if (change.reduction()) reductionsInFlight--;
+                        if (!current) {
+                            stopChanges("Account Changed While Applying Resources", Notification.Type.ERROR);
+                            return;
+                        }
                         if (editor.selected() != null) syncEditor(editor.selected().serverId());
                         updateAllocationRows(editor);
                         if (!accepted) {
-                            controller.refresh();
                             stopChanges(failure == null ? "Resource Change Needs Review"
                                     : ResourcePoolController.message(failure), Notification.Type.ERROR);
+                            controller.refresh();
                         } else {
                             if (changeFailure != null) {
                                 if (changesInFlight == 0) finishChanges(changeFailure, changeFailureType);
@@ -1750,11 +1954,15 @@ public final class ResourcePoolScreen extends ReScreen {
         }
     }
 
+    private boolean currentChangeAccount() {
+        return changeAccount.equals(controller.snapshot().accountId()) && changeAccount.equals(accountId());
+    }
+
     private void stopChanges(String message, Notification.Type type) {
         if (changesInFlight > 0) {
             changeFailure = message;
             changeFailureType = type;
-            changeNotice.update().message("Finishing Submitted Changes")
+            changeNotice.update().action((Runnable) null).message("Finishing Submitted Changes")
                     .description("Other Submitted Server Changes May Still Complete")
                     .type(Notification.Type.INFO).loading(true).commit();
             return;
@@ -1763,23 +1971,38 @@ public final class ResourcePoolScreen extends ReScreen {
     }
 
     private void finishChanges(String message, Notification.Type type) {
+        Async<Void> result = changeResult;
+        changeResult = null;
+        changeAccount = "";
         changeRun++;
         pendingChanges.clear();
         changesInFlight = 0;
         reductionsInFlight = 0;
         changeWaiting = false;
         reductionWaiting = false;
+        changeRamDonors = List.of();
+        changePopupHost = null;
         changeFailure = null;
         changeFailureType = null;
         editors.values().forEach(editor -> editor.lock(false));
+        syncEditor(expandedServerId);
         if (changeNotice != null) {
-            changeNotice.update().message(type == Notification.Type.SUCCESS ? message : "Resource Changes Need Attention")
-                    .description(type == Notification.Type.SUCCESS ? "All Previewed Changes Were Submitted"
-                            : message + ". Review Applied And Pending Changes Before Retrying")
-                    .type(type).loading(false).autoSlideOut(true).commit();
+            Notification.Updater update = changeNotice.update().action((Runnable) null);
+            if (!callerOwnsChangeNotice) {
+                update.message(type == Notification.Type.SUCCESS ? message : "Resource Changes Need Attention")
+                        .description(type == Notification.Type.SUCCESS ? "All Previewed Changes Were Submitted"
+                                : message + ". Review Applied And Pending Changes Before Retrying")
+                        .type(type).loading(false).autoSlideOut(true);
+            }
+            update.commit();
             changeNotice = null;
         }
+        callerOwnsChangeNotice = false;
         updateChangeActions();
+        if (result != null) {
+            if (type == Notification.Type.SUCCESS) result.complete(null);
+            else result.fail(new IllegalStateException(message));
+        }
     }
 
     private void showDraftActivation(ResourcePoolModels.Draft draft) {
@@ -2052,6 +2275,7 @@ public final class ResourcePoolScreen extends ReScreen {
             return;
         }
         closed = true;
+        if (applyingChanges()) finishChanges("Submitted Changes May Still Finish. Refresh Resources Before Retrying", Notification.Type.WARN);
         abandonImport();
         if (purchaseFlow != null) purchaseFlow.close();
         ScreenManager.getInstance().goBack(this, parent);
@@ -2132,27 +2356,31 @@ public final class ResourcePoolScreen extends ReScreen {
                 case 4 -> "Disk";
                 default -> throw new IllegalArgumentException("Unknown Server Resource");
             };
-            DoubleSliderWidget slider = new DoubleSliderWidget.Builder().size(230, 20)
+            BigInteger minimum = minimum(index);
+            BigInteger limit = capacity[resource(index)];
+            BigInteger span = limit.subtract(minimum);
+            DoubleSliderWidget slider = new DoubleSliderWidget.Builder().size(230, 20).standardDrag(true)
                     .value(fraction(index)).label(label(index))
-                    .hint("Drag To Adjust " + title + " • " + format(capacity[resource(index)], index) + " Available").build();
+                    .fineStep(span.signum() > 0 ? 1.0 / span.doubleValue() : 0)
+                    .hint("Drag To Adjust " + title + " • Shift Drag For Fine Steps • Double Click To Enter " + (index == 1 || index == 3 ? "CPU Percent" : "MiB"))
+                    .build();
             sliders[index] = slider;
-            slider.setActive(capacity[resource(index)].compareTo(minimum(index)) > 0);
+            slider.setActive(span.signum() > 0);
             slider.onChange = () -> {
-                BigInteger limit = capacity[resource(index)];
-                BigInteger range = limit.subtract(minimum(index)).max(BigInteger.ZERO);
-                selected[index] = minimum(index).add(amount(slider.getValue(), range)).min(limit);
+                selected[index] = minimum.add(amount(slider.getValue(), span));
                 refresh();
             };
             slider.setTextCommitHandler(value -> {
-                String amount = value.trim().replaceFirst("[^0-9].*$", "");
-                if (amount.isEmpty()) return;
-                BigInteger entered = new BigInteger(amount);
-                if (index >= 4 && value.trim().toLowerCase(Locale.ROOT).matches("^[0-9]+\\s*gib.*")) {
-                    entered = entered.multiply(BigInteger.valueOf(1024));
+                try {
+                    String exact = value.split(" • ", 2)[0].trim();
+                    BigInteger entered = new BigInteger(exact.replaceFirst("( MiB| GiB|%)$", ""));
+                    if (exact.endsWith(" GiB")) entered = entered.multiply(BigInteger.valueOf(1024));
+                    if (entered.compareTo(minimum) < 0 || entered.compareTo(limit) > 0) throw new NumberFormatException();
+                    selected[index] = entered;
+                    refresh();
+                } catch (NumberFormatException failure) {
+                    new Notification("Check " + title, "Enter A Value From " + format(minimum, index) + " To " + format(limit, index), Notification.Type.WARN);
                 }
-                selected[index] = entered.max(minimum(index)).min(capacity[resource(index)]);
-                slider.setValue(fraction(index));
-                refresh();
             });
             refresh();
             return slider;
@@ -2161,7 +2389,8 @@ public final class ResourcePoolScreen extends ReScreen {
         private void refresh() {
             for (int index = 0; index < sliders.length; index++) {
                 if (sliders[index] == null) continue;
-                sliders[index].label = label(index);
+                sliders[index].setLabel(label(index));
+                sliders[index].setValue(fraction(index));
             }
         }
 

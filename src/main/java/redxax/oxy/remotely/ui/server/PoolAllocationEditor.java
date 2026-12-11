@@ -7,9 +7,11 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.EnumMap;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.UUID;
 
 final class PoolAllocationEditor {
@@ -35,6 +37,7 @@ final class PoolAllocationEditor {
         private BigInteger reservedRam;
         private BigInteger reservedCpu;
         private BigInteger reservedDisk;
+        private BigInteger retainedBackup;
         private BigInteger ram;
         private BigInteger cpu;
         private BigInteger disk;
@@ -66,6 +69,7 @@ final class PoolAllocationEditor {
             reservedRam = number(allocation.reserved().ramMiB());
             reservedCpu = number(allocation.reserved().cpuQuotaPercent());
             reservedDisk = desiredDisk;
+            retainedBackup = number(allocation.retained().backupMiB());
         }
 
         private void reset() {
@@ -82,7 +86,7 @@ final class PoolAllocationEditor {
                 case RAM -> ram;
                 case CPU -> cpu;
                 case DISK -> disk;
-                case BACKUP -> number(allocation.retained().backupMiB());
+                case BACKUP -> retainedBackup;
             };
         }
 
@@ -91,7 +95,7 @@ final class PoolAllocationEditor {
                 case RAM -> desiredRam;
                 case CPU -> desiredCpu;
                 case DISK -> desiredDisk;
-                case BACKUP -> number(allocation.retained().backupMiB());
+                case BACKUP -> retainedBackup;
             };
         }
 
@@ -100,7 +104,7 @@ final class PoolAllocationEditor {
                 case RAM -> reservedRam;
                 case CPU -> reservedCpu;
                 case DISK -> reservedDisk;
-                case BACKUP -> number(allocation.retained().backupMiB());
+                case BACKUP -> retainedBackup;
             };
         }
 
@@ -117,6 +121,10 @@ final class PoolAllocationEditor {
 
     private ResourcePoolController.PoolView view;
     private final Map<String, Proposal> proposals = new HashMap<>();
+    private final Set<String> changedServers = new HashSet<>();
+    private final EnumMap<Resource, BigInteger> availableValues = new EnumMap<>(Resource.class);
+    private final EnumMap<Resource, BigInteger> deficits = new EnumMap<>(Resource.class);
+    private final EnumMap<Resource, BigInteger> totalValues = new EnumMap<>(Resource.class);
     private final EnumMap<Resource, BigInteger> otherValues = new EnumMap<>(Resource.class);
     private final EnumMap<Resource, BigInteger> increases = new EnumMap<>(Resource.class);
     private final EnumMap<Resource, BigInteger> releases = new EnumMap<>(Resource.class);
@@ -124,12 +132,22 @@ final class PoolAllocationEditor {
     private BigInteger heldRam = BigInteger.ZERO;
     private BigInteger heldCpu = BigInteger.ZERO;
     private BigInteger heldDisk = BigInteger.ZERO;
-    private int changedCount;
     private boolean locked;
 
     void accept(ResourcePoolController.PoolView next) {
         Objects.requireNonNull(next, "next");
         if (view != null && !view.pool().id().equals(next.pool().id())) throw new IllegalArgumentException("Resource Pool Changed");
+        ResourcePoolModels.Balance balance = next.pool().balance();
+        if (view == null || !view.pool().balance().equals(balance)) {
+            for (Resource resource : Resource.values()) {
+                BigInteger available = number(resourceValue(balance.available(), resource));
+                BigInteger committed = number(resourceValue(balance.committed(), resource));
+                BigInteger entitled = number(resourceValue(balance.entitled(), resource));
+                availableValues.put(resource, available);
+                deficits.put(resource, number(resourceValue(balance.deficit(), resource)).max(committed.subtract(entitled)));
+                totalValues.put(resource, entitled.max(committed.add(available)));
+            }
+        }
         view = next;
         Map<String, Proposal> current = new HashMap<>();
         for (ResourcePoolModels.Allocation allocation : next.allocations()) {
@@ -150,7 +168,7 @@ final class PoolAllocationEditor {
         for (Resource resource : Resource.values()) {
             BigInteger visible = next.allocations().stream().map(allocation -> proposals.get(allocation.serverId()).reserved(resource))
                     .reduce(BigInteger.ZERO, BigInteger::add);
-            otherValues.put(resource, number(resourceValue(next.pool().balance().committed(), resource))
+            otherValues.put(resource, number(resourceValue(balance.committed(), resource))
                     .subtract(visible).max(BigInteger.ZERO));
         }
         updateTotals();
@@ -177,6 +195,17 @@ final class PoolAllocationEditor {
     BigInteger value(Resource resource) {
         Proposal proposal = current();
         return proposal == null ? BigInteger.ZERO : proposal.value(resource);
+    }
+
+    BigInteger originalValue(String serverId, Resource resource) {
+        Proposal proposal = proposals.get(serverId);
+        return proposal == null ? BigInteger.ZERO : proposal.desired(resource);
+    }
+
+    BigInteger minimum(Resource resource) {
+        Proposal proposal = current();
+        return proposal != null && proposal.allocation.state() == ResourcePoolModels.AllocationState.DISABLED
+                && proposal.desired(resource).signum() == 0 ? BigInteger.ZERO : BigInteger.ONE;
     }
 
     BigInteger limit(Resource resource) {
@@ -212,15 +241,24 @@ final class PoolAllocationEditor {
     }
 
     BigInteger total(Resource resource) {
-        if (view == null) return BigInteger.ZERO;
-        ResourcePoolModels.Balance balance = view.pool().balance();
-        BigInteger committed = number(resourceValue(balance.committed(), resource));
-        BigInteger available = number(resourceValue(balance.available(), resource));
-        return number(resourceValue(balance.entitled(), resource)).max(committed.add(available));
+        return totalValues.getOrDefault(resource, BigInteger.ZERO);
     }
 
     BigInteger available(Resource resource) {
-        return view == null ? BigInteger.ZERO : number(resourceValue(view.pool().balance().available(), resource));
+        return availableValues.getOrDefault(resource, BigInteger.ZERO);
+    }
+
+    BigInteger availableAfterChanges(Resource resource) {
+        return balanceAfterChanges(resource).max(BigInteger.ZERO);
+    }
+
+    BigInteger deficitAfterChanges(Resource resource) {
+        return balanceAfterChanges(resource).negate().max(BigInteger.ZERO);
+    }
+
+    private BigInteger balanceAfterChanges(Resource resource) {
+        return available(resource).add(releases.getOrDefault(resource, BigInteger.ZERO))
+                .subtract(deficits.getOrDefault(resource, BigInteger.ZERO)).subtract(increases.getOrDefault(resource, BigInteger.ZERO));
     }
 
     BigInteger reserved(Resource resource) {
@@ -254,24 +292,64 @@ final class PoolAllocationEditor {
         return available(resource).subtract(increases.getOrDefault(resource, BigInteger.ZERO)).max(BigInteger.ZERO);
     }
 
+    boolean editable() {
+        return editable(current());
+    }
+
+    private boolean editable(Proposal proposal) {
+        return proposal != null && !locked && !proposal.busy && !proposal.submitted && proposal.allocation.editable();
+    }
+
     boolean propose(Resource resource, BigInteger next) {
-        Proposal proposal = current();
-        if (proposal == null || locked || proposal.busy || proposal.submitted || resource == Resource.BACKUP) return false;
-        if (!proposal.allocation.editable()) return false;
+        if (!editable() || resource == Resource.BACKUP) return false;
         BigInteger maximum = limit(resource);
         if (maximum.signum() <= 0) return false;
-        BigInteger bounded = next.max(BigInteger.ONE).min(maximum);
-        boolean wasChanged = proposal.changed();
+        preview(current(), resource, next.max(minimum(resource)).min(maximum));
+        return true;
+    }
+
+    boolean canTransfer(Resource resource, String leftId, String rightId) {
+        return canTransfer(resource, proposals.get(leftId), proposals.get(rightId));
+    }
+
+    BigInteger transfer(Resource resource, String leftId, String rightId, BigInteger delta) {
+        Proposal left = proposals.get(leftId);
+        Proposal right = proposals.get(rightId);
+        if (!canTransfer(resource, left, right)) return BigInteger.ZERO;
+        BigInteger leftValue = left.value(resource);
+        BigInteger rightValue = right.value(resource);
+        BigInteger movement = delta.max(BigInteger.ONE.subtract(leftValue)).min(rightValue.subtract(BigInteger.ONE));
+        if (movement.signum() != 0) {
+            preview(left, resource, leftValue.add(movement));
+            preview(right, resource, rightValue.subtract(movement));
+        }
+        return movement;
+    }
+
+    private boolean canTransfer(Resource resource, Proposal left, Proposal right) {
+        return resource != Resource.BACKUP && left != right
+                && transferable(left, resource) && transferable(right, resource)
+                && (left.value(resource).compareTo(BigInteger.ONE) > 0 || right.value(resource).compareTo(BigInteger.ONE) > 0);
+    }
+
+    private boolean transferable(Proposal proposal, Resource resource) {
+        return editable(proposal) && proposal.allocation.state() == ResourcePoolModels.AllocationState.ACTIVE
+                && proposal.desired(resource).equals(proposal.reserved(resource))
+                && proposal.ram.signum() > 0 && proposal.cpu.signum() > 0 && proposal.disk.signum() > 0;
+    }
+
+    private void preview(Proposal proposal, Resource resource, BigInteger value) {
+        if (value.equals(proposal.value(resource))) return;
         BigInteger oldDelta = proposal.delta(resource);
         switch (resource) {
-            case RAM -> proposal.ram = bounded;
-            case CPU -> proposal.cpu = bounded;
-            case DISK -> proposal.disk = bounded;
-            case BACKUP -> { return false; }
+            case RAM -> proposal.ram = value;
+            case CPU -> proposal.cpu = value;
+            case DISK -> proposal.disk = value;
+            case BACKUP -> throw new IllegalArgumentException("Backup Allocation Cannot Be Edited");
         }
         adjustTotal(resource, oldDelta, proposal.delta(resource));
-        if (wasChanged != proposal.changed()) changedCount += proposal.changed() ? 1 : -1;
-        return true;
+        if (proposal.changed()) changedServers.add(proposal.allocation.serverId());
+        else changedServers.remove(proposal.allocation.serverId());
     }
 
     void reset() {
@@ -296,14 +374,14 @@ final class PoolAllocationEditor {
     }
 
     List<Change> changes() {
-        List<Change> changes = new ArrayList<>();
-        proposals.forEach((id, proposal) -> {
-            if (!proposal.changed()) return;
+        List<Change> changes = new ArrayList<>(changedServers.size());
+        for (String id : changedServers) {
+            Proposal proposal = proposals.get(id);
             boolean reduction = proposal.ram.compareTo(proposal.reservedRam) <= 0
                     && proposal.cpu.compareTo(proposal.reservedCpu) <= 0
                     && proposal.disk.compareTo(proposal.reservedDisk) <= 0;
             changes.add(new Change(id, proposal.allocation.revision(), proposal.ram, proposal.cpu, proposal.disk, reduction));
-        });
+        }
         changes.sort(Comparator.comparing(Change::reduction).reversed().thenComparing(Change::serverId));
         return List.copyOf(changes);
     }
@@ -370,21 +448,19 @@ final class PoolAllocationEditor {
     }
 
     boolean changed() {
-        Proposal proposal = current();
-        return proposal != null && proposal.changed();
+        return selected != null && changed(selected.serverId());
     }
 
     boolean changed(String serverId) {
-        Proposal proposal = proposals.get(serverId);
-        return proposal != null && proposal.changed();
+        return changedServers.contains(serverId);
     }
 
     int changeCount() {
-        return changedCount;
+        return changedServers.size();
     }
 
     boolean hasChanges() {
-        return changedCount > 0;
+        return !changedServers.isEmpty();
     }
 
     boolean hasPending() {
@@ -497,7 +573,10 @@ final class PoolAllocationEditor {
     }
 
     private void updateTotals() {
-        changedCount = (int) proposals.values().stream().filter(Proposal::changed).count();
+        changedServers.clear();
+        proposals.forEach((id, proposal) -> {
+            if (proposal.changed()) changedServers.add(id);
+        });
         for (Resource resource : Resource.values()) {
             BigInteger increase = BigInteger.ZERO;
             BigInteger release = BigInteger.ZERO;

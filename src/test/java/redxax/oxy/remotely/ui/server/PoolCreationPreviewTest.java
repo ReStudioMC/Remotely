@@ -186,24 +186,58 @@ class PoolCreationPreviewTest {
     }
 
     @Test
-    void draggingTheCapacityBoundaryUpdatesTheSameProposal() {
+    void onePixelDiskDragKeepsOtherAllocationsIntact() {
         ThemeManager.initBrowserDefaults();
-        PoolCreationPreview preview = preview("4096", "300", "2048", "100", "8192", "2048");
-        ResourceAllocationBarWidget bar = new ResourceAllocationBarWidget(preview, PoolAllocationEditor.Resource.RAM, id -> id);
+        PoolAllocationEditor.Resource disk = PoolAllocationEditor.Resource.DISK;
+        PoolAllocationEditor.Resource cpu = PoolAllocationEditor.Resource.CPU;
+        PoolCreationPreview preview = preview("4096", "1", "2048", "100", "32768", "0", 256, 50);
+        PoolAllocationEditor editor = new PoolAllocationEditor();
+        editor.accept(preview.view());
+        ResourceAllocationBarWidget bar = new ResourceAllocationBarWidget(preview, editor, disk, id -> id);
         bar.setPosition(0, 0);
         bar.setWidth(300);
         bar.setHeight(20);
         AtomicInteger changes = new AtomicInteger();
         bar.onChange(changes::incrementAndGet);
 
-        assertTrue(bar.mouseClicked(mouse(bar, ReMouseEvent.Action.PRESSED, 200)));
-        assertTrue(bar.mouseDragged(mouse(bar, ReMouseEvent.Action.DRAGGED, 250)));
-        assertTrue(preview.value(PoolAllocationEditor.Resource.RAM).compareTo(new BigInteger("2048")) > 0);
-        bar.mouseReleased(mouse(bar, ReMouseEvent.Action.RELEASED, 250));
-        BigInteger released = preview.value(PoolAllocationEditor.Resource.RAM);
+        assertEquals(BigInteger.ONE, preview.allocated(cpu));
+        assertFalse(preview.canAllocate(cpu));
+        int divider = bar.boundaryAt(1);
+        assertTrue(bar.mouseClicked(mouse(bar, ReMouseEvent.Action.PRESSED, divider - 4)));
+        assertEquals(BigInteger.valueOf(20480), preview.value(disk));
+        assertTrue(bar.mouseDragged(mouse(bar, ReMouseEvent.Action.DRAGGED, divider - 3)));
+        bar.mouseReleased(mouse(bar, ReMouseEvent.Action.RELEASED, divider - 3));
         assertFalse(bar.mouseDragged(mouse(bar, ReMouseEvent.Action.DRAGGED, 150)));
-        assertEquals(released, preview.value(PoolAllocationEditor.Resource.RAM));
-        assertTrue(changes.get() >= 2);
+        assertEquals(BigInteger.valueOf(20600), preview.value(disk));
+        assertEquals(BigInteger.valueOf(2048), preview.value(PoolAllocationEditor.Resource.RAM));
+        assertEquals(BigInteger.ONE, preview.value(cpu));
+        assertFalse(editor.hasChanges());
+        assertEquals(1, changes.get());
+
+        ResourcePoolModels.Pool pool = preview.view().pool();
+        ResourcePoolModels.Balance balance = pool.balance();
+        ResourcePoolModels.Compute compute = new ResourcePoolModels.Compute("2048", "100");
+        ResourcePoolModels.Allocation donor = new ResourcePoolModels.Allocation("donor", pool.id(), "node", "1",
+                compute, compute, compute, new ResourcePoolModels.Storage("1024", "0"),
+                ResourcePoolModels.AllocationState.ACTIVE, null, null);
+        editor.accept(new ResourcePoolController.PoolView(pool, List.of(), List.of(donor), Map.of()));
+        assertTrue(editor.propose(cpu, BigInteger.valueOf(20)));
+        preview.planLimit(cpu, editor.availableAfterChanges(cpu));
+        assertTrue(preview.set(cpu, BigInteger.valueOf(75)));
+        assertEquals(BigInteger.valueOf(75), preview.plannedReservation(cpu));
+        assertEquals(BigInteger.ONE, preview.allocated(cpu));
+        assertTrue(preview.planPossible());
+        assertFalse(preview.possible());
+
+        ResourcePoolModels.Resources available = new ResourcePoolModels.Resources("4096", "81", "32768", "0");
+        ResourcePoolModels.Resources committed = new ResourcePoolModels.Resources("2048", "20", "1024", "0");
+        preview.accept(new ResourcePoolController.PoolView(new ResourcePoolModels.Pool(pool.id(), pool.domain(),
+                new ResourcePoolModels.Balance(balance.entitled(), committed, available, balance.deficit())),
+                List.of(), List.of(), Map.of()));
+        preview.planLimit(cpu, null);
+        assertTrue(preview.possible());
+        assertEquals(BigInteger.valueOf(75), preview.value(cpu));
+        assertEquals(BigInteger.valueOf(20600), preview.value(disk));
     }
 
     @Test
