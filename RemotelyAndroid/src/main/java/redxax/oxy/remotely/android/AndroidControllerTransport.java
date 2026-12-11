@@ -5,6 +5,7 @@ import com.google.gson.GsonBuilder;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import redxax.oxy.remotely.ssh.SshHostSetup.Endpoint;
+import restudio.rebase.backend.ServerExecutionActions;
 import restudio.rebase.controller.ControllerCall;
 import restudio.rebase.controller.ControllerCatalogue;
 import restudio.rebase.controller.ControllerCodecs;
@@ -52,8 +53,9 @@ final class AndroidControllerTransport implements ControllerTransport {
     private <T> Async<T> request(String path, Object body, Class<T> type) {
         if (!active.getAsBoolean()) return Async.failed(new Async.Cancellation());
         if (!validPath(path)) return Async.failed(new IllegalArgumentException("Invalid Controller Route"));
+        boolean launch = body instanceof ControllerCall<?> envelope && envelope.input() instanceof ControllerInvoke operation && ServerExecutionActions.launch(operation);
         HttpRequest.Builder request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + localPort + path))
-                .header("Authorization", "Bearer " + endpoint.token()).timeout(Duration.ofSeconds(30));
+                .header("Authorization", "Bearer " + endpoint.token()).timeout(Duration.ofSeconds(launch ? ServerExecutionActions.LAUNCH_SECONDS : 30));
         if (body != null) {
             String encoded = body instanceof ControllerCall<?> call && call.input() instanceof ControllerInvoke invocation
                     ? ControllerWireCodecs.call(CODECS.require(ControllerInvoke.class))
@@ -84,6 +86,7 @@ final class AndroidControllerTransport implements ControllerTransport {
             catch (RuntimeException invalid) { }
         }
         String detail = text(response, "error", fallback);
+        if (status == 409) return new ControllerTransport.Refused(detail, null);
         return status == 422 ? new ControllerRejected(detail, "CATALOGUE_CHANGED".equals(text(response, "code", ""))) : new IllegalStateException(detail);
     }
 

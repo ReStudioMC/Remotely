@@ -28,6 +28,7 @@ import redxax.oxy.remotely.ui.server.ServerScreenHost.HostView;
 import redxax.oxy.remotely.ui.server.ServerScreenHost.RemoteHostDraft;
 import redxax.oxy.remotely.ui.server.ServerUiCapabilityProvider;
 import restudio.rebase.backend.RemoteFileSystemProvider;
+import restudio.rebase.backend.ServerExecutionActions;
 import restudio.rebase.backend.ServerExecutionRequests;
 import restudio.rebase.backend.TerminalSessionProvider;
 import restudio.rebase.backend.feature.AsyncServerScheduleFeature;
@@ -591,7 +592,7 @@ final class BrowserRemoteHosts implements AutoCloseable {
             @Override
             public Async<Void> setPower(ClientServerView server, String signal) {
                 if (server != view || signal == null) return Async.failed(invalid());
-                return SshHostServers.power(Workspace.this::read, SCOPE, FIND, signal);
+                return SshHostServers.power(Workspace.this::read, SCOPE, FIND, signal, scheduler, Workspace.this::currentTarget);
             }
         };
 
@@ -728,7 +729,7 @@ final class BrowserRemoteHosts implements AutoCloseable {
         }
 
         private Async<Void> control(ExecutionControl.Action action, String command) {
-            return SshHostServers.control(this::read, SCOPE, FIND, action, command);
+            return SshHostServers.control(this::read, SCOPE, FIND, action, command, scheduler, this::currentTarget);
         }
 
         TerminalSessionProvider terminal() {
@@ -1035,7 +1036,10 @@ final class BrowserRemoteHosts implements AutoCloseable {
                 ControllerCall<ControllerInvoke> invoke = new ControllerCall<>(call.request(), call.binding(), call.revision(), input);
                 JsonObject parameters = new JsonObject();
                 parameters.add("call", encode(invoke));
-                return link.request("controller.invoke", call.binding().scope().workspaceId(), parameters).thenApply(value -> decode(value, "controllerInvoke", response));
+                String workspace = call.binding().scope().workspaceId();
+                return (ServerExecutionActions.launch(input)
+                        ? link.request("controller.invoke", workspace, parameters, Duration.ofSeconds(ServerExecutionActions.LAUNCH_SECONDS))
+                        : link.request("controller.invoke", workspace, parameters)).thenApply(value -> decode(value, "controllerInvoke", response));
             }
             return unsupported();
         }

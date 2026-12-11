@@ -1065,11 +1065,11 @@ final class AndroidSshHosts implements AutoCloseable {
         Async<ServerMetrics> metrics() { return SshHostServers.metrics(this::read); }
 
         @Override public Async<Void> sendCommand(ClientServerView server, String command) {
-            return SshHostServers.control(this::read, SshHostServers.NATIVE_SCOPE, SshHostServers.NATIVE_FIND, ExecutionControl.Action.COMMAND, command);
+            return SshHostServers.control(this::read, SshHostServers.NATIVE_SCOPE, SshHostServers.NATIVE_FIND, ExecutionControl.Action.COMMAND, command, scheduler, () -> server == view && current());
         }
 
         @Override public Async<Void> setPower(ClientServerView server, String signal) {
-            return SshHostServers.power(this::read, SshHostServers.NATIVE_SCOPE, SshHostServers.NATIVE_FIND, signal);
+            return SshHostServers.power(this::read, SshHostServers.NATIVE_SCOPE, SshHostServers.NATIVE_FIND, signal, scheduler, () -> server == view && current());
         }
 
         Async<ServerHealth> health() {

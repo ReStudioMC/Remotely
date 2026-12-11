@@ -4,6 +4,7 @@ import com.google.gson.JsonElement;
 import redxax.oxy.remotely.ui.server.ServerIconProvider;
 import redxax.oxy.remotely.ui.server.ServerScreenHost.ServerMetrics;
 import restudio.rebase.backend.ExecutionStatus;
+import restudio.rebase.backend.ServerExecutionActions;
 import restudio.rebase.backend.ServerExecutionRequests;
 import restudio.rebase.backend.feature.ExecutionControl;
 import restudio.rebase.collaboration.ServerCollaborationModels.Server;
@@ -21,10 +22,10 @@ import restudio.rebase.controller.ControllerWorkspaceKind;
 import restudio.rebase.restudio.api.models.ServerModels.ClientServerView;
 import restudio.rebase.restudio.api.models.ServerModels.ServerStatus;
 import restudio.rescreen.platform.Async;
+import restudio.rescreen.platform.TaskScheduler;
 
 import java.util.LinkedHashMap;
 import java.util.Locale;
-import java.util.UUID;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -36,7 +37,7 @@ public final class SshHostServers {
     private static final String APPEARANCE = "controller.server-execution.appearance";
     public static final String NATIVE_SCOPE = "controller.server-execution.scope";
     public static final String NATIVE_FIND = "controller.server-execution.find";
-    public static final String SUBMIT = "controller.server-execution.submit";
+    public static final String SUBMIT = ServerExecutionActions.SUBMIT;
 
     private SshHostServers() { }
 
@@ -141,7 +142,7 @@ public final class SshHostServers {
                 });
     }
 
-    public static Async<Void> power(Read read, String scope, String find, String signal) {
+    public static Async<Void> power(Read read, String scope, String find, String signal, TaskScheduler scheduler, BooleanSupplier current) {
         ExecutionControl.Action action = switch (signal == null ? "" : signal.toLowerCase(Locale.ROOT)) {
             case "start" -> ExecutionControl.Action.START;
             case "stop" -> ExecutionControl.Action.STOP;
@@ -149,33 +150,26 @@ public final class SshHostServers {
             case "kill" -> ExecutionControl.Action.KILL;
             default -> null;
         };
-        return action == null ? Async.failed(new IllegalArgumentException("Server Lifecycle Action Is Invalid")) : control(read, scope, find, action, "");
+        return action == null ? Async.failed(new IllegalArgumentException("Server Lifecycle Action Is Invalid")) : control(read, scope, find, action, "", scheduler, current);
     }
 
-    public static Async<Void> control(Read read, String scopeOperation, String find, ExecutionControl.Action action, String command) {
-        return read.read(scopeOperation, new ServerExecutionRequests.Empty(), ServerExecutionRequests.Empty.class, ServerExecutionRequests.Scope.class).thenCompose(scope -> {
-            String id = UUID.randomUUID().toString();
-            ServerExecutionRequests.Request request = new ServerExecutionRequests.Request(id, scope, action, command);
-            return read.read(SUBMIT, request, ServerExecutionRequests.Request.class, ServerExecutionRequests.Operation.class)
-                    .exceptionallyCompose(failure -> failure instanceof Async.Cancellation ? Async.failed(failure)
-                            : read.read(find, new ServerExecutionRequests.Find(id, scope.epoch()), ServerExecutionRequests.Find.class, ServerExecutionRequests.Operation.class)
-                            .exceptionallyCompose(recovery -> {
-                                if (recovery instanceof Async.Cancellation) return Async.failed(recovery);
-                                if (failure != recovery) failure.addSuppressed(recovery);
-                                return Async.failed(failure);
-                            }).thenCompose(found -> id.equals(found.id()) && found.value().state() == ExecutionControl.State.UNKNOWN
-                                    ? Async.failed(failure) : Async.completed(found)))
-                    .thenApply(result -> {
-                        ExecutionControl.Operation operation = result.value();
-                        if (!id.equals(operation.id()) || operation.state() != ExecutionControl.State.UNKNOWN
-                                && (!scope.value().equals(operation.scope()) || action != operation.action())) {
-                            throw new IllegalStateException("The Controller Action Identity Changed");
-                        }
-                        if (operation.state() == ExecutionControl.State.FAILED || operation.state() == ExecutionControl.State.UNKNOWN) {
-                            throw new IllegalStateException(operation.detail().isBlank() ? "Server Action Could Not Be Confirmed" : operation.detail());
-                        }
-                        return null;
-                    });
-        });
+    public static Async<Void> control(Read read, String scopeOperation, String findOperation, ExecutionControl.Action action, String command,
+                                      TaskScheduler scheduler, BooleanSupplier current) {
+        ExecutionControl.Attempt attempt = new ExecutionControl.Attempt() {
+            @Override public void check() { if (!current.getAsBoolean()) throw new Async.Cancellation(); }
+            @Override public Async<ExecutionControl.Scope> scope() {
+                return read.read(scopeOperation, new ServerExecutionRequests.Empty(), ServerExecutionRequests.Empty.class, ServerExecutionRequests.Scope.class)
+                        .thenApply(ServerExecutionRequests.Scope::value);
+            }
+            @Override public Async<ExecutionControl.Operation> submit(ExecutionControl.Request request) {
+                return read.read(SUBMIT, ServerExecutionRequests.Request.from(request), ServerExecutionRequests.Request.class, ServerExecutionRequests.Operation.class)
+                        .thenApply(ServerExecutionRequests.Operation::value);
+            }
+            @Override public Async<ExecutionControl.Operation> find(String id, String epoch) {
+                return read.read(findOperation, new ServerExecutionRequests.Find(id, epoch), ServerExecutionRequests.Find.class, ServerExecutionRequests.Operation.class)
+                        .thenApply(ServerExecutionRequests.Operation::value);
+            }
+        };
+        return ServerExecutionActions.execute(attempt, action, command, () -> { }, scheduler).thenApply(ignored -> null);
     }
 }
