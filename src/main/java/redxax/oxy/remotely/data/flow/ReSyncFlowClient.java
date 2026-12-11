@@ -537,6 +537,8 @@ public class ReSyncFlowClient {
     private static final int MAX_CONNECTION_CALLBACK_COUNT = 512;
     private static final long MAX_CONNECTION_CALLBACK_BYTES = 16L * 1024L * 1024L;
     private static final int MAX_PENDING_SEND_COUNT = 256;
+    private static final int MAX_PROTOCOL_READS = 16;
+    private static final int INTERACTIVE_READ_RESERVE = 4;
     private static final int MAX_TEMP_LIFECYCLE_REQUESTS = 512;
     private static final long MAX_PENDING_SEND_BYTES = 16L * 1024L * 1024L;
     private static final int MAX_PENDING_SEND_DRAIN_COUNT = 64;
@@ -610,6 +612,11 @@ public class ReSyncFlowClient {
     private final Gson gson = new GsonBuilder().create();
     private final Set<QueuedSend> pendingSends = new LinkedHashSet<>();
     private final Map<String, QueuedSend> pendingSendsByRequest = new HashMap<>();
+    private final Map<String, String> activeReads = new HashMap<>();
+    private final LinkedHashMap<String, DeferredRead> deferredReads = new LinkedHashMap<>();
+    private long lastMailboxWarning;
+    private long lastOptionWarning;
+    private int suppressedOptionWarnings;
     private final Map<String, QueuedSend> replaceablePendingSends = new HashMap<>();
     private final Set<String> settlingPendingRequests = new HashSet<>();
     private long pendingSendBytes;
@@ -1824,11 +1831,34 @@ public class ReSyncFlowClient {
                     return false;
                 }
             }
+            ReadAdmission admission = admitRead(pending.requestId(), pending.generation(), "OPTION_QUERY", false,
+                () -> pendingCoreOptionRequests.get(pending.requestId()) == pending, () -> resumeCoreOptionRequest(pending));
+            if (admission == ReadAdmission.DEFERRED) {
+                OptionCatalogCache.getInstance().markQueued(pending.request().key(), true);
+                return true;
+            }
+            if (admission == ReadAdmission.REJECTED) {
+                pendingCoreOptionRequests.remove(pending.requestId(), pending);
+                return false;
+            }
             return dispatchCoreOptionRequest(pending);
         }
     }
 
+    private void resumeCoreOptionRequest(PendingCoreOptionRequest pending) {
+        synchronized (coreOptionDispatchLock) {
+            if (pendingCoreOptionRequests.get(pending.requestId()) != pending) return;
+            if (!pending.matchesGeneration(connectionGeneration.get(), connectionSource(pending.generation()))
+                || !currentCoreOptionRequest(pending.request())) {
+                failCoreOptionRequest(pending, "The option catalog changed before the request was sent", true);
+                return;
+            }
+            if (!dispatchCoreOptionRequest(pending)) OptionCatalogCache.getInstance().retry(pending.request().key(), true);
+        }
+    }
+
     private boolean dispatchCoreOptionRequest(PendingCoreOptionRequest pending) {
+        OptionCatalogCache.getInstance().markQueued(pending.request().key(), false);
         ProtocolEnvelope<Map<String, Object>> envelope;
         try {
             envelope = new ProtocolEnvelope<>(
@@ -1862,6 +1892,7 @@ public class ReSyncFlowClient {
             );
         } catch (RuntimeException exception) {
             pendingCoreOptionRequests.remove(pending.requestId(), pending);
+            cancelPendingSend(pending.requestId().toString());
             return false;
         }
         boolean sent;
@@ -5697,9 +5728,16 @@ public class ReSyncFlowClient {
             ProtocolRejectionCode code = rejectionCode(envelope);
             boolean retryable = code != ProtocolRejectionCode.UNSUPPORTED_GENERATION
                 && code.retryability() != ProtocolRetryability.NEVER;
-            logger().operation("Option Query").with("source", pending.request().sourceReference().canonicalText())
-                .with("requestId", pending.requestId()).with("retryable", retryable)
-                .with("reason", diagnostic).warn("Option catalog query was rejected");
+            long now = System.nanoTime();
+            if (!retryable || lastOptionWarning == 0L || now - lastOptionWarning >= 5_000_000_000L) {
+                logger().operation("Option Query").with("source", pending.request().sourceReference().canonicalText())
+                    .with("requestId", pending.requestId()).with("retryable", retryable).with("rejectionCode", code.wireValue())
+                    .with("suppressed", suppressedOptionWarnings).warn("Option catalog query was rejected");
+                lastOptionWarning = now;
+                suppressedOptionWarnings = 0;
+            } else {
+                suppressedOptionWarnings++;
+            }
             failCoreOptionRequest(pending, diagnostic, retryable);
         }
     }
@@ -5738,7 +5776,7 @@ public class ReSyncFlowClient {
             cancelPendingSend(pending.requestId().toString());
             OptionCatalogCache cache = OptionCatalogCache.getInstance();
             if (retryable) {
-                cache.retry(pending.request().key());
+                cache.retry(pending.request().key(), true);
             } else {
                 cache.fail(pending.request().key(), diagnostic);
             }
@@ -9843,6 +9881,8 @@ public class ReSyncFlowClient {
                 connectionSource = null;
             }
             activeTransportGeneration = -1;
+            activeReads.clear();
+            deferredReads.clear();
             startupSubscriptionGeneration = -1;
             catalogReceiptSend = null;
             catalogPublicationReceiptOutbox.clear();
@@ -17138,6 +17178,17 @@ public class ReSyncFlowClient {
             }
             return admitted;
         }
+        if (!mutation) {
+            ReadAdmission admission = admitRead(pending.requestId(), pending.transportGeneration(), pending.operation().name(),
+                directCall != null || pendingCoreOpenRequests.contains(pending.requestId()),
+                () -> pendingCoreGraphRequests.get(pending.requestId()) == pending,
+                () -> dispatchCoreGraphRequest(pending, operation, payloadHash, false, fence));
+            if (admission == ReadAdmission.DEFERRED) return true;
+            if (admission == ReadAdmission.REJECTED) {
+                failCorePending(pending, "ReSync could not queue the graph read. Try again.");
+                return false;
+            }
+        }
         if (pending.operation() == ResourceOperationKind.LIST && normalizeOptionalText(pending.query()) == null) {
             coreListBaselines.computeIfAbsent(pending.correlationId(), ignored -> resourceRevisionReconciler.graphResources().snapshot());
         }
@@ -17155,7 +17206,8 @@ public class ReSyncFlowClient {
             if (mutation && !mutationStored(retainedMutation(encoded, pending.operation()), encoded.dispatch(),
                 () -> dispatchCoreGraphRequest(pending, operation, payloadHash, true, fence), message -> failCorePending(pending, message))) return true;
             envelope = encoded.envelope();
-            int expectedGeneration = fence != null ? fence.transportGeneration() : directCall != null ? directCall.generation : -1;
+            int expectedGeneration = fence != null ? fence.transportGeneration() : directCall != null ? directCall.generation
+                : mutation ? -1 : pending.transportGeneration();
             if (mutation) synchronized (transportMutationRetentionLock) {
                 if (pendingCoreGraphRequests.get(pending.requestId()) != pending) return true;
             }
@@ -18013,8 +18065,10 @@ public class ReSyncFlowClient {
         }
         if (!supportsGenericResource(pending.type(), pending.operation(), pending.mutation())) {
             if (directCall == null && fence == null && pending.type().hasFlowPackets() && legacyCompatibilityAllowed(pending.operation())) {
-                removePendingTypedResourceRequest(pending);
-                dispatchLegacyResourceRequest(pending);
+                if (removePendingTypedResourceRequest(pending)) {
+                    cancelPendingSend(pending.requestId().toString());
+                    dispatchLegacyResourceRequest(pending);
+                }
                 return true;
             }
             traceDeleteDispatchRejection(pending, "capability_unavailable");
@@ -18050,6 +18104,16 @@ public class ReSyncFlowClient {
             }
             return admitted;
         }
+        if (!pending.mutation()) {
+            ReadAdmission admission = admitRead(pending.requestId(), pending.transportGeneration(), pending.operation().name(),
+                pending.directRequest() || pending.openWhenReceived(), () -> pendingTypedResourceRequests.get(pending.requestId()) == pending,
+                () -> dispatchTypedResourceRequest(pending, fence));
+            if (admission == ReadAdmission.DEFERRED) return true;
+            if (admission == ReadAdmission.REJECTED) {
+                failTypedResourceRequest(pending, "ReSync could not queue the resource read. Try again.");
+                return false;
+            }
+        }
         ProtocolEnvelope<Map<String, Object>> envelope;
         TypedRequestDelivery delivery = typedRequestDeliveries.computeIfAbsent(pending.requestId(),
             ignored -> new TypedRequestDelivery());
@@ -18068,7 +18132,7 @@ public class ReSyncFlowClient {
                 if (pendingTypedResourceRequests.get(pending.requestId()) != pending) return true;
             }
             if (!sendFrame(MESSAGE_PROTOCOL_ENVELOPE, encoded.bytes(), CONTROL_CHANNEL_ID,
-                false, expectedGeneration, false,
+                false, pending.mutation() ? expectedGeneration : pending.transportGeneration(), false,
                 result -> settleTypedRequestTransportResult(pending, delivery, attempt, envelope.authorityEpoch(), result), encoded.dispatch())) {
                 delivery.dispatchFailed(attempt);
                 if (expectedGeneration >= 0 && activeTransportGeneration != expectedGeneration) {
@@ -23707,6 +23771,30 @@ public class ReSyncFlowClient {
         buffer.get(messageBytes);
         String errorText = new String(messageBytes, StandardCharsets.UTF_8);
 
+        if (errorCode == 503 && authenticated.get() && errorText.contains("Protocol envelope mailbox is busy")) {
+            Map<String, Integer> reads = new LinkedHashMap<>();
+            int deferred;
+            synchronized (outboundLock) {
+                if (generation != activeTransportGeneration) return;
+                long now = System.nanoTime();
+                if (lastMailboxWarning != 0L && now - lastMailboxWarning < 5_000_000_000L) return;
+                lastMailboxWarning = now;
+                activeReads.values().forEach(operation -> reads.merge(operation, 1, Integer::sum));
+                deferred = deferredReads.size();
+            }
+            String message = "Protocol envelope mailbox is busy";
+            try {
+                String detail = stringField(JsonTreeParser.parse(errorText).getAsJsonObject(), "message");
+                if (detail != null && detail.startsWith(message) && detail.length() <= 256
+                    && detail.matches("[a-zA-Z0-9 =_(),/]+")) message = detail;
+            } catch (RuntimeException ignored) {
+            }
+            logger().operation("Protocol Admission").with("generation", generation).with("errorCode", errorCode)
+                .warn("ReSync returned error 503: " + message + ", activeReads=" + reads
+                    + ", deferredReads=" + deferred + ", directCalls=" + coreResourceCalls.size()
+                    + ", templates=" + pendingAuthoringTemplateRequests.size() + ", mutations=" + mutationDispatches.size());
+            return;
+        }
         logger().with("errorCode", errorCode).with("errorText", errorText)
             .error("ReSync returned error " + errorCode + ": " + errorText);
         if (!authenticated.get()) {
@@ -24688,20 +24776,75 @@ public class ReSyncFlowClient {
         }
     }
 
+    private enum ReadAdmission { READY, DEFERRED, REJECTED }
+
+    private record DeferredRead(String requestId, int generation, String operation, boolean interactive, Runnable resume) {}
+
+    private ReadAdmission admitRead(UUID requestId, int generation, String operation, boolean interactive,
+                                    BooleanSupplier current, Runnable resume) {
+        String key = requestId.toString();
+        synchronized (outboundLock) {
+            if (shutdownRequested || generation != activeTransportGeneration || !current.getAsBoolean()) return ReadAdmission.REJECTED;
+            if (activeReads.containsKey(key)) return ReadAdmission.READY;
+            if (deferredReads.containsKey(key)) return ReadAdmission.DEFERRED;
+            if (activeReads.size() < MAX_PROTOCOL_READS - (interactive ? 0 : INTERACTIVE_READ_RESERVE)) {
+                activeReads.put(key, operation);
+                return ReadAdmission.READY;
+            }
+            if (deferredReads.size() >= MAX_PENDING_SEND_COUNT) return ReadAdmission.REJECTED;
+            deferredReads.put(key, new DeferredRead(key, generation, operation, interactive, resume));
+            return ReadAdmission.DEFERRED;
+        }
+    }
+
+    private DeferredRead releaseReadLocked(String requestId) {
+        deferredReads.remove(requestId);
+        if (activeReads.remove(requestId) == null || deferredReads.isEmpty() || shutdownRequested) return null;
+        DeferredRead next = null;
+        for (DeferredRead read : deferredReads.values()) {
+            if (read.interactive()) {
+                next = read;
+                break;
+            }
+            if (next == null && activeReads.size() < MAX_PROTOCOL_READS - INTERACTIVE_READ_RESERVE) next = read;
+        }
+        if (next != null) {
+            deferredReads.remove(next.requestId());
+            activeReads.put(next.requestId(), next.operation());
+        }
+        return next;
+    }
+
+    private void resumeRead(DeferredRead read) {
+        synchronized (outboundLock) {
+            if (shutdownRequested || activeTransportGeneration != read.generation() || !activeReads.containsKey(read.requestId())) return;
+        }
+        try {
+            read.resume().run();
+        } catch (RuntimeException failure) {
+            rejectPendingSend(read.requestId(), "ReSync could not send the queued read.");
+        }
+    }
+
     private void cancelPendingSend(String requestId) {
         if (requestId == null || requestId.isBlank()) {
             return;
         }
+        DeferredRead next;
         synchronized (outboundLock) {
+            next = releaseReadLocked(requestId);
             QueuedSend pending = pendingSendsByRequest.remove(requestId);
             if (pending != null) {
                 if (pending.claimed()) {
                     pending.cancel();
                     pendingSendsByRequest.put(requestId, pending);
-                    return;
+                } else {
+                    removePendingSendLocked(pending);
                 }
-                removePendingSendLocked(pending);
             }
+        }
+        if (next != null && !submitConnectionEvent(() -> resumeRead(next))) {
+            rejectPendingSend(next.requestId(), "ReSync could not schedule the queued read.");
         }
     }
 

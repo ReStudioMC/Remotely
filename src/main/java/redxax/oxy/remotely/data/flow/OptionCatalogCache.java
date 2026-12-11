@@ -191,7 +191,8 @@ public class OptionCatalogCache {
             long now = clock.millis();
             CoreEntry entry = coreEntries.get(key);
             if (entry != null) {
-                if (entry.inFlight && now - entry.startedAtMillis < CORE_REQUEST_TIMEOUT_MILLIS) {
+                if (entry.inFlight && (entry.queued || now - entry.startedAtMillis < CORE_REQUEST_TIMEOUT_MILLIS)
+                    || !forceRefresh && now < entry.retryAtMillis) {
                     return CoreAdmission.COALESCED;
                 }
                 if (entry.inFlight) {
@@ -203,6 +204,7 @@ public class OptionCatalogCache {
                     return CoreAdmission.FRESH;
                 }
                 entry.inFlight = true;
+                entry.queued = false;
                 entry.startedAtMillis = now;
                 entry.failure = null;
                 entry.stale = entry.catalog != null;
@@ -262,6 +264,7 @@ public class OptionCatalogCache {
             boolean changed = !sameContent || entry.stale;
             coreItems += catalog.items().size() - entry.itemCount();
             entry.catalog = sameContent ? previous : catalog;
+            entry.clearRetry();
             entry.inFlight = false;
             entry.startedAtMillis = 0L;
             entry.stale = false;
@@ -291,6 +294,7 @@ public class OptionCatalogCache {
                 entry.stale = entry.catalog != null;
                 entry.inFlight = false;
                 entry.startedAtMillis = 0L;
+                entry.clearRetry();
                 entry.failure = null;
                 invalidated.add(key);
             }
@@ -336,6 +340,10 @@ public class OptionCatalogCache {
     }
 
     public void retry(CoreKey key) {
+        retry(key, false);
+    }
+
+    void retry(CoreKey key, boolean backoff) {
         if (key == null) {
             return;
         }
@@ -347,8 +355,23 @@ public class OptionCatalogCache {
             }
             entry.inFlight = false;
             entry.startedAtMillis = 0L;
+            if (backoff) {
+                entry.retryDelayMillis = Math.min(30_000L, Math.max(1_000L, entry.retryDelayMillis * 2L));
+                entry.retryAtMillis = clock.millis() + entry.retryDelayMillis;
+            } else {
+                entry.clearRetry();
+            }
             entry.failure = null;
             entry.stale = entry.catalog != null;
+        }
+    }
+
+    void markQueued(CoreKey key, boolean queued) {
+        synchronized (coreLock) {
+            CoreEntry entry = coreEntries.get(key);
+            if (entry == null || !entry.inFlight) return;
+            entry.queued = queued;
+            if (!queued) entry.startedAtMillis = clock.millis();
         }
     }
 
@@ -417,6 +440,7 @@ public class OptionCatalogCache {
                 }
                 CoreEntry entry = candidate.getValue();
                 entry.stale = entry.catalog != null;
+                entry.clearRetry();
                 if (entry.inFlight) {
                     entry.inFlight = false;
                     entry.startedAtMillis = 0L;
@@ -1643,8 +1667,16 @@ public class OptionCatalogCache {
         private CompletedCoreCatalog catalog;
         private boolean inFlight;
         private long startedAtMillis;
+        private boolean queued;
+        private long retryAtMillis;
+        private long retryDelayMillis;
         private boolean stale;
         private String failure;
+
+        private void clearRetry() {
+            retryAtMillis = 0L;
+            retryDelayMillis = 0L;
+        }
 
         private static CoreEntry started(long startedAtMillis) {
             CoreEntry entry = new CoreEntry();
