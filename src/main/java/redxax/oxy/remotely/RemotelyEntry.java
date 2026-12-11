@@ -300,7 +300,7 @@ public class RemotelyEntry extends ReStudioEntry {
         DesktopStartup generation = startup;
         if (active == null || !Rebase.get().getConfigManager().isUpdateCheckOnStartup()) return;
         var updates = Rebase.get().getApplicationUpdateManager();
-        updates.checkForUpdates().thenAccept(updateOpt -> updateOpt.ifPresent(releaseInfo -> {
+        updates.checkForUpdates().thenAccept(check -> check.update().ifPresent(releaseInfo -> {
             if (!canShowUpdate(active, generation)) return;
             ScreenManager.getInstance().execute(() -> {
                 if (canShowUpdate(active, generation)) UpdateAvailablePopup.show(releaseInfo, updates);
