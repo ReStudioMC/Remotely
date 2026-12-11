@@ -269,6 +269,7 @@ import restudio.rebase.content.ContentResourceUi;
 import restudio.rebase.content.ContentResourceContainerProvider;
 import restudio.rebase.content.ContentModels;
 import restudio.rebase.content.ContentClient;
+import restudio.rebase.content.ContentProgress;
 import restudio.rebase.content.ContentService;
 import restudio.rebase.resource.marketplace.ResourceMarketplaceProviderAdapter;
 import restudio.rebase.resource.provider.JvmAsyncResourceProviderAdapter;
@@ -309,7 +310,9 @@ import java.util.HexFormat;
 import java.util.Objects;
 import java.util.Set;
 import java.util.HashSet;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiConsumer;
 import java.util.UUID;
@@ -5492,7 +5495,8 @@ public final class DesktopServerHost implements ServerScreenHost {
     public void openImportExplorer(Screen current, ServerScreenHost.HostView view, ServerModels.ClientServerView server) {
         RemoteHost remoteHost = findHost(view);
         if (remoteHost == null) {
-            openLocalImportExplorer(current);
+            if (view == null) openImportPicker(current, null, RemotePath.of(DesktopRemotelyPaths.appDir().toString()), null);
+            else application().notify("Server Import Unavailable", "The Selected Host Is Unavailable", ReSyncNotificationLevel.WARN);
             return;
         }
         if (remoteHost.isPanelHost()) {
@@ -7338,6 +7342,36 @@ public final class DesktopServerHost implements ServerScreenHost {
         open.run();
     }
 
+    private void importModpack(RemotelyManager manager, RemoteHost remote, DesktopSshController controller, RemotePath selected) {
+        Notification upload = new Notification.Builder().message("Preparing Modpack Import").description(selected.fileName())
+                .type(Notification.Type.INFO).loading(true).autoSlideOut(false).deduplicate(false).build();
+        AtomicBoolean preparing = new AtomicBoolean(true);
+        BiConsumer<String, Integer> progress = (detail, percent) -> {
+            if (preparing.compareAndSet(true, false)) application().execute(upload::dismiss);
+        };
+        CompletableFuture<Instance> imported = CompletableFuture.completedFuture(null).thenComposeAsync(ignored -> {
+            if (closed || impersonating() || Rebase.get() != manager) return CompletableFuture.failedFuture(new Async.Cancellation());
+            Path archive = Path.of(selected.asString());
+            if (controller != null) {
+                if (manager.connectedSshController(remote) != controller) {
+                    return CompletableFuture.failedFuture(new IOException("The SSH Controller Connection Changed"));
+                }
+                return controller.importModpackArchive(archive, progress);
+            }
+            return manager.readyLocalProfile().thenCompose(ready -> {
+                if (closed || impersonating() || Rebase.get() != manager) return CompletableFuture.failedFuture(new Async.Cancellation());
+                return manager.contentPacks().importModpackArchive(archive, progress, true);
+            });
+        }, Executors.IO);
+        JvmAsyncBridge.fromFuture(imported).whenComplete((instance, failure) -> application().execute(() -> {
+            if (preparing.compareAndSet(true, false)) upload.dismiss();
+            if (failure != null && !closed && !ContentProgress.reported(failure)
+                    && !(failure instanceof Async.Cancellation || failure instanceof CancellationException)) {
+                application().notify("Modpack Import Failed", NotificationDetails.describe(failure), ReSyncNotificationLevel.ERROR, failure);
+            }
+        }));
+    }
+
     @Override
     public void openReactorPlan(Screen current, ServerScreenHost.PlanView plan) {
         if (plan == null || plan.name().isBlank()) {
@@ -7361,9 +7395,30 @@ public final class DesktopServerHost implements ServerScreenHost {
         BrowserUtils.openBrowser(view.address());
     }
 
-    private void openLocalImportExplorer(Screen current) {
-        application().setScreen(new FileExplorerScreen(current, null, DesktopRemotelyPaths.appDir(),
-                DesktopRemotelyPaths.appDir(), true) {
+    private void openImportPicker(Screen current, RemoteHost remote, RemotePath start, RemoteFileSystemProvider provider) {
+        RemotelyManager manager = Rebase.get() instanceof RemotelyManager active ? active : null;
+        DesktopSshController controller = manager == null || remote == null || remote.isPanelHost() ? null : manager.connectedSshController(remote);
+        boolean modpacks = !closed && manager != null && !impersonating()
+                && (remote == null || controller != null && controller.supportsModpackImport());
+        String instructions = "Double Click A Server Jar Or Start Script";
+        if (modpacks) instructions += remote == null ? "\nOr Choose A Modrinth .mrpack Or CurseForge .zip"
+                : "\nUse + And Choose Local For A Modrinth .mrpack Or CurseForge .zip";
+        FileExplorerScreen.ImportModeConfig mode = FileExplorerScreen.serverImportMode(instructions,
+                modpacks ? List.of(".mrpack", ".zip") : List.of());
+        RemotePath config = RemotePath.of(DesktopRemotelyPaths.appDir().toString());
+        application().setScreen(new FileExplorerScreen(current, null, start, config, mode, provider) {
+            @Override
+            protected boolean acceptsImportFile(RemotePath path, RemoteFileSystemProvider source) {
+                return super.acceptsImportFile(path, source) && (!isModpackArchive(path) || path.isAbsolute() && source.archiveOrigin() == null
+                        && "LOCAL".equalsIgnoreCase(source.getMetadata("type")));
+            }
+
+            @Override
+            protected void importSelection(RemotePath path, RemoteFileSystemProvider source) {
+                if (isModpackArchive(path)) importModpack(manager, remote, controller, path);
+                else super.importSelection(path, source);
+            }
+
             @Override
             public String getDesktopAppId() {
                 return "file-explorer";
@@ -7379,6 +7434,12 @@ public final class DesktopServerHost implements ServerScreenHost {
                 return "explorer.png";
             }
         });
+    }
+
+    private static boolean isModpackArchive(RemotePath path) {
+        if (path == null) return false;
+        String name = path.fileName().toLowerCase(Locale.ROOT);
+        return name.endsWith(".mrpack") || name.endsWith(".zip");
     }
 
     @Override
@@ -7637,22 +7698,7 @@ public final class DesktopServerHost implements ServerScreenHost {
         if (home != null && !home.isBlank() && selected == null) {
             start = RemotePath.of(home);
         }
-        application().setScreen(new FileExplorerScreen(current, null, start, RemotePath.of(DesktopRemotelyPaths.appDir().toString()), true, provider) {
-            @Override
-            public String getDesktopAppId() {
-                return "file-explorer";
-            }
-
-            @Override
-            public String getDesktopAppTitle() {
-                return "Import Server";
-            }
-
-            @Override
-            public String getDesktopAppIconPath() {
-                return "explorer.png";
-            }
-        });
+        openImportPicker(current, host, start, provider);
     }
 
     private static Instance resolveRemoteInstance(RemoteHost host, ServerModels.ClientServerView server) {
