@@ -13,8 +13,8 @@ import restudio.rescreen.ui.widgets.TitledRowWidget;
 import java.util.function.Consumer;
 
 public class ReSyncStudioPanelState {
-    public static final int DEFAULT_WIDTH = 150;
     public static final int MIN_WIDTH = 150;
+    public static final int DEFAULT_WIDTH = MIN_WIDTH;
     public static final int MIN_ROW_WIDTH = 120;
     public static final int DEFAULT_PADDING = 6;
     public static final int FIELD_HEIGHT = 18;

@@ -68,7 +68,7 @@ public final class AutomationDefinitionDesignerScreen extends ReScreen implement
         AutomationDefinitionDraft.TIMER, AutomationDefinitionDraft.SCHEDULE, AutomationDefinitionDraft.COMPONENT_BUILDER,
         AutomationDefinitionDraft.HISTORY_TYPE);
     private static final int HEADER_HEIGHT = 36;
-    private static final int NAVIGATION_WIDTH = 258;
+    private static final int NAVIGATION_MIN_WIDTH = 210;
     private static final int CONTROL_WIDTH = 150;
     private static final String SCHEDULE_TARGET_STATUS = "scheduleTargetStatus";
 
@@ -292,10 +292,10 @@ public final class AutomationDefinitionDesignerScreen extends ReScreen implement
     private void buildDesignerChrome() {
         buildHeader();
         navigation = createSidePanel("automation-definition-navigation").collapsible("Sub Resources").left().animation(false)
-            .y(HEADER_HEIGHT).height(Math.max(100, height - HEADER_HEIGHT - 5)).minWidth(210).maxWidth(380)
-            .maxWidthRatio(45).width(NAVIGATION_WIDTH).padding(3).gap(2).scrolling(true).show();
+            .y(HEADER_HEIGHT).height(Math.max(100, height - HEADER_HEIGHT - 5)).minWidth(NAVIGATION_MIN_WIDTH).maxWidth(380)
+            .maxWidthRatio(45).widthAtMinimum().padding(3).gap(2).scrolling(true).show();
         navigationSearch = new TextInputWidget.Builder().placeholder("Search Sub Resources")
-            .size(NAVIGATION_WIDTH - 10, 20).onChange(value -> {
+            .size(NAVIGATION_MIN_WIDTH - 10, 20).onChange(value -> {
                 navigationFilter = normalize(value);
                 filterNavigation();
                 navigation.container().resetScroll();
@@ -1742,7 +1742,7 @@ public final class AutomationDefinitionDesignerScreen extends ReScreen implement
     }
 
     private int navigationWidth() {
-        return navigation == null ? NAVIGATION_WIDTH + 8 : navigation.layoutWidth(8);
+        return navigation == null ? NAVIGATION_MIN_WIDTH + 8 : navigation.layoutWidth(8);
     }
 
     @Override
@@ -2656,7 +2656,7 @@ public final class AutomationDefinitionDesignerScreen extends ReScreen implement
     private static final class NavigationEntryWidget extends MountableButtonWidget {
         private NavigationEntryWidget(String title, String detail, String badge, Runnable action) {
             super(title, "", detail, BrowserSafeState.list(), null);
-            setSize(NAVIGATION_WIDTH - 12, 30);
+            setSize(NAVIGATION_MIN_WIDTH - 12, 30);
             setHiddenText(badge);
             setOnClick(action);
             animateElevation = false;

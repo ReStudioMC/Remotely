@@ -93,7 +93,6 @@ public class ReSyncContentBrowserWidget extends AnimatedWidget {
         "server:custom_content:provider", "server:minecraft:material");
     private final Gson gson = new Gson();
     private final StudioScreen screen;
-    private static final int STUDIO_CONTENT_BROWSER_DEFAULT_WIDTH = 190;
     private static final int STUDIO_CONTENT_BROWSER_MIN_WIDTH = 150;
     public static final int STUDIO_CONTENT_BROWSER_TOP = 38;
     public static final int STUDIO_CONTENT_BROWSER_BOTTOM = 8;
@@ -658,7 +657,7 @@ public class ReSyncContentBrowserWidget extends AnimatedWidget {
             "studioContentBrowser",
             STUDIO_CONTENT_BROWSER_TOP,
             STUDIO_CONTENT_BROWSER_BOTTOM,
-            STUDIO_CONTENT_BROWSER_DEFAULT_WIDTH,
+            STUDIO_CONTENT_BROWSER_MIN_WIDTH,
             STUDIO_CONTENT_BROWSER_MIN_WIDTH,
             120,
             STUDIO_CONTENT_BROWSER_ENTRY_HEIGHT,
@@ -3789,7 +3788,7 @@ public class ReSyncContentBrowserWidget extends AnimatedWidget {
 
     public void layoutInScreen() {
         applyBounds(0, STUDIO_CONTENT_BROWSER_TOP,
-            sidePanel != null ? sidePanel.getConfiguredWidth() : STUDIO_CONTENT_BROWSER_DEFAULT_WIDTH, defaultHeight());
+            sidePanel != null ? sidePanel.getConfiguredWidth() : STUDIO_CONTENT_BROWSER_MIN_WIDTH, defaultHeight());
         layoutContainersIfDirty();
     }
 

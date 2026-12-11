@@ -127,7 +127,7 @@ public final class ItemComponentEditorPanel {
         panel = new StudioPanel(screen, id == null || id.isBlank() ? "itemComponentEditor" : id)
             .right().dismissible("Item Components").padding(3).hide();
         sidePanel = panel.sidePanel();
-        sidePanel.minWidth(330).maxWidth(380).maxWidthRatio(45).width(340);
+        sidePanel.minWidth(330).maxWidth(380).maxWidthRatio(45).widthAtMinimum();
         sidePanel.onUserVisibilityChanged(visible -> {
             if (!visible && open && !closing) {
                 close();

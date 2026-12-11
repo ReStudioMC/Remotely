@@ -32,7 +32,7 @@ public class StudioPanel {
         this.state = new ReSyncStudioPanelState();
         sidePanel.right()
             .minWidth(ReSyncStudioPanelState.MIN_WIDTH)
-            .width(ReSyncStudioPanelState.DEFAULT_WIDTH);
+            .widthAtMinimum();
         sidePanel.container()
             .layout(new ManagedLayout())
             .columns(1)

@@ -18,8 +18,6 @@ import java.util.List;
 import java.util.Objects;
 
 public final class WorldGenNavigationPanel {
-    private static final int WIDTH = 300;
-
     private final WorldGenEditorScreen screen;
     private final StudioPanel panel;
     private final SidePanel sidePanel;
@@ -34,7 +32,7 @@ public final class WorldGenNavigationPanel {
         sidePanel = panel.sidePanel()
             .minWidth(260)
             .maxWidth(380)
-            .width(WIDTH);
+            .widthAtMinimum();
         panel.layout();
         refresh(true);
     }
