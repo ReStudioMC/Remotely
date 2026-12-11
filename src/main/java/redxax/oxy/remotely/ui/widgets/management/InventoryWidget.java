@@ -9,7 +9,6 @@ import restudio.rebase.minecraft.player.PlayerData;
 import restudio.rebase.minecraft.player.PlayerItem;
 import restudio.rebase.ui.widgets.EntityPreviewWidget;
 import redxax.oxy.remotely.flow.ui.MinecraftUiPreviewRenderer;
-import redxax.oxy.remotely.flow.ui.ItemIconPreview;
 import redxax.restudio.Remodel.minecraft.MinecraftAssetReference;
 import restudio.rescreen.game.MinecraftGameAssets;
 import redxax.restudio.Remodel.minecraft.MinecraftPlayerAnimation;
@@ -161,7 +160,7 @@ public class InventoryWidget extends AnimatedWidget implements WidgetCleanup, Wi
     private boolean playerPreviewVisible = true;
     private boolean playerPreviewMasked;
     private final Map<PlayerItem, ItemView> itemViews = new IdentityHashMap<>();
-    private record ItemView(ItemIconPreview.Projection projection, MinecraftRenderItem item) {}
+    private record ItemView(PlayerItemPreview.Stamp stamp, MinecraftRenderItem item) {}
     private PlayerData sourceData;
     private long sourceRevision = -1L;
     private Map<PlayerItem, PlayerItem> admittedItems = Map.of();
@@ -1739,12 +1738,13 @@ public class InventoryWidget extends AnimatedWidget implements WidgetCleanup, Wi
 
     private MinecraftRenderItem toRenderItem(PlayerItem item) {
         if (item == null) return null;
-        ItemIconPreview.Projection projection = PlayerItemPreview.projection(controller == null ? "" : controller.getReSyncServerId(), item);
+        String serverId = controller == null ? "" : controller.getReSyncServerId();
+        PlayerItemPreview.Stamp stamp = PlayerItemPreview.stamp(serverId, item);
         ItemView cached = itemViews.get(item);
-        if (cached != null && cached.projection() == projection) return cached.item();
-        MinecraftRenderItem rendered = PlayerItemPreview.render(item, projection);
+        if (cached != null && Objects.equals(cached.stamp(), stamp)) return cached.item();
+        MinecraftRenderItem rendered = PlayerItemPreview.render(item, PlayerItemPreview.projection(serverId, item));
         if (itemViews.size() >= 256) itemViews.clear();
-        itemViews.put(item, new ItemView(projection, rendered));
+        itemViews.put(item, new ItemView(stamp, rendered));
         return rendered;
     }
 

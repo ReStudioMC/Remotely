@@ -182,13 +182,6 @@ public final class ServerPackContent implements MinecraftRenderScope {
         private ServerPackContent scope;
         private Lease(ServerPackContent scope) { this.scope = scope; }
         public MinecraftRenderScope scope() { return scope; }
-        public void refresh() {
-            ServerPackContent current;
-            synchronized (this) { current = scope; }
-            if (current == null) return;
-            current.requestRefresh();
-            current.refresh();
-        }
         @Override public void close() {
             ServerPackContent current;
             synchronized (this) { current = scope; scope = null; }

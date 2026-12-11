@@ -103,7 +103,6 @@ final class PlayerOverviewSection implements AutoCloseable {
             lastSeen = date(screen.player.getLastSeenValue());
         }
         tick();
-        container.updateWidgetPositions();
     }
 
     void tick() {

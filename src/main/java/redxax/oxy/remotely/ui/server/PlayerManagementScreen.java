@@ -337,11 +337,7 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
         if (subscription != null && owner == nextOwner && player.getUuid().equals(boundPlayer)) {
             if (connected != nextConnected || serverSelected) closeWatch();
             if (connected != nextConnected && inventorySections != null) {
-                inventorySections.suspend();
-                inventorySections.retarget(player);
-                displayedInventory = null;
-                inventoryOwner = null;
-                enderOwner = null;
+                inventorySections.cancelInteractions();
             }
             connected = nextConnected;
             if (connected && !serverSelected && watch == null) watch = controller.watchPlayer(player.getUuid());
@@ -361,9 +357,11 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
             displayedInventory = null;
             refreshAt = 0;
         }
-        if (inventorySections != null && (owner != nextOwner || connected != nextConnected)) {
-            inventorySections.suspend();
-            inventorySections.retarget(player);
+        if (inventorySections != null) {
+            if (owner != nextOwner) {
+                inventorySections.suspend();
+                inventorySections.retarget(player);
+            } else if (connected != nextConnected) inventorySections.cancelInteractions();
         }
         owner = nextOwner;
         boundPlayer = player.getUuid();
@@ -448,14 +446,17 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
                 preview.setWidth(Math.max(1, roster.getConfiguredWidth() - 16));
                 if (snapshot != null && snapshot.player().getUuid().equals(current.getUuid())) preview.update(snapshot);
             }
-            if (row.isEmbeddedBodyVisible() != expanded) row.setEmbeddedBody(null, expanded);
-            PlayerModelPreviewWidget preview = rosterPreviews.get(current.getUuid());
-            if (preview != null) preview.setVisualsActive(previewActive(current.getUuid()));
+            boolean wasExpanded = row.isEmbeddedBodyVisible();
+            if (wasExpanded != expanded) row.setEmbeddedBody(null, expanded);
             rosterStatus.get(current.getUuid()).setLabelParts(List.of(new IconButton.LabelPart(current.isOnline() ? "Online" : "Offline", true)));
             row.setAccent(!serverSelected && current.getUuid().equals(player.getUuid()) ? ThemeManager.getDefaultAccent() : null);
             row.setSelected(!serverSelected && current.getUuid().equals(player.getUuid()));
             row.setHead(current.getName(), current.getUuid());
-            row.setVisible(rosterQuery.isBlank() || (PlayerDetails.name(current) + " " + current.getUuid()).toLowerCase(Locale.ROOT).contains(rosterQuery));
+            boolean visible = rosterQuery.isBlank() || (PlayerDetails.name(current) + " " + current.getUuid()).toLowerCase(Locale.ROOT).contains(rosterQuery);
+            PlayerModelPreviewWidget preview = rosterPreviews.get(current.getUuid());
+            if (preview != null && (wasExpanded && !expanded || row.isVisible() && !visible)) preview.suspendAppearance();
+            row.setVisible(visible);
+            if (preview != null) preview.setVisualsActive(previewActive(current.getUuid()));
             entries.add(row);
         }
         Container rows = roster.container();
@@ -706,11 +707,7 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
     private void updatePresentation() {
         if (owner == null) return;
         if (owner != controller.getPlayerManagementService() || connected != controller.isReSyncPlayerManagementAvailable()) bind();
-        rosterPreviews.forEach((id, preview) -> {
-            PlayerHeadButton row = rosterRows.get(id);
-            preview.setVisualsActive(previewActive(id));
-            if (row == null || !row.isVisible() || !row.inViewport() || !row.hasVisibleEmbeddedBody()) preview.suspendAppearance();
-        });
+        rosterPreviews.forEach((id, preview) -> preview.setVisualsActive(previewActive(id)));
         refreshInventoryWhenDue();
         boolean analyticsVisible = analyticsTab();
         dashboard.active(analyticsVisible);
@@ -927,7 +924,6 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
 
     private void refresh() {
         historySizeAt = 0;
-        if (renderScopeLease != null) renderScopeLease.refresh();
         controller.refreshPlayerSnapshots();
         if (owner != null && !serverSelected) owner.refresh(player, true);
         if (dashboard != null && analyticsTab()) dashboard.refresh(true);

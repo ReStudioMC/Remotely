@@ -88,6 +88,10 @@ public final class PlayerInventorySections implements AutoCloseable {
         updateFeedback();
     }
 
+    public void cancelInteractions() {
+        for (View view : views.values()) view.inventory.cancelInteraction(view.data, view.revision, view.owner);
+    }
+
     public void render(Container container, PlayerData data, InventoryWidget.Mode mode, String searchQuery, String failure) {
         render(container, data, -1L, mode, searchQuery, failure);
     }

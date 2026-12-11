@@ -43,9 +43,12 @@ final class PlayerMapPreview extends AnimatedWidget implements WidgetCleanup {
     private final PlayerManagementScreen screen;
     private WorldMapSession session;
     private ReSyncWorldMapDataProvider live;
+    private FlowManager liveManager;
+    private String liveServerId;
     private PlayerLocation position;
     private UUID player;
     private String world = "";
+    private String dimension = "";
     private boolean connected;
     private boolean reading;
     private boolean activeMap;
@@ -80,57 +83,103 @@ final class PlayerMapPreview extends AnimatedWidget implements WidgetCleanup {
         }
         PlayerLocation next = snapshot == null || snapshot.playerData() == null ? null : snapshot.playerData().location();
         if (next == null) return;
-        boolean online = screen.controller.isReSyncPlayerManagementAvailable();
-        String dimension = next.dimension() == null ? "" : next.dimension();
+        String nextDimension = next.dimension() == null ? "" : next.dimension();
         FlowManager flows = manager();
-        ReSyncFlowClient flow = !online || flows == null ? null : flows.ensureReSyncFlowClient(screen.controller.getReSyncServerId());
-        if (online) {
-            String resolved = liveWorld(dimension, snapshot.dossier(), name -> flow != null && flow.hasWorld(name));
-            if (!resolved.isBlank()) dimension = resolved;
-        }
-        if (dimension.isBlank()) return;
-        if (!dimension.equals(world) || connected != online) {
+        String serverId = screen.controller.getReSyncServerId();
+        ReSyncFlowClient flow = existingClient(flows, serverId);
+        PlayerDossier dossier = snapshot.dossier();
+        String nextWorld = liveWorld(nextDimension, matchesLocation(next, dossier) ? dossier : null, name -> flow != null && flow.hasWorld(name));
+        String dimensionKey = dimensionKey(nextDimension);
+        if (nextWorld.isBlank()) nextWorld = dimensionKey.equals(dimension) ? world : nextDimension;
+        if (nextWorld.isBlank()) return;
+        if (!nextWorld.equals(world)) {
             release();
-            world = dimension;
-            connected = online;
+            world = nextWorld;
             centerX = next.x();
             centerZ = next.z();
         }
+        dimension = dimensionKey;
         position = next;
         target(player, next.x(), next.z());
-        if (session != null) return;
-        if (connected && flows != null) {
-            live = new ReSyncWorldMapDataProvider(flows, screen.controller.getReSyncServerId());
-            live.setActive(activeMap);
-        }
-        WorldMapSource source = runtime(flows).worldMapSource(screen.controller.getInstance(), world, live);
-        session = WorldMapProvider.current().open(source, world, null, null);
-        session.renderer().setVisibleOnly(true);
+        syncSession(flows, serverId, flow);
     }
 
     static String liveWorld(String dimension, PlayerDossier dossier, Predicate<String> known) {
+        if (known.test(dimension)) return dimension;
         PlayerFacetState location = dossier == null ? null : dossier.getFacets().get("worldLocation");
         Object name = location == null ? null : location.getData().get("world");
-        if (name instanceof String value && !value.isBlank()) return value;
-        return known.test(dimension) ? dimension : "";
+        return name instanceof String value && !value.isBlank() ? value : "";
+    }
+
+    private static boolean matchesLocation(PlayerLocation position, PlayerDossier dossier) {
+        PlayerFacetState location = dossier == null ? null : dossier.getFacets().get("worldLocation");
+        if (location == null) return false;
+        Map<String, Object> data = location.getData();
+        String dimension = position.dimension();
+        if (dimension != null && !dimension.isBlank()) {
+            if (dimension.equals(data.get("world"))) return true;
+            if (data.get("dimension") instanceof String name && !name.isBlank()) return dimensionKey(dimension).equals(dimensionKey(name));
+        }
+        return data.get("x") instanceof Number x && data.get("y") instanceof Number y && data.get("z") instanceof Number z
+                && x.doubleValue() == position.x() && y.doubleValue() == position.y() && z.doubleValue() == position.z();
+    }
+
+    private static String dimensionKey(String dimension) {
+        return dimension.startsWith("minecraft:") ? dimension.substring("minecraft:".length()) : dimension;
+    }
+
+    private static ReSyncFlowClient existingClient(FlowManager flows, String serverId) {
+        return flows == null || serverId == null || serverId.isBlank() ? null : flows.existingFlowClient(serverId);
     }
 
     void active(boolean value) {
-        boolean changed = activeMap != value;
+        if (closed || activeMap == value) return;
         activeMap = value;
-        if (live != null) live.setActive(value);
-        if (changed && value && session != null) session.renderer().retryPendingTiles();
+        syncSession();
+        if (value && session != null) session.renderer().retryPendingTiles();
         if (!value) onViewportExit();
+    }
+
+    private void syncSession() {
+        FlowManager flows = manager();
+        String serverId = screen.controller.getReSyncServerId();
+        syncSession(flows, serverId, existingClient(flows, serverId));
+    }
+
+    private void syncSession(FlowManager flows, String serverId, ReSyncFlowClient flow) {
+        boolean assigned = flows != null && serverId != null && !serverId.isBlank();
+        if (activeMap && position != null && session != null && assigned && (liveManager != flows || !serverId.equals(liveServerId))) {
+            release();
+            target(player, position.x(), position.z());
+        }
+        boolean online = ReSyncWorldMapDataProvider.available(flow);
+        boolean reconnected = online && !connected;
+        connected = online;
+        if (session == null && activeMap && position != null) {
+            if (assigned) {
+                live = new ReSyncWorldMapDataProvider(flows, serverId);
+                live.setActive(connected);
+                liveManager = flows;
+                liveServerId = serverId;
+            }
+            WorldMapSource source = runtime(flows).worldMapSource(screen.controller.getInstance(), world, live);
+            session = WorldMapProvider.current().open(source, world, null, null);
+            session.renderer().setVisibleOnly(true);
+        }
+        if (live != null) live.setActive(activeMap && connected);
+        if (reconnected && activeMap && session != null) session.renderer().retryPendingTiles();
     }
 
     @Override public void tick() {
         super.tick();
-        if (!activeMap || closed || session == null || position == null) return;
+        if (!activeMap || closed || position == null) return;
+        long now = System.currentTimeMillis();
+        if (session == null || now >= refreshAt) syncSession();
+        if (session == null) return;
         zoomScale = animationsEnabled ? zoomScale + (targetZoom - zoomScale) * (float) (1 - Math.exp(-10 * Math.max(0, deltaTime))) : targetZoom;
         if (Math.abs(targetZoom - zoomScale) < 0.001f) zoomScale = targetZoom;
         else FrameSchedule.animate();
         if (reading) return;
-        long now = System.currentTimeMillis();
         if (now < refreshAt) {
             FrameSchedule.deadline(refreshAt);
             return;
@@ -292,6 +341,8 @@ final class PlayerMapPreview extends AnimatedWidget implements WidgetCleanup {
         session = null;
         if (live != null) live.close();
         live = null;
+        liveManager = null;
+        liveServerId = null;
     }
 
     @Override public void cleanup() { closed = true; release(); }

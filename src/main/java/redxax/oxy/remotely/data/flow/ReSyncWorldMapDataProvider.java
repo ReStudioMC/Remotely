@@ -53,7 +53,7 @@ public final class ReSyncWorldMapDataProvider implements WorldMapDataProvider, A
     private final Map<ReSyncFlowClient, ReSyncFlowClient.PluginChannelListener> listeners = BrowserSafeState.map();
     private final Map<ReSyncFlowClient, Consumer<String>> protocolListeners = BrowserSafeState.map();
     private volatile boolean closed;
-    private boolean active = true;
+    private volatile boolean active = true;
     private volatile ReSyncFlowClient mapClient;
     private AutoCloseable mapWatch;
     private AutoCloseable channelWatch;
@@ -78,6 +78,10 @@ public final class ReSyncWorldMapDataProvider implements WorldMapDataProvider, A
     public ReSyncWorldMapDataProvider(FlowManager manager, String serverId) {
         this.manager = manager;
         this.serverId = serverId == null ? "" : serverId.trim();
+    }
+
+    public static boolean available(ReSyncFlowClient client) {
+        return client != null && client.isPluginChannelAvailable(CHUNK_CHANNEL);
     }
 
     @Override
@@ -138,7 +142,7 @@ public final class ReSyncWorldMapDataProvider implements WorldMapDataProvider, A
 
     @Override
     public Async<WorldMapWorldSnapshot> world(String worldName) {
-        if (closed || manager == null || serverId.isBlank() || worldName == null || worldName.isBlank()) {
+        if (closed || !active || manager == null || serverId.isBlank() || worldName == null || worldName.isBlank()) {
             return Async.completed(WorldMapWorldSnapshot.empty(worldName));
         }
         String requestedWorld = worldName.trim();
@@ -163,7 +167,7 @@ public final class ReSyncWorldMapDataProvider implements WorldMapDataProvider, A
 
     @Override
     public synchronized void retry() {
-        if (closed) {
+        if (closed || !active) {
             return;
         }
         Async<ReSyncFlowClient.ReadinessState> wait = readinessWait;
@@ -208,7 +212,7 @@ public final class ReSyncWorldMapDataProvider implements WorldMapDataProvider, A
     }
 
     private synchronized void bindClient() {
-        if (closed || manager == null) {
+        if (closed || !active || manager == null) {
             return;
         }
         ReSyncFlowClient client = manager.ensureReSyncFlowClient(serverId);

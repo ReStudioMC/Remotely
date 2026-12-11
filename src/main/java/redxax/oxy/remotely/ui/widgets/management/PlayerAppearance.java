@@ -5,7 +5,6 @@ import restudio.rescreen.game.PlayerSkins;
 import restudio.rebase.minecraft.player.PlayerData;
 import restudio.rebase.minecraft.player.PlayerEffect;
 import restudio.rebase.minecraft.player.PlayerItem;
-import redxax.oxy.remotely.flow.ui.ItemIconPreview;
 import restudio.rebase.ui.widgets.EntityPreviewWidget;
 import redxax.restudio.Remodel.minecraft.MinecraftGameEntities;
 import redxax.restudio.Remodel.minecraft.MinecraftRenderItem;
@@ -22,7 +21,7 @@ import java.util.Objects;
 final class PlayerAppearance implements AutoCloseable {
     private static final String[] ARMOR = {"boots", "leggings", "chestplate", "helmet"};
 
-    private record Equipment(PlayerItem source, ItemIconPreview.Projection projection, MinecraftRenderItem rendered) {}
+    private record Equipment(PlayerItem source, PlayerItemPreview.Stamp stamp, MinecraftRenderItem rendered) {}
 
     private UnifiedPlayer player;
     private final PlayerManagerController controller;
@@ -139,10 +138,11 @@ final class PlayerAppearance implements AutoCloseable {
         for (Map.Entry<String, PlayerItem> entry : items.entrySet()) {
             String slot = entry.getKey();
             PlayerItem source = entry.getValue();
-            ItemIconPreview.Projection projection = PlayerItemPreview.projection(server, source);
+            PlayerItemPreview.Stamp stamp = PlayerItemPreview.stamp(server, source);
             Equipment current = equipment.get(slot);
-            if (current != null && current.source() == source && current.projection() == projection) continue;
-            equipment.put(slot, new Equipment(source, projection, PlayerItemPreview.render(source, projection)));
+            if (current != null && current.source() == source && Objects.equals(current.stamp(), stamp)) continue;
+            MinecraftRenderItem rendered = PlayerItemPreview.render(source, PlayerItemPreview.projection(server, source));
+            equipment.put(slot, new Equipment(source, stamp, rendered));
             dirty = true;
         }
         if (!dirty) return;

@@ -36,6 +36,7 @@ import com.google.gson.JsonParser;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class PlayerManagerControllerCapabilityTest {
@@ -77,6 +78,7 @@ class PlayerManagerControllerCapabilityTest {
 
         assertEquals(PlayerManagerController.LoadState.LOADING, controller.getLoadState());
         assertEquals(0, capabilities.requests);
+        var management = controller.getPlayerManagementService();
 
         capabilities.supported = true;
         ScreenManager screenManager = ScreenManager.getInstance();
@@ -91,6 +93,7 @@ class PlayerManagerControllerCapabilityTest {
 
         assertEquals(1, capabilities.requests);
         assertEquals(PlayerManagerController.LoadState.LOADED, controller.getLoadState());
+        assertSame(management, controller.getPlayerManagementService());
     }
 
     @Test

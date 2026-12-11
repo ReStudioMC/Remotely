@@ -261,8 +261,9 @@ public class PlayerManagerController {
             boolean changed = !same;
             controller.adoptCapabilities(target, key.provider(), same);
             if (stamp != null && !Objects.equals(stamp, controller.targetStamp)) {
+                boolean replaced = controller.targetStamp != null;
                 controller.targetStamp = stamp;
-                if (!changed && controller.playerService != null) controller.reinitializeService();
+                if (replaced && !changed && controller.playerService != null) controller.reinitializeService();
             }
             if (stamp != null) {
                 synchronized (registry) { targets.put(target, controller); }
@@ -306,14 +307,25 @@ public class PlayerManagerController {
                         invalidatePolicyRead();
                         ServerUiCapabilityProvider.Availability previous = playerAvailability;
                         playerAvailability = next.availability();
-                        if (Objects.equals(previous, next.availability()) && residentPlayers == next.resident()) {
-                            updatePlayerDemand();
-                            syncPlayers();
-                        } else if (playerService != null) reinitializeService();
-                        else {
+                        if (playerService == null) {
                             residentPlayers = next.resident();
                             applyAvailability(next.availability());
+                            return;
                         }
+                        boolean recovering = next.availability().retryable() || isCapabilityLoading(next.availability());
+                        if (!recovering && residentPlayers != next.resident()) {
+                            reinitializeService();
+                            return;
+                        }
+                        if (!Objects.equals(previous, next.availability())) {
+                            if (next.availability().available()) {
+                                if (unifiedPlayerSource != null) unifiedPlayerSource.refresh();
+                            } else if (!recovering || loadState != LoadState.LOADED) {
+                                applyAvailability(next.availability());
+                            }
+                        }
+                        updatePlayerDemand();
+                        syncPlayers();
                     }));
         });
     }
@@ -1540,7 +1552,8 @@ public class PlayerManagerController {
     }
 
     private boolean isCapabilityLoading(ServerUiCapabilityProvider.Availability availability) {
-        return availability != null && "Server Capabilities Are Loading".equals(availability.reason());
+        return availability != null && (availability.state() == ServerUiCapabilityProvider.ReadState.LOADING
+                || "Server Capabilities Are Loading".equals(availability.reason()));
     }
 
     private void unifiedPlayersLoaded(UnifiedPlayerSource source) {
@@ -3212,9 +3225,11 @@ public class PlayerManagerController {
                     synchronized (UnifiedPlayerSource.this) {
                         if (rosterOwner != owner) return;
                         rosterObservation = null;
-                        presenceAdmitted = false;
-                        backendPlayers = null;
-                        service.clearSnapshot();
+                        if (backendPlayers == null || !backendPlayers.presenceCurrent(System.currentTimeMillis())) {
+                            presenceAdmitted = false;
+                            backendPlayers = null;
+                            service.clearSnapshot();
+                        }
                         refresh(true);
                     }
                 }));

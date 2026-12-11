@@ -33,6 +33,7 @@ import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.function.Supplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -61,7 +62,7 @@ public final class PlayerContainerPreview {
     private float titleWidth;
     private ItemView hovered;
 
-    private record ItemView(ItemIconPreview.Projection projection, MinecraftRenderItem item, MinecraftTooltip tooltip) {}
+    private record ItemView(PlayerItemPreview.Stamp stamp, MinecraftRenderItem item, MinecraftTooltip tooltip) {}
     private record TitleGlyph(RichText.Glyph glyph, float width) {}
     private record Layout(String menu, String texture, int width, int height, int inventoryX, int inventoryY, int titleX, int titleY,
                           boolean centeredTitle, Map<Integer, PlayerItemMoves.Point> positions) {}
@@ -268,9 +269,10 @@ public final class PlayerContainerPreview {
 
     private void item(IDrawContext context, PlayerItem value, float x, float y) {
         if (value == null || value.count() <= 0) return;
-        ItemIconPreview.Projection projection = PlayerItemPreview.projection(serverId, value);
+        PlayerItemPreview.Stamp stamp = PlayerItemPreview.stamp(serverId, value);
         ItemView cached = items.get(value);
-        if (cached == null || cached.projection() != projection) {
+        if (cached == null || !Objects.equals(cached.stamp(), stamp)) {
+            ItemIconPreview.Projection projection = PlayerItemPreview.projection(serverId, value);
             MinecraftRenderItem rendered = PlayerItemPreview.render(value, projection);
             List<MinecraftTooltipLine> lines = new ArrayList<>();
             if (rendered != null) {
@@ -279,7 +281,7 @@ public final class PlayerContainerPreview {
                 lines.add(new MinecraftTooltipLine(MinecraftTextComponents.fromValue(name)));
                 lines.addAll(MinecraftTextComponents.fromPlainLore(rendered.lore()));
             }
-            cached = new ItemView(projection, rendered, new MinecraftTooltip(lines));
+            cached = new ItemView(stamp, rendered, new MinecraftTooltip(lines));
             if (items.size() > 512) items.clear();
             items.put(value, cached);
         }

@@ -9,12 +9,22 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 
 final class PlayerItemPreview {
+    record Stamp(String serverId, ItemIconPreview.Stamp projection) {}
+
     private PlayerItemPreview() {
     }
 
+    static Stamp stamp(String serverId, PlayerItem item) {
+        return hasProjection(item) ? new Stamp(serverId, ItemIconPreview.stamp(serverId, item.id())) : null;
+    }
+
     static ItemIconPreview.Projection projection(String serverId, PlayerItem item) {
-        if (item == null || item.id() == null || item.count() <= 0) return null;
-        return item.id().startsWith("provider:") || item.id().startsWith("content:") ? ItemIconPreview.project(serverId, item.id()) : null;
+        return hasProjection(item) ? ItemIconPreview.project(serverId, item.id()) : null;
+    }
+
+    private static boolean hasProjection(PlayerItem item) {
+        return item != null && item.id() != null && item.count() > 0
+                && (item.id().startsWith("provider:") || item.id().startsWith("content:"));
     }
 
     static MinecraftRenderItem render(PlayerItem item, ItemIconPreview.Projection projection) {

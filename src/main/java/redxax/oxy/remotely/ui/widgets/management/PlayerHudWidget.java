@@ -44,7 +44,7 @@ public final class PlayerHudWidget extends AnimatedWidget implements WidgetClean
     private final Map<String, Sprite> sprites = new LinkedHashMap<>();
     private final PlayerItem[] items = new PlayerItem[9];
     private final MinecraftRenderItem[] renderedItems = new MinecraftRenderItem[9];
-    private final ItemIconPreview.Projection[] projections = new ItemIconPreview.Projection[9];
+    private final PlayerItemPreview.Stamp[] itemStamps = new PlayerItemPreview.Stamp[9];
     private final String[] counts = new String[9];
     private final MinecraftTooltip[] tooltips = new MinecraftTooltip[9];
     private boolean tooltipsEnabled;
@@ -121,12 +121,10 @@ public final class PlayerHudWidget extends AnimatedWidget implements WidgetClean
         }
         for (int slot = 0; slot < items.length; slot++) {
             PlayerItem item = nextItems[slot];
-            ItemIconPreview.Projection projection = PlayerItemPreview.projection(serverId, item);
-            if (items[slot] == item && projections[slot] == projection) continue;
+            PlayerItemPreview.Stamp stamp = PlayerItemPreview.stamp(serverId, item);
+            if (items[slot] == item && Objects.equals(itemStamps[slot], stamp)) continue;
             items[slot] = item;
-            projections[slot] = projection;
-            renderedItems[slot] = PlayerItemPreview.render(item, projection);
-            tooltips[slot] = fallback(renderedItems[slot], projection);
+            refreshItem(slot, item, stamp);
             counts[slot] = item != null && item.count() > 1 ? String.valueOf(item.count()) : "";
         }
         publishHud();
@@ -334,13 +332,17 @@ public final class PlayerHudWidget extends AnimatedWidget implements WidgetClean
 
     private void refreshItems() {
         for (int slot = 0; slot < items.length; slot++) {
-            if (items[slot] == null) continue;
-            ItemIconPreview.Projection next = PlayerItemPreview.projection(serverId, items[slot]);
-            if (projections[slot] == next) continue;
-            projections[slot] = next;
-            renderedItems[slot] = PlayerItemPreview.render(items[slot], next);
-            tooltips[slot] = fallback(renderedItems[slot], next);
+            PlayerItem item = items[slot];
+            PlayerItemPreview.Stamp stamp = PlayerItemPreview.stamp(serverId, item);
+            if (!Objects.equals(itemStamps[slot], stamp)) refreshItem(slot, item, stamp);
         }
+    }
+
+    private void refreshItem(int slot, PlayerItem item, PlayerItemPreview.Stamp stamp) {
+        ItemIconPreview.Projection projection = PlayerItemPreview.projection(serverId, item);
+        itemStamps[slot] = stamp;
+        renderedItems[slot] = PlayerItemPreview.render(item, projection);
+        tooltips[slot] = fallback(renderedItems[slot], projection);
     }
 
     private void refreshAssets() {
