@@ -56,23 +56,12 @@ public record NetworkSharedDataPolicy(SelectionMode chatChannelMode, Set<String>
             }
             for (int second = first + 1; second < normalized.size(); second++) {
                 NetworkPathSync right = normalized.get(second);
-                if (right.enabled() && left.nodeIds().stream().anyMatch(right.nodeIds()::contains) && overlaps(left.paths(), right.paths())) {
+                if (right.enabled() && left.nodeIds().stream().anyMatch(right.nodeIds()::contains) && (left.paths().stream().anyMatch(right::includes) || right.paths().stream().anyMatch(left::includes))) {
                     throw new IllegalArgumentException("Enabled syncs cannot use overlapping paths on the same server");
                 }
             }
         }
         return normalized;
-    }
-
-    private static boolean overlaps(Set<String> first, Set<String> second) {
-        if (first.contains(".") || second.contains(".")) {
-            return true;
-        }
-        return first.stream().anyMatch(left -> second.stream().anyMatch(right -> sameOrChild(left, right) || sameOrChild(right, left)));
-    }
-
-    private static boolean sameOrChild(String path, String parent) {
-        return path.equals(parent) || ".".equals(parent) || path.startsWith(parent + "/");
     }
 
     public enum SelectionMode {

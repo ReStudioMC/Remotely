@@ -7,12 +7,20 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 
-public record NetworkPathSync(String id, String name, boolean enabled, Set<String> nodeIds, Set<String> paths, NetworkSharedDataPolicy.ConflictPolicy conflictPolicy, List<String> commands) {
+public record NetworkPathSync(String id, String name, boolean enabled, Set<String> nodeIds, Set<String> paths, Set<String> excluded, NetworkSharedDataPolicy.ConflictPolicy conflictPolicy, List<String> commands) {
+    public NetworkPathSync(String id, String name, boolean enabled, Set<String> nodeIds, Set<String> paths, NetworkSharedDataPolicy.ConflictPolicy conflictPolicy, List<String> commands) {
+        this(id, name, enabled, nodeIds, paths, Set.of(), conflictPolicy, commands);
+    }
+
     public NetworkPathSync {
         id = normalize(id).toLowerCase(Locale.ROOT);
         name = normalize(name);
         nodeIds = immutableSet(nodeIds);
         paths = normalizedPaths(paths);
+        excluded = normalizedPaths(excluded);
+        if (!Collections.disjoint(paths, excluded)) {
+            throw new IllegalArgumentException("A path cannot be both included and ignored");
+        }
         conflictPolicy = conflictPolicy == null ? NetworkSharedDataPolicy.ConflictPolicy.NETWORK_WINS : conflictPolicy;
         commands = normalizedCommands(commands);
         if (!id.matches("[a-z0-9][a-z0-9_-]{0,47}")) {
@@ -27,7 +35,21 @@ public record NetworkPathSync(String id, String name, boolean enabled, Set<Strin
     }
 
     public NetworkPathSync withEnabled(boolean value) {
-        return new NetworkPathSync(id, name, value, nodeIds, paths, conflictPolicy, commands);
+        return new NetworkPathSync(id, name, value, nodeIds, paths, excluded, conflictPolicy, commands);
+    }
+
+    public boolean requiresSelection() {
+        return !excluded.isEmpty() || paths.stream().anyMatch(path -> path.chars().anyMatch(c -> c == ',' || c < 32 || c > 126));
+    }
+
+    boolean includes(String path) {
+        while (true) {
+            if (excluded.contains(path)) return false;
+            if (paths.contains(path)) return true;
+            if (".".equals(path)) return false;
+            int slash = path.lastIndexOf('/');
+            path = slash < 0 ? "." : path.substring(0, slash);
+        }
     }
 
     private static Set<String> normalizedPaths(Set<String> values) {

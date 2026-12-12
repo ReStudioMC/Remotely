@@ -1,5 +1,7 @@
 package redxax.oxy.remotely.network;
 
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.EnumSet;
 import java.util.LinkedHashMap;
@@ -241,9 +243,12 @@ public class NetworkDesiredStatePlanner {
         for (NetworkPathSync sync : network.sharedDataPolicy().pathSyncs()) {
             String prefix = "network.path-sync." + sync.id() + ".";
             boolean enabled = runtimeEnabled && network.featureEnabled(NetworkDefinition.FEATURE_PATH_SYNC) && sync.enabled() && sync.nodeIds().contains(member.nodeId());
-            add(mutations, backend, "plugins/.resync-network.properties", ConfigurationFormat.PROPERTIES, prefix + "enabled", "", String.valueOf(enabled), false, true, "Set " + sync.name());
+            boolean filtered = sync.requiresSelection();
+            String mode = filtered ? (enabled ? "filtered" : "paused") : String.valueOf(enabled);
+            String selection = filtered ? pathSelection(sync) : String.join(",", sync.paths());
+            add(mutations, backend, "plugins/.resync-network.properties", ConfigurationFormat.PROPERTIES, prefix + "enabled", "", mode, false, true, "Set " + sync.name());
             add(mutations, backend, "plugins/.resync-network.properties", ConfigurationFormat.PROPERTIES, prefix + "name", "", sync.name(), false, true, "Name " + sync.name());
-            add(mutations, backend, "plugins/.resync-network.properties", ConfigurationFormat.PROPERTIES, prefix + "paths", "", String.join(",", sync.paths()), false, true, "Set " + sync.name() + " Files");
+            add(mutations, backend, "plugins/.resync-network.properties", ConfigurationFormat.PROPERTIES, prefix + "paths", "", selection, false, true, "Set " + sync.name() + " Files");
             add(mutations, backend, "plugins/.resync-network.properties", ConfigurationFormat.PROPERTIES, prefix + "conflict-policy", "", sync.conflictPolicy().name(), false, true, "Set " + sync.name() + " Conflicts");
             add(mutations, backend, "plugins/.resync-network.properties", ConfigurationFormat.PROPERTIES, prefix + "command-count", "", String.valueOf(sync.commands().size()), false, true, "Set " + sync.name() + " Commands");
             for (int index = 0; index < sync.commands().size(); index++) {
@@ -269,6 +274,13 @@ public class NetworkDesiredStatePlanner {
                 remove(mutations, backend, "plugins/.resync-network.properties", ConfigurationFormat.PROPERTIES, "network.tls.trust-store-password-env", false, true, "Remove Unused Network Trust Password Source");
             }
         }
+    }
+
+    private static String pathSelection(NetworkPathSync sync) {
+        List<String> rules = new ArrayList<>();
+        for (String path : sync.paths()) rules.add("+" + URLEncoder.encode(path, StandardCharsets.UTF_8));
+        for (String path : sync.excluded()) rules.add("-" + URLEncoder.encode(path, StandardCharsets.UTF_8));
+        return String.join(",", rules);
     }
 
     private void planTransferRealm(NetworkDefinition network, NetworkServerDescriptor backend, NetworkMember member, List<NetworkConfigMutation> mutations, List<NetworkValidationIssue> issues) {
