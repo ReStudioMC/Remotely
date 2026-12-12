@@ -12,7 +12,7 @@ import restudio.rescreen.ui.rescreen.Container;
 import restudio.rescreen.ui.rescreen.ReScreen;
 import restudio.rescreen.ui.rescreen.layout.ManagedLayout;
 import restudio.rescreen.ui.widgets.AnimatedButton;
-import restudio.rescreen.ui.widgets.IconButton;
+import restudio.rescreen.ui.widgets.MountableButtonWidget;
 import restudio.rescreen.ui.widgets.PopupWidget;
 import restudio.rescreen.ui.widgets.TextInputWidget;
 import restudio.rescreen.util.Notification;
@@ -88,14 +88,14 @@ public class NetworkSnapshotScreen extends ReScreen {
 
     private void populate(Container container) {
         String[] query = {playerId};
-        TextInputWidget input = new TextInputWidget.Builder().size(Math.max(220, width - 44), 22).placeholder("Player UUID").search(true).text(playerId).maxLength(36).onChange(value -> query[0] = value == null ? "" : value.trim()).build();
+        TextInputWidget input = new TextInputWidget.Builder().size(Math.max(220, width - 44), 18).placeholder("Player UUID").search(true).text(playerId).maxLength(36).onChange(value -> query[0] = value == null ? "" : value.trim()).build();
         container.addWidget(input);
-        container.addWidget(new IconButton.Builder().size(Math.max(220, width - 44), 24).label("Load Snapshots").hint("Inspect Pinned And Recent Player State").imagePath("history.png").accentType(ThemeManager.getAccent("nice")).onClick(() -> load(query[0])).build());
+        container.addWidget(new AnimatedButton.Builder().size(220, 18).label("Load Snapshots").hint("Inspect Pinned And Recent Player State").onClick(() -> load(query[0])).build());
         if (playerId.isBlank()) {
             container.addWidget(summary("Enter A Player UUID", "Snapshot History Is Private To This Network", "calm"));
             return;
         }
-        container.addWidget(summary(snapshots.size() + " Snapshots • " + snapshots.stream().filter(NetworkSnapshotMetadata::pinned).count() + " Pinned", playerId, snapshots.isEmpty() ? "warning" : "nice"));
+        container.addWidget(summary(snapshots.size() + " Snapshots • " + snapshots.stream().filter(NetworkSnapshotMetadata::pinned).count() + " Pinned", playerId, snapshots.isEmpty() ? "warning" : "calm"));
         if (snapshots.isEmpty()) {
             container.addWidget(summary("No Snapshots", "The Player May Not Have Joined This Realm Yet", "warning"));
             return;
@@ -103,10 +103,15 @@ public class NetworkSnapshotScreen extends ReScreen {
         for (NetworkSnapshotMetadata snapshot : snapshots) {
             String label = TIME.format(Instant.ofEpochMilli(snapshot.createdAt())) + " • " + titleCase(snapshot.family().substring(snapshot.family().indexOf('/') + 1));
             String hint = snapshot.originNodeId() + " • Fence " + snapshot.fenceEpoch() + " • " + formatBytes(snapshot.payloadBytes()) + " • " + (snapshot.pinned() ? "Pinned" : "Retained");
-            container.addWidget(new IconButton.Builder().size(Math.max(220, width - 44), 30).label(label).hint(hint).imagePath(snapshot.pinned() ? "favorite.png" : "history.png").accentType(ThemeManager.getAccent(snapshot.pinned() ? "love" : "calm")).onClick(() -> inspect(snapshot)).build());
+            AnimatedButton inspect = new AnimatedButton.Builder().label("View Details").size(90, 18).fitContent().onClick(() -> inspect(snapshot)).build();
+            MountableButtonWidget row = new MountableButtonWidget.Builder(label).description(hint).iconPath(snapshot.pinned() ? "favorite.png" : "history.png")
+                    .addWidget(inspect).onClick(() -> inspect(snapshot)).build();
+            row.setHeight(30);
+            row.setHint(hint);
+            container.addWidget(row);
         }
         if (hasMore) {
-            container.addWidget(new IconButton.Builder().size(Math.max(220, width - 44), 24).label("Load More").hint("Older Snapshot History").imagePath("add.png").accentType(ThemeManager.getAccent("calm")).onClick(() -> loadPage(playerId, snapshots.size(), snapshots)).build());
+            container.addWidget(new AnimatedButton.Builder().size(220, 18).label("Load More").hint("Older Snapshot History").onClick(() -> loadPage(playerId, snapshots.size(), snapshots)).build());
         }
     }
 
@@ -160,30 +165,31 @@ public class NetworkSnapshotScreen extends ReScreen {
         List<NetworkMember> targets = restoreTargets(snapshot);
         NetworkMember[] target = {targets.isEmpty() ? null : targets.getFirst()};
         PopupWidget[] popup = new PopupWidget[1];
-        PopupWidget.Builder builder = new PopupWidget.Builder("Snapshot Details").size(430, 290).setResizable(true).setExpandWithDropdowns(true).onClose(() -> popup[0].hide());
-        builder.addRow(new PopupWidget.PopupRow.Builder("Created", detail(TIME.format(Instant.ofEpochMilli(snapshot.createdAt())))).id("created").contentWidth().build());
-        builder.addRow(new PopupWidget.PopupRow.Builder("Family", detail(snapshot.family())).id("family").contentWidth().build());
-        builder.addRow(new PopupWidget.PopupRow.Builder("Origin", detail(snapshot.originNodeId() + " • Fence " + snapshot.fenceEpoch())).id("origin").contentWidth().build());
-        builder.addRow(new PopupWidget.PopupRow.Builder("Versions", detail("Schema " + snapshot.schemaVersion() + " • Data " + snapshot.dataVersion())).id("versions").contentWidth().build());
-        builder.addRow(new PopupWidget.PopupRow.Builder("Integrity", detail(formatBytes(snapshot.payloadBytes()) + " • " + snapshot.payloadHash().substring(0, Math.min(16, snapshot.payloadHash().length())))).id("integrity").contentWidth().build());
+        PopupWidget.Builder builder = new PopupWidget.Builder("Snapshot Details").width(430).setResizable(true).setExpandWithDropdowns(false).scrolling(true).onClose(() -> popup[0].hide());
+        builder.addRow(new PopupWidget.PopupRow.Builder("Created", detail(TIME.format(Instant.ofEpochMilli(snapshot.createdAt())))).id("created").build());
+        builder.addRow(new PopupWidget.PopupRow.Builder("Family", detail(snapshot.family())).id("family").build());
+        builder.addRow(new PopupWidget.PopupRow.Builder("Origin", detail(snapshot.originNodeId() + " • Fence " + snapshot.fenceEpoch())).id("origin").build());
+        builder.addRow(new PopupWidget.PopupRow.Builder("Versions", detail("Schema " + snapshot.schemaVersion() + " • Data " + snapshot.dataVersion())).id("versions").build());
+        builder.addRow(new PopupWidget.PopupRow.Builder("Integrity", detail(formatBytes(snapshot.payloadBytes()) + " • " + snapshot.payloadHash().substring(0, Math.min(16, snapshot.payloadHash().length())))).id("integrity").build());
         if (!targets.isEmpty()) {
             builder.addDropdown("Restore Target", targets, target[0], NetworkMember::routeName, value -> target[0] = value);
         }
-        builder.addTitleAction(snapshot.pinned() ? "Unpin" : "Pin", () -> {
+        AnimatedButton pin = new AnimatedButton.Builder().label(snapshot.pinned() ? "Unpin" : "Pin").size(65, 18).fitContent().onClick(() -> {
             popup[0].hide();
             pin(snapshot);
-        }, PopupWidget.TitleActionRole.SECONDARY);
-        builder.addTitleAction("Restore", () -> {
+        }).build();
+        AnimatedButton restore = new AnimatedButton.Builder().label("Restore Snapshot").size(115, 18).fitContent().accentType(ThemeManager.getAccent("danger")).onClick(() -> {
             if (target[0] == null) {
                 new Notification("No Restore Target", "Add A Compatible ReSync Realm Server", Notification.Type.ERROR);
                 return;
             }
             popup[0].hide();
             restore(snapshot, target[0]);
-        }, PopupWidget.TitleActionRole.DESTRUCTIVE);
+        }).build();
+        builder.addRow(new PopupWidget.PopupRow.Builder("", pin, restore).contentWidth().gap(4).build());
         popup[0] = builder.build();
-        popup[0].setX((width - popup[0].getWidth()) / 2);
-        popup[0].setY((height - popup[0].getHeight()) / 2);
+        popup[0].fitContentHeight(Math.min(340, height * 3 / 4));
+        popup[0].setOwnerScreen(this).centerOnOwner();
         addDrawableChild(popup[0]);
         popup[0].show();
     }
@@ -220,11 +226,11 @@ public class NetworkSnapshotScreen extends ReScreen {
     }
 
     private AnimatedButton detail(String value) {
-        return new AnimatedButton.Builder().size(250, 20).label(value).accentType(ThemeManager.getDefaultAccent()).build();
+        return new AnimatedButton.Builder().size(250, 18).label(value).hint(value).accentType(ThemeManager.getDefaultAccent()).build();
     }
 
     private AnimatedButton summary(String label, String hint, String accent) {
-        return new AnimatedButton.Builder().size(Math.max(220, width - 44), 22).label(label).hint(hint).accentType(ThemeManager.getAccent(accent)).build();
+        return new AnimatedButton.Builder().size(Math.max(220, width - 44), 18).label(label).hint(hint).accentType(ThemeManager.getAccent(accent)).build();
     }
 
     private Notification operation(String message, String description) {

@@ -21,7 +21,8 @@ import restudio.rescreen.ui.rescreen.ReScreen;
 import restudio.rescreen.ui.rescreen.layout.ManagedLayout;
 import restudio.rescreen.ui.settings.SettingsForm;
 import restudio.rescreen.ui.widgets.AnimatedButton;
-import restudio.rescreen.ui.widgets.IconButton;
+import restudio.rescreen.ui.widgets.MountableButtonWidget;
+import restudio.rescreen.ui.widgets.RowWidget;
 import restudio.rescreen.ui.widgets.PopupWidget;
 import restudio.rescreen.util.Notification;
 
@@ -100,11 +101,14 @@ public class NetworkAttachScreen extends ReScreen {
 
     private void populate(Container container) {
         List<Instance> available = availableServers();
-        container.addWidget(summary(available.size() + " Available Servers", "Select A Server To Review Attach", available.isEmpty() ? "warning" : "nice"));
+        container.addWidget(summary(available.size() + " Available Servers", "Select A Server To Review Attach", available.isEmpty() ? "warning" : "calm"));
         Instance proxy = proxy();
         NetworkServerCreationContext creationContext = NetworkServerCreationContext.forInstance(proxy);
-        container.addWidget(new IconButton.Builder().size(Math.max(220, width - 44), 24).label("Create Backend").hint(creationContext.supported() ? "Default Host • " + creationContext.hostLabel() : "Choose A Local Or SSH Host").imagePath("newFile.png").accentType(ThemeManager.getAccent("nice")).onClick(this::createBackend).build());
-        container.addWidget(new IconButton.Builder().size(Math.max(220, width - 44), 24).label("Register External").hint("Route Only • Manual Backend Ownership").imagePath("link.png").accentType(ThemeManager.getDefaultAccent()).onClick(this::configureExternal).build());
+        AnimatedButton create = new AnimatedButton.Builder().size(110, 18).label("Create Backend")
+                .hint(creationContext.supported() ? "Default Host • " + creationContext.hostLabel() : "Choose A Local Or SSH Host").onClick(this::createBackend).build();
+        AnimatedButton external = new AnimatedButton.Builder().size(110, 18).label("Register External")
+                .hint("Route Only • Manual Backend Ownership").onClick(this::configureExternal).build();
+        container.addWidget(new RowWidget.Builder().size(220, 18).padding(4).addWidget(create, external).build());
         if (available.isEmpty()) {
             container.addWidget(summary("No Unassigned Backends", "Create Or Register A Backend", "warning"));
             return;
@@ -114,12 +118,17 @@ public class NetworkAttachScreen extends ReScreen {
             boolean providerManaged = providerManaged(instance);
             boolean sameHost = !providerManaged && NetworkHostScope.resolve(instance).equals(proxyScope);
             String hint = titleCase(instance.getState().name()) + " • " + NetworkHostScope.resolve(instance) + " • " + (providerManaged ? network.forwarding().firewallVerified() ? "Provider Allocation • Protection Verified" : "Provider Allocation • Protection Required" : sameHost ? "Loopback Route" : network.forwarding().firewallVerified() ? "Protected Cross-Host Route" : "Protection Verification Required");
-            container.addWidget(new IconButton.Builder().size(Math.max(220, width - 44), 30).label(instance.getName()).hint(hint).imagePath("server.png").accentType(ThemeManager.getAccent(sameHost || network.forwarding().firewallVerified() ? "calm" : "warning")).onClick(() -> configure(instance)).build());
+            AnimatedButton select = new AnimatedButton.Builder().label("Configure").size(80, 18).fitContent().onClick(() -> configure(instance)).build();
+            MountableButtonWidget row = new MountableButtonWidget.Builder(instance.getName()).description(hint).iconPath("server.png")
+                    .addWidget(select).onClick(() -> configure(instance)).build();
+            row.setHeight(30);
+            row.setHint(hint);
+            container.addWidget(row);
         }
     }
 
     private AnimatedButton summary(String label, String hint, String accent) {
-        return new AnimatedButton.Builder().size(Math.max(220, width - 44), 22).label(label).hint(hint).accentType(ThemeManager.getAccent(accent)).build();
+        return new AnimatedButton.Builder().size(Math.max(220, width - 44), 18).label(label).hint(hint).accentType(ThemeManager.getAccent(accent)).build();
     }
 
     private void configure(Instance instance) {
@@ -134,7 +143,7 @@ public class NetworkAttachScreen extends ReScreen {
         String[] capacity = {"0"};
         Boolean[] resync = {Boolean.TRUE};
         routeMappingFlow.showForm(close -> {
-            AnimatedButton review = new AnimatedButton.Builder().size(100, 20).label("Review Attach").accentType(ThemeManager.getAccent("nice")).onClick(() -> {
+            AnimatedButton review = new AnimatedButton.Builder().size(100, 18).label("Review Changes").fitContent().onClick(() -> {
                 if (preparing) {
                     return;
                 }
@@ -180,7 +189,7 @@ public class NetworkAttachScreen extends ReScreen {
             builder.addTextField("Port", "The port this server accepts connections on.", port[0], value -> port[0] = value);
             builder.addTextField("Capacity", "The player limit for this route. Use zero for no limit.", capacity[0], value -> capacity[0] = value);
             builder.addDropdown("ReSync", List.of(Boolean.TRUE, Boolean.FALSE), resync[0], value -> value ? "Enabled" : "Disabled", value -> resync[0] = value);
-            builder.addTitleAction("Review", () -> review.onClick(0, 0, 0), PopupWidget.TitleActionRole.PRIMARY);
+            builder.addRow(new PopupWidget.PopupRow.Builder("", review).contentWidth().build());
             return builder.build();
         });
     }
@@ -197,7 +206,7 @@ public class NetworkAttachScreen extends ReScreen {
         String[] capacity = {"0"};
         Boolean[] acknowledged = {Boolean.FALSE};
         routeMappingFlow.showForm(close -> {
-            AnimatedButton review = new AnimatedButton.Builder().size(110, 20).label("Review External").accentType(ThemeManager.getDefaultAccent()).onClick(() -> {
+            AnimatedButton review = new AnimatedButton.Builder().size(110, 18).label("Review Changes").fitContent().onClick(() -> {
                 if (preparing) {
                     return;
                 }
@@ -234,7 +243,7 @@ public class NetworkAttachScreen extends ReScreen {
             builder.addTextField("Capacity", "The player limit for this route. Use zero for no limit.", capacity[0], value -> capacity[0] = value);
             builder.addDropdown("Ownership", List.of(Boolean.FALSE, Boolean.TRUE), acknowledged[0], value -> value ? "I Manage This Backend" : "Confirm Manual Ownership", value -> acknowledged[0] = value);
             builder.addRow(new PopupWidget.PopupRow.Builder("Remotely Only Manages The Proxy Route").id("reviewExternal").build());
-            builder.addTitleAction("Review", () -> review.onClick(0, 0, 0), PopupWidget.TitleActionRole.PRIMARY);
+            builder.addRow(new PopupWidget.PopupRow.Builder("", review).contentWidth().build());
             return builder.build();
         });
     }

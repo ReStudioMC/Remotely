@@ -2,6 +2,7 @@ package redxax.oxy.remotely.ui.server;
 
 import redxax.oxy.remotely.RemotelyClient;
 import redxax.oxy.remotely.network.DesktopNetworkAccess;
+import redxax.oxy.remotely.network.NetworkConfigDocumentKey;
 import redxax.oxy.remotely.network.NetworkConfigMutation;
 import redxax.oxy.remotely.network.ForwardingMode;
 import redxax.oxy.remotely.network.NetworkAttachPreparedPlan;
@@ -20,20 +21,21 @@ import redxax.oxy.remotely.network.NetworkSecretRotationPreparedPlan;
 import redxax.oxy.remotely.network.NetworkValidationIssue;
 import restudio.rebase.Rebase;
 import restudio.rebase.instance.Instance;
-import restudio.rescreen.theme.Accent;
 import restudio.rescreen.theme.ThemeManager;
 import restudio.rescreen.ui.core.Screen;
 import restudio.rescreen.ui.core.ScreenManager;
 import restudio.rescreen.ui.rescreen.Container;
 import restudio.rescreen.ui.rescreen.ReScreen;
 import restudio.rescreen.ui.rescreen.layout.ManagedLayout;
+import restudio.rescreen.ui.settings.Setting;
 import restudio.rescreen.ui.widgets.AnimatedButton;
-import restudio.rescreen.ui.widgets.IconButton;
+import restudio.rescreen.ui.widgets.MountableButtonWidget;
 import restudio.rescreen.util.Notification;
 
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
-
-
+import java.util.Map;
 
 public class NetworkPlanReviewScreen extends ReScreen {
     private final Screen parent;
@@ -132,53 +134,99 @@ public class NetworkPlanReviewScreen extends ReScreen {
         header().addLeft("close.png", this::back, "Back").addRight("checkmark.png", this::apply, "Apply Changes").build();
         int contentY = 60;
         int contentHeight = Math.max(80, height - contentY - 6);
-        Container changes = createContainer("network_review_changes", 6, contentY, width - 12, contentHeight).columns(1).padding(8).layout(new ManagedLayout()).scrolling(true).backgroundDrawing(false);
-        Container issues = createContainer("network_review_issues", 6, contentY, width - 12, contentHeight).columns(1).padding(8).layout(new ManagedLayout()).scrolling(true).backgroundDrawing(false);
-        populateChanges(changes);
-        populateIssues(issues);
-        tabs().addTab("Changes", changes);
-        tabs().addTab("Findings", issues);
+        Container changes = createContainer("network_review_changes", 6, contentY, width - 12, contentHeight).columns(1).padding(4).verticalSpacing(3).layout(new ManagedLayout()).scrolling(true).backgroundDrawing(true);
+        Container issues = createContainer("network_review_issues", 6, contentY, width - 12, contentHeight).columns(1).padding(4).verticalSpacing(3).layout(new ManagedLayout()).scrolling(true).backgroundDrawing(true);
+        Map<String, String> servers = new LinkedHashMap<>();
+        for (Instance instance : instances) servers.put(instance.getInstanceId(), instance.getName());
+        populateChanges(changes, servers);
+        populateIssues(issues, servers);
+        tabs().addTab("Changes", changes, "edit.png");
+        tabs().addTab("Findings", issues, "report.png");
         tabsManager.builder().allowAdd(false).allowClose(false).allowRename(false).allowReorder(false).position(6, 36).size(width - 12, 18).onTabSelected(tab -> setActiveContainer(tab.getContainer())).build();
-        tabs().setActiveTab(changes);
-        setActiveContainer(changes);
+        Container initial = prepared.plan().canApply() ? changes : issues;
+        tabs().setActiveTab(initial);
+        setActiveContainer(initial);
     }
 
-    private void populateChanges(Container container) {
+    private void populateChanges(Container container, Map<String, String> servers) {
         List<NetworkConfigMutation> changes = prepared.plan().changes();
-        int documentCount = (int) changes.stream().map(mutation -> mutation.instanceId() + "\u0000" + mutation.path()).distinct().count();
-        String impact = prepared.plan().restartRequired() ? "Restart Required" : "Live Safe";
-        container.addWidget(summaryButton(changes.size() + " Changes • " + documentCount + " Files • " + impact, prepared.plan().planId(), prepared.plan().canApply() ? ThemeManager.getAccent("nice") : ThemeManager.getAccent("danger")));
-        if (changes.isEmpty()) {
-            container.addWidget(summaryButton("No Configuration Drift", "Nothing To Apply", ThemeManager.getAccent("nice")));
-            return;
+        Map<NetworkConfigDocumentKey, List<NetworkConfigMutation>> files = new LinkedHashMap<>();
+        for (NetworkConfigMutation change : changes) {
+            NetworkConfigDocumentKey file = new NetworkConfigDocumentKey(change.instanceId(), change.path());
+            files.computeIfAbsent(file, ignored -> new ArrayList<>()).add(change);
         }
-        for (NetworkConfigMutation mutation : changes) {
-            String label = mutation.path() + " • " + mutation.key();
-            String before = mutation.displayCurrentValue().isBlank() ? "Unset" : mutation.displayCurrentValue();
-            String after = mutation.displayDesiredValue().isBlank() ? "Empty" : mutation.displayDesiredValue();
-            String hint = before + " → " + after + " • " + mutation.description();
-            Accent accent = mutation.sensitive() ? ThemeManager.getDefaultAccent() : mutation.restartRequired() ? ThemeManager.getAccent("calm") : ThemeManager.getAccent("nice");
-            container.addWidget(new IconButton.Builder().size(Math.max(220, width - 44), 30).label(label).hint(hint).imagePath(mutation.sensitive() ? "shades.png" : mutation.action() == NetworkMutationAction.REMOVE ? "delete.png" : "edit.png").accentType(accent).build());
-        }
+        String impact = prepared.plan().restartRequired() ? "Restart Required" : "No Restart Needed";
+        String summary = changes.isEmpty() ? "No File Changes" : changes.size() + " Changes · " + files.size() + " Files · " + impact;
+        container.addWidget(new AnimatedButton.Builder().label(summary).size(220, 18).active(false).build());
+        List<Setting> sections = new ArrayList<>();
+        files.forEach((file, edits) -> {
+            String title = servers.getOrDefault(file.instanceId(), file.instanceId()) + " / " + file.path();
+            Setting.Builder section = new Setting.Builder(title);
+            for (NetworkConfigMutation mutation : edits) {
+                String before = mutation.displayCurrentValue().isBlank() ? "Unset" : mutation.displayCurrentValue();
+                String after = mutation.displayDesiredValue().isBlank() ? "Empty" : mutation.displayDesiredValue();
+                String diff = before + " → " + after;
+                String label = mutation.description().isBlank() ? mutation.key() : mutation.description();
+                String icon = mutation.sensitive() ? "shades.png" : mutation.action() == NetworkMutationAction.REMOVE ? "delete.png" : "edit.png";
+                MountableButtonWidget row = new MountableButtonWidget.Builder(label).iconPath(icon).description(diff).hiddenText(mutation.key()).build();
+                row.setHint(mutation.key() + " · " + diff);
+                row.setSize(220, 30);
+                row.setClickableSurface(false);
+                section.addRow("", row);
+            }
+            Setting setting = section.build();
+            if (edits.stream().anyMatch(NetworkConfigMutation::restartRequired)) setting.setTitleBadge("Restart Required");
+            sections.add(setting);
+            container.addWidget(setting);
+        });
+        bindSearch(container, sections, "Search Changes");
     }
 
-    private void populateIssues(Container container) {
-        if (prepared.plan().issues().isEmpty()) {
-            container.addWidget(summaryButton("No Findings", "Plan Validation", ThemeManager.getAccent("nice")));
-            return;
-        }
-        for (NetworkValidationIssue issue : prepared.plan().issues()) {
-            Accent accent = switch (issue.severity()) {
-                case INFO -> ThemeManager.getAccent("calm");
-                case WARNING -> ThemeManager.getDefaultAccent();
-                case ERROR -> ThemeManager.getAccent("danger");
+    private void populateIssues(Container container, Map<String, String> servers) {
+        List<Setting> sections = new ArrayList<>();
+        List<NetworkValidationIssue> issues = prepared.plan().issues();
+        if (issues.isEmpty()) container.addWidget(new AnimatedButton.Builder().label("No Findings").size(220, 18).active(false).build());
+        for (NetworkValidationIssue.Severity severity : List.of(NetworkValidationIssue.Severity.ERROR, NetworkValidationIssue.Severity.WARNING, NetworkValidationIssue.Severity.INFO)) {
+            String title = switch (severity) {
+                case ERROR -> "Blocks Changes";
+                case WARNING -> "Warnings";
+                case INFO -> "Information";
             };
-            container.addWidget(new IconButton.Builder().size(Math.max(220, width - 44), 28).label(issue.message()).hint(issue.code()).imagePath(issue.blocksPersistence() ? "report.png" : "info.png").accentType(accent).build());
+            Setting.Builder group = new Setting.Builder(title);
+            int count = 0;
+            for (NetworkValidationIssue issue : issues) {
+                if (issue.severity() != severity) continue;
+                String subject = servers.getOrDefault(issue.subject(), issue.subject());
+                MountableButtonWidget row = new MountableButtonWidget.Builder(issue.message()).description(subject)
+                        .iconPath(issue.blocksPersistence() ? "report.png" : "info.png").build();
+                row.setHint(issue.message() + " · " + issue.code());
+                row.setSize(220, 30);
+                row.setClickableSurface(false);
+                if (issue.blocksPersistence()) row.setAccent(ThemeManager.getAccent("danger"));
+                group.addRow("", row);
+                count++;
+            }
+            if (count == 0) continue;
+            Setting section = group.build();
+            section.setTitleBadge(Integer.toString(count));
+            sections.add(section);
+            container.addWidget(section);
         }
+        bindSearch(container, sections, "Search Findings");
     }
 
-    private AnimatedButton summaryButton(String label, String hint, Accent accent) {
-        return new AnimatedButton.Builder().size(Math.max(220, width - 44), 22).label(label).hint(hint).accentType(accent).build();
+    private void bindSearch(Container container, List<Setting> sections, String placeholder) {
+        if (!sections.isEmpty()) {
+            SearchMode search = new SearchMode(false);
+            search.setPlaceholder(placeholder);
+            search.setOnTextChange(query -> {
+                sections.forEach(section -> section.filter(query));
+                container.updateWidgetPositions();
+            });
+            search.setOnSearchEnter(search.getOnTextChange());
+            container.setSearchMode(search);
+        }
+        container.updateWidgetPositions();
     }
 
     private void apply() {

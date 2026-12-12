@@ -16,12 +16,12 @@ import restudio.rebase.hosting.RemoteHost;
 import restudio.rebase.instance.Instance;
 import restudio.rebase.instance.loaders.ModLoader;
 import restudio.rebase.ui.screens.explorer.FileExplorerScreen;
-import restudio.rescreen.theme.ThemeManager;
 import restudio.rescreen.ui.core.Screen;
 import restudio.rescreen.ui.rescreen.ReScreen;
 import restudio.rescreen.ui.settings.SettingsForm;
 import restudio.rescreen.ui.widgets.AnimatedButton;
 import restudio.rescreen.ui.widgets.PopupWidget;
+import restudio.rescreen.ui.widgets.TitledRowWidget;
 import restudio.rescreen.util.Notification;
 
 import java.nio.file.Path;
@@ -30,8 +30,6 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
-
-
 import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -56,27 +54,26 @@ final class NetworkRouteMappingFlow {
         Instance current = candidates.stream().filter(instance -> instance.getInstanceId().equals(route.instanceId())).findFirst().orElse(candidates.isEmpty() ? null : candidates.getFirst());
         Instance[] selection = {current};
         showForm(close -> {
-            AnimatedButton assign = new AnimatedButton.Builder().size(mapping.assignButtonWidth(), 20).label("Assign Server").accentType(ThemeManager.getAccent("nice")).onClick(() -> assign(mapping, selection[0], close)).build();
-            AnimatedButton create = new AnimatedButton.Builder().size(100, 20).label("Create Backend").accentType(ThemeManager.getDefaultAccent()).onClick(() -> {
+            AnimatedButton create = new AnimatedButton.Builder().size(100, 18).label("Create Backend").fitContent().onClick(() -> {
                 close.run();
                 createBackend(mapping);
             }).build();
-            AnimatedButton importServer = new AnimatedButton.Builder().size(100, 20).label("Import Backend").accentType(ThemeManager.getDefaultAccent()).onClick(() -> {
+            AnimatedButton importServer = new AnimatedButton.Builder().size(100, 18).label("Import Backend").fitContent().onClick(() -> {
                 close.run();
                 importBackend(mapping);
             }).build();
-            AnimatedButton external = new AnimatedButton.Builder().size(100, 20).label("Register External").accentType(ThemeManager.getDefaultAccent()).onClick(() -> {
+            AnimatedButton external = new AnimatedButton.Builder().size(100, 18).label("Register External").fitContent().onClick(() -> {
                 close.run();
                 confirmExternal(mapping);
             }).build();
             PopupWidget.Builder builder = new SettingsForm.Builder("Map " + route.routeName()).onClose(close);
             if (!candidates.isEmpty()) {
                 builder.addDropdown("Server", candidates, current, mapping.candidateLabel(), instance -> selection[0] = instance);
-                builder.addTitleAction("Assign", () -> assign.onClick(0, 0, 0), PopupWidget.TitleActionRole.PRIMARY);
+                AnimatedButton assign = new AnimatedButton.Builder().size(100, 18).label("Assign Server").fitContent().onClick(() -> assign(mapping, selection[0], close)).build();
+                builder.addRow(new PopupWidget.PopupRow.Builder("", assign).contentWidth().build());
             }
-            builder.addTitleAction("Create", () -> create.onClick(0, 0, 0), PopupWidget.TitleActionRole.SECONDARY);
-            builder.addTitleAction("Import", () -> importServer.onClick(0, 0, 0), PopupWidget.TitleActionRole.SECONDARY);
-            builder.addTitleAction("External", () -> external.onClick(0, 0, 0), PopupWidget.TitleActionRole.SECONDARY);
+            builder.addRow("", new TitledRowWidget.Builder().fieldSpacing(4).minFieldWidth(105).width(340).autoHeight()
+                    .addField("", create).addField("", importServer).addField("", external).build());
             return builder.build();
         });
     }
@@ -87,14 +84,14 @@ final class NetworkRouteMappingFlow {
         NetworkServerCreationContext[] context = {contexts.stream().filter(candidate -> candidate.hostLabel().equals(preferred.hostLabel())).findFirst().orElse(contexts.getFirst())};
         ModLoader[] software = {softwareOptions.getFirst()};
         showForm(close -> {
-            AnimatedButton create = new AnimatedButton.Builder().size(100, 20).label("Create Backend").accentType(ThemeManager.getAccent("nice")).onClick(() -> {
+            AnimatedButton create = new AnimatedButton.Builder().size(100, 18).label("Create Backend").fitContent().onClick(() -> {
                 close.run();
-            navigator.accept(new ServerConfigurationScreen(continuation, context[0].remoteHost(), remotelyClient, software[0], onCreated));
+                navigator.accept(new ServerConfigurationScreen(continuation, context[0].remoteHost(), remotelyClient, software[0], onCreated));
             }).build();
             PopupWidget.Builder builder = new SettingsForm.Builder("Create Backend").onClose(close);
             builder.addDropdown("Host", contexts, context[0], NetworkServerCreationContext::hostLabel, value -> context[0] = value);
             builder.addDropdown("Software", softwareOptions, software[0], ModLoader::toString, value -> software[0] = value);
-            builder.addTitleAction("Create", () -> create.onClick(0, 0, 0), PopupWidget.TitleActionRole.PRIMARY);
+            builder.addRow(new PopupWidget.PopupRow.Builder("", create).contentWidth().build());
             return builder.build();
         });
     }
@@ -107,8 +104,8 @@ final class NetworkRouteMappingFlow {
             }
         };
         popup[0] = factory.apply(close);
-        popup[0].setX((host.getWidth() - popup[0].getWidth()) / 2);
-        popup[0].setY((host.getHeight() - popup[0].getHeight()) / 2);
+        popup[0].fitContentHeight(Math.min(340, host.getHeight() * 3 / 4));
+        popup[0].setOwnerScreen(host).centerOnOwner();
         host.addDrawableChild(popup[0]);
         popup[0].show();
     }
@@ -142,13 +139,13 @@ final class NetworkRouteMappingFlow {
         }
         NetworkServerCreationContext[] selection = {context};
         showForm(close -> {
-            AnimatedButton create = new AnimatedButton.Builder().size(100, 20).label("Configure Backend").accentType(ThemeManager.getAccent("nice")).onClick(() -> {
+            AnimatedButton create = new AnimatedButton.Builder().size(100, 18).label("Configure Backend").fitContent().onClick(() -> {
                 close.run();
                 launchRouteBackend(mapping, selection[0]);
             }).build();
             PopupWidget.Builder builder = new SettingsForm.Builder("Create " + mapping.route().routeName()).onClose(close);
             builder.addDropdown("Host", List.of(context), selection[0], NetworkServerCreationContext::hostLabel, value -> selection[0] = value);
-            builder.addTitleAction("Configure", () -> create.onClick(0, 0, 0), PopupWidget.TitleActionRole.PRIMARY);
+            builder.addRow(new PopupWidget.PopupRow.Builder("", create).contentWidth().build());
             return builder.build();
         });
     }
@@ -216,7 +213,7 @@ final class NetworkRouteMappingFlow {
 
     private void confirmExternal(RouteMapping mapping) {
         showPopup(close -> {
-            AnimatedButton confirm = new AnimatedButton.Builder().size(150, 20).label("I Manage This Backend").accentType(ThemeManager.getDefaultAccent()).onClick(() -> {
+            AnimatedButton confirm = new AnimatedButton.Builder().size(150, 18).label("I Manage This Backend").fitContent().onClick(() -> {
                 close.run();
                 try {
                     NetworkAdoptionReport updated = DesktopNetworkAccess.capability(remotelyClient).resolveExternalAdoptionRoute(mapping.report(), mapping.route().routeName());
@@ -227,7 +224,7 @@ final class NetworkRouteMappingFlow {
             }).build();
             PopupWidget.Builder builder = new PopupWidget.Builder("Register External Backend").width(410).onClose(close);
             builder.addRow(new PopupWidget.PopupRow.Builder("Forwarding, Firewall, Lifecycle, And Files Stay Manual").id("confirmExternal").build());
-            builder.addTitleAction("Confirm", () -> confirm.onClick(0, 0, 0), PopupWidget.TitleActionRole.PRIMARY);
+            builder.addRow(new PopupWidget.PopupRow.Builder("", confirm).contentWidth().build());
             return builder.build();
         });
     }
@@ -304,6 +301,6 @@ final class NetworkRouteMappingFlow {
         return message == null || message.isBlank() ? "Network Route Failed" : message;
     }
 
-    record RouteMapping(NetworkAdoptionReport report, NetworkAdoptionRoute route, List<Instance> instances, Instance sourceProxy, Supplier<String> networkName, BiFunction<NetworkAdoptionReport, String, Screen> continuation, Function<Instance, String> candidateLabel, int assignButtonWidth, boolean confirmCreationHost) {
+    record RouteMapping(NetworkAdoptionReport report, NetworkAdoptionRoute route, List<Instance> instances, Instance sourceProxy, Supplier<String> networkName, BiFunction<NetworkAdoptionReport, String, Screen> continuation, Function<Instance, String> candidateLabel, boolean confirmCreationHost) {
     }
 }

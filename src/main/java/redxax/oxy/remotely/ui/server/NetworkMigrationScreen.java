@@ -21,7 +21,7 @@ import restudio.rescreen.ui.rescreen.Container;
 import restudio.rescreen.ui.rescreen.ReScreen;
 import restudio.rescreen.ui.rescreen.layout.ManagedLayout;
 import restudio.rescreen.ui.widgets.AnimatedButton;
-import restudio.rescreen.ui.widgets.IconButton;
+import restudio.rescreen.ui.widgets.MountableButtonWidget;
 import restudio.rescreen.ui.widgets.PopupWidget;
 import restudio.rescreen.ui.widgets.TextInputWidget;
 import restudio.rescreen.util.Notification;
@@ -99,24 +99,30 @@ public class NetworkMigrationScreen extends ReScreen {
     }
 
     private void populateRoutes(Container container) {
-        nameInput = new TextInputWidget.Builder().size(Math.max(220, width - 44), 22).text(initialName).placeholder("Network Name").build();
+        nameInput = new TextInputWidget.Builder().size(Math.max(220, width - 44), 18).text(initialName).placeholder("Network Name").build();
         container.addWidget(nameInput);
-        container.addWidget(new IconButton.Builder().size(Math.max(220, width - 44), 26).label(targetProxy == null ? "Select Velocity Proxy" : "Velocity • " + targetProxy.getName()).hint(targetProxy == null ? "Create Or Select A Velocity Server" : NetworkHostScope.resolve(targetProxy) + " • Click To Change").imagePath("network.png").accentType(ThemeManager.getAccent(targetProxy == null ? "danger" : "nice")).onClick(this::selectTarget).build());
+        container.addWidget(new AnimatedButton.Builder().size(220, 18).label(targetProxy == null ? "Select Velocity Proxy" : "Change Proxy · " + targetProxy.getName())
+                .hint(targetProxy == null ? "Create Or Select A Velocity Server" : NetworkHostScope.resolve(targetProxy)).onClick(this::selectTarget).build());
         container.addWidget(summary(titleCase(legacyProxy.getModLoader().name()) + " • " + report.bindAddress() + ":" + report.entryPort(), "Legacy Source Remains Unmanaged", ThemeManager.getDefaultAccent()));
         long matched = report.routes().stream().filter(NetworkAdoptionRoute::matched).count();
-        container.addWidget(summary(matched + "/" + report.routes().size() + " Routes Matched", report.canAdopt() ? "Ready For Velocity Review" : "Resolve Route Findings", report.canAdopt() ? ThemeManager.getAccent("nice") : ThemeManager.getAccent("danger")));
+        container.addWidget(summary(matched + "/" + report.routes().size() + " Routes Matched", report.canAdopt() ? "Ready For Velocity Review" : "Resolve Route Findings", report.canAdopt() ? ThemeManager.getDefaultAccent() : ThemeManager.getAccent("danger")));
         for (NetworkAdoptionRoute route : report.routes()) {
             boolean external = route.management() == NetworkMemberManagement.EXTERNAL;
-            container.addWidget(new IconButton.Builder().size(Math.max(220, width - 44), 28).label(route.routeName() + " • " + route.address() + ":" + route.port()).hint(route.finding() + " • Click To Map").imagePath(route.matched() && !external ? "link.png" : "report.png").accentType(external ? ThemeManager.getDefaultAccent() : ThemeManager.getAccent(route.matched() ? "nice" : "danger")).onClick(() -> mapRoute(route)).build());
+            AnimatedButton map = new AnimatedButton.Builder().label(route.matched() ? "Change" : "Map Server").size(90, 18).fitContent().onClick(() -> mapRoute(route)).build();
+            MountableButtonWidget row = new MountableButtonWidget.Builder(route.routeName()).description(route.address() + ":" + route.port() + " · " + route.finding())
+                    .iconPath(external ? "external.png" : route.matched() ? "link.png" : "report.png").addWidget(map).onClick(() -> mapRoute(route)).build();
+            row.setHeight(30);
+            container.addWidget(row);
         }
         if (!report.fallbackRoutes().isEmpty()) {
             container.addWidget(summary("Fallback • " + String.join(" → ", report.fallbackRoutes()), "Legacy Priority Order", ThemeManager.getAccent("calm")));
         }
         report.forcedHosts().forEach((host, routes) -> container.addWidget(summary(host + " • " + String.join(" → ", routes), "Forced Host", ThemeManager.getAccent("calm"))));
         if (crossHost()) {
-            container.addWidget(new IconButton.Builder().size(Math.max(220, width - 44), 24).label(firewallVerified ? "Network Protection Verified" : "Verify Network Protection").hint("Private Network Or Firewall Rules").imagePath(firewallVerified ? "checkmark.png" : "report.png").accentType(ThemeManager.getAccent(firewallVerified ? "nice" : "danger")).onClick(() -> refresh(report, targetProxy, !firewallVerified)).build());
+            container.addWidget(new AnimatedButton.Builder().size(220, 18).label(firewallVerified ? "Network Protection Verified" : "Verify Network Protection")
+                    .hint("Private Network Or Firewall Rules").onClick(() -> refresh(report, targetProxy, !firewallVerified)).build());
         }
-        container.addWidget(new IconButton.Builder().size(Math.max(220, width - 44), 24).label("Review Velocity Migration").hint("Modern Forwarding, Routes, Ports, And Cutover").imagePath("checkmark.png").accentType(ThemeManager.getAccent("nice")).onClick(this::review).build());
+        container.addWidget(new AnimatedButton.Builder().size(220, 18).label("Review Velocity Migration").hint("Modern Forwarding, Routes, Ports, And Cutover").onClick(this::review).build());
     }
 
     private void populateFindings(Container container) {
@@ -126,12 +132,12 @@ public class NetworkMigrationScreen extends ReScreen {
                 case WARNING -> ThemeManager.getDefaultAccent();
                 case ERROR -> ThemeManager.getAccent("danger");
             };
-            container.addWidget(new IconButton.Builder().size(Math.max(220, width - 44), 28).label(issue.message()).hint(issue.code()).imagePath(issue.blocksPersistence() ? "report.png" : "info.png").accentType(accent).build());
+            container.addWidget(summary(issue.message(), issue.code(), accent));
         }
     }
 
     private AnimatedButton summary(String label, String hint, Accent accent) {
-        return new AnimatedButton.Builder().size(Math.max(220, width - 44), 22).label(label).hint(hint).accentType(accent).build();
+        return new AnimatedButton.Builder().size(Math.max(220, width - 44), 18).label(label).hint(hint).accentType(accent).build();
     }
 
     private void selectTarget() {
@@ -143,20 +149,20 @@ public class NetworkMigrationScreen extends ReScreen {
         Instance current = targetProxy == null ? targets.getFirst() : targetProxy;
         Instance[] selection = {current};
         routeMappingFlow.showPopup(close -> {
-            AnimatedButton select = new AnimatedButton.Builder().size(90, 20).label("Select Proxy").accentType(ThemeManager.getAccent("nice")).onClick(() -> {
+            AnimatedButton select = new AnimatedButton.Builder().size(90, 18).label("Select Proxy").fitContent().onClick(() -> {
                 close.run();
                 refresh(report, selection[0], firewallVerified);
             }).build();
             PopupWidget.Builder builder = new PopupWidget.Builder("Select Velocity Proxy").width(380).setExpandWithDropdowns(true).onClose(close);
             builder.addDropdown("Velocity", targets, current, Instance::getName, instance -> selection[0] = instance);
-            builder.addTitleAction("Select", () -> select.onClick(0, 0, 0), PopupWidget.TitleActionRole.PRIMARY);
+            builder.addRow(new PopupWidget.PopupRow.Builder("", select).contentWidth().build());
             return builder.build();
         });
     }
 
     private void mapRoute(NetworkAdoptionRoute route) {
         String targetId = targetProxy == null ? "" : targetProxy.getInstanceId();
-        routeMappingFlow.openMapping(new NetworkRouteMappingFlow.RouteMapping(report, route, instances, legacyProxy, () -> nameInput == null ? initialName : nameInput.getText(), (updated, name) -> new NetworkMigrationScreen(parent, remotelyClient, legacyProxy, updated, name, targetId, firewallVerified), Instance::getName, 90, false));
+        routeMappingFlow.openMapping(new NetworkRouteMappingFlow.RouteMapping(report, route, instances, legacyProxy, () -> nameInput == null ? initialName : nameInput.getText(), (updated, name) -> new NetworkMigrationScreen(parent, remotelyClient, legacyProxy, updated, name, targetId, firewallVerified), Instance::getName, false));
     }
 
     private void review() {
