@@ -1240,6 +1240,17 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
     }
 
     @Override
+    public Async<NetworkView> networkForServer(Object target) {
+        ServerModels.ClientServerView server = serverView(target);
+        if (demo() || !authenticated() || server == null || directServer(server) || collaborationGuest(target) != null) return Async.completed(null);
+        BrowserRemotelyServerApi api = browserApi();
+        List<NetworkView> views = api == null ? null : api.cachedNetworks();
+        if (views == null) return ServerScreenHost.super.networkForServer(target);
+        String id = serverId(server);
+        return Async.completed(views.stream().filter(view -> view.members().contains(id)).findFirst().orElse(null));
+    }
+
+    @Override
     public Async<List<ServerScreenHost.NetworkView>> networks() {
         if (demo()) return Async.completed(List.of());
         BrowserRemotelyServerApi browserApi = browserApi();
@@ -1567,7 +1578,7 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
 
     private Async<Void> renameNetwork(NetworkOverviewProvider provider, String networkId, String name) {
         return provider.load(networkId).thenCompose(state -> provider.save(networkId,
-                new NetworkOverviewProvider.SaveRequest(name, state.network().routingGroups(), state.network().syncRealms(),
+                new NetworkOverviewProvider.SaveRequest(state.network().revision(), name, state.network().routingGroups(), state.network().syncRealms(),
                         state.network().features(), state.network().sharedDataPolicy()))).thenApply(ignored -> null);
     }
 
@@ -2436,7 +2447,7 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
     }
 
     @Override
-    public void openNetworkSettings(Screen current, String networkId) {
+    public void openNetworkSettings(Screen current, String networkId, NetworkOverviewScreen.Section section) {
         if (demo()) {
             unavailable(Action.NETWORK_SETTINGS);
             return;
@@ -2445,7 +2456,7 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
             unavailable(Action.NETWORK_SETTINGS);
             return;
         }
-        application.setScreen(new NetworkOverviewScreen(current, NetworkOverviewProvider.forClient(remotelyClient), networkId));
+        application.setScreen(new NetworkOverviewScreen(current, NetworkOverviewProvider.forClient(remotelyClient), networkId).openTab(section));
     }
 
 

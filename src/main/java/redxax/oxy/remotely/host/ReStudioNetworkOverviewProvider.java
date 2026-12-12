@@ -90,7 +90,7 @@ public final class ReStudioNetworkOverviewProvider extends HostedNetworkOverview
                 return (normalized.equals("rollback") ? rollbackJob(networkId, job.jobId()) : resumeJob(networkId, job.jobId())).thenApply(ignored -> null);
             });
             default -> normalized.startsWith("rename:")
-                    ? load(networkId).thenCompose(state -> save(networkId, new NetworkOverviewProvider.SaveRequest(raw.substring("rename:".length()),
+                    ? load(networkId).thenCompose(state -> save(networkId, new NetworkOverviewProvider.SaveRequest(state.network().revision(), raw.substring("rename:".length()),
                             state.network().routingGroups(), state.network().syncRealms(), state.network().features(), state.network().sharedDataPolicy()))).thenApply(ignored -> null)
                     : Async.failed(new UnsupportedOperationException("Hosted Network Action Is Unavailable"));
         };

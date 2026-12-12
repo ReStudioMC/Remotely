@@ -1,38 +1,39 @@
 package redxax.oxy.remotely.ui.widgets;
 
-import restudio.rebase.ui.widgets.LifecycleButtonWidget;
 import redxax.oxy.remotely.network.NetworkDefinition;
 import redxax.oxy.remotely.network.NetworkMember;
 import redxax.oxy.remotely.network.NetworkMemberObservation;
-import redxax.oxy.remotely.network.NetworkLifecycleOperation;
 import redxax.oxy.remotely.network.NetworkRuntimeConnectionState;
 import redxax.oxy.remotely.network.NetworkRuntimeNodePresence;
 import redxax.oxy.remotely.network.NetworkRuntimeNodeStatus;
 import redxax.oxy.remotely.network.NetworkRuntimeSnapshot;
 import redxax.oxy.remotely.network.NetworkTopologyHeat;
+import redxax.oxy.remotely.network.RoutingGroup;
+import redxax.oxy.remotely.network.RoutingStrategy;
 import restudio.rescreen.platform.Clock;
 import restudio.rescreen.platform.IDrawContext;
 import restudio.rescreen.platform.input.ReMouseButton;
 import restudio.rescreen.platform.input.ReMouseEvent;
-import restudio.rescreen.platform.input.ReScrollEvent;
 import restudio.rescreen.render.FrameSchedule;
+import restudio.rescreen.render.TextRenderer;
 import restudio.rescreen.theme.Accent;
 import restudio.rescreen.theme.ThemeColor;
 import restudio.rescreen.theme.ThemeManager;
 import restudio.rescreen.ui.rescreen.ReScreen;
 import restudio.rescreen.ui.widgets.AnimatedWidget;
+import restudio.rescreen.ui.widgets.ContextMenuWidget;
 import restudio.rescreen.ui.widgets.MountableButtonWidget;
-import restudio.rescreen.ui.widgets.ScrollSelectorWidget;
 import restudio.rescreen.util.Identifier;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.function.BiConsumer;
+import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -40,56 +41,53 @@ import java.util.stream.Collectors;
 
 public class NetworkTopologyWidget extends AnimatedWidget {
     private static final int NODE_HEIGHT = 30;
-    private static final int NODE_GAP = 8;
-    private static final int ROW_GAP = 26;
-    private static final int SELECTOR_HEIGHT = 18;
-    private static final int PADDING = 6;
-    private static final int TREE_MARGIN = 24;
-    private static final int MIN_NODE_WIDTH = 140;
+    private static final int NODE_GAP = 16;
+    private static final int ROW_GAP = 34;
+    private static final int PADDING = 12;
+    private static final int TREE_MARGIN = 14;
+    private static final int MIN_NODE_WIDTH = 162;
+    private static final int MAX_NODE_WIDTH = 230;
     private NetworkDefinition network;
     private final Map<String, NetworkMemberObservation> observations = new LinkedHashMap<>();
     private final List<NodeEntry> nodes = new ArrayList<>();
-    private List<Stroke> connections = List.of();
     private final Supplier<NetworkRuntimeSnapshot> runtimeSnapshot;
     private final Supplier<Map<String, Integer>> transferFailureHeat;
     private final Function<NetworkMember, String> memberName;
     private final Function<NetworkMember, ?> memberState;
     private final Function<NetworkMember, Identifier> memberIcon;
-    private final Consumer<NetworkMember> onPower;
-    private final BiConsumer<NetworkMember, NetworkLifecycleOperation> onLifecycle;
     private final Consumer<NetworkMember> onMemberSelected;
+    private Consumer<NetworkMember> memberMenu;
+    private Consumer<String> ruleEditor;
+    private BiFunction<Integer, Integer, String> weightLabel = (weight, total) -> "Weight " + weight;
+    private RoutingGroup trace;
     private final ReScreen screen;
-    private final ScrollSelectorWidget viewSelector;
     private NetworkTopologyHeat selectedHeat;
     private boolean layoutDirty = true;
     private int nodesX;
     private int nodesY;
     private int nodesWidth;
     private boolean childrenActive = true;
-    private NetworkRuntimeSnapshot playerSnapshot;
-    private int playerMaximum = 1;
 
     public NetworkTopologyWidget(int x, int y, int width, int height, NetworkDefinition network, List<NetworkMemberObservation> observations, Supplier<NetworkRuntimeSnapshot> runtimeSnapshot, Consumer<NetworkMember> onMemberSelected) {
         this(null, x, y, width, height, network, observations, runtimeSnapshot, () -> NetworkTopologyHeat.STATUS,
-                () -> Map.of(), NetworkMember::routeName, null, null, null, null, onMemberSelected);
+                () -> Map.of(), NetworkMember::routeName, null, null, onMemberSelected);
     }
 
     public NetworkTopologyWidget(int x, int y, int width, int height, NetworkDefinition network, List<NetworkMemberObservation> observations, Supplier<NetworkRuntimeSnapshot> runtimeSnapshot, Supplier<NetworkTopologyHeat> heatMode, Supplier<Map<String, Integer>> transferFailureHeat, Consumer<NetworkMember> onMemberSelected) {
         this(null, x, y, width, height, network, observations, runtimeSnapshot, heatMode, transferFailureHeat,
-                NetworkMember::routeName, null, null, null, null, onMemberSelected);
+                NetworkMember::routeName, null, null, onMemberSelected);
     }
 
     public NetworkTopologyWidget(int x, int y, int width, int height, NetworkDefinition network, List<NetworkMemberObservation> observations, Supplier<NetworkRuntimeSnapshot> runtimeSnapshot, Supplier<NetworkTopologyHeat> heatMode, Supplier<Map<String, Integer>> transferFailureHeat, Function<NetworkMember, String> memberName, Consumer<NetworkMember> onMemberSelected) {
         this(null, x, y, width, height, network, observations, runtimeSnapshot, heatMode, transferFailureHeat,
-                memberName, null, null, null, null, onMemberSelected);
+                memberName, null, null, onMemberSelected);
     }
 
     public NetworkTopologyWidget(ReScreen screen, int x, int y, int width, int height, NetworkDefinition network,
                                  List<NetworkMemberObservation> observations, Supplier<NetworkRuntimeSnapshot> runtimeSnapshot,
                                  Supplier<NetworkTopologyHeat> heatMode, Supplier<Map<String, Integer>> transferFailureHeat,
                                  Function<NetworkMember, String> memberName, Function<NetworkMember, ?> memberState,
-                                 Function<NetworkMember, Identifier> memberIcon, Consumer<NetworkMember> onPower,
-                                 BiConsumer<NetworkMember, NetworkLifecycleOperation> onLifecycle,
+                                 Function<NetworkMember, Identifier> memberIcon,
                                  Consumer<NetworkMember> onMemberSelected) {
         super(x, y, width, height, "");
         this.screen = screen;
@@ -102,19 +100,9 @@ public class NetworkTopologyWidget extends AnimatedWidget {
         this.memberName = memberName == null ? NetworkMember::routeName : memberName;
         this.memberState = memberState;
         this.memberIcon = memberIcon;
-        this.onPower = onPower;
-        this.onLifecycle = onLifecycle;
         this.onMemberSelected = onMemberSelected;
         NetworkTopologyHeat initialHeat = heatMode == null ? null : heatMode.get();
         selectedHeat = initialHeat == null ? NetworkTopologyHeat.STATUS : initialHeat;
-        viewSelector = new ScrollSelectorWidget.Builder()
-            .options(List.of("Health", "Players", "Tick Speed", "Memory", "Failed Transfers"))
-            .selectedIndex(selectedHeat.ordinal())
-            .animationKey("network-topology-view")
-            .hint("Choose what each server row shows. Scroll over this control or click either side to change the view.")
-            .onChange(index -> selectedHeat = NetworkTopologyHeat.values()[index])
-            .size(88, SELECTOR_HEIGHT)
-            .build();
         syncNodes();
         entranceAnimationEnabled = false;
         animateLayout = false;
@@ -123,42 +111,89 @@ public class NetworkTopologyWidget extends AnimatedWidget {
     }
 
     private NodeEntry node(NetworkMember member) {
-        NodeEntry[] entry = new NodeEntry[1];
-        LifecycleButtonWidget power = memberState == null || memberState.apply(member) == null || onPower == null ? null
-                : new LifecycleButtonWidget(screen, () -> onPower.accept(entry[0].member), "Server")
-                .lifecycleAction(LifecycleButtonWidget.Operation.START,
-                        () -> onLifecycle.accept(entry[0].member, NetworkLifecycleOperation.START))
-                .lifecycleAction(LifecycleButtonWidget.Operation.STOP,
-                        () -> onLifecycle.accept(entry[0].member, NetworkLifecycleOperation.STOP));
-        MountableButtonWidget.Builder builder = new MountableButtonWidget.Builder(memberName.apply(member))
-            .icon(memberIcon == null ? null : memberIcon.apply(member))
-            .onClick(() -> {
-                if (onMemberSelected != null) {
-                    onMemberSelected.accept(entry[0].member);
-                }
-            });
-        MountableButtonWidget button = builder.build();
-        if (power != null) {
-            power.setSize(18, 18);
-            power.setAnimateLayoutPosition(false);
-            button.addMountedWidget(power);
-        }
+        MountableButtonWidget button = new MountableButtonWidget.Builder(memberName.apply(member))
+                .icon(memberIcon == null ? null : memberIcon.apply(member)).build();
+        button.hintDelay = 0.12f;
+        NodeEntry entry = new NodeEntry(member, button);
+        button.setOnClick(() -> {
+            if (onMemberSelected != null) onMemberSelected.accept(entry.member);
+        });
         button.setSize(100, NODE_HEIGHT);
         button.entranceAnimationEnabled = false;
         button.setAnimateLayout(false);
-        entry[0] = new NodeEntry(member, button, power);
-        return entry[0];
+        return entry;
     }
 
     public void applyNetwork(NetworkDefinition network, List<NetworkMemberObservation> observations) {
+        NetworkDefinition previous = this.network;
         this.network = network;
         this.observations.clear();
         if (observations != null) {
             observations.forEach(observation -> this.observations.put(observation.nodeId(), observation));
         }
+        if (previous.members().equals(network.members()) && previous.routingGroups().equals(network.routingGroups())) {
+            for (NodeEntry node : nodes) {
+                node.button.setName(memberName.apply(node.member));
+                if (memberIcon != null) node.button.setIcon(memberIcon.apply(node.member));
+                if (!previous.runtime().equals(network.runtime())) node.heat = null;
+            }
+            invalidatePaint();
+            return;
+        }
         syncNodes();
         setHeight(preferredHeight(getWidth(), network.members().size()));
-        layoutDirty = true;
+    }
+
+    public void setMemberMenu(Consumer<NetworkMember> menu) {
+        memberMenu = menu;
+        nodes.forEach(this::updateHint);
+    }
+
+    private void updateHint(NodeEntry node) {
+        if (memberMenu == null) return;
+        String action = node.member.isManaged() ? "Open Terminal • Right Click For Server Actions" : "Server Actions";
+        if (trace != null && (node.member.isProxy() || node.route != null)) action = ruleHint(trace) + "\n" + action;
+        node.button.setHint(action);
+    }
+
+    public void setRuleEditor(Consumer<String> editor, BiFunction<Integer, Integer, String> weightLabel) {
+        ruleEditor = editor;
+        this.weightLabel = weightLabel;
+        if (trace != null) traceRule(trace);
+    }
+
+    public void addViewOptions(ContextMenuWidget.Builder menu) {
+        menu.addSubmenu("Map View", "network.png", page -> {
+            for (NetworkTopologyHeat view : NetworkTopologyHeat.values()) {
+                String label = switch (view) {
+                    case STATUS -> "Status";
+                    case PLAYERS -> "Players";
+                    case MSPT -> "Tick Time";
+                    case MEMORY -> "Memory";
+                    case TRANSFER_FAILURES -> "Failed Transfers";
+                };
+                Runnable select = () -> {
+                    selectedHeat = view;
+                    invalidatePaint();
+                };
+                if (selectedHeat == view) page.addIconItem(label, "checkmark.png", select, "Current View");
+                else page.addItem(label, select, "Show " + label);
+            }
+        }, "Choose What Each Server Shows");
+        menu.addSubmenu("Trace Join Rule", "merge.png", page -> {
+            if (trace == null) page.addIconItem("All Servers", "checkmark.png", () -> traceRule(null), "Current View");
+            else page.addItem("All Servers", () -> traceRule(null), "Clear The Route Trace");
+            for (RoutingGroup rule : network.routingGroups()) {
+                Runnable select = () -> traceRule(rule);
+                if (rule.equals(trace)) page.addIconItem(ruleName(rule), "checkmark.png", select, ruleHint(rule));
+                else page.addItem(ruleName(rule), select, ruleHint(rule));
+            }
+            if (ruleEditor != null && (trace != null || network.routingGroups().isEmpty())) {
+                String id = trace == null ? "" : trace.id();
+                page.addSeparator().addIconItem(trace == null ? "Add Join Rule" : "Edit Join Rule", trace == null ? "add.png" : "edit.png",
+                        () -> ruleEditor.accept(id), trace == null ? "Choose Where Players Join" : ruleName(trace));
+            }
+        }, trace == null ? "Highlight A Rule And Its Fallbacks" : ruleHint(trace));
     }
 
     public void setMemberIcon(String nodeId, Identifier icon) {
@@ -189,12 +224,59 @@ public class NetworkTopologyWidget extends AnimatedWidget {
             entry.heat = null;
             nodes.add(entry);
         }
+        layoutDirty = true;
+        traceRule(trace == null ? null : network.routingGroups().stream().filter(group -> group.id().equals(trace.id())).findFirst().orElse(null));
+    }
+
+    private String ruleName(RoutingGroup group) {
+        return group.name().isBlank() ? group.id() : group.name();
+    }
+
+    private String ruleHint(RoutingGroup group) {
+        String mode = switch (group.strategy()) {
+            case ORDERED -> "In Order";
+            case LEAST_PLAYERS -> "Fewest Players";
+            case WEIGHTED -> "Weighted";
+        };
+        StringBuilder hint = new StringBuilder(ruleName(group)).append(" • ").append(mode);
+        if (!group.forcedHosts().isEmpty()) hint.append("\nHosts • ").append(String.join(", ", group.forcedHosts()));
+        if (!group.permission().isBlank()) hint.append("\nPermission • ").append(group.permission());
+        return hint.toString();
+    }
+
+    private void traceRule(RoutingGroup group) {
+        trace = group;
+        Map<String, Route> paths = new LinkedHashMap<>();
+        LinkedHashSet<String> visited = new LinkedHashSet<>();
+        while (group != null && visited.add(group.id())) {
+            int depth = visited.size() - 1;
+            int position = 0;
+            Map<String, Integer> weights = group.weights();
+            int total = group.nodeIds().stream().mapToInt(id -> weights.getOrDefault(id, 1)).sum();
+            for (String id : group.nodeIds()) {
+                position++;
+                String label = switch (group.strategy()) {
+                    case ORDERED -> position == 1 ? "First Choice" : "Choice " + position;
+                    case LEAST_PLAYERS -> "Fewest Players";
+                    case WEIGHTED -> weightLabel.apply(weights.getOrDefault(id, 1), total);
+                };
+                paths.putIfAbsent(id, new Route(depth, position, group.strategy(), label));
+            }
+            String fallback = group.fallbackGroupId();
+            group = fallback.isBlank() ? null : network.routingGroups().stream().filter(rule -> rule.id().equals(fallback)).findFirst().orElse(null);
+        }
+        for (NodeEntry node : nodes) {
+            node.route = paths.get(node.member.nodeId());
+            node.heat = null;
+            updateHint(node);
+        }
+        invalidatePaint();
     }
 
     public static int preferredHeight(int width, int memberCount) {
         int servers = Math.max(0, memberCount - 1);
-        int rows = servers == 0 ? 0 : (int) Math.ceil(servers / (double) columns(width));
-        return PADDING * 2 + SELECTOR_HEIGHT + NODE_GAP + NODE_HEIGHT + (rows == 0 ? 0 : 28 + rows * NODE_HEIGHT + Math.max(0, rows - 1) * ROW_GAP);
+        int rows = (int) Math.ceil(servers / (double) columns(width));
+        return PADDING * 2 + NODE_HEIGHT + rows * (NODE_HEIGHT + ROW_GAP);
     }
 
     @Override
@@ -223,29 +305,22 @@ public class NetworkTopologyWidget extends AnimatedWidget {
         nodesX = x;
         nodesY = y;
         nodesWidth = width;
-        connections = List.of();
-        viewSelector.setPosition(getX() + PADDING, getY() + PADDING);
-        viewSelector.setWidth(Math.clamp(getWidth() / 6, 65, 95));
-        if (nodes.isEmpty()) {
-            return;
-        }
-        int proxyY = getY() + PADDING + SELECTOR_HEIGHT + NODE_GAP;
+        if (nodes.isEmpty()) return;
+        int proxyY = y + PADDING;
         MountableButtonWidget proxy = nodes.getFirst().button;
-        int proxyWidth = Math.max(MIN_NODE_WIDTH, getWidth() - TREE_MARGIN * 2);
-        proxy.setPosition(getX() + (getWidth() - proxyWidth) / 2, proxyY);
+        int contentWidth = Math.max(1, width - TREE_MARGIN * 2);
+        int proxyWidth = Math.min(MAX_NODE_WIDTH, contentWidth);
+        proxy.setPosition(x + (width - proxyWidth) / 2, proxyY);
         proxy.setSize(proxyWidth, NODE_HEIGHT);
         int backendCount = nodes.size() - 1;
-        if (backendCount == 0) {
-            return;
-        }
-        int columns = columns(getWidth());
-        int contentWidth = Math.max(MIN_NODE_WIDTH, getWidth() - TREE_MARGIN * 2);
-        int gridY = proxyY + NODE_HEIGHT + 28;
+        if (backendCount == 0) return;
+        int columns = Math.min(columns(width), backendCount);
+        int gridY = proxyY + NODE_HEIGHT + ROW_GAP;
         int rows = (int) Math.ceil(backendCount / (double) columns);
         for (int row = 0; row < rows; row++) {
             int firstIndex = 1 + row * columns;
             int count = Math.min(columns, nodes.size() - firstIndex);
-            int nodeWidth = Math.max(1, (contentWidth - Math.max(0, count - 1) * NODE_GAP) / count);
+            int nodeWidth = Math.min(MAX_NODE_WIDTH, Math.max(1, (contentWidth - (columns - 1) * NODE_GAP) / columns));
             int rowWidth = count * nodeWidth + Math.max(0, count - 1) * NODE_GAP;
             int rowX = getX() + (getWidth() - rowWidth) / 2;
             for (int column = 0; column < count; column++) {
@@ -254,52 +329,107 @@ public class NetworkTopologyWidget extends AnimatedWidget {
                 server.setSize(nodeWidth, NODE_HEIGHT);
             }
         }
-        prepareConnections();
     }
 
     @Override
     protected void drawContent(IDrawContext ctx, int mouseX, int mouseY) {
         layoutNodes();
         updateNodes();
-        drawConnections(ctx);
-        viewSelector.render(ctx, mouseX, mouseY, 0f);
+        if (nodes.size() > 1) drawConnections(ctx, mouseX, mouseY);
         for (NodeEntry node : nodes) {
+            if (node.route != null) drawRoute(ctx, node);
             node.button.render(ctx, mouseX, mouseY, 0f);
         }
     }
 
-    private void prepareConnections() {
-        if (nodes.size() < 2) {
-            return;
-        }
+    private void drawConnections(IDrawContext ctx, int mouseX, int mouseY) {
         MountableButtonWidget proxy = nodes.getFirst().button;
-        int proxyCenter = proxy.getX() + proxy.getWidth() / 2;
-        Map<Integer, List<MountableButtonWidget>> rows = new LinkedHashMap<>();
-        for (int index = 1; index < nodes.size(); index++) {
-            MountableButtonWidget button = nodes.get(index).button;
-            rows.computeIfAbsent(button.getY(), ignored -> new ArrayList<>()).add(button);
+        int center = proxy.getX() + proxy.getWidth() / 2;
+        int start = proxy.getY() + NODE_HEIGHT;
+        int firstFork = start + 12;
+        int spine = nodes.get(1).button.getX() - 8;
+        int normal = ThemeManager.getColor(ThemeColor.textDark);
+        int emphasis = ThemeManager.getAccent("calm").getAccentColor();
+        boolean hoverProxy = childrenActive && proxy.isMouseOver(mouseX, mouseY);
+        NodeEntry hovered = null;
+        for (int i = 1; i < nodes.size(); i++) {
+            NodeEntry node = nodes.get(i);
+            drawBranch(ctx, node, center, start, firstFork, spine, hoverProxy ? emphasis : normal);
+            if (childrenActive && node.button.isMouseOver(mouseX, mouseY)) hovered = node;
         }
-        int lastBusY = rows.values().stream().mapToInt(row -> row.getFirst().getY() - 8).max().orElse(proxy.getY() + proxy.getHeight());
-        List<Stroke> strokes = new ArrayList<>();
-        strokes.add(new Stroke(proxyCenter, proxy.getY() + proxy.getHeight(), proxyCenter + 1, lastBusY + 1));
-        for (List<MountableButtonWidget> row : rows.values()) {
-            int busY = row.getFirst().getY() - 8;
-            int left = row.getFirst().getX() + row.getFirst().getWidth() / 2;
-            int right = row.getLast().getX() + row.getLast().getWidth() / 2;
-            strokes.add(new Stroke(left, busY, right + 1, busY + 1));
-            for (MountableButtonWidget server : row) {
-                int center = server.getX() + server.getWidth() / 2;
-                strokes.add(new Stroke(center, busY, center + 1, server.getY()));
+        if (trace != null) {
+            for (NodeEntry node : nodes) {
+                if (node.highlight) drawBranch(ctx, node, center, start, firstFork, spine, emphasis);
             }
         }
-        connections = List.copyOf(strokes);
+        if (hovered != null) drawBranch(ctx, hovered, center, start, firstFork, spine, emphasis);
     }
 
-    private void drawConnections(IDrawContext ctx) {
-        int color = ThemeManager.getColor(ThemeColor.innerBorder);
-        for (Stroke stroke : connections) {
-            ctx.fill(stroke.left(), stroke.top(), stroke.right(), stroke.bottom(), color);
+    private void drawBranch(IDrawContext ctx, NodeEntry node, int center, int start, int firstFork, int spine, int color) {
+        int fork = node.button.getY() - ROW_GAP + 12;
+        int branch = node.button.getX() + node.button.getWidth() / 2;
+        ctx.fill(center, start, center + 1, firstFork + 1, color);
+        int from = center;
+        if (fork != firstFork) {
+            ctx.fill(spine, firstFork, center + 1, firstFork + 1, color);
+            ctx.fill(spine, firstFork, spine + 1, fork + 1, color);
+            from = spine;
         }
+        ctx.fill(Math.min(from, branch), fork, Math.max(from, branch) + 1, fork + 1, color);
+        ctx.fill(branch, fork, branch + 1, node.button.getY() - (node.route == null ? 0 : 15), color);
+    }
+
+    private void drawRoute(IDrawContext ctx, NodeEntry node) {
+        int center = node.button.getX() + node.button.getWidth() / 2;
+        int color = node.highlight ? ThemeManager.getAccent("calm").getAccentColor() : ThemeManager.getColor(ThemeColor.text);
+        if (node.labelRevision != TextRenderer.metricsRevision()) {
+            node.labelWidth = TextRenderer.tr.getWidth(node.label);
+            node.labelRevision = TextRenderer.metricsRevision();
+        }
+        ctx.drawText(node.label, center - node.labelWidth / 2, node.button.getY() - 12, color, false);
+    }
+
+    private void updateRoutes(NetworkRuntimeSnapshot runtime) {
+        int depth = Integer.MAX_VALUE;
+        int fewestPlayers = Integer.MAX_VALUE;
+        NodeEntry first = null;
+        if (runtime != null && runtime.connected() && !nodes.isEmpty() && isRuntimeActive(nodes.getFirst().member, nodes.getFirst().state)) {
+            for (NodeEntry node : nodes) {
+                if (node.route == null || !acceptsJoins(node) || node.route.depth() > depth) continue;
+                if (first == null || node.route.depth() < depth) {
+                    depth = node.route.depth();
+                    first = node;
+                    fewestPlayers = Integer.MAX_VALUE;
+                }
+                if (node.route.position() < first.route.position()) first = node;
+                fewestPlayers = Math.min(fewestPlayers, node.presence.players());
+            }
+        }
+        for (NodeEntry node : nodes) {
+            if (node.member.isProxy()) continue;
+            Route route = node.route;
+            node.highlight = route != null && route.depth() == depth && acceptsJoins(node) && switch (route.strategy()) {
+                case ORDERED -> node == first;
+                case LEAST_PLAYERS -> node.presence.players() == fewestPlayers;
+                case WEIGHTED -> true;
+            };
+            if (route == null) continue;
+            String choice = route.label();
+            if (node.highlight && route.strategy() == RoutingStrategy.ORDERED) choice = "First Available";
+            else if (node.highlight && route.strategy() == RoutingStrategy.LEAST_PLAYERS) choice = "Lowest Count";
+            else if (node.presence != null && node.presence.status() == NetworkRuntimeNodeStatus.ONLINE && isRuntimeActive(node.member, node.state) && !acceptsJoins(node)) choice = "Full";
+            String label = route.depth() == 0 ? choice : "Fallback " + route.depth() + " • " + choice;
+            if (!node.label.equals(label)) {
+                node.label = label;
+                node.labelRevision = -1;
+            }
+        }
+    }
+
+    private boolean acceptsJoins(NodeEntry node) {
+        NetworkRuntimeNodePresence presence = node.presence;
+        return presence != null && presence.status() == NetworkRuntimeNodeStatus.ONLINE && isRuntimeActive(node.member, node.state)
+                && (presence.capacity() < 1 || presence.players() < presence.capacity());
     }
 
     private void updateNodes() {
@@ -307,107 +437,96 @@ public class NetworkTopologyWidget extends AnimatedWidget {
         NetworkRuntimeConnectionState connectionState = runtime == null ? null : runtime.state();
         long now = Clock.system().millis();
         long nextExpiry = Long.MAX_VALUE;
+        boolean changed = false;
         for (NodeEntry node : nodes) {
             NetworkMember member = node.member;
             MountableButtonWidget button = node.button;
             String state = stateName(memberState == null ? null : memberState.apply(member));
             NetworkRuntimeNodePresence presence = livePresence(runtime, member, now).orElse(null);
-            if (presence != null) nextExpiry = Math.min(nextExpiry, presence.expiresAt());
+            if (presence != null && presence.expiresAt() > now) nextExpiry = Math.min(nextExpiry, presence.expiresAt());
             if (selectedHeat != NetworkTopologyHeat.STATUS && presence != null && (presence.status() == NetworkRuntimeNodeStatus.OFFLINE || presence.status() == NetworkRuntimeNodeStatus.REVOKED)) presence = null;
             int failures = selectedHeat == NetworkTopologyHeat.TRANSFER_FAILURES ? transferFailures(member) : 0;
             if (node.heat != selectedHeat || !Objects.equals(node.state, state) || !Objects.equals(node.presence, presence)
                     || node.connectionState != connectionState || node.failures != failures) {
-                button.setDescription(detail(member, state, presence, runtime, failures));
-                String kind = member.isProxy() ? "Proxy" : member.isManaged() ? "Server" : "External Server";
-                button.setHiddenText(selectedHeat == NetworkTopologyHeat.STATUS && member.isManaged() ? titleCase(state.isBlank() ? "Unavailable" : state) : kind);
+                changed = true;
+                if (!member.isProxy()) button.setDescription((member.isManaged() ? "" : "External • ") + detail(member, state, presence, runtime, failures));
+                button.setHiddenText(member.isProxy() ? "" : member.routeName());
                 node.heat = selectedHeat;
                 node.state = state;
                 node.presence = presence;
                 node.connectionState = connectionState;
                 node.failures = failures;
             }
-            button.setAccent(accent(member, state, presence, runtime, failures));
-            if (node.power != null) {
-                node.power.updateState(state);
-            }
+            button.setAccent(accent(member, state, presence, failures));
+        }
+        if (changed) {
+            if (trace != null) updateRoutes(runtime);
+            if (!nodes.isEmpty() && nodes.getFirst().member.isProxy()) updateProxy(nodes.getFirst(), runtime);
         }
         if (nextExpiry != Long.MAX_VALUE) FrameSchedule.deadline(nextExpiry);
+    }
+
+    private void updateProxy(NodeEntry proxy, NetworkRuntimeSnapshot runtime) {
+        String role = trace == null ? "Proxy" : ruleName(trace);
+        String description = detail(proxy.member, proxy.state, proxy.presence, runtime, proxy.failures);
+        if ((selectedHeat == NetworkTopologyHeat.STATUS || selectedHeat == NetworkTopologyHeat.PLAYERS)
+                && proxy.presence == null && runtime != null && runtime.connected() && isRuntimeActive(proxy.member, proxy.state)) {
+            int players = 0;
+            int reporting = 0;
+            boolean complete = true;
+            for (NodeEntry node : nodes) {
+                if (node.member.isProxy() || !isRuntimeActive(node.member, node.state)) continue;
+                if (node.presence == null || node.presence.status() == NetworkRuntimeNodeStatus.OFFLINE || node.presence.status() == NetworkRuntimeNodeStatus.REVOKED) {
+                    complete = false;
+                    break;
+                }
+                reporting++;
+                players += node.presence.players();
+            }
+            if (complete && reporting > 0) description = "Running • " + players + (players == 1 ? " Player" : " Players");
+        }
+        proxy.button.setDescription(role + " • " + description);
     }
 
     private static int columns(int width) {
         return Math.clamp(Math.max(1, (width - TREE_MARGIN * 2 + NODE_GAP) / (MIN_NODE_WIDTH + NODE_GAP)), 1, 4);
     }
 
-    private Accent accent(NetworkMember member, String state, NetworkRuntimeNodePresence presence, NetworkRuntimeSnapshot runtime, int failures) {
-        if (selectedHeat != NetworkTopologyHeat.STATUS) {
-            if (!isRuntimeActive(member, state)) {
-                return ThemeManager.getAccent("danger");
+    private Accent accent(NetworkMember member, String state, NetworkRuntimeNodePresence presence, int failures) {
+        if (state.equals("CRASHED")) return ThemeManager.getAccent("danger");
+        if (!isRuntimeActive(member, state)) return ThemeManager.getDefaultAccent();
+        boolean danger = switch (selectedHeat) {
+            case STATUS -> {
+                if (presence != null) yield presence.status() == NetworkRuntimeNodeStatus.REVOKED || presence.status() == NetworkRuntimeNodeStatus.OFFLINE;
+                NetworkMemberObservation observation = observations.get(member.nodeId());
+                yield observation != null && switch (observation.state()) {
+                    case DEGRADED, INSECURE, UNREACHABLE -> true;
+                    default -> false;
+                };
             }
-            double ratio = heatRatio(presence, runtime, selectedHeat, failures);
-            return ratio >= 0.8 ? ThemeManager.getAccent("danger") : ThemeManager.getDefaultAccent();
-        }
-        if (isTransitioning(state)) {
-            return ThemeManager.getDefaultAccent();
-        }
-        if (!isRuntimeActive(member, state)) {
-            return ThemeManager.getAccent("danger");
-        }
-        NetworkRuntimeNodeStatus status = presence == null ? null : presence.status();
-        if (status != null) {
-            return switch (status) {
-                case ONLINE -> ThemeManager.getDefaultAccent();
-                case DRAINING, MAINTENANCE -> ThemeManager.getDefaultAccent();
-                case OFFLINE, REVOKED -> ThemeManager.getAccent("danger");
-            };
-        }
-        NetworkMemberObservation observation = observations.get(member.nodeId());
-        if (observation == null) {
-            return ThemeManager.getDefaultAccent();
-        }
-        return switch (observation.state()) {
-            case HEALTHY -> ThemeManager.getDefaultAccent();
-            case UNKNOWN, DRIFTED -> ThemeManager.getDefaultAccent();
-            case DEGRADED, INSECURE, UNREACHABLE -> ThemeManager.getAccent("danger");
+            case PLAYERS -> presence != null && presence.capacity() > 0 && presence.players() >= presence.capacity();
+            case MSPT -> presence != null && presence.mspt() >= 50;
+            case MEMORY -> presence != null && presence.heapMaximum() > 0 && presence.heapUsed() >= 0.9 * presence.heapMaximum();
+            case TRANSFER_FAILURES -> failures >= 4;
         };
-    }
-
-    private double heatRatio(NetworkRuntimeNodePresence presence, NetworkRuntimeSnapshot runtime, NetworkTopologyHeat mode, int failures) {
-        return switch (mode) {
-            case STATUS -> 0;
-            case PLAYERS -> {
-                if (presence == null) {
-                    yield 0;
-                }
-                int maximum = presence.capacity() > 0 ? presence.capacity() : playerMaximum(runtime);
-                yield maximum < 1 ? 0 : Math.clamp((double) presence.players() / maximum, 0, 1);
-            }
-            case MSPT -> presence == null || presence.mspt() < 0 ? 0 : Math.clamp((presence.mspt() - 20) / 60, 0, 1);
-            case MEMORY -> presence == null || presence.heapMaximum() < 1 ? 0 : Math.clamp((double) presence.heapUsed() / presence.heapMaximum(), 0, 1);
-            case TRANSFER_FAILURES -> Math.clamp(failures / 5.0, 0, 1);
-        };
-    }
-
-    private int playerMaximum(NetworkRuntimeSnapshot runtime) {
-        if (playerSnapshot != runtime) {
-            playerSnapshot = runtime;
-            playerMaximum = runtime == null ? 1 : runtime.nodes().values().stream().mapToInt(NetworkRuntimeNodePresence::players).max().orElse(1);
-        }
-        return playerMaximum;
+        return danger ? ThemeManager.getAccent("danger") : ThemeManager.getDefaultAccent();
     }
 
     private String detail(NetworkMember member, String state, NetworkRuntimeNodePresence presence, NetworkRuntimeSnapshot runtime, int failures) {
-        String lifecycle = lifecycleLabel(member, state);
-        if (!lifecycle.isBlank()) {
-            return lifecycle;
-        }
         if (selectedHeat == NetworkTopologyHeat.TRANSFER_FAILURES) {
             return failures + (failures == 1 ? " Failed Transfer" : " Failed Transfers") + " In 24 Hours";
         }
+        if (!isRuntimeActive(member, state)) {
+            return state.isBlank() ? "Unavailable" : titleCase(state);
+        }
         if (presence == null) {
-            if (selectedHeat == NetworkTopologyHeat.STATUS && member.resyncEnabled() && network.runtime().enabled()) {
-                return "ReSync " + (runtime != null && runtime.connected() && member.isProxy() ? "Online" : runtime == null || runtime.connected() ? "Unavailable" : titleCase(runtime.state().name()));
+            if (selectedHeat != NetworkTopologyHeat.STATUS) return "No Live Data";
+            if (member.resyncEnabled() && network.runtime().enabled()) {
+                if (member.isProxy() && runtime != null && runtime.connected()) return "Running • ReSync Connected";
+                String connection = runtime == null || runtime.connected() ? "Unavailable" : titleCase(runtime.state().name());
+                return (member.isManaged() && !state.isBlank() ? titleCase(state) + " • " : "") + "ReSync " + connection;
             }
-            return member.address() + ":" + member.port();
+            return (member.isManaged() && !state.isBlank() ? titleCase(state) + " • " : "") + member.address() + ":" + member.port();
         }
         return switch (selectedHeat) {
             case STATUS -> presenceDetail(presence);
@@ -419,49 +538,16 @@ public class NetworkTopologyWidget extends AnimatedWidget {
     }
 
     private String presenceDetail(NetworkRuntimeNodePresence presence) {
-        if (presence.status() != NetworkRuntimeNodeStatus.ONLINE) {
+        if (presence.status() == NetworkRuntimeNodeStatus.OFFLINE || presence.status() == NetworkRuntimeNodeStatus.REVOKED) {
             return "ReSync " + titleCase(presence.status().name());
         }
-        if (presence.capacity() < 1 && presence.tps() < 0) {
-            return "ReSync Online";
-        }
-        String players = presence.capacity() > 0 ? presence.players() + "/" + presence.capacity() + " Players" : presence.players() + " Players";
+        String players = presence.capacity() > 0 ? presence.players() + "/" + presence.capacity() + " Players" : presence.players() + (presence.players() == 1 ? " Player" : " Players");
+        if (presence.status() != NetworkRuntimeNodeStatus.ONLINE) return titleCase(presence.status().name()) + " • " + players;
         return presence.tps() < 0 ? players : players + " • " + String.format(Locale.ROOT, "%.1f TPS", presence.tps());
-    }
-
-    private static boolean isTransitioning(String state) {
-        return !transitionLabel(state).isBlank();
     }
 
     private boolean isRuntimeActive(NetworkMember member, String state) {
         return memberState == null || !member.isManaged() || state.equals("RUNNING") || state.equals("SAVING") || state.equals("SAVED");
-    }
-
-    private String lifecycleLabel(NetworkMember member, String state) {
-        if (isRuntimeActive(member, state)) {
-            return "";
-        }
-        if (state.isBlank()) {
-            return "Unavailable";
-        }
-        return switch (state) {
-            case "STOPPED" -> "Stopped";
-            case "STOPPING" -> "Stopping";
-            case "INSTALLING" -> "Installing";
-            case "STARTING" -> "Starting";
-            case "CRASHED" -> "Crashed";
-            default -> "";
-        };
-    }
-
-    private static String transitionLabel(String state) {
-        return switch (state) {
-            case "STARTING" -> "Starting";
-            case "STOPPING" -> "Stopping";
-            case "INSTALLING" -> "Installing";
-            case "SAVING" -> "Saving";
-            default -> "";
-        };
     }
 
     private static String stateName(Object state) {
@@ -497,13 +583,22 @@ public class NetworkTopologyWidget extends AnimatedWidget {
 
     @Override
     public boolean mouseClicked(ReMouseEvent event) {
-        if (!isVisible() || !childrenActive || event.button() != ReMouseButton.LEFT) {
-            return super.mouseClicked(event);
-        }
+        if (!isVisible() || !childrenActive) return super.mouseClicked(event);
         layoutNodes();
-        if (viewSelector.mouseClicked(event)) {
-            return true;
+        if (event.button() == ReMouseButton.RIGHT && isMouseOver(event.x(), event.y())) {
+            for (NodeEntry node : nodes) {
+                if (memberMenu == null || !node.button.isMouseOver(event.x(), event.y())) continue;
+                memberMenu.accept(node.member);
+                return event.finish(true);
+            }
+            if (screen != null) {
+                ContextMenuWidget.Builder menu = new ContextMenuWidget.Builder(screen);
+                addViewOptions(menu);
+                screen.showContextMenu(event.x(), event.y(), menu);
+                return event.finish(true);
+            }
         }
+        if (event.button() != ReMouseButton.LEFT) return super.mouseClicked(event);
         for (int index = nodes.size() - 1; index >= 0; index--) {
             if (nodes.get(index).button.mouseClicked(event)) {
                 return true;
@@ -513,27 +608,14 @@ public class NetworkTopologyWidget extends AnimatedWidget {
     }
 
     @Override
-    public boolean mouseScrolled(ReScrollEvent event) {
-        layoutNodes();
-        return childrenActive && viewSelector.mouseScrolled(event) || super.mouseScrolled(event);
-    }
-
-    @Override
-    public void tick() {
-        super.tick();
-    }
-
-    @Override
     public void renderHintOverlay(IDrawContext context) {
         super.renderHintOverlay(context);
-        viewSelector.renderHintOverlay(context);
         nodes.forEach(node -> node.button.renderHintOverlay(context));
     }
 
     @Override
     public void setVisible(boolean visible) {
         super.setVisible(visible);
-        viewSelector.setVisible(visible);
         nodes.forEach(node -> node.button.setVisible(visible));
     }
 
@@ -541,27 +623,29 @@ public class NetworkTopologyWidget extends AnimatedWidget {
     public void setActive(boolean active) {
         super.setActive(false);
         childrenActive = active;
-        viewSelector.setActive(active);
         nodes.forEach(node -> node.button.setActive(active));
     }
 
-    private record Stroke(int left, int top, int right, int bottom) {
+    private record Route(int depth, int position, RoutingStrategy strategy, String label) {
     }
 
     private static final class NodeEntry {
         private NetworkMember member;
         private final MountableButtonWidget button;
-        private final LifecycleButtonWidget power;
+        private Route route;
+        private String label = "";
+        private int labelWidth;
+        private long labelRevision = -1;
+        private boolean highlight;
         private NetworkTopologyHeat heat;
         private String state;
         private NetworkRuntimeNodePresence presence;
         private NetworkRuntimeConnectionState connectionState;
         private int failures;
 
-        private NodeEntry(NetworkMember member, MountableButtonWidget button, LifecycleButtonWidget power) {
+        private NodeEntry(NetworkMember member, MountableButtonWidget button) {
             this.member = member;
             this.button = button;
-            this.power = power;
         }
     }
 }

@@ -28,19 +28,19 @@ import restudio.rebase.instance.Instance;
 import restudio.rebase.instance.InstanceManager;
 import restudio.rebase.instance.InstanceState;
 import restudio.rebase.platform.jvm.JvmAsyncBridge;
-import restudio.rebase.ui.screens.resources.ResourceContainerItem;
 import restudio.rescreen.platform.Async;
 import restudio.rescreen.ui.core.Screen;
-import restudio.rescreen.ui.core.ScreenManager;
 import restudio.rescreen.util.Identifier;
 
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import java.util.function.BiConsumer;
@@ -50,11 +50,17 @@ public class DesktopNetworkOverviewProvider implements NetworkOverviewProvider {
     private final RemotelyClient client;
     private final DesktopNetworkManager manager;
     private final ServerIconManager iconManager;
-    private final Map<Consumer<OverviewState>, Consumer<List<NetworkDefinition>>> listeners = new IdentityHashMap<>();
-    private volatile String loadedNetworkId = "";
+    private record Observation(Instance instance, Consumer<InstanceState> listener) {}
+
+    private final Set<Consumer<OverviewState>> listeners = Collections.newSetFromMap(new IdentityHashMap<>());
+    private final Consumer<List<NetworkDefinition>> definitionsChanged = ignored -> reloadListeners();
     private final List<BiConsumer<String, String>> serverStateListeners = new ArrayList<>();
-    private final Map<Instance, Consumer<InstanceState>> observedInstances = new IdentityHashMap<>();
-    private final Runnable inventoryChanged = this::observeInstances;
+    private final Map<String, Observation> observedInstances = new LinkedHashMap<>();
+    private final Runnable inventoryChanged = this::inventoryChanged;
+    private volatile long inventoryGeneration;
+    private String loadedNetworkId = "";
+    private long listenerGeneration;
+    private boolean reloading;
     private InstanceManager observedManager;
 
     public DesktopNetworkOverviewProvider(RemotelyClient client, DesktopNetworkManager manager) {
@@ -65,77 +71,18 @@ public class DesktopNetworkOverviewProvider implements NetworkOverviewProvider {
 
     @Override
     public Async<OverviewState> load(String networkId) {
-        return Async.supplyAsync(() -> snapshot(networkId)).thenCompose(state -> {
-            Async<OverviewState> result = Async.pending();
-            ScreenManager.getInstance().execute(() -> {
-                try {
-                    ServerScreenHost host = client.getHost().serverScreenHost(client);
-                    List<Async<Installation>> checks = state.network().members().stream().filter(NetworkMember::isManaged)
-                            .map(NetworkMember::instanceId).distinct().map(id -> installation(host, id)).toList();
-                    Async.allOf(checks.toArray(Async[]::new)).whenComplete((ignored, failure) -> {
-                        if (failure != null) {
-                            result.fail(failure);
-                            return;
-                        }
-                        Map<String, Boolean> installed = new LinkedHashMap<>();
-                        Map<String, NetworkCapability> available = new LinkedHashMap<>(state.capabilities());
-                        for (Async<Installation> check : checks) {
-                            Installation value = check.value();
-                            if (value.issue().isBlank()) installed.put(value.id(), value.installed());
-                            else {
-                                available.put("resyncInventory:" + value.id(), NetworkCapability.unavailable("resyncInventory", value.issue(), "desktop"));
-                                available.put("resync", NetworkCapability.unavailable("resync", "Check ReSync Installation Before Installing", "desktop"));
-                            }
-                        }
-                        result.complete(new OverviewState(state.network(), state.servers(), state.discovery(), state.runtime(), state.incidents(),
-                                state.lifecycleJobs(), state.jobs(), state.transferFailureHeat(), installed, available));
-                    });
-                } catch (RuntimeException failure) {
-                    result.fail(failure);
-                }
-            });
-            return result;
-        });
+        return Async.supplyAsync(() -> snapshot(networkId));
     }
 
-    private record Installation(String id, boolean installed, String issue) { }
-
-    private Async<Installation> installation(ServerScreenHost host, String id) {
-        Async<Boolean> check = Async.supply(() -> {
-            Instance instance = findInstance(id);
-            if (instance == null) throw new IllegalStateException("Server Is Unavailable");
-            ControllerUiAccess access = instance.getBackend().getFeature(ControllerUiAccess.class).orElse(null);
-            Async<Void> ready = access == null ? Async.completed(null) : access.refresh();
-            return ready.thenCompose(ignored -> resources(host, instance)).thenApply(DesktopNetworkOverviewProvider::reSyncInstalled);
-        }).thenCompose(value -> value);
-        return JvmAsyncBridge.fromFuture(JvmAsyncBridge.toFuture(check).orTimeout(10, TimeUnit.SECONDS)).handle((installed, failure) -> {
-            if (failure == null) return new Installation(id, installed, "");
-            Throwable cause = failure;
-            while (cause.getCause() != null) cause = cause.getCause();
-            String message = cause.getMessage();
-            return new Installation(id, false, message == null || message.isBlank() ? "ReSync Installation Could Not Be Checked" : message);
-        });
-    }
-
-    private Async<List<ResourceContainerItem>> resources(ServerScreenHost host, Instance instance) {
-        Async<List<ResourceContainerItem>> result = Async.pending();
-        ScreenManager.getInstance().execute(() -> Async.supply(() -> host.serverResources(instance)).thenCompose(value -> value)
-                .whenComplete((resources, failure) -> {
-                    if (failure == null) result.complete(resources);
-                    else result.fail(failure);
-                }));
-        return result;
-    }
-
-    private static boolean reSyncInstalled(List<ResourceContainerItem> resources) {
-        long matches = reSyncCount(resources);
-        if (matches > 1) throw new IllegalStateException("Multiple ReSync Plugins Are Installed");
-        return matches == 1;
-    }
-
-    private static long reSyncCount(List<ResourceContainerItem> resources) {
-        return resources.stream().mapToLong(resource -> ("ReSync".equalsIgnoreCase(resource.getName()) || "ReSyncVelocity".equalsIgnoreCase(resource.getName()) ? 1L : 0L)
-                + reSyncCount(resource.getChildren())).sum();
+    @Override
+    public Async<Void> prepareResourceInventory(Object target) {
+        if (!(target instanceof Instance instance)) return NetworkOverviewProvider.unavailable("Server Is Unavailable");
+        return Async.supplyAsync(() -> {
+            ServerBackend backend = instance.getBackend();
+            if (backend == null) throw new IllegalStateException("Server Access Is Unavailable");
+            ControllerUiAccess access = backend.getFeature(ControllerUiAccess.class).orElse(null);
+            return access == null ? Async.<Void>completed(null) : access.refresh();
+        }).thenCompose(ready -> ready);
     }
 
     @Override
@@ -152,6 +99,7 @@ public class DesktopNetworkOverviewProvider implements NetworkOverviewProvider {
     @Override
     public Async<NetworkDefinition> save(String networkId, SaveRequest request) {
         return Async.supplyAsync(() -> requireNetwork(networkId)).thenCompose(current -> {
+            if (current.revision() != request.expectedRevision()) throw new IllegalStateException("Network Changed. Review Your Settings Before Saving");
             if (!request.routingGroups().equals(current.routingGroups()) || !request.syncRealms().equals(current.syncRealms())
                     || !request.features().equals(current.features()) || !request.sharedDataPolicy().equals(current.sharedDataPolicy())) {
                 requireConfiguration(current, instances());
@@ -217,7 +165,10 @@ public class DesktopNetworkOverviewProvider implements NetworkOverviewProvider {
                 requireRevision(network);
                 requireAttachment(network, instance, host);
                 if (request.installReSync()) {
-                    NetworkReSyncSetup.SetupResult result = NetworkReSyncSetup.installLatest(List.of(instance));
+                    Instance proxy = findInstance(snapshot, network.proxyInstanceId());
+                    List<Instance> targets = !network.runtime().enabled() && proxy != null && !NetworkReSyncSetup.isInstalled(proxy)
+                            ? List.of(proxy, instance) : List.of(instance);
+                    NetworkReSyncSetup.SetupResult result = NetworkReSyncSetup.installLatest(targets);
                     if (!result.successful()) throw new IllegalStateException(result.failureMessage());
                 }
                 return null;
@@ -235,11 +186,18 @@ public class DesktopNetworkOverviewProvider implements NetworkOverviewProvider {
 
     @Override
     public Async<NetworkJob> attachExternal(String networkId, ExternalAttachRequest request) {
+        BooleanSupplier current = mutationAdmission();
         return Async.supplyAsync(() -> requireNetwork(networkId)).thenCompose(network -> {
-            requireConfiguration(network, instances());
+            requireAdmission(current);
+            List<Instance> snapshot = instances();
+            requireConfiguration(network, snapshot);
             return manager.prepareExternalAttach(network, request.name(), NetworkMemberRole.CUSTOM,
-                    request.joinRule(), request.address(), request.port(), request.capacity(), instances(), List.of())
-                    .thenCompose(prepared -> manager.runPreparedAttach(prepared, instances(), "Network Overview"));
+                    request.joinRule(), request.address(), request.port(), request.capacity(), snapshot, List.of())
+                    .thenCompose(prepared -> {
+                        requireAdmission(current);
+                        requireRevision(network);
+                        return manager.runPreparedAttach(prepared, instances(), "Network Overview");
+                    });
         });
     }
 
@@ -304,7 +262,9 @@ public class DesktopNetworkOverviewProvider implements NetworkOverviewProvider {
 
     @Override
     public NetworkCapability enrollmentCapability() {
-        return NetworkCapability.supported("enrollmentRenewal", "desktop");
+        String issue = catalogIssue();
+        return issue.isBlank() ? NetworkCapability.supported("enrollmentRenewal", "desktop")
+                : NetworkCapability.unavailable("enrollmentRenewal", issue, "desktop");
     }
 
     @Override
@@ -331,23 +291,26 @@ public class DesktopNetworkOverviewProvider implements NetworkOverviewProvider {
 
     @Override
     public Async<NetworkLifecycleJob> resumeLifecycle(String networkId, String jobId) {
-        return manager.resumeLifecycle(jobId, instances());
+        return Async.supply(() -> requireNetwork(networkId)).thenCompose(network -> manager.resumeLifecycle(jobId, instances()));
     }
 
     @Override
     public Async<Void> runtimeNodeMode(String networkId, String nodeId, NetworkRuntimeNodeStatus status) {
-        return manager.setRuntimeNodeMode(networkId, nodeId, status);
+        return Async.supply(() -> requireNetwork(networkId)).thenCompose(network -> manager.setRuntimeNodeMode(networkId, nodeId, status));
     }
 
     @Override
     public Async<NetworkJob> installReSync(String networkId) {
         return Async.supplyAsync(() -> requireNetwork(networkId)).thenCompose(network -> {
-            requireConfiguration(network, instances());
-            List<Instance> targets = network.members().stream().filter(NetworkMember::isManaged).map(NetworkMember::instanceId)
-                    .map(this::findInstance).filter(Objects::nonNull).distinct().toList();
+            List<Instance> snapshot = instances();
+            requireConfiguration(network, snapshot);
+            List<Instance> targets = List.copyOf(members(network, snapshot).values());
             List<String> backendIds = network.members().stream().filter(member -> member.isManaged() && !member.isProxy())
                     .map(NetworkMember::instanceId).toList();
-            return Async.supplyAsync(() -> NetworkReSyncSetup.installLatest(targets))
+            return Async.supplyAsync(() -> {
+                        requireRevision(network);
+                        return NetworkReSyncSetup.installLatest(targets);
+                    })
                     .thenApply(result -> {
                         if (!result.successful()) {
                             throw new IllegalStateException(result.failureMessage());
@@ -360,17 +323,20 @@ public class DesktopNetworkOverviewProvider implements NetworkOverviewProvider {
 
     @Override
     public Async<Void> executeProxyCommand(String networkId, String command) {
-        return manager.executeRuntimeProxyCommand(networkId, command);
+        return Async.supply(() -> requireNetwork(networkId)).thenCompose(network -> manager.executeRuntimeProxyCommand(networkId, command));
     }
 
     @Override
     public Async<Void> broadcastMessage(String networkId, String message) {
-        return manager.broadcastRuntimeMessage(networkId, message);
+        return Async.supply(() -> requireNetwork(networkId)).thenCompose(network -> manager.broadcastRuntimeMessage(networkId, message));
     }
 
     @Override
     public Async<NetworkCreationContext> serverCreationContext(String networkId) {
-        NetworkDefinition network = requireNetwork(networkId);
+        String issue = catalogIssue();
+        if (!issue.isBlank()) return NetworkOverviewProvider.unavailable(issue);
+        NetworkDefinition network = manager.getNetwork(networkId).orElse(null);
+        if (network == null) return NetworkOverviewProvider.unavailable("Network Is Unavailable");
         Instance proxy = findInstance(network.proxyInstanceId());
         if (proxy == null) return NetworkOverviewProvider.unavailable("Proxy Is Unavailable");
         BackendConfig backend = proxy.getBackendConfig();
@@ -392,22 +358,26 @@ public class DesktopNetworkOverviewProvider implements NetworkOverviewProvider {
 
     @Override
     public Async<List<ServerView>> availableServers(String networkId) {
-        return load(networkId).thenApply(state -> {
-            NetworkMember proxy = state.network().proxyMember();
+        return Async.supplyAsync(() -> {
+            NetworkDefinition network = requireNetwork(networkId);
+            NetworkMember proxy = network.proxyMember();
             if (proxy == null) return List.of();
             List<String> attached = manager.getNetworks().stream().flatMap(value -> value.members().stream()).map(NetworkMember::instanceId).toList();
             ServerScreenHost host = client.getHost().serverScreenHost(client);
             return instances().stream().filter(instance -> instance != null && !instance.isHidden() && !instance.isProxyServer()
                     && proxy.hostScope().equals(NetworkHostScope.resolve(instance)) && !attached.contains(instance.getInstanceId()))
                     .filter(instance -> host.networkMemberAvailability(host.serverView(instance)).available())
-                    .filter(instance -> supportsBackend(state.network(), instance))
-                    .map(instance -> serverView(state.network(), instance)).toList();
+                    .filter(instance -> supportsBackend(network, instance))
+                    .map(instance -> serverView(network, instance, null)).toList();
         });
     }
 
     @Override
     public ServerScreenHost.ActionAvailability serverDraftAvailability(String networkId, ServerConfigurationTarget target, NetworkMemberSource.Draft source) {
-        return target != null && target.raw() instanceof Instance instance && supportsBackend(requireNetwork(networkId), instance)
+        String issue = catalogIssue();
+        if (!issue.isBlank()) return ServerScreenHost.ActionAvailability.disabled(issue);
+        NetworkDefinition network = manager.getNetwork(networkId).orElse(null);
+        return network != null && target != null && target.raw() instanceof Instance instance && supportsBackend(network, instance)
                 ? ServerScreenHost.ActionAvailability.enabled()
                 : ServerScreenHost.ActionAvailability.disabled("Choose A Backend With Supported Forwarding For This Network");
     }
@@ -439,9 +409,22 @@ public class DesktopNetworkOverviewProvider implements NetworkOverviewProvider {
     }
 
     @Override
-    public Async<Void> openResources(Screen current, String networkId, String nodeId, String serverId, String apiKey, BooleanSupplier admission) {
-        return Async.supplyAsync(() -> requireNetwork(networkId))
-                .thenCompose(network -> NetworkOverviewProvider.openResources(client, network, nodeId, serverId, apiKey, admission));
+    public ServerScreenHost serverHost() {
+        return client.getHost().serverScreenHost(client);
+    }
+
+    @Override
+    public Async<Map<String, Object>> serverTargets(List<ServerView> servers) {
+        return Async.supplyAsync(() -> {
+            Map<String, Instance> snapshot = index(instances());
+            Map<String, Object> targets = new LinkedHashMap<>();
+            for (ServerView server : servers) {
+                if (!server.managed()) continue;
+                Instance instance = snapshot.get(server.id());
+                if (instance != null && instance.isServer()) targets.put(server.id(), instance);
+            }
+            return Map.copyOf(targets);
+        });
     }
 
     @Override
@@ -454,21 +437,18 @@ public class DesktopNetworkOverviewProvider implements NetworkOverviewProvider {
     }
 
     @Override
-    public void addListener(Consumer<OverviewState> listener) {
-        if (listener == null || listeners.containsKey(listener)) {
-            return;
-        }
-        Consumer<List<NetworkDefinition>> callback = ignored -> loadForListener(listener);
-        listeners.put(listener, callback);
-        manager.addListener(callback);
+    public synchronized void addListener(Consumer<OverviewState> listener) {
+        if (listener == null || !listeners.add(listener)) return;
+        if (listeners.size() == 1) manager.addListener(definitionsChanged);
+        startObserving();
     }
 
     @Override
-    public void removeListener(Consumer<OverviewState> listener) {
-        Consumer<List<NetworkDefinition>> callback = listeners.remove(listener);
-        if (callback != null) {
-            manager.removeListener(callback);
-        }
+    public synchronized void removeListener(Consumer<OverviewState> listener) {
+        if (!listeners.remove(listener) || !listeners.isEmpty()) return;
+        manager.removeListener(definitionsChanged);
+        listenerGeneration++;
+        stopObserving();
     }
 
     @Override
@@ -482,56 +462,91 @@ public class DesktopNetworkOverviewProvider implements NetworkOverviewProvider {
     }
 
     @Override
-    public synchronized void addServerStateListener(BiConsumer<String, String> listener) {
-        if (listener == null || serverStateListeners.contains(listener)) return;
-        serverStateListeners.add(listener);
-        if (observedManager == null) {
-            observedManager = Rebase.get().getInstanceManager();
-            observedManager.addChangeListener(inventoryChanged);
+    public void addServerStateListener(BiConsumer<String, String> listener) {
+        List<String> ids;
+        synchronized (this) {
+            if (listener == null || serverStateListeners.contains(listener)) return;
+            serverStateListeners.add(listener);
+            startObserving();
+            ids = List.copyOf(observedInstances.keySet());
         }
-        observeInstances();
+        for (String id : ids) publishServerState(id, listener);
     }
 
     @Override
     public synchronized void removeServerStateListener(BiConsumer<String, String> listener) {
         serverStateListeners.remove(listener);
-        if (!serverStateListeners.isEmpty()) return;
-        if (observedManager != null) observedManager.removeChangeListener(inventoryChanged);
-        observedManager = null;
-        observedInstances.forEach(Instance::removeStateListener);
-        observedInstances.clear();
+        stopObserving();
     }
 
-    private synchronized void observeInstances() {
-        if (observedManager == null) return;
+    @Override
+    public long inventoryGeneration() {
+        return inventoryGeneration;
+    }
+
+    private void startObserving() {
+        if (observedManager != null) return;
+        observedManager = Rebase.get().getInstanceManager();
+        observedManager.addChangeListener(inventoryChanged);
+        if (!loadedNetworkId.isBlank()) observeInstances(currentMembers());
+    }
+
+    private void stopObserving() {
+        if (!listeners.isEmpty() || !serverStateListeners.isEmpty() || observedManager == null) return;
+        observedManager.removeChangeListener(inventoryChanged);
+        observedManager = null;
+        for (Observation observation : observedInstances.values()) observation.instance().removeStateListener(observation.listener());
+        observedInstances.clear();
+        inventoryGeneration++;
+    }
+
+    private Map<String, Instance> currentMembers() {
         NetworkDefinition network = manager.getNetwork(loadedNetworkId).orElse(null);
-        List<Instance> current = network == null ? List.of() : observedManager.getAllInstances().stream()
-                .filter(instance -> network.members().stream().anyMatch(member -> member.isManaged() && member.instanceId().equals(instance.getInstanceId()))).toList();
+        return network == null ? Map.of() : members(network, observedManager.getAllInstances());
+    }
+
+    private void inventoryChanged() {
+        List<String> changed;
+        synchronized (this) {
+            if (observedManager == null || loadedNetworkId.isBlank()) return;
+            changed = observeInstances(currentMembers());
+        }
+        if (changed.isEmpty()) return;
+        reloadListeners();
+        for (String id : changed) publishServerState(id, null);
+    }
+
+    private List<String> observeInstances(Map<String, Instance> current) {
+        if (observedManager == null) return List.of();
+        List<String> changed = new ArrayList<>();
         observedInstances.entrySet().removeIf(entry -> {
-            if (current.contains(entry.getKey())) return false;
-            entry.getKey().removeStateListener(entry.getValue());
-            publishServerState(entry.getKey().getInstanceId(), "");
+            Observation previous = entry.getValue();
+            if (current.get(entry.getKey()) == previous.instance()) return false;
+            previous.instance().removeStateListener(previous.listener());
+            if (!current.containsKey(entry.getKey())) changed.add(entry.getKey());
             return true;
         });
-        for (Instance instance : current) {
-            if (!observedInstances.containsKey(instance)) {
-                Consumer<InstanceState> listener = state -> serverStateChanged(instance);
-                observedInstances.put(instance, listener);
-                instance.addStateListener(listener);
-            }
-            InstanceState state = instance.getState();
-            publishServerState(instance.getInstanceId(), state == null ? "" : state.name());
+        current.forEach((id, instance) -> {
+            if (observedInstances.containsKey(id)) return;
+            Consumer<InstanceState> listener = state -> publishServerState(id, null);
+            observedInstances.put(id, new Observation(instance, listener));
+            instance.addStateListener(listener);
+            changed.add(id);
+        });
+        if (!changed.isEmpty()) inventoryGeneration++;
+        return changed;
+    }
+
+    private void publishServerState(String id, BiConsumer<String, String> only) {
+        List<BiConsumer<String, String>> recipients;
+        InstanceState state;
+        synchronized (this) {
+            if (serverStateListeners.isEmpty() || only != null && !serverStateListeners.contains(only)) return;
+            recipients = only == null ? List.copyOf(serverStateListeners) : List.of(only);
+            Observation current = observedInstances.get(id);
+            state = current == null ? null : current.instance().getState();
         }
-    }
-
-    private synchronized void serverStateChanged(Instance instance) {
-        if (!observedInstances.containsKey(instance)) return;
-        InstanceState state = instance.getState();
-        publishServerState(instance.getInstanceId(), state == null ? "" : state.name());
-    }
-
-    private synchronized void publishServerState(String serverId, String state) {
-        for (BiConsumer<String, String> listener : List.copyOf(serverStateListeners)) listener.accept(serverId, state);
+        for (BiConsumer<String, String> listener : recipients) listener.accept(id, state == null ? "" : state.name());
     }
 
     @Override
@@ -539,72 +554,127 @@ public class DesktopNetworkOverviewProvider implements NetworkOverviewProvider {
         return manager.available();
     }
 
-    private void loadForListener(Consumer<OverviewState> listener) {
-        String networkId = listenerNetworkId(listener);
-        if (networkId.isBlank()) {
-            return;
+    private void reloadListeners() {
+        String id;
+        long stamp;
+        synchronized (this) {
+            if (listeners.isEmpty() || loadedNetworkId.isBlank()) return;
+            stamp = ++listenerGeneration;
+            if (reloading) return;
+            reloading = true;
+            id = loadedNetworkId;
         }
-        load(networkId).whenComplete((state, failure) -> {
-            if (failure == null && state != null) {
-                listener.accept(state);
+        loadForListeners(id, stamp);
+    }
+
+    private void loadForListeners(String id, long stamp) {
+        Async.supply(() -> load(id)).thenCompose(task -> task).whenComplete((state, failure) -> {
+            List<Consumer<OverviewState>> recipients;
+            long latest;
+            synchronized (this) {
+                latest = listenerGeneration;
+                reloading = stamp != latest && !listeners.isEmpty() && id.equals(loadedNetworkId);
+                recipients = stamp == latest && failure == null && id.equals(loadedNetworkId) ? List.copyOf(listeners) : List.of();
+                if (recipients.isEmpty() && !reloading) return;
             }
+            if (stamp != latest) loadForListeners(id, latest);
+            else for (Consumer<OverviewState> listener : recipients) listener.accept(state);
         });
     }
 
-    private String listenerNetworkId(Consumer<OverviewState> listener) {
-        return loadedNetworkId;
+    private static Map<String, Instance> index(Collection<Instance> instances) {
+        Map<String, Instance> indexed = new LinkedHashMap<>();
+        if (instances != null) {
+            for (Instance instance : instances) if (instance != null) indexed.putIfAbsent(instance.getInstanceId(), instance);
+        }
+        return indexed;
+    }
+
+    private static Map<String, Instance> members(NetworkDefinition network, Collection<Instance> instances) {
+        Map<String, Instance> members = new LinkedHashMap<>();
+        for (NetworkMember member : network.members()) {
+            if (member.isManaged()) members.put(member.instanceId(), null);
+        }
+        int remaining = members.size();
+        for (Instance instance : instances) {
+            if (remaining == 0) break;
+            if (members.replace(instance.getInstanceId(), null, instance)) remaining--;
+        }
+        if (remaining > 0) members.values().removeIf(Objects::isNull);
+        return members;
     }
 
     private OverviewState snapshot(String networkId) {
-        NetworkDefinition network = requireNetwork(networkId);
-        loadedNetworkId = networkId == null ? "" : networkId;
-        observeInstances();
-        List<Instance> instances = instances();
-        List<ServerView> servers = instances.stream().map(instance -> serverView(network, instance)).toList();
-        return new OverviewState(network, servers, manager.discover(network, instances, List.of()), manager.getRuntimeSnapshot(networkId),
+        NetworkDefinition network = manager.getNetwork(networkId).orElseThrow(() -> new IllegalStateException("Network Is Unavailable"));
+        List<Instance> instances;
+        Map<String, Instance> managed;
+        List<String> changed;
+        synchronized (this) {
+            loadedNetworkId = networkId;
+            instances = instances();
+            managed = members(network, instances);
+            changed = observeInstances(managed);
+        }
+        for (String id : changed) publishServerState(id, null);
+        List<ServerView> servers = new ArrayList<>();
+        for (NetworkMember member : network.members()) {
+            if (!member.isManaged()) continue;
+            Instance instance = managed.get(member.instanceId());
+            if (instance != null) servers.add(serverView(network, instance, member));
+        }
+        NetworkDiscoveryResult discovery = manager.discover(network, instances, List.of());
+        return new OverviewState(network, servers, discovery, manager.getRuntimeSnapshot(networkId),
                 manager.getIncidents(networkId), manager.getLifecycleJobManager().getJobs(networkId), manager.getJobManager().getJobs(networkId),
-                manager.getTransferFailureHeat(networkId), Map.of(), capabilities(network, instances));
+                manager.getTransferFailureHeat(networkId), Map.of(), capabilities(network, managed));
     }
 
-    private Map<String, NetworkCapability> capabilities(NetworkDefinition network, Collection<Instance> instances) {
-        String issue = configurationIssue(network, instances);
+    private Map<String, NetworkCapability> capabilities(NetworkDefinition network, Map<String, Instance> instances) {
+        String catalog = catalogIssue();
+        ConfigurationIssues checks = catalog.isBlank() ? configurationIssues(network, instances) : new ConfigurationIssues(catalog, catalog);
+        String issue = checks.changes();
         Map<String, NetworkCapability> capabilities = new LinkedHashMap<>();
         for (String operation : List.of("save", "membership", "externalMembership", "secretRotation", "reconcile", "jobRecovery", "resync", "dissolve")) {
             capabilities.put(operation, issue.isBlank() ? NetworkCapability.supported(operation, "desktop")
                     : NetworkCapability.unavailable(operation, issue, "desktop"));
         }
         for (String operation : List.of("preflight", "lifecycle", "memberLifecycle", "lifecycleRecovery", "runtimeControl", "command", "broadcast")) {
-            capabilities.put(operation, NetworkCapability.supported(operation, "desktop"));
+            capabilities.put(operation, catalog.isBlank() ? NetworkCapability.supported(operation, "desktop")
+                    : NetworkCapability.unavailable(operation, catalog, "desktop"));
         }
-        Instance proxy = findInstance(instances, network.proxyInstanceId());
-        NetworkMember proxyMember = network.members().stream().filter(member -> member.isProxy() && member.isManaged()).findFirst().orElse(null);
-        String enrollmentIssue = proxy == null || proxyMember == null ? "A Managed Proxy Is Required For Server Enrollment Renewal" : "";
-        if (enrollmentIssue.isBlank()) {
-            ServerBackend backend = proxy.getBackend();
-            if (backend == null || backend.getFileSystem() == null || !backend.getFileSystem().supportsAtomicWrites()) {
-                enrollmentIssue = "Safe Configuration Writes Are Unavailable For The Proxy";
-            }
-        }
-        capabilities.put("enrollmentRenewal", enrollmentIssue.isBlank() ? enrollmentCapability()
-                : NetworkCapability.unavailable("enrollmentRenewal", enrollmentIssue, "desktop"));
+        capabilities.put("enrollmentRenewal", checks.enrollment().isBlank() ? enrollmentCapability()
+                : NetworkCapability.unavailable("enrollmentRenewal", checks.enrollment(), "desktop"));
         return Map.copyOf(capabilities);
     }
 
+    private record ConfigurationIssues(String changes, String enrollment) {}
+
     public static String configurationIssue(NetworkDefinition network, Collection<Instance> instances) {
+        return configurationIssues(network, index(instances)).changes();
+    }
+
+    private static ConfigurationIssues configurationIssues(NetworkDefinition network, Map<String, Instance> instances) {
+        String changes = "";
+        String enrollment = "A Managed Proxy Is Required For Server Enrollment Renewal";
         for (NetworkMember member : network.members()) {
-            if (!member.isManaged()) continue;
-            Instance instance = instances == null ? null : instances.stream().filter(value -> value != null && member.instanceId().equals(value.getInstanceId())).findFirst().orElse(null);
-            if (instance == null) return "Managed Server " + member.routeName() + " Is Unavailable For Safe Configuration Changes";
-            try {
-                ServerBackend backend = instance.getBackend();
-                if (backend == null || backend.getFileSystem() == null || !backend.getFileSystem().supportsAtomicWrites()) {
-                    return "Safe Configuration Writes Are Unavailable For " + instance.getName();
-                }
-            } catch (RuntimeException exception) {
-                return "Safe Configuration Writes Are Unavailable For " + instance.getName();
-            }
+            if (!member.isManaged() || !changes.isBlank() && !member.isProxy()) continue;
+            Instance instance = instances.get(member.instanceId());
+            String issue = "";
+            if (instance == null) issue = "Managed Server " + member.routeName() + " Is Unavailable For Safe Configuration Changes";
+            else if (!supportsConfiguration(instance)) issue = "Safe Configuration Writes Are Unavailable For " + instance.getName();
+            if (member.isProxy()) enrollment = issue;
+            if (changes.isBlank()) changes = issue;
         }
-        return "";
+        return new ConfigurationIssues(changes, enrollment);
+    }
+
+    private static boolean supportsConfiguration(Instance instance) {
+        try {
+            ServerBackend backend = instance.getBackend();
+            var files = backend == null ? null : backend.getFileSystem();
+            return files != null && files.supportsAtomicWrites();
+        } catch (RuntimeException exception) {
+            return false;
+        }
     }
 
     private void requireConfiguration(NetworkDefinition network, Collection<Instance> instances) {
@@ -672,17 +742,19 @@ public class DesktopNetworkOverviewProvider implements NetworkOverviewProvider {
         if (!current.getAsBoolean()) throw new IllegalStateException("Server Setup Changed. Reopen The Network");
     }
 
+    private String catalogIssue() {
+        String error = manager.getLoadError();
+        return error.isBlank() ? "" : "Network Metadata Is Unavailable. " + error;
+    }
+
     private NetworkDefinition requireNetwork(String networkId) {
+        String issue = catalogIssue();
+        if (!issue.isBlank()) throw new IllegalStateException(issue);
         return manager.getNetwork(networkId).orElseThrow(() -> new IllegalStateException("Network Is Unavailable"));
     }
 
     private List<Instance> instances() {
-        try {
-            InstanceManager instanceManager = Rebase.get().getInstanceManager();
-            return List.copyOf(instanceManager.getAllInstances());
-        } catch (RuntimeException exception) {
-            return List.of();
-        }
+        return Rebase.get().getInstanceManager().getAllInstances();
     }
 
     private Instance findInstance(String id) {
@@ -693,11 +765,9 @@ public class DesktopNetworkOverviewProvider implements NetworkOverviewProvider {
         return instances.stream().filter(instance -> instance != null && instance.getInstanceId().equals(id)).findFirst().orElse(null);
     }
 
-    private ServerView serverView(NetworkDefinition network, Instance instance) {
-        NetworkMember member = network.members().stream().filter(value -> value.instanceId().equals(instance.getInstanceId())).findFirst().orElse(null);
-        String backend = instance.getBackendConfig() == null ? "LOCAL" : instance.getBackendConfig().type;
+    private ServerView serverView(NetworkDefinition network, Instance instance, NetworkMember member) {
         InstanceState state = instance.getState();
-        Identifier icon = iconManager.getIconId(instance);
+        Identifier icon = iconManager.getQuickIconId(instance);
         return new ServerView(instance.getInstanceId(), instance.getName(), member != null && member.isProxy(), member == null || member.isManaged(),
                 NetworkHostScope.resolve(instance), member == null ? defaultAddress(network, instance) : member.address(),
                 member == null ? observedPort(instance, 25566) : member.port(), state == null ? "" : state.name(), icon);

@@ -509,6 +509,10 @@ public final class AndroidHost implements ApplicationHost, ServerScreenHost, Aut
         return value != null && current(value.stamp()) ? value.value() : null;
     }
     @Override public void reloadInstances() { invalidateInventory(); }
+    @Override public Async<NetworkView> networkForServer(Object target) {
+        return AndroidSshHosts.server(serverView(target)) ? Async.completed(null) : ServerScreenHost.super.networkForServer(target);
+    }
+
     @Override public Async<List<NetworkView>> networks() {
         CompletableFuture<Boolean> ready = studio.whenSessionReady();
         if (!ready.isDone()) return afterRestore(ready, this::networks);
@@ -1281,8 +1285,8 @@ public final class AndroidHost implements ApplicationHost, ServerScreenHost, Aut
     }
 
     @Override
-    public void openNetworkSettings(Screen current, String networkId) {
-        setScreen(new NetworkOverviewScreen(current, NetworkOverviewProvider.forClient(client), networkId));
+    public void openNetworkSettings(Screen current, String networkId, NetworkOverviewScreen.Section section) {
+        setScreen(new NetworkOverviewScreen(current, NetworkOverviewProvider.forClient(client), networkId).openTab(section));
     }
 
     @Override public void openRemoteHost(Screen current) {

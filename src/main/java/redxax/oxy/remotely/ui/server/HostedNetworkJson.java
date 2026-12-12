@@ -69,6 +69,7 @@ public final class HostedNetworkJson {
         for (NetworkPathSync value : values == null ? List.<NetworkPathSync>of() : values) {
             JsonObject item = new JsonObject(); put(item, "id", value.id()); put(item, "name", value.name()); put(item, "enabled", value.enabled());
             item.add("nodeIds", strings(value.nodeIds())); item.add("paths", strings(value.paths())); put(item, "conflictPolicy", value.conflictPolicy().name());
+            if (!value.excluded().isEmpty()) item.add("excluded", strings(value.excluded()));
             item.add("commands", strings(value.commands())); result.add(item);
         }
         return result;

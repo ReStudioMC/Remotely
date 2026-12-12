@@ -386,6 +386,12 @@ public final class DesktopServerHost implements ServerScreenHost {
     private final Map<Runnable, DesktopNetworkManager> networkListenerOwners = new IdentityHashMap<>();
     private final Map<Runnable, ReStudioServerApi> hostedNetworkListeners = new IdentityHashMap<>();
     private final Object networkRefreshLock = new Object();
+    private final Map<String, NetworkSetup> networkSetups = new LinkedHashMap<>();
+    private List<NetworkDefinition> localCatalog = List.of();
+    private List<NetworkView> localViews = List.of();
+    private String localNetworkError = "";
+    private Notification localNetworkWarning;
+    private boolean retryingNetworks;
     private HostedRefresh hostedRefresh;
     private static final class HostedRefresh {
         private final ReStudioServerApi api;
@@ -588,11 +594,14 @@ public final class DesktopServerHost implements ServerScreenHost {
 
     public void detachUi() {
         closed = true;
+        synchronized (networkSetups) { networkSetups.clear(); }
         sshControllers.values().forEach(SshControllerStatus::dismiss);
         sshControllers.clear();
         jvmSettingsEdits.values().forEach(edit -> edit.settings().close());
         jvmSettingsEdits.clear();
         clearHostedRefresh();
+        if (localNetworkWarning != null) localNetworkWarning.dismiss();
+        localNetworkWarning = null;
         closeControllerOwners();
         closeRestudioInventory();
         clearRestudioBridge();
@@ -1517,6 +1526,9 @@ public final class DesktopServerHost implements ServerScreenHost {
         if (server == null || isCreate) return ServerScreenHost.ServerIconAccent.DEFAULT;
         Instance instance = resolve(server);
         if (instance == null) return ServerScreenHost.super.serverIconAccent(server, false);
+        ServerState process = state(instance);
+        if (process == ServerState.CRASHED) return ServerIconAccent.DANGER;
+        if (process == ServerState.STOPPED) return ServerIconAccent.DEFAULT;
         DesktopNetworkManager manager = DesktopNetworkAccess.manager(client);
         NetworkDefinition network = manager == null ? null : manager.getNetworkForInstance(instance.getInstanceId()).orElse(null);
         NetworkMember member = network == null ? null : network.members().stream()
@@ -1529,14 +1541,12 @@ public final class DesktopServerHost implements ServerScreenHost {
         if (presence != null) {
             return switch (presence.status()) {
                 case ONLINE -> ServerScreenHost.ServerIconAccent.NICE;
-                case DRAINING, MAINTENANCE -> ServerScreenHost.ServerIconAccent.DEFAULT;
-                case OFFLINE, REVOKED -> ServerScreenHost.ServerIconAccent.DANGER;
+                case DRAINING, MAINTENANCE, OFFLINE -> ServerScreenHost.ServerIconAccent.DEFAULT;
+                case REVOKED -> ServerScreenHost.ServerIconAccent.DANGER;
             };
         }
-        return switch (state(instance)) {
+        return switch (process) {
             case RUNNING, STARTING, STOPPING -> ServerScreenHost.ServerIconAccent.NICE;
-            case CRASHED -> ServerScreenHost.ServerIconAccent.DANGER;
-            case INSTALLING -> ServerScreenHost.ServerIconAccent.DEFAULT;
             default -> ServerScreenHost.ServerIconAccent.DEFAULT;
         };
     }
@@ -1955,7 +1965,11 @@ public final class DesktopServerHost implements ServerScreenHost {
 
     @Override
     public BooleanSupplier networkCreationAdmission(NetworkCreationPlan plan) {
-        return plan.reProxyAddress() == null ? () -> true : reProxyCreationAdmission();
+        DesktopNetworkManager manager = DesktopNetworkAccess.manager(client);
+        String issue = localNetworkIssue(manager);
+        if (!issue.isBlank()) throw new IllegalStateException(issue);
+        BooleanSupplier address = plan.reProxyAddress() == null ? () -> true : reProxyCreationAdmission();
+        return () -> !closed && manager == DesktopNetworkAccess.manager(client) && manager.getLoadError().isBlank() && address.getAsBoolean();
     }
 
     @Override
@@ -3920,23 +3934,100 @@ public final class DesktopServerHost implements ServerScreenHost {
         });
     }
 
+    private static String localNetworkIssue(DesktopNetworkManager manager) {
+        if (manager == null) return "Network Manager Is Unavailable";
+        String error = manager.getLoadError();
+        return error.isBlank() ? "" : "Retry Loading Local Networks Before Making Changes. " + error;
+    }
+
+    private static NetworkView localNetworkView(NetworkDefinition network) {
+        return new NetworkView(network.networkId(), network.name(), network.desiredState().name(), "Managed Network",
+                network.members().stream().map(NetworkMember::instanceId).toList(), true, network.proxyInstanceId());
+    }
+
+    private static NetworkView hostedNetworkView(NetworkView network) {
+        return new NetworkView(HOSTED_NETWORK_PREFIX + network.id(), network.name(), network.status(),
+                network.description(), network.members(), network.managed(), network.proxyId());
+    }
+
     @Override
-    public Async<List<ServerScreenHost.NetworkView>> networks() {
-        DesktopNetworkManager manager = DesktopNetworkAccess.manager(client);
-        List<ServerScreenHost.NetworkView> local;
-        try {
-            local = manager == null ? List.of() : manager.getNetworks().stream().filter(Objects::nonNull).map(network ->
-                    new ServerScreenHost.NetworkView(network.networkId(), network.name(), network.desiredState().name(),
-                            "Managed Network", network.members().stream().map(member -> member.instanceId()).toList(), true,
-                            network.proxyInstanceId())).toList();
-        } catch (RuntimeException exception) {
-            return Async.failed(exception);
+    public Async<NetworkView> networkForServer(Object target) {
+        if (guest(target) != null) return Async.completed(null);
+        Instance instance = instance(target);
+        ServerModels.ClientServerView server = target instanceof ServerModels.ClientServerView view ? view : null;
+        String hostedId = isReStudioTarget(server) ? restudioIdentifier(server) : restudioIdentifier(instance);
+        if (!hostedId.isBlank()) {
+            if (!authenticated() || !(client.getApiClient() instanceof ReStudioServerApi api)) return Async.completed(null);
+            return api.hostedNetworkViews().thenApply(views -> views.stream()
+                    .filter(view -> !view.id().isBlank() && view.members().contains(hostedId))
+                    .findFirst().map(DesktopServerHost::hostedNetworkView).orElse(null));
         }
+        DesktopNetworkManager manager = DesktopNetworkAccess.manager(client);
+        if (manager == null) return Async.completed(null);
+        String id = instance == null ? detailsTarget(target).id() : instance.getInstanceId();
+        return Async.completed(manager.getNetworkForInstance(id).map(DesktopServerHost::localNetworkView).orElse(null));
+    }
+
+    @Override
+    public List<NetworkView> localNetworks() {
+        DesktopNetworkManager manager = DesktopNetworkAccess.manager(client);
+        if (manager == null) return List.of();
+        synchronized (networkRefreshLock) {
+            List<NetworkDefinition> catalog = manager.getNetworks();
+            if (catalog != localCatalog) {
+                localViews = catalog.stream().map(DesktopServerHost::localNetworkView).toList();
+                localCatalog = catalog;
+            }
+            String error = manager.getLoadError();
+            if (!error.equals(localNetworkError)) {
+                localNetworkError = error;
+                application().execute(() -> showNetworkLoadError(manager));
+            }
+            return localViews;
+        }
+    }
+
+    private void showNetworkLoadError(DesktopNetworkManager manager) {
+        if (closed || manager != DesktopNetworkAccess.manager(client)) return;
+        if (localNetworkWarning != null) localNetworkWarning.dismiss();
+        String error = manager.getLoadError();
+        localNetworkWarning = error.isBlank() ? null : new Notification.Builder().message("Local Network Load Failed")
+                .description(error).type(Notification.Type.WARN).autoSlideOut(false)
+                .action("Retry", () -> retryNetworks(manager)).build();
+    }
+
+    private void retryNetworks(DesktopNetworkManager manager) {
+        if (closed || retryingNetworks || manager != DesktopNetworkAccess.manager(client)) return;
+        retryingNetworks = true;
+        Async.supply(() -> manager.retryLoad(List.copyOf(Rebase.get().getInstanceManager().getAllInstances())))
+                .thenCompose(retry -> retry).whenComplete((ignored, failure) -> application().execute(() -> {
+                    retryingNetworks = false;
+                    if (closed || manager != DesktopNetworkAccess.manager(client)) return;
+                    showNetworkLoadError(manager);
+                    if (failure != null && manager.getLoadError().isBlank()) {
+                        Notification.error("Network Recovery Failed", NotificationDetails.describe(failure), failure);
+                    }
+                }));
+    }
+
+    @Override
+    public Async<List<NetworkView>> networks() {
+        return accountNetworks().thenApply(hosted -> {
+            List<NetworkView> local = localNetworks();
+            if (hosted.isEmpty()) return local;
+            if (local.isEmpty()) return hosted;
+            List<NetworkView> merged = new ArrayList<>(local);
+            merged.addAll(hosted);
+            return List.copyOf(merged);
+        });
+    }
+
+    @Override
+    public Async<List<NetworkView>> accountNetworks() {
         if (!(client.getApiClient() instanceof ReStudioServerApi api) || !authenticated()) {
             clearHostedRefresh();
-            return Async.completed(local);
+            return Async.completed(List.of());
         }
-        List<ServerScreenHost.NetworkView> localNetworks = local;
         ReStudio studio = ReStudio.getInstance();
         UUID session = studio.getSessionId();
         String account = hostedAccount();
@@ -3959,7 +4050,8 @@ public final class DesktopServerHost implements ServerScreenHost {
                 if (hostedRefresh != refresh || !current.getAsBoolean()) throw new IllegalStateException("Hosted Network Account Changed");
                 if (request >= refresh.completed) {
                     refresh.completed = request;
-                    if (failure == null) refresh.views = List.copyOf(hosted);
+                    if (failure == null) refresh.views = hosted.stream().filter(network -> network != null && !network.id().isBlank())
+                            .map(DesktopServerHost::hostedNetworkView).toList();
                 }
                 views = refresh.views;
             }
@@ -3977,13 +4069,7 @@ public final class DesktopServerHost implements ServerScreenHost {
                     }
                 }
             });
-            List<ServerScreenHost.NetworkView> merged = new ArrayList<>(localNetworks);
-            for (ServerScreenHost.NetworkView network : views) {
-                if (network == null || network.id().isBlank()) continue;
-                merged.add(new ServerScreenHost.NetworkView(HOSTED_NETWORK_PREFIX + network.id(), network.name(), network.status(),
-                        network.description(), network.members(), network.managed(), network.proxyId()));
-            }
-            return List.copyOf(merged);
+            return views;
         });
     }
 
@@ -4069,12 +4155,9 @@ public final class DesktopServerHost implements ServerScreenHost {
                 && (manager == null || manager.getNetwork(view.id()).isEmpty())) {
             return hostedNetworkAction(view.id().substring(HOSTED_NETWORK_PREFIX.length()), action);
         }
-        if (view == null || view.id().isBlank() || client.getNetworkManager() == null) {
-            return Async.failed(new IllegalArgumentException("Network Is Unavailable"));
-        }
-        if (manager == null) {
-            return Async.failed(new IllegalArgumentException("Network Is Unavailable"));
-        }
+        if (view == null || view.id().isBlank()) return Async.failed(new IllegalArgumentException("Network Is Unavailable"));
+        String loadIssue = localNetworkIssue(manager);
+        if (!loadIssue.isBlank()) return Async.failed(new IllegalStateException(loadIssue));
         NetworkDefinition network = manager.getNetwork(view.id()).orElse(null);
         if (network == null) {
             return Async.failed(new IllegalArgumentException("Network Is Unavailable"));
@@ -4180,7 +4263,65 @@ public final class DesktopServerHost implements ServerScreenHost {
     }
 
     @Override
+    public List<NetworkSetup> networkSetups() {
+        synchronized (networkSetups) { return List.copyOf(networkSetups.values()); }
+    }
+
+    @Override
+    public Runnable previewNetworkCreation(NetworkCreationPlan plan) {
+        String request = plan.requestId().toString();
+        List<NetworkSetup.Member> members = new ArrayList<>();
+        Set<String> ids = new HashSet<>();
+        for (NetworkCreationPlan.Server server : plan.servers()) {
+            Instance.Binding binding = server.existing() ? Rebase.get().getInstanceManager().registeredBinding(server.existingId()) : null;
+            Instance target = binding == null ? instance(server.template()) : binding.owner();
+            if (target == null && !server.existing()) throw new IllegalStateException("Selected Server Is Unavailable");
+            String id = server.existing() ? server.existingId() : target.getInstanceId();
+            if (!ids.add(id)) throw new IllegalArgumentException("A Server Is Selected More Than Once");
+            String hostId = server.host() != null ? server.host().id() : server.existing() ? desktopHostId(target) : "";
+            String name = target == null ? server.proxy() ? "Proxy" : server.route() : target.getName();
+            members.add(new NetworkSetup.Member(id, name, hostId, server.proxy()));
+        }
+        NetworkSetup setup = new NetworkSetup(UUID.randomUUID(), plan.name(), members);
+        synchronized (networkSetups) {
+            if (closed) throw new Async.Cancellation();
+            if (networkSetups.containsKey(request) || networkSetups.values().stream().flatMap(active -> active.members().stream()).anyMatch(member -> ids.contains(member.id()))) {
+                throw new IllegalStateException("A Selected Server Is Already Joining A Network");
+            }
+            networkSetups.put(request, setup);
+        }
+        notifyNetworkSetups();
+        return () -> {
+            synchronized (networkSetups) {
+                if (!networkSetups.remove(request, setup)) return;
+            }
+            notifyNetworkSetups();
+        };
+    }
+
+    private void notifyNetworkSetups() {
+        try {
+            application().execute(() -> {
+                if (closed) return;
+                for (Runnable listener : List.copyOf(networkListeners.keySet())) {
+                    try {
+                        listener.run();
+                    } catch (RuntimeException failure) {
+                        ReLog.logger(LogTypes.NETWORK).component(DesktopServerHost.class).warn("Network Preview Refresh Failed", failure);
+                    }
+                }
+            });
+        } catch (RuntimeException failure) {
+            if (!closed) ReLog.logger(LogTypes.NETWORK).component(DesktopServerHost.class).warn("Network Preview Scheduling Failed", failure);
+        }
+    }
+
+    @Override
     public Async<Void> validateNetworkCreationPlan(NetworkCreationPlan plan) {
+        if (!plan.hosted()) {
+            String issue = localNetworkIssue(DesktopNetworkAccess.manager(client));
+            if (!issue.isBlank()) return Async.failed(new IllegalStateException(issue));
+        }
         try {
             List<Instance> instances = Rebase.get().getInstanceManager().getAllInstances().stream().filter(Objects::nonNull).toList();
             Map<String, Instance> instancesById = instances.stream().collect(Collectors.toMap(Instance::getInstanceId, instance -> instance,
@@ -4402,7 +4543,8 @@ public final class DesktopServerHost implements ServerScreenHost {
                                      boolean installReSync, boolean firewallVerified, AddressSpec reProxyAddress, String requestId,
                                      BooleanSupplier admitted, Consumer<InstallationProgress> progress) {
         DesktopNetworkManager manager = DesktopNetworkAccess.manager(client);
-        if (manager == null) return Async.failed(new IllegalStateException("Network Manager Is Unavailable"));
+        String loadIssue = localNetworkIssue(manager);
+        if (!loadIssue.isBlank()) return Async.failed(new IllegalStateException(loadIssue));
         List<Instance> instances = Rebase.get().getInstanceManager().getAllInstances();
         Instance proxy = instances.stream().filter(instance -> instance != null && instance.getInstanceId().equals(proxyId)).findFirst().orElse(null);
         if (proxy == null) return Async.failed(new IllegalArgumentException("Proxy Server Is Unavailable"));
@@ -4436,7 +4578,10 @@ public final class DesktopServerHost implements ServerScreenHost {
         })) {
             return Async.failed(new IllegalArgumentException("Managed Backends Need Atomic Configuration Access. External Panel Backends Need An Address, Port, And Firewall Verification"));
         }
-        NetworkCreationRequest request = new NetworkCreationRequest(name, proxy.getInstanceId(), entryPort, backends, firewallVerified);
+        NetworkSetup setup;
+        synchronized (networkSetups) { setup = networkSetups.get(requestId); }
+        NetworkCreationRequest request = new NetworkCreationRequest(name, proxy.getInstanceId(), entryPort, backends, firewallVerified,
+                List.of(), Map.of(), setup == null ? null : setup.id());
         List<Instance> reSyncTargets = new ArrayList<>();
         if (installReSync || backends.stream().anyMatch(NetworkCreationMember::resyncEnabled)) reSyncTargets.add(proxy);
         backends.stream().filter(NetworkCreationMember::resyncEnabled).map(member -> instancesById.get(member.instanceId())).filter(Objects::nonNull).forEach(reSyncTargets::add);
@@ -4448,6 +4593,8 @@ public final class DesktopServerHost implements ServerScreenHost {
                         .whenComplete((job, failure) -> manager.discardPreparedCreation(prepared)))
                 .thenCompose(job -> completeNetworkCreation(manager, instances, job).thenCompose(ignored -> {
                     if (reSyncTargets.isEmpty()) return Async.completed(null);
+                    String issue = localNetworkIssue(manager);
+                    if (!issue.isBlank()) return Async.failed(new NetworkCreationFailure(job.networkId(), new IllegalStateException(issue)));
                     if (progress != null) progress.accept(new InstallationProgress("Installing ReSync", -1));
                     return Async.supply(() -> installReSync(reSyncTargets.stream().distinct().toList()))
                             .thenCompose(installation -> installation)
@@ -4525,9 +4672,8 @@ public final class DesktopServerHost implements ServerScreenHost {
                     .memberAction(networkId.substring(HOSTED_NETWORK_PREFIX.length()), serverId, action, installReSync);
         }
         DesktopNetworkManager manager = DesktopNetworkAccess.manager(client);
-        if (manager == null) {
-            return Async.failed(new IllegalStateException("Network Manager Is Unavailable"));
-        }
+        String loadIssue = localNetworkIssue(manager);
+        if (!loadIssue.isBlank()) return Async.failed(new IllegalStateException(loadIssue));
         NetworkDefinition network = manager.getNetwork(networkId).orElse(null);
         if (network == null) {
             return Async.failed(new IllegalArgumentException("Network Is Unavailable"));
@@ -4563,7 +4709,12 @@ public final class DesktopServerHost implements ServerScreenHost {
         String route = uniqueRoute(network, target.getName());
         String address = NetworkHostScope.resolve(proxy).equals(NetworkHostScope.resolve(target)) ? "" : backendAddress(target);
         Async<Void> setup = resync ? installReSync(List.of(proxy, target)) : Async.completed(null);
-        return setup.thenCompose(ignored -> manager.prepareAttach(network, target, route, NetworkMemberRole.GAMEPLAY, "", address, 0, 0, resync, instances, List.of()))
+        return setup.thenCompose(ignored -> {
+                    if (closed || manager != DesktopNetworkAccess.manager(client)) throw new Async.Cancellation();
+                    String issue = localNetworkIssue(manager);
+                    if (!issue.isBlank()) throw new IllegalStateException(issue);
+                    return manager.prepareAttach(network, target, route, NetworkMemberRole.GAMEPLAY, "", address, 0, 0, resync, instances, List.of());
+                })
                 .thenCompose(prepared -> manager.runPreparedAttach(prepared, instances, "Server Manager"))
                 .thenApply(DesktopServerHost::requireSuccessfulJob);
     }
@@ -6809,14 +6960,14 @@ public final class DesktopServerHost implements ServerScreenHost {
     }
 
     @Override
-    public void openNetworkSettings(Screen current, String networkId) {
+    public void openNetworkSettings(Screen current, String networkId, NetworkOverviewScreen.Section section) {
         if (networkId == null || networkId.isBlank()) throw new IllegalArgumentException("Network Is Unavailable");
         DesktopNetworkManager manager = DesktopNetworkAccess.manager(client);
         boolean local = manager != null && manager.getNetwork(networkId).isPresent();
         boolean hosted = !local && networkId != null && networkId.startsWith(HOSTED_NETWORK_PREFIX);
         String id = hosted ? networkId.substring(HOSTED_NETWORK_PREFIX.length()) : networkId;
         NetworkOverviewProvider provider = hosted ? hostedNetworkOverviewProvider() : networkOverviewProvider(client);
-        application().setScreen(new NetworkOverviewScreen(current, provider, id));
+        application().setScreen(new NetworkOverviewScreen(current, provider, id).openTab(section));
     }
 
     @Override
@@ -7018,7 +7169,8 @@ public final class DesktopServerHost implements ServerScreenHost {
             return false;
         }
         DesktopNetworkManager manager = DesktopNetworkAccess.manager(client);
-        return manager == null ? client.getNetworkManager() == null : manager.getNetworkForInstance(instance.getInstanceId()).isEmpty();
+        return manager == null ? client.getNetworkManager() == null
+                : manager.getLoadError().isBlank() && manager.getNetworkForInstance(instance.getInstanceId()).isEmpty();
     }
 
     private static boolean canConfigureNetworkMember(Instance instance) {
@@ -7030,11 +7182,13 @@ public final class DesktopServerHost implements ServerScreenHost {
     private boolean canManageNetworkMember(Instance instance) {
         if (!canConfigureNetworkMember(instance)) return false;
         DesktopNetworkManager manager = DesktopNetworkAccess.manager(client);
-        return manager != null && manager.getNetworkForInstance(instance.getInstanceId()).isEmpty();
+        return manager != null && manager.getLoadError().isBlank() && manager.getNetworkForInstance(instance.getInstanceId()).isEmpty();
     }
 
     @Override
     public ActionAvailability networkMemberAvailability(ServerModels.ClientServerView server) {
+        String issue = localNetworkIssue(DesktopNetworkAccess.manager(client));
+        if (!issue.isBlank()) return ActionAvailability.disabled(issue);
         return canManageNetworkMember(resolve(server)) ? ActionAvailability.enabled()
                 : ActionAvailability.disabled("Server Requires Standalone Membership And Atomic Configuration Access");
     }
@@ -7049,7 +7203,8 @@ public final class DesktopServerHost implements ServerScreenHost {
             return false;
         }
         DesktopNetworkManager manager = DesktopNetworkAccess.manager(client);
-        return manager == null ? client.getNetworkManager() == null : manager.getNetworkForInstance(instance.getInstanceId()).isEmpty();
+        return manager == null ? client.getNetworkManager() == null
+                : manager.getLoadError().isBlank() && manager.getNetworkForInstance(instance.getInstanceId()).isEmpty();
     }
 
     @Override

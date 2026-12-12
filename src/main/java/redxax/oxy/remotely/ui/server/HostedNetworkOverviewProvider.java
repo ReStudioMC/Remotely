@@ -241,14 +241,6 @@ public class HostedNetworkOverviewProvider implements NetworkOverviewProvider {
         return source.thenCompose(value -> NetworkOverviewProvider.openResources(client, value.network(), nodeId, admission));
     }
 
-
-    @Override
-    public Async<Void> openResources(Screen current, String networkId, String nodeId, String serverId, String apiKey, BooleanSupplier admission) {
-        OverviewState state = currentState(networkId);
-        Async<OverviewState> source = state != null && state.network() != null && networkId.equals(state.network().networkId()) ? Async.completed(state) : load(networkId);
-        return source.thenCompose(value -> NetworkOverviewProvider.openResources(client, value.network(), nodeId, serverId, apiKey, admission));
-    }
-
     public static List<ServerScreenHost.NetworkView> views(JsonElement response) {
         if (response == null || !response.isJsonArray()) return List.of();
         List<ServerScreenHost.NetworkView> result = new ArrayList<>();
@@ -416,9 +408,11 @@ public class HostedNetworkOverviewProvider implements NetworkOverviewProvider {
 
     @Override
     public Async<NetworkDefinition> save(String networkId, SaveRequest request) {
+        boolean selection = request.sharedDataPolicy().pathSyncs().stream().anyMatch(NetworkPathSync::requiresSelection);
         return observeMutation(networkId, () -> load(networkId).thenCompose(state -> requireCapability(state, "save")
+                .thenCompose(ignored -> selection ? requireCapability(state, "pathSelection") : Async.<Void>completed(null))
                 .thenCompose(ignored -> adapter.request("PUT", "/networks/" + segment(networkId),
-                        withRevision(HostedNetworkJson.save(request), state.network().revision())))), null)
+                        withRevision(HostedNetworkJson.save(request), request.expectedRevision())))), null)
                 .thenCompose(ignored -> load(networkId)).thenApply(OverviewState::network);
     }
 
@@ -642,7 +636,7 @@ public class HostedNetworkOverviewProvider implements NetworkOverviewProvider {
                 for (int index = 2; routes.contains(selected); index++) selected = route + "-" + index;
                 NetworkCommand.Member member = new NetworkCommand.Member(source, selected, NetworkMemberRole.GAMEPLAY, 0, 0, request.installReSync());
                 NetworkCommand.Attach command = new NetworkCommand.Attach(NetworkCommand.CURRENT_SCHEMA_VERSION, UUID.randomUUID().toString(),
-                        networkId, state.network().revision(), member);
+                        networkId, state.network().revision(), member, request.joinRule());
                 return store.admitAttachment(account, command);
             }));
             RemotelyServerApi api = client.getApiClient();
@@ -665,6 +659,29 @@ public class HostedNetworkOverviewProvider implements NetworkOverviewProvider {
     @Override
     public boolean available() {
         return adapter.authenticated();
+    }
+
+    @Override
+    public ServerScreenHost serverHost() {
+        return authorityHost();
+    }
+
+    @Override
+    public Async<Map<String, Object>> serverTargets(List<ServerView> servers) {
+        ServerScreenHost host = authorityHost();
+        if (host == null) return NetworkOverviewProvider.unavailable("Reactor Servers Are Unavailable");
+        BooleanSupplier current = connectionKeyAdmission();
+        return host.restudioServers().thenApply(inventory -> {
+            if (!current.getAsBoolean()) throw new IllegalStateException("Account Changed. Reopen The Network");
+            Map<String, Object> targets = new LinkedHashMap<>();
+            for (ServerView server : servers) {
+                if (!server.managed() || server.serverId().isBlank()) continue;
+                inventory.stream().filter(item -> item != null && !item.isInstalling && !item.isSuspended)
+                        .filter(item -> server.serverId().equals(reactorServerId(item)) || server.serverId().equals(item.uuid))
+                        .findFirst().ifPresent(item -> targets.put(server.id(), item));
+            }
+            return Map.copyOf(targets);
+        });
     }
 
     @Override
@@ -863,7 +880,7 @@ public class HostedNetworkOverviewProvider implements NetworkOverviewProvider {
     private static NetworkPathSync pathSync(JsonObject value) {
         return new NetworkPathSync(HostedNetworkJson.string(value, "id"), HostedNetworkJson.string(value, "name"),
                 HostedNetworkJson.bool(value, "enabled", false), new LinkedHashSet<>(HostedNetworkJson.strings(value, "nodeIds")),
-                new LinkedHashSet<>(HostedNetworkJson.strings(value, "paths")),
+                new LinkedHashSet<>(HostedNetworkJson.strings(value, "paths")), new LinkedHashSet<>(HostedNetworkJson.strings(value, "excluded")),
                 enumValue(HostedNetworkJson.string(value, "conflictPolicy"), NetworkSharedDataPolicy.ConflictPolicy.NETWORK_WINS),
                 HostedNetworkJson.strings(value, "commands"));
     }

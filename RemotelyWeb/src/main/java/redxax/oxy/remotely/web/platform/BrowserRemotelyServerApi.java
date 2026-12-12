@@ -618,6 +618,11 @@ public final class BrowserRemotelyServerApi implements RemotelyServerApi, Hosted
         return current == null ? List.of() : current.instances();
     }
 
+    List<ServerScreenHost.NetworkView> cachedNetworks() {
+        ManagerSnapshot current = managerSnapshot;
+        return current != null && currentManagerSnapshot(current, managerPollGeneration, liveAuthority()) ? current.networks() : null;
+    }
+
     void removeInstanceChangeListener(Object owner, Consumer<ManagerSnapshot> listener) {
         removeManagerListener(managerInstanceListeners, owner, listener);
     }

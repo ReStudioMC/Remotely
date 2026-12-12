@@ -1885,13 +1885,6 @@ public class FlowManager {
         client.getHost().setScreen(screen);
     }
 
-    public boolean resetNetworkReSyncSession(ReSyncFrameTransport transport) {
-        ReSyncFlowClient current = connectionManager.getNetworkClient(transport);
-        if (current == null) return false;
-        connectionManager.cancelNetworkSession(current.getServerId(), transport);
-        return true;
-    }
-
     public Async<Void> openNetworkReSyncStudio(String serverHint, String displayName, ReSyncFrameTransport transport, BooleanSupplier admission) {
         if (closed || transport == null || admission == null || !admission.getAsBoolean()) {
             connectionManager.cancelNetworkSession(null, transport);

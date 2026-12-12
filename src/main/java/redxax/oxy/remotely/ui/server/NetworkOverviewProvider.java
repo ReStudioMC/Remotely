@@ -1,7 +1,6 @@
 package redxax.oxy.remotely.ui.server;
 
 import redxax.oxy.remotely.RemotelyClient;
-import redxax.oxy.remotely.data.flow.ReSyncFrameTransport;
 import redxax.oxy.remotely.network.NetworkDefinition;
 import redxax.oxy.remotely.network.NetworkEditorConnection;
 import redxax.oxy.remotely.network.NetworkMember;
@@ -96,7 +95,7 @@ public interface NetworkOverviewProvider {
         }
     }
 
-    record SaveRequest(String name, List<RoutingGroup> routingGroups, List<SyncRealm> syncRealms,
+    record SaveRequest(long expectedRevision, String name, List<RoutingGroup> routingGroups, List<SyncRealm> syncRealms,
                        Map<String, Boolean> features, NetworkSharedDataPolicy sharedDataPolicy) {
         public SaveRequest {
             name = name == null ? "" : name;
@@ -340,10 +339,6 @@ public interface NetworkOverviewProvider {
         return unavailable(resourcesCapability().reason());
     }
 
-    default Async<Void> openResources(Screen current, String networkId, String nodeId, String serverId, String apiKey, BooleanSupplier admission) {
-        return unavailable(resourcesCapability().reason());
-    }
-
     static NetworkCapability resourcesCapability(RemotelyClient client) {
         NetworkManager<?, ?> manager = client == null ? null : client.getNetworkManager();
         return manager != null && manager.editorAvailable()
@@ -352,10 +347,6 @@ public interface NetworkOverviewProvider {
     }
 
     static Async<Void> openResources(RemotelyClient client, NetworkDefinition network, String nodeId, BooleanSupplier admission) {
-        return openResources(client, network, nodeId, "", "", admission);
-    }
-
-    static Async<Void> openResources(RemotelyClient client, NetworkDefinition network, String nodeId, String serverId, String apiKey, BooleanSupplier admission) {
         NetworkCapability capability = resourcesCapability(client);
         if (!capability.supported()) return unavailable(capability.reason());
         if (network == null || client.getFlowManager() == null) return unavailable("Resource Connections Are Unavailable");
@@ -365,14 +356,24 @@ public interface NetworkOverviewProvider {
         String serverHint = member.isManaged() ? member.instanceId() : member.nodeId();
         return Async.supplyAsync(() -> {
             if (!admission.getAsBoolean()) throw new IllegalStateException("Resource Opening Was Cancelled");
-            ReSyncFrameTransport transport = client.getNetworkManager().editorTransport(network.networkId(), member.nodeId());
-            if (serverId != null && !serverId.isBlank() && client.getFlowManager().resetNetworkReSyncSession(transport)) {
-                transport = client.getNetworkManager().editorTransport(network.networkId(), member.nodeId());
-            }
-            return transport;
-        }).thenCompose(transport -> serverId == null || serverId.isBlank()
-                ? client.getFlowManager().openNetworkReSyncStudio(serverHint, member.routeName(), transport, admission)
-                : client.getFlowManager().openNetworkReSyncStudio(serverId, member.routeName(), apiKey, transport, admission));
+            return client.getNetworkManager().editorTransport(network.networkId(), member.nodeId());
+        }).thenCompose(transport -> client.getFlowManager().openNetworkReSyncStudio(serverHint, member.routeName(), transport, admission));
+    }
+
+    default ServerScreenHost serverHost() {
+        return null;
+    }
+
+    default long inventoryGeneration() {
+        return 0;
+    }
+
+    default Async<Void> prepareResourceInventory(Object target) {
+        return Async.completed(null);
+    }
+
+    default Async<Map<String, Object>> serverTargets(List<ServerView> servers) {
+        return unavailable("Managed Servers Are Unavailable");
     }
 
     default void openServer(Screen current, String serverId) {

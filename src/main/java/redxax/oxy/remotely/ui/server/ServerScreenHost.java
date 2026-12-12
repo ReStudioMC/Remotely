@@ -78,6 +78,7 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.UUID;
 import java.util.function.BiConsumer;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
@@ -448,6 +449,15 @@ public interface ServerScreenHost {
             proxyId = proxyId == null ? "" : proxyId;
         }
     }
+
+    record NetworkSetup(UUID id, String name, List<Member> members) {
+        public record Member(String id, String name, String hostId, boolean proxy) {}
+        public NetworkSetup { members = List.copyOf(members); }
+    }
+
+    default List<NetworkSetup> networkSetups() { return List.of(); }
+
+    default Runnable previewNetworkCreation(NetworkCreationPlan plan) { return () -> {}; }
 
     record NetworkJobView(boolean canResume, boolean canRollback, String status) {
         public NetworkJobView {
@@ -1218,8 +1228,22 @@ public interface ServerScreenHost {
         return List.of();
     }
 
+    default List<NetworkView> localNetworks() {
+        return List.of();
+    }
+
+    default Async<List<NetworkView>> accountNetworks() {
+        return networks();
+    }
+
     default Async<List<NetworkView>> networks() {
         return Async.completed(List.of());
+    }
+
+    default Async<NetworkView> networkForServer(Object target) {
+        String id = detailsTarget(target).id();
+        if (id.isBlank() || collaborationGuest(target) != null) return Async.completed(null);
+        return networks().thenApply(views -> views.stream().filter(view -> view.members().contains(id)).findFirst().orElse(null));
     }
 
     default ActionAvailability networkMemberAvailability(ServerModels.ClientServerView server) {
@@ -1464,16 +1488,34 @@ public interface ServerScreenHost {
                 if (!routes.add(route)) return Async.failed(new IllegalArgumentException("Backend Route Names Must Be Unique"));
             }
         }
-        Map<NetworkCreationPlan.Server, Object> resolved = new LinkedHashMap<>();
-        Async<Void> creation;
-        BooleanSupplier admitted;
+        Async<String> result = Async.pending();
         try {
-            admitted = Objects.requireNonNull(networkCreationAdmission(plan), "Network Creation Ownership Is Required");
+            BooleanSupplier owner = Objects.requireNonNull(networkCreationAdmission(plan), "Network Creation Ownership Is Required");
+            BooleanSupplier admitted = () -> !result.isCancelled() && owner.getAsBoolean();
             if (!admitted.getAsBoolean()) return Async.failed(new Async.Cancellation());
-            creation = Objects.requireNonNull(validateNetworkCreationPlan(plan), "Network validation result is required");
+            validateNetworkCreationPlan(plan).thenCompose(ignored -> {
+                if (!admitted.getAsBoolean()) return Async.<String>failed(new Async.Cancellation());
+                Runnable release = previewNetworkCreation(plan);
+                try {
+                    return createNetworkMembers(plan, proxies.getFirst(), backends, admitted, progress).whenComplete((id, failure) -> release.run());
+                } catch (RuntimeException error) {
+                    release.run();
+                    throw error;
+                }
+            }).whenComplete((id, failure) -> {
+                if (failure == null) result.complete(id);
+                else result.fail(failure);
+            });
         } catch (RuntimeException error) {
-            return Async.failed(error);
+            result.fail(error);
         }
+        return result;
+    }
+
+    private Async<String> createNetworkMembers(NetworkCreationPlan plan, NetworkCreationPlan.Server proxy,
+                                               List<NetworkCreationPlan.Server> backends, BooleanSupplier admitted, Consumer<InstallationProgress> progress) {
+        Map<NetworkCreationPlan.Server, Object> resolved = new LinkedHashMap<>();
+        Async<Void> creation = Async.completed(null);
         for (NetworkCreationPlan.Server server : plan.servers()) {
             if (server.existing()) continue;
             creation = creation.thenCompose(ignored -> {
@@ -1499,13 +1541,13 @@ public interface ServerScreenHost {
         Async<String> transaction = creation.thenCompose(ignored -> {
             if (!admitted.getAsBoolean()) return Async.failed(new Async.Cancellation());
             reportNetworkProgress(progress, "Configuring Network", -1);
-            String proxyId = networkServerId(proxies.getFirst(), resolved);
+            String proxyId = networkServerId(proxy, resolved);
             List<NetworkCreationMember> members = backends.stream().map(server -> new NetworkCreationMember(
                 networkServerId(server, resolved), server.route(), server.role(), server.address(), server.preferredPort(), server.capacity(),
                 server.reSync(), server.management())).toList();
             Consumer<InstallationProgress> publishing = progress == null ? null : step ->
                     reportNetworkProgress(progress, step.message(), step.percent());
-            return createNetwork(plan.name(), proxyId, plan.entryPort(), members, proxies.getFirst().reSync(), plan.firewallVerified(),
+            return createNetwork(plan.name(), proxyId, plan.entryPort(), members, proxy.reSync(), plan.firewallVerified(),
                     plan.reProxyAddress(), plan.requestId().toString(), admitted, publishing)
                 .thenApply(completed -> proxyId);
         });
@@ -2137,6 +2179,10 @@ public interface ServerScreenHost {
     default ServerLiveSettingsProvider controllerLiveSettings(ServerModels.ClientServerView server) { return null; }
 
     default void openNetworkSettings(Screen current, String networkId) {
+        openNetworkSettings(current, networkId, NetworkOverviewScreen.Section.OVERVIEW);
+    }
+
+    default void openNetworkSettings(Screen current, String networkId, NetworkOverviewScreen.Section section) {
         unavailable(Action.NETWORK_SETTINGS);
     }
 

@@ -2,7 +2,10 @@ package redxax.oxy.remotely.ui.server;
 
 import redxax.oxy.remotely.RemotelyClient;
 import redxax.oxy.remotely.network.HostedNetworkPendingStore;
+import redxax.oxy.remotely.network.NetworkDefinition;
+import redxax.oxy.remotely.network.NetworkJobStatus;
 import redxax.oxy.remotely.network.NetworkMemberRole;
+import redxax.oxy.remotely.network.RoutingGroup;
 import redxax.oxy.remotely.network.protocol.NetworkMemberSource;
 import redxax.oxy.remotely.network.protocol.NetworkOperationStatus;
 import restudio.rebase.resource.ResourcePoolModels;
@@ -20,10 +23,14 @@ import restudio.rescreen.ui.rescreen.ReScreen;
 import restudio.rescreen.ui.rescreen.layout.ManagedLayout;
 import restudio.rescreen.ui.settings.Setting;
 import restudio.rescreen.ui.settings.options.ConfigOption;
+import restudio.rescreen.ui.widgets.AnimatedButton;
 import restudio.rescreen.ui.widgets.AnimatedWidget;
 import restudio.rescreen.ui.widgets.DeletionPopup;
 import restudio.rescreen.ui.widgets.IconButton;
 import restudio.rescreen.ui.widgets.MountableButtonWidget;
+import restudio.rescreen.ui.widgets.PopupWidget;
+import restudio.rescreen.ui.widgets.SquareButtonWidget;
+import restudio.rescreen.util.Identifier;
 import restudio.rescreen.util.Notification;
 
 import java.math.BigInteger;
@@ -37,8 +44,10 @@ import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 public final class NetworkMemberScreen extends ReScreen implements DesktopWindowBehaviorProvider {
-    private enum Source { EXISTING, NEW }
-    private record Loaded(NetworkCreationContext context, List<NetworkOverviewProvider.ServerView> servers) { }
+    private enum Source { EXISTING, NEW, EXTERNAL }
+
+    private final NetworkDefinition network;
+    private final boolean allowExternal;
     private final Screen parent;
     private final RemotelyClient remotelyClient;
     private final ServerScreenHost host;
@@ -70,20 +79,31 @@ public final class NetworkMemberScreen extends ReScreen implements DesktopWindow
     private ConfigOption<Source> source;
     private ConfigOption<String> server;
     private ConfigOption<Boolean> reSync;
+    private ConfigOption<String> joinRule;
+    private ConfigOption<String> externalName;
+    private ConfigOption<String> address;
+    private ConfigOption<String> port;
+    private ConfigOption<String> capacity;
+    private ConfigOption<Boolean> ownership;
+    private Setting externalSetting;
+    private boolean pendingChecked;
     private MountableButtonWidget status;
     private IconButton addButton;
-    private IconButton cancelButton;
-    private IconButton retryButton;
-    private IconButton discardButton;
+    private SquareButtonWidget cancelButton;
+    private AnimatedButton retryButton;
+    private AnimatedButton discardButton;
     private Notification additionNotice;
 
-    public NetworkMemberScreen(Screen parent, RemotelyClient client, NetworkOverviewProvider provider, String networkId) {
+    public NetworkMemberScreen(Screen parent, RemotelyClient client, NetworkOverviewProvider provider, String networkId,
+                               NetworkDefinition network, boolean allowExternal) {
         this.parent = parent;
         enableNavigation(parent);
         this.remotelyClient = Objects.requireNonNull(client);
         this.host = client.getHost().serverScreenHost(client);
         this.provider = Objects.requireNonNull(provider);
         this.networkId = networkId;
+        this.network = network;
+        this.allowExternal = allowExternal;
         this.admission = provider.mutationAdmission();
         this.account = host.hostedNetworkAccount();
         this.authenticationSession = host.authenticationSession();
@@ -113,40 +133,99 @@ public final class NetworkMemberScreen extends ReScreen implements DesktopWindow
         content.layout(new ManagedLayout()).columns(1).padding(4).verticalSpacing(6).scrolling(true);
         setActiveContainer(content);
         renderSettings();
-        if (!serversLoaded && pending == null && !loading) load();
+        if (!pendingChecked) load();
     }
 
     private void buildOptions() {
-        source = ConfigOption.<Source>builder("Source").description("Use A Server On This Network's Host Or Create A New One")
-                .bind(() -> Source.EXISTING, value -> {}).defaultValue(Source.EXISTING).options(List.of(Source.EXISTING, Source.NEW))
-                .displayFunction(value -> value == Source.NEW ? "New Server" : "Existing Server")
+        source = ConfigOption.<Source>builder("Source")
+                .bind(() -> Source.EXISTING, null).defaultValue(Source.EXISTING)
+                .options(allowExternal ? List.of(Source.EXISTING, Source.NEW, Source.EXTERNAL) : List.of(Source.EXISTING, Source.NEW))
+                .display(value -> switch (value) {
+                    case EXISTING -> "Existing Server";
+                    case NEW -> "New Server";
+                    case EXTERNAL -> "External Server";
+                }).editor(ConfigOption.Editor.DROPDOWN)
                 .dependsOn(this::editable).resettable(false).build();
         server = ConfigOption.<String>builder("Server").description("Choose An Available Server From The Same Host")
                 .bind(() -> "", value -> {}).defaultValue("").options(List.of(""))
                 .displayFunction(value -> servers.stream().filter(item -> item.id().equals(value)).map(NetworkOverviewProvider.ServerView::name).findFirst().orElse("Choose A Server"))
-                .visibleWhen(() -> source.get() == Source.EXISTING)
+                .visibleWhen(() -> source.get() == Source.EXISTING && !servers.isEmpty())
                 .dependsOn(this::editable).resettable(false).build();
         reSync = ConfigOption.<Boolean>builder("Install ReSync").description("Enable Live Status And Shared Network Features")
-                .bind(() -> true, value -> {}).defaultValue(true).dependsOn(this::editable).resettable(false).build();
+                .bind(() -> true, null).defaultValue(true).visibleWhen(() -> source.get() != Source.EXTERNAL)
+                .dependsOn(this::editable).resettable(false).build();
+        List<String> rules = new ArrayList<>();
+        rules.add("");
+        network.routingGroups().stream().map(RoutingGroup::id).forEach(rules::add);
+        joinRule = ConfigOption.<String>builder("Join Rule").description("Add This Server To A Rule Or Choose Later In Join Rules")
+                .bind(() -> "", null).defaultValue("").options(rules).editor(ConfigOption.Editor.DROPDOWN)
+                .display(id -> network.routingGroups().stream().filter(group -> group.id().equals(id)).map(RoutingGroup::name).findFirst().orElse("Choose Later"))
+                .dependsOn(this::editable).resettable(false).build();
         source.addChangeListener(value -> {
             if (selecting || !current(generation)) return;
+            if (loading) {
+                generation++;
+                loading = false;
+            }
             failure = "";
             if (budget != null) budget.setActive("new", value == Source.NEW);
-            if (value == Source.NEW && draft == null && !loading && context != null) loadDraft();
+            if (value == Source.NEW && draft == null) loadDraft();
+            if (value == Source.EXISTING && !serversLoaded) load();
             renderSettings();
         });
         server.addChangeListener(value -> {
             if (!selecting && current(generation)) renderSettings();
         });
-        sourceSetting = new Setting.Builder("Server Source").addOption(source).addOption(server).addOption(reSync).build();
+        Setting.Builder options = new Setting.Builder(network.name()).addOption(source).addOption(server);
+        if (!network.routingGroups().isEmpty()) options.addOption(joinRule);
+        sourceSetting = options.addOption(reSync).build();
+        if (allowExternal) {
+            externalName = field("Name", "Name Used By The Proxy", "");
+            address = field("Address", "Private Host Or IP Reachable From The Proxy", "");
+            port = field("Port", "Minecraft Server Port", "25565");
+            capacity = field("Player Limit", "Use 0 For No Fixed Limit", "0");
+            ownership = ConfigOption.<Boolean>builder("I Manage This Server")
+                    .description("I Configure Forwarding And Restrict Access To The Proxy")
+                    .bind(() -> false, null).defaultValue(false).resettable(false).dependsOn(this::editable).build();
+            externalSetting = new Setting.Builder("External Server").addOption(externalName).addOption(address)
+                    .addOption(port).addOption(capacity).addOption(ownership).build();
+        }
         status = new MountableButtonWidget.Builder("Loading Servers").description("Loading This Network's Host").build();
-        retryButton = new IconButton.Builder().label("Retry").imagePath("reload.png").onClick(this::retry).size(90, 20).build();
-        discardButton = new IconButton.Builder().label("Discard Request").imagePath("delete.png").onClick(this::discard).size(150, 20).build();
+        retryButton = new AnimatedButton.Builder().label("Retry").onClick(this::retry).size(90, 18).fitContent().build();
+        discardButton = new AnimatedButton.Builder().label("Discard Request").onClick(this::discard).size(150, 18).fitContent().build();
         Setting.Builder request = new Setting.Builder("Server Request");
-        request.addRow("", status).addRow("retry", "", retryButton).addRow("discard", "", discardButton);
+        status.setHeight(30);
+        request.addRow("", status);
+        request.addRow(new PopupWidget.PopupRow.Builder("", retryButton).id("retry").alignRight().build());
+        request.addRow(new PopupWidget.PopupRow.Builder("", discardButton).id("discard").alignRight().build());
         statusSetting = request.build();
-        addButton = new IconButton.Builder().size(18, 18).label("Add Server").imagePath("checkmark.png").autoWidthOnTextChange(true).onClick(this::add).build();
-        cancelButton = new IconButton.Builder().size(18, 18).label("Cancel").imagePath("goback.png").autoWidthOnTextChange(true).onClick(this::close).build();
+        addButton = new IconButton.Builder().size(18, 18).label("Add Server").centered(true).autoWidthOnTextChange(true).onClick(this::add).build();
+        cancelButton = new SquareButtonWidget.Builder().size(18, 18).hint("Cancel").identifier(Identifier.icon("goback.png")).onClick(this::close).build();
+    }
+
+    private ConfigOption<String> field(String label, String hint, String initial) {
+        return ConfigOption.<String>builder(label).description(hint).bind(() -> initial, null).defaultValue(initial)
+                .dependsOn(this::editable).resettable(false).build();
+    }
+
+    private NetworkOverviewProvider.ExternalAttachRequest externalRequest() {
+        if (!allowExternal || !ownership.get()) throw new IllegalArgumentException("Confirm That You Manage And Protect This Server");
+        String name = externalName.get().trim();
+        String host = address.get().trim();
+        if (name.isBlank()) throw new IllegalArgumentException("Enter A Server Name");
+        if (host.isBlank() || host.chars().anyMatch(Character::isWhitespace)) throw new IllegalArgumentException("Enter A Server Address");
+        int selectedPort = number(port.get(), "Port", 1, 65535);
+        int limit = number(capacity.get(), "Player Limit", 0, Integer.MAX_VALUE);
+        return new NetworkOverviewProvider.ExternalAttachRequest(name, host, selectedPort, limit, joinRule.get());
+    }
+
+    private static int number(String value, String name, int min, int max) {
+        try {
+            int number = Integer.parseInt(value.trim());
+            if (number >= min && number <= max) return number;
+        } catch (NumberFormatException ignored) {
+        }
+        throw new IllegalArgumentException(name + " Must Be Between " + min + " And " + max);
     }
 
     private boolean current(long request) {
@@ -160,8 +239,7 @@ public final class NetworkMemberScreen extends ReScreen implements DesktopWindow
     }
 
     private boolean inputBlocked() {
-        return loading || !current(generation) || pending == null && createdServer == null && draft != null
-                && source.get() == Source.NEW && !draft.ready() && draft.failure().isBlank();
+        return !current(generation);
     }
 
     private void requireCurrent(long request) {
@@ -184,9 +262,9 @@ public final class NetworkMemberScreen extends ReScreen implements DesktopWindow
     private void retry() {
         if (!editable()) return;
         failure = "";
-        if (!serversLoaded) load();
-        else if (source.get() == Source.NEW && draft == null) loadDraft();
-        else if (source.get() == Source.NEW && !draft.failure().isBlank()) draft.reload(host);
+        if (!pendingChecked || source.get() == Source.EXISTING) load();
+        else if (draft == null) loadDraft();
+        else if (!draft.failure().isBlank()) draft.reload(host);
         renderSettings();
     }
 
@@ -195,24 +273,22 @@ public final class NetworkMemberScreen extends ReScreen implements DesktopWindow
         loading = true;
         failure = "";
         long request = ++generation;
-        status.setMessage("Loading Servers");
-        status.setDescription("Loading This Network's Host");
+        status.setName("Loading Servers");
+        status.setDescription("Checking Available Servers");
         renderSettings();
-        Async<Loaded> setup;
+        Async<List<NetworkOverviewProvider.ServerView>> setup;
         try {
-            if (provider.reactorNetwork()) {
-                context = new NetworkCreationContext(true, null);
+            if (provider.reactorNetwork() && !pendingChecked) {
                 pending = host.hostedNetworkPendingStore().attachment(account, networkId);
-                if (pending != null) {
-                    loading = false;
-                    renderSettings();
-                    return;
-                }
             }
-            setup = provider.serverCreationContext(networkId).thenCompose(value -> {
-                requireCurrent(request);
-                return provider.availableServers(networkId).thenApply(available -> new Loaded(value, available));
-            });
+            pendingChecked = true;
+            if (pending != null) {
+                loading = false;
+                renderSettings();
+                return;
+            }
+            renderSettings();
+            setup = provider.availableServers(networkId);
         } catch (Throwable error) {
             setup = Async.failed(error);
         }
@@ -221,11 +297,10 @@ public final class NetworkMemberScreen extends ReScreen implements DesktopWindow
             loading = false;
             if (error != null) {
                 failure = message(error);
-                status.setMessage("Servers Unavailable");
+                status.setName("Servers Unavailable");
                 status.setDescription(failure);
             } else {
-                context = loaded.context();
-                servers = List.copyOf(loaded.servers());
+                servers = List.copyOf(loaded);
                 serversLoaded = true;
                 selecting = true;
                 try {
@@ -237,21 +312,42 @@ public final class NetworkMemberScreen extends ReScreen implements DesktopWindow
                 } finally {
                     selecting = false;
                 }
-                status.setMessage(context.reactor() ? "Reactor" : context.host() == null ? "Local" : context.host().name());
-                status.setDescription(servers.isEmpty() ? "Create A Server Using This Network's Host" : "Only Servers Available For This Network Are Listed");
-                if (source.get() == Source.NEW && draft == null && pending == null) loadDraft();
+                if (source.get() == Source.NEW && draft == null) loadDraft();
             }
             renderSettings();
         }));
     }
 
     private void loadDraft() {
-        if (loading || draft != null || context == null || pending != null || !current(generation)) return;
+        if (loading || draft != null || pending != null || !current(generation)) return;
         loading = true;
         failure = "";
         long request = ++generation;
-        status.setMessage("Preparing Server");
+        status.setName("Preparing Server");
         status.setDescription("Loading Server Configuration");
+        renderSettings();
+        Async<NetworkCreationContext> lookup;
+        try {
+            lookup = context == null ? provider.serverCreationContext(networkId) : Async.completed(context);
+        } catch (RuntimeException error) {
+            lookup = Async.failed(error);
+        }
+        lookup.whenComplete((value, error) -> ScreenManager.getInstance().execute(() -> {
+            if (!current(request)) return;
+            if (error != null) {
+                loading = false;
+                failure = message(error);
+                status.setName("Server Host Unavailable");
+                status.setDescription(failure);
+                renderSettings();
+                return;
+            }
+            context = value;
+            prepareDraft(request);
+        }));
+    }
+
+    private void prepareDraft(long request) {
         Async<ServerConfigurationDraft> setup;
         try {
             if (context.reactor()) {
@@ -285,7 +381,7 @@ public final class NetworkMemberScreen extends ReScreen implements DesktopWindow
             loading = false;
             if (error != null) {
                 failure = message(error);
-                status.setMessage("Configuration Unavailable");
+                status.setName("Configuration Unavailable");
                 status.setDescription(failure);
             } else {
                 draft = value;
@@ -307,8 +403,6 @@ public final class NetworkMemberScreen extends ReScreen implements DesktopWindow
                         if (current(generation)) renderSettings();
                     });
                 }
-                status.setMessage(context.reactor() ? "Reactor" : context.host() == null ? "Local" : context.host().name());
-                status.setDescription("The Server Will Be Added To This Network");
             }
             renderSettings();
         }));
@@ -321,7 +415,7 @@ public final class NetworkMemberScreen extends ReScreen implements DesktopWindow
             requireCurrent(request);
             values.addAll(result.items());
             if (!result.hasMore()) return Async.completed(List.copyOf(values));
-            if (result.items().isEmpty() || page >= 99) return Async.failed(new IllegalStateException("Reactor Resources Could Not Be Loaded"));
+            if (result.items().isEmpty() || result.page() != page) return Async.failed(new IllegalStateException("Reactor Resources Could Not Be Loaded"));
             return pools(request, page + 1, values);
         });
     }
@@ -336,33 +430,48 @@ public final class NetworkMemberScreen extends ReScreen implements DesktopWindow
     private void renderSettings() {
         if (content == null || closed) return;
         boolean editable = editable();
-        sourceSetting.setVisible(pending == null && createdServer == null);
+        boolean setup = pendingChecked && pending == null && createdServer == null && !ownerChanged;
+        sourceSetting.setVisible(setup);
         sourceSetting.refreshState();
         sourceSetting.setActive(editable);
         if (ownerChanged) {
-            status.setMessage("Account Changed");
+            status.setName("Account Changed");
             status.setDescription("Reopen The Network Using The Current Account");
         } else if (pending != null) {
-            status.setMessage(pending.terminal() == null ? "Saved Server Request" : "Server Request Needs Review");
+            status.setName(pending.terminal() == null ? "Saved Server Request" : "Server Request Needs Review");
             status.setDescription(pending.terminal() == null ? "Resume To Check And Finish The Original Request"
                     : "Review The Network's Activity. Created Servers Are Kept Until You Choose What To Do Next");
         } else if (createdServer != null) {
-            status.setMessage("Server Created");
+            status.setName("Server Created");
             status.setDescription(failure.isBlank() ? "Retry Attachment To Add This Server To The Network"
                     : "The Created Server Is Kept. " + failure);
         } else if (source.get() == Source.NEW && draft != null && failure.isBlank()) {
-            status.setMessage(draft.ready() ? "New Server" : draft.failure().isBlank() ? "Preparing Server" : "Configuration Unavailable");
+            status.setName(draft.ready() ? "New Server" : draft.failure().isBlank() ? "Preparing Server" : "Configuration Unavailable");
             status.setDescription(draft.ready() ? "The Server Will Be Added To This Network"
                     : draft.failure().isBlank() ? "Loading Server Configuration" : draft.failure());
         }
-        boolean retry = !serversLoaded || source.get() == Source.NEW && (draft == null || !draft.failure().isBlank());
+        boolean newServer = source.get() == Source.NEW;
+        boolean noExisting = source.get() == Source.EXISTING && serversLoaded && servers.isEmpty();
+        if (setup && noExisting && !loading && failure.isBlank()) {
+            status.setName("No Available Servers");
+            status.setDescription(allowExternal ? "Choose New Server Or External Server" : "Choose New Server");
+        }
+        boolean retry = !pendingChecked || source.get() == Source.EXISTING && (!serversLoaded || noExisting)
+                || newServer && (draft == null || !draft.failure().isBlank());
+        statusSetting.setVisible(!setup || loading || !failure.isBlank() || noExisting || newServer && (draft == null || !draft.ready()));
         retryButton.setActive(editable && retry);
         statusSetting.setRowVisibility("retry", !loading && pending == null && createdServer == null && retry);
         discardButton.setActive(!adding && !loading && pending != null && current(generation));
         statusSetting.setRowVisibility("discard", pending != null);
         List<AnimatedWidget> widgets = new ArrayList<>(List.of(sourceSetting, statusSetting));
+        if (externalSetting != null) {
+            externalSetting.setVisible(setup && source.get() == Source.EXTERNAL);
+            externalSetting.refreshState();
+            externalSetting.fitContentHeight();
+            widgets.add(externalSetting);
+        }
         if (draft != null) {
-            boolean visible = source.get() == Source.NEW && pending == null && createdServer == null;
+            boolean visible = setup && newServer;
             List<Setting> settings = new ArrayList<>(draft.sections());
             settings.addAll(draft.resourceSettings());
             if (resourcesSetting != null) settings.addFirst(resourcesSetting);
@@ -378,15 +487,23 @@ public final class NetworkMemberScreen extends ReScreen implements DesktopWindow
         if (!content.getWidgets().equals(widgets)) content.replaceWidgets(widgets, true);
         addButton.setMessage(pending != null ? pending.terminal() == null ? "Resume Request" : "Review Outcome"
                 : createdServer != null ? "Retry Attachment" : "Add Server");
-        addButton.setActive(!adding && !loading && current(generation) && context != null && (pending != null || createdServer != null
-                || serversLoaded && (source.get() == Source.EXISTING && !server.get().isBlank()
-                    || source.get() == Source.NEW && draft != null && draft.ready() && (budget == null || budget.possible()))));
+        addButton.setActive(canAdd());
         cancelButton.setActive(!adding);
         content.updateWidgetPositions();
     }
 
+    private boolean canAdd() {
+        if (adding || loading || !pendingChecked || !current(generation)) return false;
+        if (pending != null || createdServer != null) return true;
+        return switch (source.get()) {
+            case EXISTING -> serversLoaded && !server.get().isBlank();
+            case NEW -> draft != null && draft.ready() && (budget == null || budget.possible());
+            case EXTERNAL -> allowExternal;
+        };
+    }
+
     private void add() {
-        if (adding || loading || context == null || !current(generation)) return;
+        if (!canAdd()) return;
         if (pending != null && pending.terminal() != null) {
             close();
             return;
@@ -403,15 +520,22 @@ public final class NetworkMemberScreen extends ReScreen implements DesktopWindow
         Async<Void> operation;
         try {
             if (pending != null) operation = provider.addServer(networkId, null, progress);
-            else if (source.get() == Source.EXISTING) {
+            else if (source.get() == Source.EXTERNAL) {
+                operation = provider.attachExternal(networkId, externalRequest()).thenApply(job -> {
+                    if (job == null || job.status() != NetworkJobStatus.SUCCEEDED) {
+                        throw new IllegalStateException(job == null ? "External Server Was Not Added" : job.message());
+                    }
+                    return null;
+                });
+            } else if (source.get() == Source.EXISTING) {
                 NetworkOverviewProvider.ServerView selected = servers.stream().filter(value -> value.id().equals(server.get())).findFirst()
                         .orElseThrow(() -> new IllegalStateException("Choose An Available Server"));
-                operation = provider.addServer(networkId, new NetworkOverviewProvider.AttachRequest(selected.serverId(), "", reSync.get(), null, selected.name()), progress);
+                operation = provider.addServer(networkId, new NetworkOverviewProvider.AttachRequest(selected.serverId(), joinRule.get(), reSync.get(), null, selected.name()), progress);
             } else if (context.reactor()) {
                 draft.apply();
                 NetworkMemberSource.Draft selected = draft.hostedSource(creation);
                 requireDraft(selected);
-                operation = provider.addServer(networkId, new NetworkOverviewProvider.AttachRequest("", "", reSync.get(), selected, draft.target().name()),
+                operation = provider.addServer(networkId, new NetworkOverviewProvider.AttachRequest("", joinRule.get(), reSync.get(), selected, draft.target().name()),
                         progress);
             } else {
                 if (createdServer == null) {
@@ -437,7 +561,7 @@ public final class NetworkMemberScreen extends ReScreen implements DesktopWindow
                 }).thenCompose(ignored -> {
                     requireCurrent(request);
                     return provider.addServer(networkId,
-                            new NetworkOverviewProvider.AttachRequest(host.configurationTarget(createdServer).id(), "", reSync.get()), progress);
+                            new NetworkOverviewProvider.AttachRequest(host.configurationTarget(createdServer).id(), joinRule.get(), reSync.get()), progress);
                 });
             }
         } catch (Throwable error) {
@@ -454,14 +578,14 @@ public final class NetworkMemberScreen extends ReScreen implements DesktopWindow
             } else {
                 failure = message(error);
                 notice.update().message("Server Addition Failed").description(failure).cause(error).type(Notification.Type.ERROR).loading(false).autoSlideOut(true).commit();
-                status.setMessage("Server Addition Failed");
+                status.setName("Server Addition Failed");
                 status.setDescription(failure);
-                if (context.reactor()) {
+                if (provider.reactorNetwork() && source.get() != Source.EXTERNAL) {
                     try {
                         pending = host.hostedNetworkPendingStore().attachment(account, networkId);
                     } catch (RuntimeException savedError) {
-                        loading = true;
-                        status.setDescription("Reopen The Network To Check The Saved Server Request");
+                        pendingChecked = false;
+                        status.setDescription("Check The Saved Server Request Before Retrying");
                     }
                 }
                 renderSettings();
@@ -491,7 +615,7 @@ public final class NetworkMemberScreen extends ReScreen implements DesktopWindow
                         return;
                     }
                     popup.hide();
-                    ScreenManager.getInstance().replaceScreen(this, new NetworkMemberScreen(parent, remotelyClient, provider, networkId));
+                    ScreenManager.getInstance().replaceScreen(this, new NetworkMemberScreen(parent, remotelyClient, provider, networkId, network, allowExternal));
                 }));
     }
 
