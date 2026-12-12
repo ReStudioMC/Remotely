@@ -118,12 +118,20 @@ func controllerUpdateAction(mode, digest, observation string, expires int64, cli
 		}
 		return nil, runControllerUpdate(root, update)
 	}
-	if update != nil && !update.closed() {
+	resume := update != nil && !update.closed()
+	if resume && update.Observation != observation && update.Version == 2 && !update.Rollback {
+		prior, err := readControllerLegacyRetirement(root)
+		if err != nil {
+			return nil, err
+		}
+		resume = prior != nil && prior.Original.OperationID == update.Original.OperationID
+	}
+	if resume {
 		if update.Manifest != digest {
 			return nil, errors.New("Finish The Previous SSH Controller Update Before Installing Another Build")
 		}
 	} else if observation == "" {
-		return controllerUpdateStatus(update, digest), nil
+		return controllerUpdateStatus(nil, digest), nil
 	} else {
 		previous := update
 		update, err = admitControllerUpdate(root, digest, observation, expires, client)
@@ -672,10 +680,7 @@ func awaitControllerUpdateReady(update *controllerUpdate, digest, build, launchI
 		if info.Ready == "READY" {
 			return nil
 		}
-		if allowRecovery && info.Ready == "RECOVERY" && info.supportsNativeRecovery() &&
-			(strings.HasPrefix(info.Detail, "Original Native Execution Requires Recovery") ||
-				strings.HasPrefix(info.Detail, "Original Native Execution Start Requires Recovery")) &&
-			time.Since(started) >= 3*time.Second {
+		if allowRecovery && info.supportsNativeRecovery() && info.nativeRecoveryState() == "RECOVERY" && time.Since(started) >= 3*time.Second {
 			return nil
 		}
 		if time.Now().After(deadline) {

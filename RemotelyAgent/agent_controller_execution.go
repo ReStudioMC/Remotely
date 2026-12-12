@@ -26,6 +26,17 @@ const executionReleased = "RELEASED"
 const executionTerminal = "TERMINAL"
 const executionRejectedLimit = 256
 
+type executionFailure struct{ code, detail string }
+
+func (failure executionFailure) Error() string { return failure.detail }
+
+var (
+	executionGenerationUnavailable = executionFailure{"GENERATION_UNAVAILABLE", "Original Execution Generation Is Unavailable"}
+	executionInvalidAction         = executionFailure{"INVALID_ACTION", "Execution Action Is Invalid"}
+	executionHostClosing           = executionFailure{"HOST_CLOSING", "Execution Host Is Closing"}
+	executionObserverBusy          = executionFailure{"OBSERVER_BUSY", "Execution Observer Is Already Waiting"}
+)
+
 type executionRequest struct {
 	Action      string         `json:"action"`
 	Host        string         `json:"host,omitempty"`
@@ -70,6 +81,7 @@ type executionReply struct {
 	Grant            string            `json:"grant,omitempty"`
 	Bootstrap        string            `json:"bootstrap,omitempty"`
 	Error            string            `json:"error,omitempty"`
+	ErrorCode        string            `json:"errorCode,omitempty"`
 	Rejected         bool              `json:"rejected,omitempty"`
 	Process          *executionStatus  `json:"process,omitempty"`
 	Processes        []executionStatus `json:"processes,omitempty"`
@@ -80,6 +92,15 @@ type executionReply struct {
 	Gap              bool              `json:"gap,omitempty"`
 	Data             []byte            `json:"data,omitempty"`
 	Revision         uint64            `json:"revision"`
+}
+
+func (reply executionReply) failed(err error) executionReply {
+	reply.Error = err.Error()
+	reply.ErrorCode = "OTHER"
+	if failure, ok := err.(executionFailure); ok {
+		reply.ErrorCode = failure.code
+	}
+	return reply
 }
 
 type executionRejection struct {
@@ -158,7 +179,7 @@ func (host *executionHost) handle(pid int, request executionRequest) (reply exec
 		grant, floors, err := host.admit(pid)
 		reply := executionReply{Host: host.id, Grant: grant, Bootstrap: host.bootstrap, GenerationFloors: floors, Revision: host.revision.Load()}
 		if err != nil {
-			reply.Error = err.Error()
+			return reply.failed(err)
 		}
 		return reply
 	}
@@ -169,11 +190,10 @@ func (host *executionHost) handle(pid int, request executionRequest) (reply exec
 	defer host.mu.Unlock()
 	reply = executionReply{Host: host.id, Revision: host.revision.Load()}
 	fail := func(err string) executionReply {
-		reply.Error = err
-		return reply
+		return reply.failed(errors.New(err))
 	}
 	if err := host.requireGrant(pid, request); err != nil {
-		return fail(err.Error())
+		return reply.failed(err)
 	}
 	if request.Action != "status" && request.Action != "read" && request.Action != "list" {
 		if err := host.owner.watch.current(); err != nil {
@@ -229,7 +249,7 @@ func (host *executionHost) handle(pid int, request executionRequest) (reply exec
 		}
 		for _, original := range host.forgot {
 			if original.OperationID == request.OperationID {
-				return fail("Original Execution Generation Is Unavailable")
+				return reply.failed(executionGenerationUnavailable)
 			}
 		}
 		host.recordRejection(request, "Original Execution Generation Was Never Admitted")
@@ -299,7 +319,7 @@ func (host *executionHost) handle(pid int, request executionRequest) (reply exec
 	}
 	if process == nil || process.status.Generation != request.Generation {
 		if request.Action == "start" {
-			return rejectStart("Original Execution Generation Is Unavailable")
+			return rejectStart(executionGenerationUnavailable.Error())
 		}
 		if request.Action == "status" {
 			if rejected, ok := host.rejected[request.OperationID]; ok && rejected.ProcessID == request.ProcessID && rejected.Generation == request.Generation {
@@ -307,7 +327,7 @@ func (host *executionHost) handle(pid int, request executionRequest) (reply exec
 				return fail(rejected.Reason)
 			}
 		}
-		return fail("Original Execution Generation Is Unavailable")
+		return reply.failed(executionGenerationUnavailable)
 	}
 	process.mu.Lock()
 	defer process.mu.Unlock()
@@ -357,7 +377,7 @@ func (host *executionHost) handle(pid int, request executionRequest) (reply exec
 			host.emptySince = time.Now()
 		}
 	default:
-		return fail("Execution Action Is Invalid")
+		return reply.failed(executionInvalidAction)
 	}
 	status := process.status
 	reply.Process = &status
@@ -367,7 +387,7 @@ func (host *executionHost) handle(pid int, request executionRequest) (reply exec
 
 func (host *executionHost) requireGrant(pid int, request executionRequest) error {
 	if host.closing || host.parking {
-		return errors.New("Execution Host Is Closing")
+		return executionHostClosing
 	}
 	if host.owner == nil || request.Host != host.id || request.Grant != host.grant || host.owner.watch.identity().PID != int64(pid) {
 		return errors.New("Execution Grant Is Not Current")
@@ -397,11 +417,11 @@ func (host *executionHost) observeUntil(pid int, request executionRequest, disco
 	host.mu.Lock()
 	reply := executionReply{Host: host.id, Revision: host.revision.Load()}
 	if err := host.requireGrant(pid, request); err != nil {
-		reply.Error = err.Error()
+		reply = reply.failed(err)
 	} else if request.After > reply.Revision {
-		reply.Error = "Execution Revision Is Invalid"
+		reply = reply.failed(errors.New("Execution Revision Is Invalid"))
 	} else if request.After == reply.Revision && host.observing {
-		reply.Error = "Execution Observer Is Already Waiting"
+		reply = reply.failed(executionObserverBusy)
 	} else if request.After == reply.Revision {
 		host.observing = true
 		host.mu.Unlock()
@@ -420,7 +440,7 @@ func (host *executionHost) observeUntil(pid int, request executionRequest, disco
 		host.observing = false
 		reply.Revision = host.revision.Load()
 		if err := host.requireGrant(pid, request); err != nil {
-			reply.Error = err.Error()
+			reply = reply.failed(err)
 		}
 	}
 	host.mu.Unlock()
@@ -541,7 +561,7 @@ func (host *executionHost) admit(pid int) (string, map[string]uint64, error) {
 	host.mu.Lock()
 	defer host.mu.Unlock()
 	if host.closing || host.parking {
-		return "", nil, errors.New("Execution Host Is Closing")
+		return "", nil, executionHostClosing
 	}
 	if err := claimed.watch.current(); err != nil {
 		return "", nil, err

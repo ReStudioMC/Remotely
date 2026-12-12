@@ -100,12 +100,26 @@ func (info *controllerRemoteInfo) supportsNativeRecovery() bool {
 }
 
 func (info *controllerRemoteInfo) legacyNativeRecovery() bool {
-	if info == nil || info.Ready != "RECOVERY" || info.supportsNativeRecovery() {
-		return false
+	return !info.supportsNativeRecovery() && info.nativeRecoveryState() != ""
+}
+
+func (info *controllerRemoteInfo) nativeRecoveryState() string {
+	if info == nil || info.Ready != "RECOVERY" {
+		return ""
 	}
-	return strings.HasPrefix(info.Detail, "Original Native Execution Requires Recovery") ||
-		strings.HasPrefix(info.Detail, "Original Native Execution Start Requires Recovery") ||
-		info.Detail == "Original Native Execution Is Being Recovered"
+	for _, capability := range info.Capabilities {
+		if capability.ID == "native-execution-recovery-v1" && capability.Ready != "READY" && capability.Ready != "" {
+			return capability.Ready
+		}
+	}
+	if strings.HasPrefix(info.Detail, "Original Native Execution Requires Recovery") ||
+		strings.HasPrefix(info.Detail, "Original Native Execution Start Requires Recovery") {
+		return "RECOVERY"
+	}
+	if info.Detail == "Original Native Execution Is Being Recovered" {
+		return "STARTING"
+	}
+	return ""
 }
 
 func cmdControllerLaunch(args []string) {

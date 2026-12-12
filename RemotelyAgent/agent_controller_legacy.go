@@ -648,7 +648,8 @@ func controllerLegacyRequest(ctx context.Context, discovery *controllerLegacyDis
 		}
 		detail, _ := io.ReadAll(io.LimitReader(response.Body, 4096))
 		if json.Unmarshal(detail, &refusal) == nil && refusal.Error != "" && len(refusal.Error) <= 512 && !strings.ContainsAny(refusal.Error, "\r\n") {
-			return &controllerLegacyRefusal{Detail: "Original Legacy Owner Refused The Request: " + refusal.Error, Status: response.StatusCode, Reason: refusal.Error}
+			return &controllerLegacyRefusal{Detail: "Original Legacy Owner Refused The Request: " + refusal.Error, Status: response.StatusCode,
+				NativeRecovery: path == "/drain" && refusal.Error == "Update Is Pending. Original Native Execution Requires Recovery"}
 		}
 		return &controllerLegacyRefusal{Detail: "Original Legacy Owner Refused The Request", Status: response.StatusCode}
 	}
@@ -671,9 +672,9 @@ type controllerLegacyPending struct{ Detail string }
 func (pending *controllerLegacyPending) Error() string { return pending.Detail }
 
 type controllerLegacyRefusal struct {
-	Detail string
-	Status int
-	Reason string
+	Detail         string
+	Status         int
+	NativeRecovery bool
 }
 
 func (refusal *controllerLegacyRefusal) Error() string { return refusal.Detail }
@@ -848,8 +849,7 @@ func retireControllerLegacy(root, helperDigest string, account *controllerAccoun
 						if err := watch.current(); err != nil {
 							return err
 						}
-						if refusal.Reason == "Update Is Pending. Original Native Execution Requires Recovery" ||
-							refusal.Detail == "Update Is Pending. Original Native Execution Requires Recovery" {
+						if refusal.NativeRecovery {
 							if handled, handleErr := retireStuckLegacyNativeRecovery(ctx, root, helperDigest, approved, discovery, features, watch, originalLock, handoff, live); handled || handleErr != nil {
 								if handleErr != nil {
 									return handleErr
