@@ -12192,11 +12192,7 @@ public class FlowManager {
                 pool.add("entries", entries);
                 pools.add(pool);
                 resource.add("pools", pools);
-                JsonObject hooks = new JsonObject();
-                hooks.addProperty("beforeRollFlow", "");
-                hooks.addProperty("afterRollFlow", "");
-                hooks.addProperty("deniedRollFlow", "");
-                resource.add("hooks", hooks);
+                resource.add("hooks", new JsonObject());
             }
             case VARIABLE_DEFINITION -> {
                 resource.addProperty("description", "");
