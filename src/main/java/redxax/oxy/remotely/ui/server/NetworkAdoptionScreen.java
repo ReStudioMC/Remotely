@@ -17,9 +17,12 @@ import restudio.rescreen.ui.rescreen.Container;
 import restudio.rescreen.ui.rescreen.ReScreen;
 import restudio.rescreen.ui.rescreen.layout.ManagedLayout;
 import restudio.rescreen.ui.settings.Setting;
-import restudio.rescreen.ui.widgets.IconButton;
+import restudio.rescreen.ui.widgets.AnimatedButton;
+import restudio.rescreen.ui.widgets.SquareButtonWidget;
 import restudio.rescreen.ui.widgets.MountableButtonWidget;
+import restudio.rescreen.ui.widgets.PopupWidget;
 import restudio.rescreen.ui.widgets.TextInputWidget;
+import restudio.rescreen.util.Identifier;
 import restudio.rescreen.util.Notification;
 
 import java.util.List;
@@ -34,8 +37,8 @@ public class NetworkAdoptionScreen extends ReScreen implements DesktopWindowBeha
     private final NetworkAdoptionReport report;
     private String name;
     private TextInputWidget nameInput;
-    private IconButton importButton;
-    private IconButton scanButton;
+    private AnimatedButton importButton;
+    private SquareButtonWidget scanButton;
     private NetworkRouteMappingFlow routeMappingFlow;
     private boolean busy;
     private boolean closed;
@@ -74,15 +77,13 @@ public class NetworkAdoptionScreen extends ReScreen implements DesktopWindowBeha
         super.init();
         closed = false;
         routeMappingFlow = new NetworkRouteMappingFlow(this, remotelyClient, screen -> ScreenManager.getInstance().replaceScreen(this, screen));
-        importButton = new IconButton.Builder().label("Import Network").imagePath("checkmark.png").size(110, 20)
-            .autoWidthOnTextChange(true).onClick(this::adopt).build();
-        scanButton = new IconButton.Builder().label("Scan Again").imagePath("reload.png").size(90, 20)
-            .autoWidthOnTextChange(true).onClick(this::scan).build();
+        importButton = new AnimatedButton.Builder().label("Import Network").size(110, 18).fitContent().onClick(this::adopt).build();
+        scanButton = new SquareButtonWidget.Builder().hint("Scan Again").identifier(Identifier.icon("reload.png")).size(18, 18).onClick(this::scan).build();
         header().addLeft(scanButton).addRight(importButton).build();
         tabs().setVisible(false);
         Container content = createContainer("network_import", 6, 36, width - 12, Math.max(1, height - 42))
             .columns(1).padding(4).verticalSpacing(2).layout(new ManagedLayout()).scrolling(true).backgroundDrawing(true);
-        nameInput = new TextInputWidget.Builder().text(name).placeholder("Network Name").size(180, 20).build();
+        nameInput = new TextInputWidget.Builder().text(name).placeholder("Network Name").size(180, 18).build();
         nameInput.setOnChange(this::refreshActions);
         Setting.Builder overview = new Setting.Builder("Network");
         overview.addRow("", new MountableButtonWidget.Builder("Network Name").description("Choose A Name For This Network")
@@ -118,10 +119,9 @@ public class NetworkAdoptionScreen extends ReScreen implements DesktopWindowBeha
         Setting.Builder routes = new Setting.Builder("Backend Servers");
         if (report.routes().isEmpty()) {
             routes.addRow("", row("No Backend Routes Found", "This Proxy Has No Existing Backend Routes To Import", "server.png"));
-            routes.addRow("", new MountableButtonWidget.Builder("Set Up A New Network")
-                .description("Use This Proxy And Add Backend Servers")
-                .iconPath("add.png").addWidget(new IconButton.Builder().label("Set Up Network").size(110, 20)
-                    .autoWidthOnTextChange(true).onClick(this::createNetwork).build()).build());
+            AnimatedButton create = new AnimatedButton.Builder().label("Set Up Network").hint("Use This Proxy And Add Backend Servers")
+                    .size(110, 18).fitContent().onClick(this::createNetwork).build();
+            routes.addRow(new PopupWidget.PopupRow.Builder("", create).contentWidth().build());
         } else {
             for (NetworkAdoptionRoute route : report.routes()) {
                 boolean external = route.management() == NetworkMemberManagement.EXTERNAL;
@@ -129,7 +129,7 @@ public class NetworkAdoptionScreen extends ReScreen implements DesktopWindowBeha
                 routes.addRow("", new MountableButtonWidget.Builder(route.routeName()).hiddenText(status)
                     .description(route.address() + ":" + route.port() + " • " + route.finding())
                     .iconPath(route.matched() ? "server.png" : "report.png")
-                    .addWidget(new IconButton.Builder().label(route.matched() ? "Change" : "Resolve").size(70, 20)
+                    .addWidget(new AnimatedButton.Builder().label(route.matched() ? "Change" : "Resolve").size(70, 18).fitContent()
                         .onClick(() -> openRouteMapping(route)).build()).build());
             }
             routes.addRow("", row(report.canAdopt() ? "Ready To Import" : "Resolve Routes Before Importing",
@@ -162,7 +162,7 @@ public class NetworkAdoptionScreen extends ReScreen implements DesktopWindowBeha
         List<Instance> instances = Rebase.get().getInstanceManager().getAllInstances();
         routeMappingFlow.openMapping(new NetworkRouteMappingFlow.RouteMapping(report, route, instances, proxy,
             () -> nameInput.getText(), (updated, requestedName) -> new NetworkAdoptionScreen(parent, remotelyClient, proxy, updated, requestedName),
-            instance -> instance.getName() + " • " + instance.getInstanceId(), 100, true));
+            instance -> instance.getName() + " • " + instance.getInstanceId(), true));
     }
 
     private void createNetwork() {

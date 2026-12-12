@@ -23,11 +23,13 @@ import restudio.rescreen.ui.rescreen.TabsManager;
 import restudio.rescreen.ui.rescreen.layout.ManagedLayout;
 import restudio.rescreen.ui.settings.Setting;
 import restudio.rescreen.ui.settings.options.ConfigOption;
+import restudio.rescreen.ui.widgets.AnimatedButton;
 import restudio.rescreen.ui.widgets.AnimatedWidget;
 import restudio.rescreen.ui.widgets.DeletionPopup;
 import restudio.rescreen.ui.widgets.IconButton;
 import restudio.rescreen.ui.widgets.MountableButtonWidget;
 import restudio.rescreen.ui.widgets.PopupWidget;
+import restudio.rescreen.ui.widgets.SquareButtonWidget;
 import restudio.rescreen.util.Identifier;
 import restudio.rescreen.util.Notification;
 
@@ -43,6 +45,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.Consumer;
+import java.util.stream.Collectors;
 
 public class NetworkCreationScreen extends ReScreen implements DesktopWindowBehaviorProvider {
     private static final ServerScreenHost.HostView LOCAL_HOST = new ServerScreenHost.HostView("", "This Computer", "LOCAL", "", 0, true, false);
@@ -83,14 +86,15 @@ public class NetworkCreationScreen extends ReScreen implements DesktopWindowBeha
     private Setting reviewSetting;
     private Setting recoverySetting;
     private MountableButtonWidget capacityStatus;
-    private MountableButtonWidget reviewStatus;
     private MountableButtonWidget recoveryStatus;
-    private IconButton poolRetry;
-    private IconButton acknowledgeButton;
-    private IconButton discardButton;
+    private AnimatedButton poolRetry;
+    private PopupWidget.PopupRow addServerRow;
+    private AnimatedButton acknowledgeButton;
+    private AnimatedButton discardButton;
     private long poolSelectionRevision;
     private boolean loadingPool;
     private boolean updatingNetwork;
+    private String networkQuery = "";
     private final SearchMode search = new SearchMode(false);
     private Container networkContainer;
     private ConfigOption<String> nameOption;
@@ -98,7 +102,7 @@ public class NetworkCreationScreen extends ReScreen implements DesktopWindowBeha
     private ConfigOption<Integer> entryPortOption;
     private ConfigOption<Boolean> reSyncOption;
     private ConfigOption<Boolean> firewallVerifiedOption;
-    private IconButton cancelButton;
+    private SquareButtonWidget cancelButton;
     private IconButton createButton;
     private boolean bootstrapped;
     private boolean creating;
@@ -170,8 +174,8 @@ public class NetworkCreationScreen extends ReScreen implements DesktopWindowBeha
     public void init() {
         super.init();
         closed = false;
-        cancelButton = new IconButton.Builder().size(18, 18).label("Cancel").imagePath("goback.png").autoWidthOnTextChange(true).onClick(this::cancel).build();
-        createButton = new IconButton.Builder().size(18, 18).label("Create Network").imagePath("checkmark.png").autoWidthOnTextChange(true).onClick(this::create).build();
+        cancelButton = new SquareButtonWidget.Builder().size(18, 18).hint("Cancel").identifier(Identifier.icon("goback.png")).onClick(this::cancel).build();
+        createButton = new IconButton.Builder().size(18, 18).label("Create Network").centered(true).autoWidthOnTextChange(true).onClick(this::create).build();
         header().addLeft(cancelButton).addRight(createButton).setSearchMode(search, true).searchDebounce(100).build();
         tabs().builder()
             .allowAdd(true)
@@ -185,7 +189,9 @@ public class NetworkCreationScreen extends ReScreen implements DesktopWindowBeha
             .onPlusButtonClicked(() -> addNewMember(false, true))
             .onTabCloseRequested(this::canCloseTab)
             .onTabClosed(this::tabClosed)
+            .onTabsReordered(this::reorderMembers)
             .build();
+        if (tabs().getPlusButton() != null) tabs().getPlusButton().setHint("Add Server");
         search.setPlaceholder("Search Network Setup");
         search.setOnTextChange(this::filterActiveTab);
         networkContainer = createContentContainer();
@@ -255,12 +261,12 @@ public class NetworkCreationScreen extends ReScreen implements DesktopWindowBeha
             .defaultValue(false)
             .resettable(false)
             .build();
+        entryPortOption.addChangeListener(value -> refreshNetwork());
         networkSections.clear();
         Setting.Builder network = new Setting.Builder("Network");
         network.addOption(nameOption);
         if (subdomainOption != null) network.addOption(subdomainOption);
-        if (context.reactor()) network.addRow("Player Address", message("Assigned By Reactor", "Players Connect Through The Proxy's Assigned Address And Port"));
-        else network.addOption(entryPortOption);
+        if (!context.reactor()) network.addOption(entryPortOption);
         network.addOption(reSyncOption);
         network.addOption(firewallVerifiedOption);
         networkSections.add(network.build());
@@ -276,7 +282,6 @@ public class NetworkCreationScreen extends ReScreen implements DesktopWindowBeha
     }
 
     private void createNetworkPanels() {
-        poolRetry = new IconButton.Builder().label("Refresh Resources").imagePath("reload.png").size(150, 20).onClick(this::loadPools).build();
         Setting.Builder capacity = new Setting.Builder("Network Resources");
         for (PoolAllocationEditor.Resource resource : List.of(PoolAllocationEditor.Resource.RAM, PoolAllocationEditor.Resource.CPU, PoolAllocationEditor.Resource.DISK)) {
             ResourceAllocationBarWidget bar = new ResourceAllocationBarWidget(resource,
@@ -287,22 +292,22 @@ public class NetworkCreationScreen extends ReScreen implements DesktopWindowBeha
             capacity.addRow(new PopupWidget.PopupRow.Builder("", bar).id(resource.name()).minHeight(22).build());
         }
         capacityStatus = message("Shared Capacity", "Loading Resources");
+        poolRetry = new AnimatedButton.Builder().label("Refresh").hint("Refresh Resources").size(60, 18).fitContent().onClick(this::loadPools).build();
+        capacityStatus.addMountedWidget(poolRetry);
         capacity.addRow("", capacityStatus);
-        capacity.addRow(new PopupWidget.PopupRow.Builder("", poolRetry).id("refresh").build());
         capacitySetting = capacity.build();
-        reviewStatus = message("Network", "Add A Proxy And At Least One Backend");
-        Setting.Builder review = new Setting.Builder("Network Review");
-        review.addRow("", reviewStatus);
-        reviewSetting = review.build();
+        reviewSetting = new Setting.Builder("Servers").build();
+        AnimatedButton addServer = new AnimatedButton.Builder().label("Add Server").size(80, 18).fitContent().onClick(() -> addNewMember(false, true)).build();
+        addServerRow = new PopupWidget.PopupRow.Builder("", addServer).contentWidth().id("addServer").build();
         recoveryStatus = message("Network Request", "The Original Reactor Request Is Saved For Retry");
-        acknowledgeButton = new IconButton.Builder().label("Acknowledge Outcome And Start New").imagePath("checkmark.png")
-            .size(240, 20).onClick(this::acknowledgeHostedOutcome).build();
-        discardButton = new IconButton.Builder().label("Discard Request").imagePath("delete.png")
-            .size(150, 20).onClick(this::confirmDiscardHostedRequest).build();
+        acknowledgeButton = new AnimatedButton.Builder().label("Acknowledge Outcome And Start New")
+            .size(240, 18).fitContent().onClick(this::acknowledgeHostedOutcome).build();
+        discardButton = new AnimatedButton.Builder().label("Discard Request")
+            .size(150, 18).fitContent().onClick(this::confirmDiscardHostedRequest).build();
         Setting.Builder recovery = new Setting.Builder("Reactor Network Request");
         recovery.addRow("", recoveryStatus);
-        recovery.addRow(new PopupWidget.PopupRow.Builder("", acknowledgeButton).id("acknowledge").build());
-        recovery.addRow(new PopupWidget.PopupRow.Builder("", discardButton).id("discard").build());
+        recovery.addRow(new PopupWidget.PopupRow.Builder("", acknowledgeButton).id("acknowledge").alignRight().build());
+        recovery.addRow(new PopupWidget.PopupRow.Builder("", discardButton).id("discard").alignRight().build());
         recoverySetting = recovery.build();
     }
 
@@ -322,8 +327,13 @@ public class NetworkCreationScreen extends ReScreen implements DesktopWindowBeha
 
     private void addNewMember(boolean proxy, boolean select) {
         if (closed || requestLocked() || proxy && members.stream().anyMatch(member -> member.proxy)) return;
-        int number = proxy ? 1 : ++backendNumber;
-        String name = proxy ? "Proxy" : "Backend " + number;
+        String name = "Proxy";
+        if (!proxy) {
+            Set<String> routes = members.stream().map(member -> route(member.route.get())).collect(Collectors.toSet());
+            do {
+                name = "Backend " + ++backendNumber;
+            } while (routes.contains(route(name)));
+        }
         Member member = new Member(proxy, null, proxy ? "proxy" : route(name), proxy ? NetworkMemberRole.PROXY : members.stream().noneMatch(current -> !current.proxy) ? NetworkMemberRole.LOBBY : NetworkMemberRole.GAMEPLAY);
         members.add(member);
         attachMember(member, select);
@@ -475,8 +485,8 @@ public class NetworkCreationScreen extends ReScreen implements DesktopWindowBeha
                     if (pools.stream().noneMatch(current -> current.id().equals(pool.id()))) pools.add(pool);
                 }
                 if (result.hasMore()) {
-                    if (!result.items().isEmpty()) {
-                        loadPoolPage(result.page() + 1, request, requestAccount, poolPage(result.page() + 1));
+                    if (!result.items().isEmpty() && result.page() == page) {
+                        loadPoolPage(page + 1, request, requestAccount, poolPage(page + 1));
                         return;
                     }
                     loadingPools = false;
@@ -514,7 +524,6 @@ public class NetworkCreationScreen extends ReScreen implements DesktopWindowBeha
         members.forEach(this::updateBudgetActivity);
         members.forEach(this::ensureDraft);
         if (id.isBlank() || budget != null && !refresh) {
-            members.forEach(this::ensureDraft);
             members.forEach(this::buildMember);
             refreshNetwork();
             refreshHeader();
@@ -617,9 +626,16 @@ public class NetworkCreationScreen extends ReScreen implements DesktopWindowBeha
     private void selectSource(Member member) {
         if (member.updating || closed || requestLocked()) return;
         if (member.source() == Source.NEW) ensureDraft(member);
-        else if (member.source() == Source.EXISTING) ensureServerList(member);
+        else if (member.source() == Source.EXISTING) {
+            if (member.existing != null && members.stream().anyMatch(other -> other != member && other.source() == Source.EXISTING
+                    && other.existing != null && serverId(other.existing).equals(serverId(member.existing)))) {
+                member.existing = null;
+                member.panelExisting = false;
+            }
+            ensureServerList(member);
+        }
         updateBudgetActivity(member);
-        buildMember(member);
+        members.forEach(this::buildMember);
         refreshNetwork();
         refreshHeader();
     }
@@ -698,35 +714,26 @@ public class NetworkCreationScreen extends ReScreen implements DesktopWindowBeha
             member.serverOption.setOptions(servers);
             member.serverOption.set(member.existing == null ? "" : serverId(member.existing));
             member.sourceSetting.setVisible(!requestLocked());
+            member.sourceSetting.refreshState();
             member.sourceSetting.setRowVisibility("status", !hostFailure.isBlank() || member.source() == Source.EXISTING
                 && (list.loading || !list.failure.isBlank() || list.loaded && servers.size() == 1));
-            member.sourceStatus.setMessage(member.source() == Source.EXISTING ? "Existing Servers" : "Server Hosts");
-            member.sourceStatus.setDescription(member.source() == Source.EXISTING ? list.loading ? "Loading Servers"
-                : !list.failure.isBlank() ? list.failure : "No Compatible Servers On This Host" : hostFailure);
+            member.sourceStatus.setName(!hostFailure.isBlank() ? "Server Hosts" : "Existing Servers");
+            member.sourceStatus.setDescription(!hostFailure.isBlank() ? hostFailure : list.loading ? "Loading Servers"
+                : !list.failure.isBlank() ? list.failure : "No Compatible Servers On This Host");
             member.sourceSetting.setRowVisibility("retry", !hostFailure.isBlank() || member.source() == Source.EXISTING && !list.failure.isBlank());
             member.networking.setVisible(!member.proxy && !requestLocked());
             member.networking.refreshState();
             member.networking.setRowVisibility("external", member.external() || member.source() == Source.EXISTING && member.panelExisting);
             ServerConfigurationDraft draft = member.draft();
             String draftFailure = member.slot == null ? "" : !member.slot.failure.isBlank() ? member.slot.failure : draft == null ? "" : draft.failure();
-            member.statusSetting.setVisible(!requestLocked() && (member.source() != Source.NEW || draft == null || !draft.ready()));
-            String title;
-            String detail;
-            if (member.source() == Source.EXISTING) {
-                title = member.existing == null ? "Choose A Server" : displayName(member.existing);
-                detail = member.existing == null ? "Select A Server From The Entry Above" : serverDescription(member.existing);
-            } else if (member.external()) {
-                title = "External Backend";
-                detail = "Its Provider Controls Files, Power, And Forwarding";
-            } else if (context.reactor() && budget == null) {
-                title = loadingPools || loadingPool ? "Loading Resources" : "Resources Unavailable";
-                detail = poolFailure.isBlank() ? "Preparing Shared Resources For The Network" : poolFailure;
+            member.statusSetting.setVisible(!requestLocked() && member.source() == Source.NEW && (draft == null || !draft.ready()));
+            if (context.reactor() && budget == null) {
+                member.status.setName(loadingPools || loadingPool ? "Loading Resources" : "Resources Unavailable");
+                member.status.setDescription(poolFailure.isBlank() ? "Preparing Shared Resources" : poolFailure);
             } else {
-                title = !draftFailure.isBlank() ? "Configuration Unavailable" : "Preparing " + member.title();
-                detail = !draftFailure.isBlank() ? draftFailure : "Loading Server Configuration";
+                member.status.setName(!draftFailure.isBlank() ? "Configuration Unavailable" : "Preparing " + member.title());
+                member.status.setDescription(!draftFailure.isBlank() ? draftFailure : "Loading Server Configuration");
             }
-            member.status.setMessage(title);
-            member.status.setDescription(detail);
             member.statusSetting.setRowVisibility("retry", !draftFailure.isBlank() && member.source() == Source.NEW);
             member.requestSetting.setVisible(requestLocked());
             List<AnimatedWidget> widgets = new ArrayList<>(List.of(member.sourceSetting, member.networking, member.statusSetting, member.requestSetting));
@@ -742,7 +749,7 @@ public class NetworkCreationScreen extends ReScreen implements DesktopWindowBeha
                 if (widget instanceof Setting setting) setting.fitContentHeight();
             }
             if (!member.container.getWidgets().equals(widgets)) member.container.replaceWidgets(widgets, true);
-            filter(member.container, searchText());
+            filter(member.container, member.searchQuery);
             member.tab.setName(member.title());
         } finally {
             member.updating = false;
@@ -755,7 +762,7 @@ public class NetworkCreationScreen extends ReScreen implements DesktopWindowBeha
         try {
             boolean locked = requestLocked();
             for (Setting setting : networkSections) setting.setVisible(!locked);
-            capacitySetting.setVisible(context.reactor() && !locked);
+            capacitySetting.setVisible(context.reactor() && !locked && members.stream().anyMatch(member -> member.source() == Source.NEW));
             reviewSetting.setVisible(!locked);
             recoverySetting.setVisible(locked);
             poolRetry.setActive(!loadingPools && !loadingPool && !locked);
@@ -771,16 +778,21 @@ public class NetworkCreationScreen extends ReScreen implements DesktopWindowBeha
             discardButton.setActive(!creating && Objects.equals(account, accountKey()));
             refreshCapacity();
             List<PopupWidget.PopupRow> reviewRows = new ArrayList<>();
-            reviewRows.add(reviewSetting.getRows().getFirst());
+            reviewRows.add(addServerRow);
             for (Member member : members) {
-                member.review.setMessage(member.title());
-                member.review.setDescription(member.provider() + " • " + (member.proxy ? "Proxy" : roleName(member.role.get())) + " • " + member.endpoint());
+                String title = member.title();
+                String role = member.proxy ? "Proxy" : roleName(member.role.get());
+                String detail = member.summary();
+                member.review.setName(title);
+                member.review.setMessage(title + " " + role + " " + member.provider());
+                member.review.setDescription(role + " • " + member.provider() + (detail.isBlank() ? "" : " • " + detail));
+                member.review.setIcon(Identifier.icon(member.proxy ? "network.png" : member.external() ? "external.png" : "server.png"));
                 reviewRows.add(member.reviewRow);
             }
+            reviewSetting.setTitle("Servers (" + members.size() + ")");
             if (!reviewSetting.getRows().equals(reviewRows)) reviewSetting.setRows(reviewRows);
-            reviewStatus.setDescription("1 Proxy • " + members.stream().filter(member -> !member.proxy).count() + " Backends"
-                + (members.stream().anyMatch(Member::external) ? " • Configure External Forwarding Before Connecting Players" : ""));
             List<AnimatedWidget> widgets = new ArrayList<>(networkSections);
+            widgets.add(reviewSetting);
             widgets.add(capacitySetting);
             for (Member member : members) {
                 for (DraftSlot slot : member.drafts.values()) {
@@ -793,13 +805,12 @@ public class NetworkCreationScreen extends ReScreen implements DesktopWindowBeha
                     }
                 }
             }
-            widgets.add(reviewSetting);
             widgets.add(recoverySetting);
             for (AnimatedWidget widget : widgets) {
                 if (widget instanceof Setting setting) setting.fitContentHeight();
             }
             if (!networkContainer.getWidgets().equals(widgets)) networkContainer.replaceWidgets(widgets, true);
-            filter(networkContainer, searchText());
+            filter(networkContainer, networkQuery);
         } finally {
             updatingNetwork = false;
         }
@@ -817,7 +828,9 @@ public class NetworkCreationScreen extends ReScreen implements DesktopWindowBeha
     private void selectTab(TabsManager.Tab tab) {
         if (tab == null) return;
         setActiveContainer(tab.getContainer());
-        filter(tab.getContainer(), searchText());
+        String query = tab.getData() instanceof Member member ? member.searchQuery : networkQuery;
+        if (header().searchBox != null && !query.equals(searchText())) header().searchBox.setText(query);
+        filter(tab.getContainer(), query);
     }
 
     private boolean canCloseTab(TabsManager.Tab tab) {
@@ -828,13 +841,28 @@ public class NetworkCreationScreen extends ReScreen implements DesktopWindowBeha
         if (tab == null || !(tab.getData() instanceof Member member)) return;
         members.remove(member);
         member.close();
+        members.forEach(this::buildMember);
         refreshNetwork();
         refreshHeader();
+    }
+
+    private void reorderMembers(List<TabsManager.Tab> order) {
+        if (closed || requestLocked()) return;
+        List<Member> reordered = new ArrayList<>();
+        for (TabsManager.Tab tab : order) {
+            if (tab.getData() instanceof Member member) reordered.add(member);
+        }
+        if (reordered.size() != members.size()) return;
+        members.clear();
+        members.addAll(reordered);
+        refreshNetwork();
     }
 
     private void filterActiveTab(String query) {
         TabsManager.Tab tab = tabs().getActiveTab();
         if (tab != null) {
+            if (tab.getData() instanceof Member member) member.searchQuery = query;
+            else networkQuery = query;
             filter(tab.getContainer(), query);
             tab.getContainer().resetScroll();
         }
@@ -879,7 +907,7 @@ public class NetworkCreationScreen extends ReScreen implements DesktopWindowBeha
         boolean hostedCreation = hosted != null || plan.hosted();
         creating = true;
         refreshHeader();
-        long requestGeneration = ++generation;
+        long requestGeneration = generation;
         Notification notification = new Notification.Builder()
             .message("Creating Network")
             .description(networkName)
@@ -944,10 +972,8 @@ public class NetworkCreationScreen extends ReScreen implements DesktopWindowBeha
                     recoveryNetworkId = host.hostedNetworkViewId(operation.status().networkId());
                     createdHosted = true;
                 }
-                if (pendingPlan != null || pendingHosted != null) {
-                    members.forEach(this::buildMember);
-                    refreshNetwork();
-                }
+                members.forEach(this::buildMember);
+                refreshNetwork();
                 refreshHeader();
                 return;
             }
@@ -1142,6 +1168,7 @@ public class NetworkCreationScreen extends ReScreen implements DesktopWindowBeha
     private void refreshHeader() {
         if (createButton == null || cancelButton == null) return;
         if (discardButton != null) discardButton.setActive(!creating && Objects.equals(account, accountKey()));
+        if (tabs().getPlusButton() != null) tabs().getPlusButton().setActive(!requestLocked());
         boolean ready = !creating && Objects.equals(account, accountKey()) && (recoveryNetworkId != null || createdNetworkId != null || pendingHosted != null || pendingPlan != null
             || members.stream().anyMatch(member -> member.proxy) && members.stream().anyMatch(member -> !member.proxy)
             && members.stream().noneMatch(member -> member.source() == Source.EXISTING && member.existing == null
@@ -1152,7 +1179,6 @@ public class NetworkCreationScreen extends ReScreen implements DesktopWindowBeha
             : recoveryNetworkId != null ? "Open Network Recovery"
             : createdNetworkId == null ? pendingHosted != null ? "Resume Network Request"
                 : pendingPlan == null ? "Create Network" : "Retry Network Request" : "Open Network");
-        createButton.setIcon(creating ? Identifier.animatedIcon("loadingGreen.png") : Identifier.icon("checkmark.png"));
         createButton.setActive(ready);
         cancelButton.setActive(!creating);
     }
@@ -1331,6 +1357,7 @@ public class NetworkCreationScreen extends ReScreen implements DesktopWindowBeha
         private final PopupWidget.PopupRow reviewRow;
         private Container container;
         private TabsManager.Tab tab;
+        private String searchQuery = "";
         private boolean updating;
 
         private Member(boolean proxy, ServerModels.ClientServerView existing, String route, NetworkMemberRole role) {
@@ -1385,16 +1412,16 @@ public class NetworkCreationScreen extends ReScreen implements DesktopWindowBeha
                 .description("Use 0 For An Automatic Port. External Backends Need Their Assigned Port")
                 .bind(() -> 0, value -> {}).defaultValue(0).range(0, 65535).visibleWhen(() -> !hosted()).resettable(false).build();
             this.sourceStatus = message("Server Source", "");
-            IconButton retry = new IconButton.Builder().label("Retry").imagePath("reload.png").size(80, 20).onClick(() -> {
-                if (source() == Source.EXISTING) loadExisting(this, serverList(this));
-                else loadHosts();
+            AnimatedButton retry = new AnimatedButton.Builder().label("Retry").size(80, 18).fitContent().onClick(() -> {
+                if (!hostFailure.isBlank()) loadHosts();
+                else if (source() == Source.EXISTING) loadExisting(this, serverList(this));
             }).build();
             Setting.Builder source = new Setting.Builder("Server");
             source.addOption(sourceOption);
             source.addOption(hostOption);
             source.addOption(serverOption);
             source.addRow(new PopupWidget.PopupRow.Builder("", sourceStatus).id("status").build());
-            source.addRow(new PopupWidget.PopupRow.Builder("", retry).id("retry").build());
+            source.addRow(new PopupWidget.PopupRow.Builder("", retry).id("retry").alignRight().build());
             this.sourceSetting = source.build();
             Setting.Builder networking = new Setting.Builder("Networking");
             networking.addOption(this.route);
@@ -1406,7 +1433,7 @@ public class NetworkCreationScreen extends ReScreen implements DesktopWindowBeha
                 "Configure Velocity Forwarding With The Proxy's Connection Key And Restrict Access To The Proxy")).id("external").build());
             this.networking = networking.build();
             this.status = message("Server Configuration", "");
-            IconButton retryDraft = new IconButton.Builder().label("Retry").imagePath("reload.png").size(80, 20)
+            AnimatedButton retryDraft = new AnimatedButton.Builder().label("Retry").size(80, 18).fitContent()
                 .onClick(() -> {
                     if (slot == null || requestLocked() || closed || !Objects.equals(account, accountKey())) return;
                     if (slot.draft != null && !slot.draft.failure().isBlank()) slot.draft.reload(NetworkCreationScreen.this.host);
@@ -1414,12 +1441,14 @@ public class NetworkCreationScreen extends ReScreen implements DesktopWindowBeha
                 }).build();
             Setting.Builder state = new Setting.Builder("Server Configuration");
             state.addRow("", status);
-            state.addRow(new PopupWidget.PopupRow.Builder("", retryDraft).id("retry").build());
+            state.addRow(new PopupWidget.PopupRow.Builder("", retryDraft).id("retry").alignRight().build());
             this.statusSetting = state.build();
             Setting.Builder request = new Setting.Builder("Network Request");
             request.addRow("", message("Server Configuration", "The Original Reactor Request Is Saved For Retry"));
             this.requestSetting = request.build();
             this.review = message("Server", "");
+            this.review.setOnClick(() -> tabs().setActiveTab(container));
+            this.review.setHint("Edit Server");
             this.reviewRow = new PopupWidget.PopupRow.Builder("", review).id(id).build();
             this.sourceOption.addChangeListener(value -> selectSource(this));
             this.hostOption.addChangeListener(value -> selectHost(this, value));
@@ -1441,7 +1470,7 @@ public class NetworkCreationScreen extends ReScreen implements DesktopWindowBeha
 
         private String title() {
             if (source() == Source.EXISTING && existing != null) return displayName(existing);
-            if (external()) return externalName.get();
+            if (external()) return externalName.get().isBlank() ? "External Server" : externalName.get();
             if (source() == Source.NEW && draft() != null && draft().target().name() != null && !draft().target().name().isBlank()) return draft().target().name();
             return proxy ? "Proxy" : routeName();
         }
@@ -1461,11 +1490,21 @@ public class NetworkCreationScreen extends ReScreen implements DesktopWindowBeha
             return Character.toUpperCase(display.charAt(0)) + display.substring(1);
         }
 
-        private String endpoint() {
-            if (hosted()) return "Address And Port Assigned By Reactor";
-            String value = address.get() == null ? "" : address.get().trim();
-            int port = preferredPort.get() == null ? 0 : preferredPort.get();
-            return "Address: " + (value.isBlank() ? "Automatic" : value) + " • Port: " + (port == 0 ? external() || source() == Source.EXISTING && panelExisting ? "Required" : "Automatic" : port);
+        private String summary() {
+            if (source() == Source.EXISTING && existing == null) return "Choose A Server";
+            if (source() == Source.NEW && (draft() == null || !draft().ready())) {
+                if (slot != null && (!slot.failure.isBlank() || slot.draft != null && !slot.draft.failure().isBlank())) return "Check Configuration";
+                return context.reactor() && budget == null ? "Waiting For Resources" : "Preparing";
+            }
+            if (proxy) return context.reactor() ? "Address Assigned By Reactor" : "Port " + entryPortOption.get();
+            if (hosted()) return source() == Source.EXISTING ? serverDescription(existing) : "New Server";
+            String value = address.get().trim();
+            int port = preferredPort.get();
+            if (external() || source() == Source.EXISTING && panelExisting) {
+                return value.isBlank() || port == 0 ? "Set Address And Port" : value + ":" + port;
+            }
+            if (!value.isBlank()) return value + (port == 0 ? "" : ":" + port);
+            return port == 0 ? source() == Source.EXISTING ? serverDescription(existing) : "New Server" : "Port " + port;
         }
 
         private NetworkCreationPlan.Server plan(boolean installReSync, boolean hostedNetwork) {
