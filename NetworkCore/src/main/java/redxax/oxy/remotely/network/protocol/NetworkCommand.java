@@ -99,8 +99,13 @@ public sealed interface NetworkCommand permits NetworkCommand.Create, NetworkCom
     }
 
     record Attach(int schemaVersion, String requestId, String networkId, long expectedRevision,
-                  Member member) implements NetworkCommand {
+                  Member member, String joinRule) implements NetworkCommand {
+        public Attach(int schemaVersion, String requestId, String networkId, long expectedRevision, Member member) {
+            this(schemaVersion, requestId, networkId, expectedRevision, member, "");
+        }
+
         public Attach {
+            joinRule = joinRule == null || joinRule.isBlank() ? "" : text(joinRule, 255, "joinRule");
             schemaVersion = schema(schemaVersion);
             requestId = uuid(requestId, "requestId");
             networkId = text(networkId, 255, "networkId");

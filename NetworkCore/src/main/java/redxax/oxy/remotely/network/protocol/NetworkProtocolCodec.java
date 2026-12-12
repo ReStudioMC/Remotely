@@ -34,7 +34,10 @@ public final class NetworkProtocolCodec {
                 value.put("settings", create.settings());
             }
             case NetworkCommand.Save save -> value.put("changes", save.changes());
-            case NetworkCommand.Attach attach -> value.put("member", member(attach.member()));
+            case NetworkCommand.Attach attach -> {
+                value.put("member", member(attach.member()));
+                if (!attach.joinRule().isBlank()) value.put("joinRule", attach.joinRule());
+            }
             case NetworkCommand.Detach detach -> value.put("memberId", detach.memberId());
             case NetworkCommand.RevisionCommand ignored -> {
             }
@@ -63,7 +66,7 @@ public final class NetworkProtocolCodec {
                     integer(value, "entryPort", 0), maps(value.get("members")).stream().map(this::decodeMember).toList(),
                     map(value.get("settings")));
             case SAVE -> new NetworkCommand.Save(schema, requestId, networkId, revision, map(value.get("changes")));
-            case ATTACH -> new NetworkCommand.Attach(schema, requestId, networkId, revision, decodeMember(map(value.get("member"))));
+            case ATTACH -> new NetworkCommand.Attach(schema, requestId, networkId, revision, decodeMember(map(value.get("member"))), string(value, "joinRule"));
             case DETACH -> new NetworkCommand.Detach(schema, requestId, networkId, revision, string(value, "memberId"));
             case DISSOLVE, RECONCILE, ROTATE_SECRET -> new NetworkCommand.RevisionCommand(schema, requestId, networkId, revision, type);
             case RESUME, ROLLBACK -> new NetworkCommand.JobCommand(schema, requestId, networkId, revision, string(value, "jobId"), type);

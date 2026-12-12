@@ -28,25 +28,12 @@ public final class NetworkDetachPlanner {
             issues.add(error("detach.member.missing", instanceId, "Server is not a member of this network"));
             return empty(network, issues);
         }
-        if (member.isProxy()) {
-            issues.add(error("detach.proxy.unsupported", instanceId, "The proxy cannot be detached while the network exists"));
-            return empty(network, issues);
-        }
-        if (network.members().stream().filter(candidate -> !candidate.isProxy()).count() <= 1) {
-            issues.add(error("detach.last-backend", instanceId, "The last backend cannot be detached while the network exists"));
+        NetworkValidationIssue blocker = blocker(network, member);
+        if (blocker != null) {
+            issues.add(blocker);
             return empty(network, issues);
         }
         NetworkDefinition remaining = network.withoutMember(instanceId);
-        for (SyncRealm realm : remaining.syncRealms()) {
-            if (realm.dataFamilies().stream().anyMatch(family -> family != SyncDataFamily.PRESENCE) && realm.nodeIds().size() < 2) {
-                issues.add(error("detach.realm.insufficient", realm.id(), "Remove The Player Group " + realm.name() + " Before Detaching This Server"));
-            }
-        }
-        for (NetworkPathSync sync : remaining.sharedDataPolicy().pathSyncs()) {
-            if (sync.enabled() && sync.nodeIds().size() < 2) {
-                issues.add(error("detach.path-sync.insufficient", sync.id(), "Disable The File Sync " + sync.name() + " Before Detaching This Server"));
-            }
-        }
         Map<String, NetworkServerDescriptor> servers = input.servers();
         NetworkServerDescriptor proxy = servers.get(network.proxyInstanceId());
         NetworkServerDescriptor backend = servers.get(instanceId);
@@ -93,6 +80,25 @@ public final class NetworkDetachPlanner {
             planRestoreBackend(mutations, member, restorePoint, restoreValues, issues);
         }
         return new NetworkReconciliationPlan("", network.networkId(), network.revision(), 0, mutations, issues, NetworkPlanStrategy.DETACH);
+    }
+
+    static NetworkValidationIssue blocker(NetworkDefinition network, NetworkMember member) {
+        if (member.isProxy()) return error("detach.proxy.unsupported", member.instanceId(), "The Network Needs Its Proxy");
+        if (network.members().stream().filter(candidate -> !candidate.isProxy()).count() <= 1) {
+            return error("detach.last-backend", member.instanceId(), "Add Another Server Or Dissolve The Network First");
+        }
+        for (SyncRealm realm : network.syncRealms()) {
+            if (realm.nodeIds().contains(member.nodeId()) && realm.nodeIds().size() <= 2
+                    && realm.dataFamilies().stream().anyMatch(family -> family != SyncDataFamily.PRESENCE)) {
+                return error("detach.realm.insufficient", realm.id(), "Add Another Server To " + realm.name() + " Or Remove This Player Group In Sharing");
+            }
+        }
+        for (NetworkPathSync sync : network.sharedDataPolicy().pathSyncs()) {
+            if (sync.enabled() && sync.nodeIds().contains(member.nodeId()) && sync.nodeIds().size() <= 2) {
+                return error("detach.path-sync.insufficient", sync.id(), "Add Another Server To " + sync.name() + " Or Disable This Path Sync In Sharing");
+            }
+        }
+        return null;
     }
 
     public NetworkReconciliationPlan planDissolve(NetworkPlanInput input) {
@@ -274,7 +280,7 @@ public final class NetworkDetachPlanner {
                 .collect(Collectors.joining(", ", "[", "]"));
     }
 
-    private NetworkValidationIssue error(String code, String subject, String message) {
+    private static NetworkValidationIssue error(String code, String subject, String message) {
         return new NetworkValidationIssue(NetworkValidationIssue.Severity.ERROR, code, subject, message);
     }
 

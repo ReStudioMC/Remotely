@@ -3,6 +3,7 @@ package redxax.oxy.remotely.network;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 
@@ -17,6 +18,23 @@ class NetworkSyncConfigurationTest {
         NetworkSyncConfiguration configuration = NetworkSyncConfiguration.from(network);
         assertEquals(NetworkSyncMode.PRESENCE_ONLY, configuration.mode());
         assertEquals(nodeIds(), configuration.nodeIds());
+    }
+
+    @Test
+    void joiningAWeightedRuleDoesNotSharePlayerInventories() {
+        SyncRealm presence = SyncRealm.presence("presence", "Presence", nodeIds());
+        SyncRealm survival = new NetworkSyncConfiguration(NetworkSyncMode.SHARED_SURVIVAL, nodeIds(), Set.of(),
+                SyncLocationPolicy.REALM_RETURN_POINT, Set.of(), 20, 30).toRealms().getFirst();
+        NetworkDefinition base = network(List.of(presence, survival));
+        RoutingGroup rule = new RoutingGroup("main", "Main", RoutingStrategy.WEIGHTED, List.of("lobby-node"),
+                Map.of("lobby-node", 3), "", Set.of(), "");
+        NetworkMember server = NetworkMember.backend("new", "events", NetworkMemberRole.GAMEPLAY, 25568);
+        NetworkDefinition joined = base.nextRevision(base.members(), List.of(rule), base.syncRealms(), base.desiredState())
+                .withMember(server, rule.id());
+        assertTrue(joined.syncRealms().getFirst().nodeIds().contains(server.nodeId()));
+        assertEquals(survival, joined.syncRealms().getLast());
+        assertEquals(1, joined.routingGroups().getFirst().weights().get(server.nodeId()));
+        assertEquals(rule, joined.withoutMember(server.instanceId()).routingGroups().getFirst());
     }
 
     @Test

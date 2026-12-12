@@ -19,6 +19,10 @@ public record SyncRealm(String id, String name, Set<String> nodeIds, Set<SyncDat
         return new SyncRealm(id, name, nodeIds, Set.of(SyncDataFamily.PRESENCE), SyncLocationPolicy.NEVER, Set.of(), 10, 30);
     }
 
+    public boolean defaultPresence() {
+        return id.equals("presence") && dataFamilies.equals(Set.of(SyncDataFamily.PRESENCE));
+    }
+
     private static String normalize(String value) {
         return value == null ? "" : value.trim();
     }

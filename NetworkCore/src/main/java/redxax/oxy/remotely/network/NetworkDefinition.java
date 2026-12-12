@@ -1,5 +1,6 @@
 package redxax.oxy.remotely.network;
 
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -85,22 +86,62 @@ public record NetworkDefinition(int schemaVersion, String networkId, String name
         return new NetworkDefinition(schemaVersion, networkId, name, revision + 1, proxyInstanceId, updatedDesiredState, forwarding, entryPoints, updatedMembers, updatedRoutingGroups, updatedSyncRealms, runtime, features, sharedDataPolicy, createdAt, Objects.requireNonNull(clock, "clock").millis());
     }
 
+    public NetworkDefinition withMember(NetworkMember member, String joinRule) {
+        if (member.isProxy()) throw new IllegalArgumentException("Only One Network Proxy Is Allowed");
+        for (NetworkMember current : members) {
+            if (current.instanceId().equals(member.instanceId()) || current.nodeId().equals(member.nodeId())) {
+                if (current.equals(member)) return this;
+                throw new IllegalArgumentException("Server Already Belongs To This Network");
+            }
+            if (current.routeName().equals(member.routeName())) throw new IllegalArgumentException("Route Name Already In Use: " + member.routeName());
+        }
+        List<NetworkMember> updated = new ArrayList<>(members);
+        updated.add(member);
+        List<RoutingGroup> groups = new ArrayList<>(routingGroups);
+        if (joinRule != null && !joinRule.isBlank()) {
+            RoutingGroup group = routingGroups.stream().filter(value -> value.id().equals(joinRule)).findFirst()
+                    .orElseThrow(() -> new IllegalArgumentException("Join Rule Is No Longer Available"));
+            List<String> nodes = new ArrayList<>(group.nodeIds());
+            nodes.add(member.nodeId());
+            Map<String, Integer> weights = new LinkedHashMap<>(group.weights());
+            if (group.strategy() == RoutingStrategy.WEIGHTED) weights.put(member.nodeId(), 1);
+            groups.set(groups.indexOf(group), new RoutingGroup(group.id(), group.name(), group.strategy(), nodes, weights,
+                    group.fallbackGroupId(), group.forcedHosts(), group.permission()));
+        }
+        List<SyncRealm> realms = syncRealms.stream().map(realm -> {
+            if (!member.isManaged() || !member.resyncEnabled() || !realm.defaultPresence()) return realm;
+            Set<String> nodes = new LinkedHashSet<>(realm.nodeIds());
+            nodes.add(member.nodeId());
+            return new SyncRealm(realm.id(), realm.name(), nodes, realm.dataFamilies(), realm.locationPolicy(),
+                    realm.persistentDataNamespaces(), realm.retainedSnapshots(), realm.retentionDays());
+        }).toList();
+        return nextRevision(updated, groups, realms, desiredState);
+    }
+
+    public String detachIssue(NetworkMember member) {
+        NetworkValidationIssue issue = NetworkDetachPlanner.blocker(this, member);
+        return issue == null ? "" : issue.message();
+    }
+
     public NetworkDefinition withoutMember(String instanceId) {
         NetworkMember removed = members.stream().filter(member -> member.instanceId().equals(instanceId)).findFirst()
                 .orElseThrow(() -> new IllegalArgumentException("Network Member Is Unavailable"));
-        if (removed.isProxy()) throw new IllegalArgumentException("Network Proxy Cannot Be Detached");
+        String issue = detachIssue(removed);
+        if (!issue.isEmpty()) throw new IllegalArgumentException(issue);
         List<NetworkMember> remaining = members.stream().filter(member -> !member.instanceId().equals(instanceId)).toList();
-        List<RoutingGroup> groups = routingGroups.stream().map(group -> {
+        Set<String> emptied = routingGroups.stream().filter(group -> group.nodeIds().contains(removed.nodeId())
+                && group.nodeIds().stream().allMatch(removed.nodeId()::equals)).map(RoutingGroup::id).collect(Collectors.toSet());
+        List<RoutingGroup> groups = routingGroups.stream().filter(group -> !emptied.contains(group.id())).map(group -> {
             Map<String, Integer> weights = new LinkedHashMap<>(group.weights());
             weights.remove(removed.nodeId());
             return new RoutingGroup(group.id(), group.name(), group.strategy(), group.nodeIds().stream().filter(node -> !node.equals(removed.nodeId())).toList(),
-                    weights, group.fallbackGroupId(), group.forcedHosts(), group.permission());
+                    weights, emptied.contains(group.fallbackGroupId()) ? "" : group.fallbackGroupId(), group.forcedHosts(), group.permission());
         }).toList();
         List<SyncRealm> realms = syncRealms.stream().map(realm -> new SyncRealm(realm.id(), realm.name(),
                 realm.nodeIds().stream().filter(node -> !node.equals(removed.nodeId())).collect(Collectors.toSet()), realm.dataFamilies(),
                 realm.locationPolicy(), realm.persistentDataNamespaces(), realm.retainedSnapshots(), realm.retentionDays())).toList();
         List<NetworkPathSync> paths = sharedDataPolicy.pathSyncs().stream().map(sync -> new NetworkPathSync(sync.id(), sync.name(), sync.enabled(),
-                sync.nodeIds().stream().filter(node -> !node.equals(removed.nodeId())).collect(Collectors.toSet()), sync.paths(), sync.conflictPolicy(), sync.commands())).toList();
+                sync.nodeIds().stream().filter(node -> !node.equals(removed.nodeId())).collect(Collectors.toSet()), sync.paths(), sync.excluded(), sync.conflictPolicy(), sync.commands())).toList();
         NetworkSharedDataPolicy policy = new NetworkSharedDataPolicy(sharedDataPolicy.chatChannelMode(), sharedDataPolicy.chatChannels(), sharedDataPolicy.chatRetentionMillis(),
                 sharedDataPolicy.resourceTypeMode(), sharedDataPolicy.resourceTypes(), paths, sharedDataPolicy.resourceConflictPolicy(), sharedDataPolicy.maximumPayloadBytes());
         return new NetworkDefinition(schemaVersion, networkId, name, revision + 1, proxyInstanceId, desiredState, forwarding, entryPoints, remaining, groups, realms,
