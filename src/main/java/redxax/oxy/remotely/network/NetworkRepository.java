@@ -17,16 +17,33 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.nio.file.attribute.FileTime;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.locks.ReentrantLock;
 
 public class NetworkRepository implements NetworkStore {
     private static final Gson GSON = new GsonBuilder().disableHtmlEscaping().setPrettyPrinting().create();
+    private static final ReentrantLock PROCESS_LOCK = new ReentrantLock();
     private final Path directory;
+    private final Map<Path, FileStamp> writes = new LinkedHashMap<>();
+
+    private record FileStamp(Object key, FileTime created, FileTime modified, long size) {
+        private static FileStamp read(Path file) {
+            try {
+                BasicFileAttributes attributes = Files.readAttributes(file, BasicFileAttributes.class);
+                return new FileStamp(attributes.fileKey(), attributes.creationTime(), attributes.lastModifiedTime(), attributes.size());
+            } catch (IOException ignored) {
+                return null;
+            }
+        }
+    }
 
     public NetworkRepository(Path applicationDirectory) {
         if (applicationDirectory == null) {
@@ -36,13 +53,31 @@ public class NetworkRepository implements NetworkStore {
     }
 
     @Override
-    public synchronized List<NetworkDefinition> loadAll() {
+    public List<NetworkDefinition> loadAll() {
+        Catalog catalog = loadCatalog(Map.of(), Set.of());
+        if (catalog.failure() != null) throw catalog.failure();
+        return catalog.networks();
+    }
+
+    record Catalog(List<NetworkDefinition> networks, NetworkPersistenceException failure) {}
+
+    Catalog loadCatalog(Map<String, NetworkDefinition> existing, Set<Path> changes) {
         return locked(() -> {
             List<NetworkDefinition> networks = new ArrayList<>();
             Map<String, Path> ids = new LinkedHashMap<>();
+            NetworkPersistenceException failure = null;
             try (var files = Files.list(directory)) {
-                for (Path file : files.filter(this::isNetworkFile).sorted(Comparator.comparing(path -> path.getFileName().toString())).toList()) {
-                    NetworkDefinition network = read(file);
+                for (Path file : files.filter(path -> path.getFileName().toString().endsWith(".json")).sorted(Comparator.comparing(path -> path.getFileName().toString())).toList()) {
+                    String name = file.getFileName().toString();
+                    NetworkDefinition network = existing.get(name.substring(0, name.length() - ".json".length()));
+                    FileStamp written = writes.remove(file);
+                    try {
+                        if (network == null || changes.contains(file) && (written == null || !written.equals(FileStamp.read(file)))) network = read(file);
+                    } catch (NetworkPersistenceException exception) {
+                        if (failure == null) failure = exception;
+                        else failure.addSuppressed(exception);
+                        continue;
+                    }
                     Path duplicate = ids.putIfAbsent(network.networkId(), file);
                     if (duplicate != null) {
                         throw new NetworkPersistenceException("Duplicate network ID " + network.networkId() + " in " + duplicate + " and " + file);
@@ -52,17 +87,29 @@ public class NetworkRepository implements NetworkStore {
             } catch (IOException exception) {
                 throw new NetworkPersistenceException("Failed to list network definitions in " + directory, exception);
             }
-            return List.copyOf(networks);
+            writes.clear();
+            return new Catalog(List.copyOf(networks), failure);
         });
     }
 
     @Override
-    public synchronized void save(NetworkDefinition network) {
+    public void save(NetworkDefinition network) {
+        save(network, null, false);
+    }
+
+    void save(NetworkDefinition network, NetworkDefinition expected) {
+        save(network, expected, true);
+    }
+
+    private void save(NetworkDefinition network, NetworkDefinition expected, boolean compare) {
         NetworkValidator.requireValid(network);
         locked(() -> {
             Path target = pathFor(network.networkId());
-            if (Files.isRegularFile(target)) {
+            if (!Files.notExists(target)) {
                 NetworkDefinition persisted = read(target);
+                if (compare && !persisted.equals(expected) && !persisted.equals(network)) {
+                    throw new NetworkPersistenceException("Network Changed In Another Remotely Session");
+                }
                 if (network.revision() < persisted.revision()) {
                     throw new NetworkPersistenceException("A Newer Network Revision Is Already Saved");
                 }
@@ -75,12 +122,15 @@ public class NetworkRepository implements NetworkStore {
                 if (network.equals(persisted)) {
                     return null;
                 }
+            } else if (expected != null) {
+                throw new NetworkPersistenceException("Network Was Removed In Another Remotely Session");
             }
             Path temporary = null;
             try {
                 temporary = Files.createTempFile(directory, network.networkId() + ".", ".tmp");
                 Files.writeString(temporary, GSON.toJson(network) + System.lineSeparator(), StandardCharsets.UTF_8);
                 moveAtomically(temporary, target);
+                writes.put(target, FileStamp.read(target));
             } catch (IOException exception) {
                 throw new NetworkPersistenceException("Failed to save network " + network.name(), exception);
             } finally {
@@ -96,10 +146,10 @@ public class NetworkRepository implements NetworkStore {
     }
 
     @Override
-    public synchronized void delete(NetworkDefinition network) {
+    public void delete(NetworkDefinition network) {
         locked(() -> {
             Path target = pathFor(network.networkId());
-            if (!Files.isRegularFile(target)) {
+            if (Files.notExists(target)) {
                 return null;
             }
             NetworkDefinition persisted = read(target);
@@ -108,6 +158,7 @@ public class NetworkRepository implements NetworkStore {
             }
             try {
                 Files.delete(target);
+                writes.remove(target);
             } catch (IOException exception) {
                 throw new NetworkPersistenceException("Failed to delete network " + network.networkId(), exception);
             }
@@ -120,6 +171,7 @@ public class NetworkRepository implements NetworkStore {
     }
 
     private NetworkDefinition read(Path file) {
+        if (!Files.isRegularFile(file)) throw new NetworkPersistenceException("Cannot Read Network Definition " + file);
         try (Reader reader = Files.newBufferedReader(file, StandardCharsets.UTF_8)) {
             JsonObject root = JsonParser.parseReader(reader).getAsJsonObject();
             int schemaVersion = root.has("schemaVersion") ? root.get("schemaVersion").getAsInt() : 1;
@@ -193,10 +245,6 @@ public class NetworkRepository implements NetworkStore {
         policy.add("pathSyncs", pathSyncs);
     }
 
-    private boolean isNetworkFile(Path path) {
-        return Files.isRegularFile(path) && path.getFileName().toString().endsWith(".json");
-    }
-
     private void ensureDirectory() {
         try {
             Files.createDirectories(directory);
@@ -208,6 +256,7 @@ public class NetworkRepository implements NetworkStore {
     private <T> T locked(RepositoryOperation<T> operation) {
         ensureDirectory();
         Path lockPath = directory.resolve(".repository.lock");
+        PROCESS_LOCK.lock();
         try (FileChannel channel = FileChannel.open(lockPath, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
              FileLock ignored = channel.lock()) {
             return operation.run();
@@ -215,6 +264,8 @@ public class NetworkRepository implements NetworkStore {
             throw exception;
         } catch (Exception exception) {
             throw new NetworkPersistenceException("Failed to access network storage", exception);
+        } finally {
+            PROCESS_LOCK.unlock();
         }
     }
 

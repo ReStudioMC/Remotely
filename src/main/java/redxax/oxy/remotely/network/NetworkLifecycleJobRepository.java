@@ -3,69 +3,43 @@ package redxax.oxy.remotely.network;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.gson.JsonObject;
-import com.google.gson.JsonParser;
 
-import java.io.IOException;
-import java.io.Reader;
-import java.nio.charset.StandardCharsets;
-import java.nio.file.AtomicMoveNotSupportedException;
-import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
-import java.util.Comparator;
 import java.util.List;
-import java.util.UUID;
+import java.util.Optional;
 
-public class NetworkLifecycleJobRepository {
+public class NetworkLifecycleJobRepository implements NetworkJobHistory.Store<NetworkLifecycleJob> {
     private static final Gson GSON = new GsonBuilder().disableHtmlEscaping().setPrettyPrinting().create();
-    private final Path directory;
+    private final NetworkJobFiles<NetworkLifecycleJob> files;
 
     public NetworkLifecycleJobRepository(Path applicationDirectory) {
-        if (applicationDirectory == null) {
-            throw new IllegalArgumentException("Application directory is required");
-        }
-        this.directory = applicationDirectory.resolve("networks").resolve("lifecycle-jobs").toAbsolutePath().normalize();
+        files = new NetworkJobFiles<>(applicationDirectory, "lifecycle-jobs", "network lifecycle job", this::read);
     }
 
     public synchronized List<NetworkLifecycleJob> loadAll() {
-        ensureDirectory();
-        List<Path> paths;
-        try (var files = Files.list(directory)) {
-            paths = files.filter(this::isJobFile).sorted(Comparator.comparing(path -> path.getFileName().toString())).toList();
-        } catch (IOException exception) {
-            throw new NetworkPersistenceException("Failed to list network lifecycle jobs in " + directory, exception);
-        }
-        return NetworkJobRepository.readDirectory(paths, this::read);
+        return files.loadMatching(job -> true);
+    }
+
+    public synchronized List<NetworkLifecycleJob> loadNetwork(String networkId) {
+        return files.loadMatching(job -> job.networkId().equals(networkId));
+    }
+
+    public synchronized Optional<NetworkLifecycleJob> load(Path path) {
+        return files.load(path);
     }
 
     public synchronized void save(NetworkLifecycleJob job) {
         validate(job);
-        ensureDirectory();
-        Path target = pathFor(job.jobId());
-        Path temporary = null;
-        try {
-            temporary = Files.createTempFile(directory, job.jobId() + ".", ".tmp");
-            Files.writeString(temporary, GSON.toJson(job) + System.lineSeparator(), StandardCharsets.UTF_8);
-            moveAtomically(temporary, target);
-        } catch (IOException exception) {
-            throw new NetworkPersistenceException("Failed to save network lifecycle job " + job.jobId(), exception);
-        } finally {
-            if (temporary != null) {
-                try {
-                    Files.deleteIfExists(temporary);
-                } catch (IOException ignored) {
-                }
-            }
-        }
+        files.save(job.jobId(), GSON.toJson(job));
     }
 
     public Path getDirectory() {
-        return directory;
+        return files.directory();
     }
 
     private NetworkLifecycleJob read(Path file) {
-        try (Reader reader = Files.newBufferedReader(file, StandardCharsets.UTF_8)) {
-            JsonObject root = JsonParser.parseReader(reader).getAsJsonObject();
+        try {
+            JsonObject root = NetworkJobFiles.readJson(file);
             int schemaVersion = root.has("schemaVersion") ? root.get("schemaVersion").getAsInt() : 1;
             if (schemaVersion > NetworkLifecycleJob.CURRENT_SCHEMA_VERSION) {
                 throw new NetworkPersistenceException("Unsupported network lifecycle job schema " + schemaVersion + " in " + file);
@@ -92,39 +66,6 @@ public class NetworkLifecycleJobRepository {
         }
         if (job.schemaVersion() > NetworkLifecycleJob.CURRENT_SCHEMA_VERSION) {
             throw new NetworkPersistenceException("Unsupported network lifecycle job schema " + job.schemaVersion());
-        }
-    }
-
-    private Path pathFor(String jobId) {
-        try {
-            String normalizedId = UUID.fromString(jobId).toString();
-            Path target = directory.resolve(normalizedId + ".json").toAbsolutePath().normalize();
-            if (!target.getParent().equals(directory)) {
-                throw new NetworkPersistenceException("Unsafe network lifecycle job path for " + jobId);
-            }
-            return target;
-        } catch (IllegalArgumentException exception) {
-            throw new NetworkPersistenceException("Invalid network lifecycle job ID " + jobId, exception);
-        }
-    }
-
-    private boolean isJobFile(Path path) {
-        return Files.isRegularFile(path) && path.getFileName().toString().endsWith(".json");
-    }
-
-    private void ensureDirectory() {
-        try {
-            Files.createDirectories(directory);
-        } catch (IOException exception) {
-            throw new NetworkPersistenceException("Failed to create network lifecycle job directory " + directory, exception);
-        }
-    }
-
-    private void moveAtomically(Path source, Path target) throws IOException {
-        try {
-            Files.move(source, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-        } catch (AtomicMoveNotSupportedException exception) {
-            Files.move(source, target, StandardCopyOption.REPLACE_EXISTING);
         }
     }
 }

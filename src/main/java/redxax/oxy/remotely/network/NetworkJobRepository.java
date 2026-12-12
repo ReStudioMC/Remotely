@@ -3,45 +3,35 @@ package redxax.oxy.remotely.network;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.gson.JsonObject;
-import com.google.gson.JsonParser;
 import restudio.rebase.util.Executors;
 
-import java.io.IOException;
-import java.io.Reader;
-import java.nio.charset.StandardCharsets;
-import java.nio.file.AtomicMoveNotSupportedException;
-import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
-import java.util.Comparator;
 import java.util.List;
-import java.util.UUID;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.function.Function;
 
-public class NetworkJobRepository implements NetworkJobStore {
+public class NetworkJobRepository implements NetworkJobStore, NetworkJobHistory.Store<NetworkJob> {
     private static final Gson GSON = new GsonBuilder().disableHtmlEscaping().setPrettyPrinting().create();
-    private final Path directory;
+    private final NetworkJobFiles<NetworkJob> files;
 
     public NetworkJobRepository(Path applicationDirectory) {
-        if (applicationDirectory == null) {
-            throw new IllegalArgumentException("Application directory is required");
-        }
-        this.directory = applicationDirectory.resolve("networks").resolve("jobs").toAbsolutePath().normalize();
+        files = new NetworkJobFiles<>(applicationDirectory, "jobs", "network job", this::read);
     }
 
     @Override
     public synchronized List<NetworkJob> loadAll() {
-        ensureDirectory();
-        List<Path> paths;
-        try (var files = Files.list(directory)) {
-            paths = files.filter(this::isJobFile).sorted(Comparator.comparing(path -> path.getFileName().toString())).toList();
-        } catch (IOException exception) {
-            throw new NetworkPersistenceException("Failed to list network jobs in " + directory, exception);
-        }
-        return readDirectory(paths, this::read);
+        return files.loadMatching(job -> true);
+    }
+
+    public synchronized List<NetworkJob> loadNetwork(String networkId) {
+        return files.loadMatching(job -> job.networkId().equals(networkId));
+    }
+
+    public synchronized Optional<NetworkJob> load(Path path) {
+        return files.load(path);
     }
 
     static <T> List<T> readDirectory(List<Path> paths, Function<Path, T> reader) {
@@ -73,32 +63,16 @@ public class NetworkJobRepository implements NetworkJobStore {
     @Override
     public synchronized void save(NetworkJob job) {
         validate(job);
-        ensureDirectory();
-        Path target = pathFor(job.jobId());
-        Path temporary = null;
-        try {
-            temporary = Files.createTempFile(directory, job.jobId() + ".", ".tmp");
-            Files.writeString(temporary, GSON.toJson(job) + System.lineSeparator(), StandardCharsets.UTF_8);
-            moveAtomically(temporary, target);
-        } catch (IOException exception) {
-            throw new NetworkPersistenceException("Failed to save network job " + job.jobId(), exception);
-        } finally {
-            if (temporary != null) {
-                try {
-                    Files.deleteIfExists(temporary);
-                } catch (IOException ignored) {
-                }
-            }
-        }
+        files.save(job.jobId(), GSON.toJson(job));
     }
 
     public Path getDirectory() {
-        return directory;
+        return files.directory();
     }
 
     private NetworkJob read(Path file) {
-        try (Reader reader = Files.newBufferedReader(file, StandardCharsets.UTF_8)) {
-            JsonObject root = JsonParser.parseReader(reader).getAsJsonObject();
+        try {
+            JsonObject root = NetworkJobFiles.readJson(file);
             int schemaVersion = root.has("schemaVersion") ? root.get("schemaVersion").getAsInt() : 1;
             if (schemaVersion > NetworkJob.CURRENT_SCHEMA_VERSION) {
                 throw new NetworkPersistenceException("Unsupported network job schema " + schemaVersion + " in " + file);
@@ -125,39 +99,6 @@ public class NetworkJobRepository implements NetworkJobStore {
         }
         if (job.schemaVersion() > NetworkJob.CURRENT_SCHEMA_VERSION) {
             throw new NetworkPersistenceException("Unsupported network job schema " + job.schemaVersion());
-        }
-    }
-
-    private Path pathFor(String jobId) {
-        try {
-            String normalizedId = UUID.fromString(jobId).toString();
-            Path target = directory.resolve(normalizedId + ".json").toAbsolutePath().normalize();
-            if (!target.getParent().equals(directory)) {
-                throw new NetworkPersistenceException("Unsafe network job path for " + jobId);
-            }
-            return target;
-        } catch (IllegalArgumentException exception) {
-            throw new NetworkPersistenceException("Invalid network job ID " + jobId, exception);
-        }
-    }
-
-    private boolean isJobFile(Path path) {
-        return Files.isRegularFile(path) && path.getFileName().toString().endsWith(".json");
-    }
-
-    private void ensureDirectory() {
-        try {
-            Files.createDirectories(directory);
-        } catch (IOException exception) {
-            throw new NetworkPersistenceException("Failed to create network job directory " + directory, exception);
-        }
-    }
-
-    private void moveAtomically(Path source, Path target) throws IOException {
-        try {
-            Files.move(source, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-        } catch (AtomicMoveNotSupportedException exception) {
-            Files.move(source, target, StandardCopyOption.REPLACE_EXISTING);
         }
     }
 }

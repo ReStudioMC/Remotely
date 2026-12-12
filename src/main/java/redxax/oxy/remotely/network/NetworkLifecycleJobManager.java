@@ -35,17 +35,15 @@ import restudio.rebase.platform.jvm.JvmAsyncBridge;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 
-public class NetworkLifecycleJobManager {
+public class NetworkLifecycleJobManager extends NetworkJobHistory<NetworkLifecycleJob> {
     private static final Duration START_TIMEOUT = Duration.ofMinutes(5);
     private static final Duration STOP_TIMEOUT = Duration.ofMinutes(4);
     private static final Duration DRAIN_TIMEOUT = Duration.ofMinutes(5);
     private static final Duration HEALTH_TIMEOUT = Duration.ofMinutes(2);
     private static final long POLL_DELAY_MILLIS = 500;
-    private final NetworkLifecycleJobRepository repository;
     private final NetworkRuntimeMonitor runtimeMonitor;
     private final NetworkLifecyclePlanner planner = new NetworkLifecyclePlanner();
     private final NetworkLifecycleMachine machine = new NetworkLifecycleMachine();
-    private final Map<String, NetworkLifecycleJob> jobs = new LinkedHashMap<>();
     private final Map<String, FinalizationStamp> finalizations = new LinkedHashMap<>();
     private long epoch;
     private volatile boolean loaded;
@@ -63,7 +61,11 @@ public class NetworkLifecycleJobManager {
     }
 
     public NetworkLifecycleJobManager(Path applicationDirectory, NetworkRuntimeMonitor runtimeMonitor, boolean lazyLoad) {
-        repository = new NetworkLifecycleJobRepository(applicationDirectory);
+        this(applicationDirectory, runtimeMonitor, lazyLoad, null);
+    }
+
+    NetworkLifecycleJobManager(Path applicationDirectory, NetworkRuntimeMonitor runtimeMonitor, boolean lazyLoad, NetworkJobOwnership ownership) {
+        super(applicationDirectory, ownership, new NetworkLifecycleJobRepository(applicationDirectory), NetworkLifecycleJob::jobId, NetworkLifecycleJob::networkId);
         this.runtimeMonitor = runtimeMonitor;
         if (!lazyLoad) {
             reload();
@@ -81,24 +83,54 @@ public class NetworkLifecycleJobManager {
         initialized = true;
         loaded = false;
         finalizations.clear();
-        jobs.clear();
-        for (NetworkLifecycleJob loaded : repository.loadAll()) {
-            NetworkLifecycleJob recovered = loaded.status() == NetworkLifecycleStatus.RUNNING ? loaded.withStatus(NetworkLifecycleStatus.INTERRUPTED, "Remotely closed during the network operation") : loaded;
-            jobs.put(recovered.jobId(), recovered);
-            if (recovered != loaded) {
-                repository.save(recovered);
-            }
-        }
+        loadHistory();
         this.loaded = true;
+    }
+
+    @Override
+    boolean unfinished(NetworkLifecycleJob job) {
+        return job.status() == NetworkLifecycleStatus.RUNNING;
+    }
+
+    @Override
+    boolean pendingMetadata(NetworkLifecycleJob job) {
+        return job.status() == NetworkLifecycleStatus.SUCCEEDED && job.operation() != NetworkLifecycleOperation.DRAIN
+                && !NetworkJobManager.completedFinalization(job.metadataFinalization());
+    }
+
+    @Override
+    NetworkLifecycleJob interrupted(NetworkLifecycleJob job) {
+        return job.withStatus(NetworkLifecycleStatus.INTERRUPTED, "Remotely Closed During The Network Operation");
+    }
+
+    @Override
+    void invalidateReceipt(String id) {
+        finalizations.remove(id);
+    }
+
+    @Override
+    synchronized boolean refreshOwned(String networkId) {
+        ensureLoaded();
+        if (!loaded) throw new NetworkPersistenceException("Network Lifecycle Jobs Are Unavailable");
+        return refreshHistory(networkId);
+    }
+
+    synchronized boolean observe(Path path) {
+        if (!initialized) return false;
+        boolean changed = observeHistory(path, !loaded);
+        loaded = true;
+        return changed;
     }
 
     public synchronized List<NetworkLifecycleJob> getJobs() {
         ensureLoaded();
+        refreshWaiting(null);
         return jobs.values().stream().sorted(Comparator.comparingLong(NetworkLifecycleJob::updatedAt).reversed()).toList();
     }
 
     public synchronized List<NetworkLifecycleJob> getJobs(String networkId) {
         ensureLoaded();
+        refreshWaiting(networkId);
         return jobs.values().stream().filter(job -> job.networkId().equals(networkId)).sorted(Comparator.comparingLong(NetworkLifecycleJob::updatedAt).reversed()).toList();
     }
 
@@ -111,6 +143,7 @@ public class NetworkLifecycleJobManager {
 
     public synchronized Optional<NetworkLifecycleJob> getJob(String jobId) {
         ensureLoaded();
+        refreshWaiting(null);
         return Optional.ofNullable(jobs.get(jobId));
     }
 
@@ -220,22 +253,18 @@ public class NetworkLifecycleJobManager {
         });
     }
 
+    synchronized boolean canResume(NetworkLifecycleJob job, NetworkDefinition network) {
+        ensureLoaded();
+        return job.equals(jobs.get(job.jobId())) && job.canResume(network, jobs.values());
+    }
+
     public Async<NetworkLifecycleJob> resume(String jobId, NetworkDefinition network, Collection<Instance> instances) {
         Objects.requireNonNull(network, "Network is required");
-        NetworkLifecycleJob job;
-        synchronized (this) {
-            ensureLoaded();
-            job = jobs.get(jobId);
-        }
-        if (job == null) {
-            return Async.failed(new IllegalArgumentException("Network lifecycle job does not exist: " + jobId));
-        }
-        return runAdmitted(job.networkId(), job.jobId(), () -> {
-            if (!job.canResume()) {
-                throw new IllegalStateException("Network lifecycle job cannot be resumed from " + job.status());
-            }
-            if (!job.networkId().equals(network.networkId()) || job.networkRevision() != network.revision()) {
-                throw new IllegalStateException("Network changed after this lifecycle job was created");
+        NetworkLifecycleJob job = getJob(jobId).orElse(null);
+        if (job == null) return Async.failed(new IllegalArgumentException("Network lifecycle job does not exist: " + jobId));
+        return runAdmitted(network.networkId(), jobId, () -> {
+            if (!canResume(job, network)) {
+                throw new IllegalStateException("This operation is out of date. Refresh the network and start a new operation.");
             }
             Map<String, Instance> instancesById = indexInstances(instances);
             for (NetworkLifecycleStep step : job.steps()) {
@@ -245,10 +274,6 @@ public class NetworkLifecycleJobManager {
             }
             return continueJob(machine.start(job), network, instancesById);
         });
-    }
-
-    public Path getDirectory() {
-        return repository.getDirectory();
     }
 
     public List<NetworkLifecycleStep> plan(NetworkDefinition network, NetworkLifecycleOperation operation) {
@@ -271,7 +296,7 @@ public class NetworkLifecycleJobManager {
         NetworkLifecycleStep runningStep = step(runningJob, next.getFirst().stepId());
         persist(runningJob);
         Instance instance = instancesById.get(runningStep.instanceId());
-        return executeStep(network, instance, runningStep, runningJob.operation()).handle((outcome, throwable) -> {
+        return Async.supply(() -> executeStep(network, instance, runningStep, runningJob.operation())).thenCompose(task -> task).handle((outcome, throwable) -> {
             if (throwable != null) {
                 String message = rootMessage(throwable);
                 NetworkLifecycleJob failed = machine.fail(runningJob, runningStep, message);
@@ -306,11 +331,13 @@ public class NetworkLifecycleJobManager {
         List<NetworkLifecycleStep> runningSteps = pending.stream().map(item -> step(runningJob, item.stepId())).toList();
         persist(runningJob);
         NetworkLifecycleJob batchJob = runningJob;
-        List<Async<ParallelStepOutcome>> starts = runningSteps.stream().map(step -> executeStep(network, instancesById.get(step.instanceId()), step, batchJob.operation()).handle((outcome, throwable) -> new ParallelStepOutcome(step, outcome, throwable)).thenApply(result -> {
-            persistParallelOutcome(batchJob.jobId(), result);
-            return result;
-        })).toList();
-        return Async.allOf(starts.toArray(Async[]::new)).thenCompose(unused -> {
+        List<Async<ParallelStepOutcome>> starts = runningSteps.stream().map(step ->
+                Async.supply(() -> executeStep(network, instancesById.get(step.instanceId()), step, batchJob.operation())).thenCompose(task -> task)
+                        .handle((outcome, throwable) -> new ParallelStepOutcome(step, outcome, throwable)).thenApply(result -> {
+                            persistParallelOutcome(batchJob.jobId(), result);
+                            return result;
+                        })).toList();
+        return Async.allOf(starts.stream().map(start -> start.handle((value, error) -> null)).toArray(Async[]::new)).thenCompose(unused -> {
             NetworkLifecycleJob checkpoint;
             synchronized (this) {
                 checkpoint = jobs.getOrDefault(batchJob.jobId(), batchJob);
@@ -586,8 +613,7 @@ public class NetworkLifecycleJobManager {
 
     private synchronized void persist(NetworkLifecycleJob job) {
         ensureLoaded();
-        repository.save(job);
-        jobs.put(job.jobId(), job);
+        save(job);
         FinalizationStamp admitted = finalizations.get(job.jobId());
         if (admitted != null && !admitted.job().equals(finalizationIdentity(job))) finalizations.remove(job.jobId());
     }
@@ -606,7 +632,7 @@ public class NetworkLifecycleJobManager {
             admission = new Admission(networkId, jobId);
         }
         try {
-            Async<NetworkLifecycleJob> future = Objects.requireNonNull(operation.get(), "Lifecycle operation did not return a future");
+            Async<NetworkLifecycleJob> future = Objects.requireNonNull(runOwned(networkId, operation), "Lifecycle operation did not return a future");
             return future.whenComplete((ignored, throwable) -> release(admission));
         } catch (RuntimeException exception) {
             release(admission);

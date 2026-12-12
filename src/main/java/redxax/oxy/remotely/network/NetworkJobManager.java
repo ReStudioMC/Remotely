@@ -31,7 +31,7 @@ import java.util.regex.Pattern;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
-public class NetworkJobManager {
+public class NetworkJobManager extends NetworkJobHistory<NetworkJob> {
     private static final Gson GSON = new GsonBuilder().registerTypeHierarchyAdapter(Set.class, (JsonSerializer<Set<?>>) (values, type, context) -> {
         JsonArray result = new JsonArray();
         values.stream().map(context::serialize).map(NetworkJobManager::ordered).sorted(Comparator.comparing(JsonElement::toString)).forEach(result::add);
@@ -43,9 +43,7 @@ public class NetworkJobManager {
     private final Map<String, FinalizationStamp> finalizations = new LinkedHashMap<>();
     private long epoch;
     private volatile boolean loaded;
-    private final NetworkJobRepository repository;
     private final NetworkConfigurationTransaction transaction;
-    private final Map<String, NetworkJob> jobs = new LinkedHashMap<>();
     private final List<Consumer<List<NetworkJob>>> listeners = BrowserSafeState.list();
     private volatile String loadError = "";
 
@@ -54,7 +52,11 @@ public class NetworkJobManager {
     }
 
     public NetworkJobManager(Path applicationDirectory, NetworkConfigurationTransaction transaction, boolean lazyLoad) {
-        this.repository = new NetworkJobRepository(applicationDirectory);
+        this(applicationDirectory, transaction, lazyLoad, null);
+    }
+
+    NetworkJobManager(Path applicationDirectory, NetworkConfigurationTransaction transaction, boolean lazyLoad, NetworkJobOwnership ownership) {
+        super(applicationDirectory, ownership, new NetworkJobRepository(applicationDirectory), NetworkJob::jobId, NetworkJob::networkId);
         this.transaction = Objects.requireNonNull(transaction, "Configuration transaction is required");
         if (!lazyLoad) {
             reload();
@@ -72,16 +74,8 @@ public class NetworkJobManager {
         loaded = false;
         finalizations.clear();
         try {
-            List<NetworkJob> loaded = repository.loadAll();
-            jobs.clear();
-            for (NetworkJob job : loaded) {
-                if (jobs.putIfAbsent(job.jobId(), job) != null) {
-                    throw new NetworkPersistenceException("Duplicate network job ID " + job.jobId());
-                }
-            }
+            loadHistory();
             this.loaded = true;
-            List<NetworkJob> interrupted = jobs.values().stream().filter(job -> job.status().requiresRecovery() && job.status() != NetworkJobStatus.INTERRUPTED).map(job -> job.withStatus(NetworkJobStatus.INTERRUPTED, "Remotely closed before this job finished")).toList();
-            interrupted.forEach(this::persist);
             loadError = "";
             notifyListeners();
         } catch (NetworkPersistenceException exception) {
@@ -90,13 +84,52 @@ public class NetworkJobManager {
         }
     }
 
+    @Override
+    boolean unfinished(NetworkJob job) {
+        return job.status().requiresRecovery() && job.status() != NetworkJobStatus.INTERRUPTED;
+    }
+
+    @Override
+    boolean pendingMetadata(NetworkJob job) {
+        return canFinalize(job) && !completedFinalization(job);
+    }
+
+    @Override
+    NetworkJob interrupted(NetworkJob job) {
+        return job.withStatus(NetworkJobStatus.INTERRUPTED, "Remotely Closed Before This Job Finished");
+    }
+
+    @Override
+    void invalidateReceipt(String id) {
+        finalizations.remove(id);
+    }
+
+    @Override
+    synchronized boolean refreshOwned(String networkId) {
+        ensureLoaded();
+        if (!loadError.isBlank()) throw new NetworkPersistenceException(loadError);
+        boolean changed = refreshHistory(networkId);
+        if (changed) notifyListeners();
+        return changed;
+    }
+
+    synchronized boolean observe(Path path) {
+        if (!loaded) return false;
+        boolean changed = observeHistory(path, !loadError.isBlank());
+        loadError = "";
+        if (changed) notifyListeners();
+        return changed;
+    }
+
     public synchronized List<NetworkJob> getJobs() {
         ensureLoaded();
+        refreshWaiting(null);
         return jobs.values().stream().sorted(Comparator.comparingLong(NetworkJob::updatedAt).reversed()).toList();
     }
 
     public synchronized List<NetworkJob> getJobs(String networkId) {
         ensureLoaded();
+        refreshWaiting(networkId);
         return jobs.values().stream().filter(job -> job.networkId().equals(networkId)).sorted(Comparator.comparingLong(NetworkJob::updatedAt).reversed()).toList();
     }
 
@@ -123,12 +156,13 @@ public class NetworkJobManager {
         return completedFinalization(job.context().get(FINALIZATION));
     }
 
-    private static boolean completedFinalization(String receipt) {
+    static boolean completedFinalization(String receipt) {
         return receipt != null && COMPLETED_FINALIZATION.matcher(receipt).matches();
     }
 
     public synchronized Optional<NetworkJob> getJob(String jobId) {
         ensureLoaded();
+        refreshWaiting(null);
         return Optional.ofNullable(jobs.get(jobId));
     }
 
@@ -304,17 +338,7 @@ public class NetworkJobManager {
         Objects.requireNonNull(network, "Network is required");
         Objects.requireNonNull(plan, "Network plan is required");
         NetworkJob job = NetworkJob.create(plan, type, initiator, jobContext(plan, context));
-        synchronized (this) {
-            ensureLoaded();
-            if (jobs.containsKey(job.jobId())) {
-                return Async.failed(new IllegalArgumentException("Network job already exists: " + job.jobId()));
-            }
-            persist(job);
-        }
-        if (!plan.canApply()) {
-            return Async.completed(job);
-        }
-        return finishFailures(job.jobId(), prepareAndApply(job, network, plan, instances, false));
+        return executeNew(network, job, plan, () -> prepareAndApply(job, network, plan, instances, false));
     }
 
     public Async<NetworkJob> executePrepared(NetworkDefinition network, NetworkPreparedPlan prepared, Collection<Instance> instances, NetworkJobType type, String initiator) {
@@ -325,27 +349,35 @@ public class NetworkJobManager {
         Objects.requireNonNull(network, "Network is required");
         Objects.requireNonNull(prepared, "Prepared network plan is required");
         NetworkJob job = NetworkJob.create(prepared.plan(), type, initiator, jobContext(prepared.plan(), context));
-        synchronized (this) {
-            ensureLoaded();
-            if (jobs.containsKey(job.jobId())) {
-                return Async.failed(new IllegalArgumentException("Network job already exists: " + job.jobId()));
+        return executeNew(network, job, prepared.plan(), () -> applyPrepared(job, network, prepared, instances, false));
+    }
+
+    private Async<NetworkJob> executeNew(NetworkDefinition network, NetworkJob job, NetworkReconciliationPlan plan, Supplier<Async<NetworkJob>> operation) {
+        if (!job.networkId().equals(network.networkId())) return Async.failed(new IllegalArgumentException("Network Plan Owner Changed"));
+        return runOwned(job.networkId(), () -> {
+            synchronized (this) {
+                ensureLoaded();
+                if (jobs.containsKey(job.jobId())) return Async.failed(new IllegalArgumentException("Network job already exists: " + job.jobId()));
+                persist(job);
             }
-            persist(job);
-        }
-        if (!prepared.plan().canApply()) {
-            return Async.completed(job);
-        }
-        return finishFailures(job.jobId(), applyPrepared(job, network, prepared, instances, false));
+            if (!plan.canApply()) return Async.completed(job);
+            return finishFailures(job.jobId(), Async.supply(operation).thenCompose(task -> task));
+        });
     }
 
     public Async<NetworkJob> resume(String jobId, NetworkDefinition network, NetworkReconciliationPlan currentPlan, Collection<Instance> instances) {
-        NetworkJob job;
+        NetworkJob expected = requireJob(jobId);
+        return runOwned(network.networkId(), () -> resumeOwned(expected, network, currentPlan, instances));
+    }
+
+    private Async<NetworkJob> resumeOwned(NetworkJob job, NetworkDefinition network, NetworkReconciliationPlan currentPlan, Collection<Instance> instances) {
+        String jobId = job.jobId();
         synchronized (this) {
-            job = requireJob(jobId);
+            if (!job.equals(jobs.get(jobId))) return Async.failed(new IllegalStateException("Network Job Changed. Refresh The Network"));
             if (!job.canResume()) {
                 return Async.failed(new IllegalStateException("Network job cannot be resumed from " + job.status()));
             }
-            if (!job.networkId().equals(network.networkId()) || job.networkRevision() != network.revision()) {
+            if (!job.networkId().equals(network.networkId()) || !job.networkId().equals(currentPlan.networkId()) || job.networkRevision() != network.revision()) {
                 return Async.failed(new IllegalStateException("Network changed after this job was created"));
             }
         }
@@ -353,7 +385,7 @@ public class NetworkJobManager {
         if (!resumedPlan.canApply()) {
             return finishFailures(jobId, Async.failed(new IllegalStateException(resumedPlan.issues().stream().filter(NetworkValidationIssue::blocksPersistence).map(NetworkValidationIssue::message).findFirst().orElse("Network recovery is blocked"))));
         }
-        return finishFailures(jobId, prepareAndApply(job, network, resumedPlan, instances, true));
+        return finishFailures(jobId, Async.supply(() -> prepareAndApply(job, network, resumedPlan, instances, true)).thenCompose(task -> task));
     }
 
     public Async<NetworkJob> rollback(String jobId, Collection<Instance> instances) {
@@ -362,16 +394,21 @@ public class NetworkJobManager {
 
     public Async<NetworkJob> rollback(String jobId, Collection<Instance> instances, Supplier<Async<Void>> completion) {
         Objects.requireNonNull(completion, "Network Rollback Completion Is Required");
-        NetworkJob job;
+        NetworkJob expected = requireJob(jobId);
+        return runOwned(expected.networkId(), () -> rollbackOwned(expected, instances, completion));
+    }
+
+    private Async<NetworkJob> rollbackOwned(NetworkJob job, Collection<Instance> instances, Supplier<Async<Void>> completion) {
+        String jobId = job.jobId();
         synchronized (this) {
-            job = requireJob(jobId);
+            if (!job.equals(jobs.get(jobId))) return Async.failed(new IllegalStateException("Network Job Changed. Refresh The Network"));
             if (!job.canRollback()) {
                 return Async.failed(new IllegalStateException("Network job has nothing to roll back"));
             }
             persist(job.withStatus(NetworkJobStatus.ROLLING_BACK, "Restoring configuration backups"));
         }
         NetworkTransactionListener listener = listener(jobId);
-        Async<NetworkJob> rollback = transaction.rollback(jobId, job.documents(), instances, listener)
+        Async<NetworkJob> rollback = Async.supply(() -> transaction.rollback(jobId, job.documents(), instances, listener)).thenCompose(task -> task)
                 .thenCompose(unused -> Objects.requireNonNull(completion.get(), "Network Rollback Completion Result Is Required")).thenApply(unused -> {
             synchronized (this) {
                 NetworkJob rolledBack = requireJob(jobId).withStatus(NetworkJobStatus.ROLLED_BACK, "Network changes rolled back");
@@ -407,10 +444,6 @@ public class NetworkJobManager {
         NetworkJob failed = requireJob(jobId).withStatus(NetworkJobStatus.FAILED, detail);
         persist(failed);
         return failed;
-    }
-
-    public Path getDirectory() {
-        return repository.getDirectory();
     }
 
     public void addListener(Consumer<List<NetworkJob>> listener) {
@@ -527,13 +560,13 @@ public class NetworkJobManager {
     }
 
     private synchronized void persist(NetworkJob job) {
-        repository.save(job);
-        jobs.put(job.jobId(), job);
+        save(job);
         notifyListeners();
     }
 
     private void notifyListeners() {
-        List<NetworkJob> snapshot = getJobs();
+        if (listeners.isEmpty()) return;
+        List<NetworkJob> snapshot = jobs.values().stream().sorted(Comparator.comparingLong(NetworkJob::updatedAt).reversed()).toList();
         listeners.forEach(listener -> listener.accept(snapshot));
     }
 

@@ -46,15 +46,24 @@ class NetworkJobRepositoryTest {
     }
 
     @Test
-    void marksRunningJobInterruptedAfterRestart() {
+    void interruptsAbandonedJobsOnlyAfterTheOwnerExits() {
         NetworkDefinition network = NetworkValidatorTest.validNetwork();
         NetworkReconciliationPlan plan = new NetworkReconciliationPlan("", network.networkId(), network.revision(), 0, List.of(), List.of());
         NetworkJob job = NetworkJob.create(plan, NetworkJobType.RECONCILE, "Test").prepared(List.of()).startingAttempt();
-        new NetworkJobRepository(directory).save(job);
-
-        NetworkJobManager manager = new NetworkJobManager(directory, new NetworkConfigurationTransaction());
+        NetworkLifecycleJob start = NetworkLifecycleJob.create(network, NetworkLifecycleOperation.START, "Test", List.of()).startingAttempt();
+        NetworkJobManager manager;
+        NetworkLifecycleJobManager lifecycle;
+        try (var lease = new NetworkJobOwnership(directory).tryAcquire(network.networkId())) {
+            new NetworkJobRepository(directory).save(job);
+            new NetworkLifecycleJobRepository(directory).save(start);
+            manager = new NetworkJobManager(directory, new NetworkConfigurationTransaction());
+            lifecycle = new NetworkLifecycleJobManager(directory);
+            assertEquals(job, manager.getJob(job.jobId()).orElseThrow());
+            assertEquals(start, lifecycle.getJob(start.jobId()).orElseThrow());
+        }
 
         assertEquals(NetworkJobStatus.INTERRUPTED, manager.getJob(job.jobId()).orElseThrow().status());
+        assertEquals(NetworkLifecycleStatus.INTERRUPTED, lifecycle.getJob(start.jobId()).orElseThrow().status());
     }
 
     @Test

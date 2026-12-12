@@ -12,7 +12,7 @@ import restudio.rebase.backend.impl.LocalBackend;
 import restudio.rebase.platform.jvm.JvmAsyncBridge;
 import restudio.rebase.instance.Instance;
 import restudio.rebase.instance.loaders.ModLoader;
-import restudio.rescreen.platform.Async;
+import restudio.rebase.util.NetworkTestCredentials;
 
 import java.io.Reader;
 import java.lang.reflect.InvocationTargetException;
@@ -26,6 +26,7 @@ import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
@@ -379,6 +380,44 @@ class NetworkAdoptionServiceTest {
     }
 
     @Test
+    void recoversSavedCreationWithoutRewritingOrRollingBackMembers() throws Exception {
+        Instance proxy = instance("Proxy", ModLoader.VELOCITY, 25565);
+        proxy.setPath(Files.createDirectories(temporaryDirectory.resolve("proxy")).toString());
+        FailedBindingInstance panel = configure(new FailedBindingInstance(Files.createDirectories(temporaryDirectory.resolve("panel"))), ModLoader.PAPER, 25566);
+        NetworkMember lobby = NetworkMember.backend(panel.getInstanceId(), "lobby", NetworkMemberRole.LOBBY, 25566);
+        NetworkDefinition base = NetworkDefinition.create("Saved", proxy.getInstanceId(), NetworkForwardingPolicy.secureDefault("saved-secret"),
+                List.of(NetworkEntryPoint.primary(25565)), List.of(NetworkMember.proxy(proxy.getInstanceId(), 25565), lobby));
+        RoutingGroup group = new RoutingGroup("fallback", "Fallback", RoutingStrategy.ORDERED, List.of(lobby.nodeId()), Map.of(), "", Set.of(), "");
+        NetworkDefinition saved = base.nextRevision(base.members(), List.of(group), List.of(), base.desiredState());
+        proxy.bindNetwork(saved.networkId(), saved.proxyMember().nodeId(), saved.revision());
+        panel.bindNetwork(saved.networkId(), lobby.nodeId(), saved.revision());
+        panel.failNextSave = true;
+        panel.rollbackReady.complete(null);
+        Path data = DesktopRemotelyPaths.dataDir(temporaryDirectory);
+        NetworkRepository repository = new NetworkRepository(data);
+        repository.save(saved);
+        NetworkJob job = new NetworkJob(NetworkJob.CURRENT_SCHEMA_VERSION, UUID.randomUUID().toString(), saved.networkId(), saved.revision(),
+                NetworkJobType.QUICK_CREATE, NetworkJobStatus.SUCCEEDED, "Test", 0, 0, 1, "Configuration Applied",
+                Map.of("network", new Gson().toJson(saved), "creationMetadataPending", "true"),
+                List.of(new NetworkJobDocument(new NetworkConfigDocumentKey(proxy.getInstanceId(), "velocity.toml"), 0, false, "", "", NetworkJobDocumentState.UNCHANGED)), List.of());
+        new NetworkJobRepository(data).save(job);
+        Path unreadable = Files.writeString(repository.getDirectory().resolve(UUID.randomUUID() + ".json"), "{");
+        DesktopNetworkManager manager = new DesktopNetworkManager(temporaryDirectory);
+        try {
+            assertFalse(manager.getLoadError().isBlank());
+            assertEquals(List.of(saved), manager.getNetworks());
+            Files.delete(unreadable);
+            manager.recoverCompletedJobs(List.of(proxy, panel)).join();
+            assertTrue(manager.getLoadError().isBlank());
+            assertFalse(panel.failed);
+            assertEquals(List.of(saved), repository.loadAll());
+            assertEquals("false", manager.getJobManager().getJob(job.jobId()).orElseThrow().context().get("creationMetadataPending"));
+        } finally {
+            manager.close();
+        }
+    }
+
+    @Test
     void creationFailureRestoresAndPersistsExistingExternalBinding() throws Exception {
         Instance proxy = instance("Proxy", ModLoader.VELOCITY, 25565);
         proxy.setPath(Files.createDirectories(temporaryDirectory.resolve("proxy")).toString());
@@ -389,11 +428,12 @@ class NetworkAdoptionServiceTest {
             new NetworkCreationMember(panel.getInstanceId(), "panel", NetworkMemberRole.LOBBY, "10.0.0.20", 25566, 0, false, NetworkMemberManagement.EXTERNAL),
             new NetworkCreationMember("external:address-only", "external", NetworkMemberRole.GAMEPLAY, "10.0.0.30", 25567, 0, false, NetworkMemberManagement.EXTERNAL)), true);
         DesktopNetworkManager manager = new DesktopNetworkManager(temporaryDirectory);
-        try {
+        try (AutoCloseable ignored = NetworkTestCredentials.open()) {
+            String secret = manager.getSecretStore().createForwardingSecret().reference();
             List<Instance> participants = List.of(proxy, panel);
             Method build = DesktopNetworkManager.class.getDeclaredMethod("buildCreationCandidate", NetworkCreationRequest.class, Collection.class, Collection.class, String.class, Map.class);
             build.setAccessible(true);
-            NetworkDefinition candidate = (NetworkDefinition) build.invoke(manager, request, participants, List.of(), "secret", Map.of());
+            NetworkDefinition candidate = (NetworkDefinition) build.invoke(manager, request, participants, List.of(), secret, Map.of());
             Method capture = DesktopNetworkManager.class.getDeclaredMethod("captureCreationBindings", NetworkDefinition.class, Collection.class);
             capture.setAccessible(true);
             Gson gson = new Gson();
@@ -404,16 +444,16 @@ class NetworkAdoptionServiceTest {
             new NetworkJobRepository(DesktopRemotelyPaths.dataDir(temporaryDirectory)).save(job);
             manager.getJobManager().reload();
             panel.failNextSave = true;
-            Method finalize = DesktopNetworkManager.class.getDeclaredMethod("finalizeCreation", NetworkJob.class, Collection.class);
-            finalize.setAccessible(true);
-            CompletableFuture<?> completion = JvmAsyncBridge.toFuture((Async<?>) finalize.invoke(manager, job, participants));
+            CompletableFuture<?> completion = JvmAsyncBridge.toFuture(manager.recoverCompletedJobs(participants));
 
             panel.rollbackStarted.get(5, TimeUnit.SECONDS);
             assertFalse(completion.isDone());
             panel.rollbackReady.complete(null);
             CompletionException failure = assertThrows(CompletionException.class, completion::join);
 
-            assertEquals("Binding Save Failed", failure.getCause().getMessage());
+            Throwable cause = failure.getCause();
+            while (cause.getCause() != null) cause = cause.getCause();
+            assertEquals("Binding Save Failed", cause.getMessage());
             assertEquals("previous-network", panel.getNetworkId());
             assertEquals("previous-node", panel.getNetworkNodeId());
             assertEquals(7, panel.getNetworkRevision());
@@ -426,7 +466,9 @@ class NetworkAdoptionServiceTest {
             assertEquals("7", persisted.getProperty("network.revision"));
             assertFalse(proxy.isNetworkMember());
             assertTrue(manager.getNetwork(candidate.networkId()).isEmpty());
-            assertEquals(NetworkJobStatus.ROLLED_BACK, manager.getJobManager().getJob(job.jobId()).orElseThrow().status());
+            NetworkJob restored = manager.getJobManager().getJob(job.jobId()).orElseThrow();
+            assertEquals(NetworkJobStatus.ROLLED_BACK, restored.status(), restored.message());
+            assertTrue(manager.getSecretStore().resolveForwardingSecret(secret).isEmpty());
         } finally {
             panel.rollbackReady.complete(null);
             manager.close();
