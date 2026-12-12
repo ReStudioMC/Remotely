@@ -52,6 +52,7 @@ import restudio.rescreen.platform.TaskScheduler;
 import restudio.rescreen.platform.http.HttpTransport;
 import restudio.rescreen.platform.input.ReKey;
 import restudio.rescreen.platform.input.ReKeyEvent;
+import restudio.rescreen.platform.input.ReMouseButton;
 import restudio.rescreen.platform.input.ReMouseEvent;
 import restudio.rescreen.platform.input.ReScrollEvent;
 import restudio.rescreen.theme.ThemeManager;
@@ -234,7 +235,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
     private List<StatusCard> observedCards = List.of();
     private final List<AutoCloseable> stateSubscriptions = new ArrayList<>();
     private final Runnable instanceChangeListener = this::queueStartSourceRefresh;
-    private final Runnable networkChangeListener = this::queueServerRefresh;
+    private final Runnable networkChangeListener = () -> ScreenManager.getInstance().execute(this::refreshNetworks);
     private final Runnable runtimeChangeListener = this::queueServerRefresh;
     private final Runnable authStateListener = this::refreshForAuthStateChange;
     private List<ServerModels.ClientServerView> collaborationViews = List.of();
@@ -242,7 +243,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
     private record SharedCard(String id, String name, String version, String software, String loader, String icon) { }
     private final Consumer<Snapshot> collaborationListener = this::collaborationChanged;
     private boolean collaborationListening;
-    private boolean serverRefreshQueued;
+    private boolean networkFetchInFlight;
     private long contextMenuRequestGeneration;
     private long restudioFetchGeneration;
     private boolean restudioFetchInFlight;
@@ -254,7 +255,10 @@ public class ServerManagerScreen extends DesktopShellScreen {
     private Notification restudioRefreshFailure;
     private List<DesktopGroup> instanceGroups = new ArrayList<>();
     private List<ServerScreenHost.NetworkView> networkViews = List.of();
+    private List<ServerScreenHost.NetworkSetup> networkSetups = List.of();
+    private List<ServerScreenHost.NetworkView> accountNetworkViews = List.of();
     private ServerScreenHost.AccountIdentity networkViewsAccount;
+    private String networkViewsSession;
     private List<ServerModels.ClientServerView> currentServerViews = List.of();
     private final Map<TabsManager.Tab, List<ServerModels.ClientServerView>> pendingServerViews = new IdentityHashMap<>();
     private final Map<TabsManager.Tab, List<ServerModels.ClientServerView>> directInventory = new IdentityHashMap<>();
@@ -280,7 +284,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
     private record TabStamp(Object data, Container container, ServerScreenHost host, Object api, Object config,
                             ServerScreenHost.AccountIdentity account, String session, long generation, long inventory, long runtime,
                             long restudio, long restudioRevision, long collaboration, long presentation, long requested,
-                            List<ServerScreenHost.NetworkView> networks) { }
+                            List<ServerScreenHost.NetworkView> networks, List<ServerScreenHost.NetworkSetup> setups) { }
     private record TargetRef(Object value) {
         @Override public boolean equals(Object other) { return other instanceof TargetRef target && value == target.value; }
         @Override public int hashCode() { return System.identityHashCode(value); }
@@ -616,6 +620,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
 
         Object tabData = (tabs().getActiveTab() != null) ? tabs().getActiveTab().getData() : null;
         updateOverlayIcons(tabData);
+        if (visible && !setupsFor(tabData).isEmpty()) visible = false;
 
         if (noServersOverlayVisible == visible) {
             return;
@@ -887,11 +892,9 @@ public class ServerManagerScreen extends DesktopShellScreen {
         updateManagerActionControls();
         boolean authenticated = authenticated();
         boolean changed = networkAccountChanged();
+        invalidateNetworkRequest();
         if (reactorOnlyServerManager()) loadBrowserHostTabs();
-        if (changed) {
-            networkViews = List.of();
-            networkViewsAccount = null;
-        }
+        if (changed) clearAccountNetworks();
         refreshAccountButton();
         if (!authenticated) {
             restudioFetchGeneration++;
@@ -915,6 +918,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
     private boolean networkAccountChanged() {
         ServerScreenHost.AccountIdentity account = serverHost().accountIdentity();
         return networkViewsAccount != null && (networkViewsAccount.authenticated() != account.authenticated()
+                || !Objects.equals(networkViewsSession, serverHost().authenticationSession())
                 || account.authenticated() && !compatibleAccountHydration(networkViewsAccount, account));
     }
 
@@ -927,50 +931,88 @@ public class ServerManagerScreen extends DesktopShellScreen {
     private void refreshInventoryViews() {
         inventoryChange++;
         iconManager.clearAllRemoteTracking();
-        List<ServerScreenHost.NetworkView> previous = networkViews;
-        refreshNetworkViews(() -> {
-            if (!previous.equals(networkViews)) requestAllTabs();
-        });
+        refreshNetworks();
         requestAllTabs();
     }
 
-    private void refreshNetworkViews(Runnable afterRefresh) {
+    private void clearAccountNetworks() {
+        accountNetworkViews = List.of();
+        networkViewsAccount = null;
+        networkViewsSession = null;
+        publishNetworks();
+    }
+
+    private void publishNetworks() {
+        List<ServerScreenHost.NetworkSetup> setups = serverHost().networkSetups();
+        List<ServerScreenHost.NetworkView> local = serverHost().localNetworks();
+        if (!setups.isEmpty() && !local.isEmpty()) {
+            Set<String> committed = local.stream().map(ServerScreenHost.NetworkView::id).collect(Collectors.toSet());
+            setups = setups.stream().filter(setup -> !committed.contains(setup.id().toString())).toList();
+        }
+        List<ServerScreenHost.NetworkView> combined = local;
+        if (!accountNetworkViews.isEmpty()) {
+            if (local.isEmpty()) combined = accountNetworkViews;
+            else {
+                List<ServerScreenHost.NetworkView> merged = new ArrayList<>(local);
+                merged.addAll(accountNetworkViews);
+                combined = List.copyOf(merged);
+            }
+        }
+        if (networkViews.equals(combined) && networkSetups.equals(setups)) return;
+        networkViews = combined;
+        networkSetups = setups;
+        requestAllTabs();
+    }
+
+    private void invalidateNetworkRequest() {
+        networkFetchGeneration++;
+        networkFetchInFlight = false;
+        networkRefreshRequired = true;
+    }
+
+    void refreshNetworks() {
+        networkRefreshRequired = true;
+        if (!isActiveScreen() || serverLoadsSuspended) return;
+        if (networkAccountChanged()) {
+            invalidateNetworkRequest();
+            clearAccountNetworks();
+        } else publishNetworks();
+        if (networkFetchInFlight) return;
         contextMenuRequestGeneration++;
-        long generation = callbackGeneration;
+        networkRefreshRequired = false;
+        networkFetchInFlight = true;
         long requestGeneration = ++networkFetchGeneration;
         ServerScreenHost host = serverHost();
         ServerScreenHost.AccountIdentity account = host.accountIdentity();
-        host.networks().whenComplete((networks, failure) -> ScreenManager.getInstance().execute(() -> {
+        String session = host.authenticationSession();
+        Async<List<ServerScreenHost.NetworkView>> request;
+        try {
+            request = host.accountNetworks();
+        } catch (RuntimeException error) {
+            request = Async.failed(error);
+        }
+        request.whenComplete((networks, failure) -> ScreenManager.getInstance().execute(() -> {
+            if (requestGeneration != networkFetchGeneration) return;
+            networkFetchInFlight = false;
             ServerScreenHost.AccountIdentity current = host.accountIdentity();
-            if (!isCurrentCallback(generation) || requestGeneration != networkFetchGeneration || host != serverHost()
+            if (!isActiveScreen() || serverLoadsSuspended || host != serverHost() || !Objects.equals(session, host.authenticationSession())
                     || account.authenticated() != current.authenticated()
                     || account.authenticated() && !compatibleAccountHydration(account, current)) {
+                networkRefreshRequired = true;
                 return;
             }
-            serverRefreshQueued = false;
+            if (networkRefreshRequired) return;
             if (failure == null && networks != null) {
-                networkViews = List.copyOf(networks);
-                networkViewsAccount = account;
+                accountNetworkViews = List.copyOf(networks);
+                networkViewsAccount = current;
+                networkViewsSession = session;
                 if (networkRefreshFailure != null) networkRefreshFailure.dismiss();
                 networkRefreshFailure = null;
             } else if (failure != null && !(failure instanceof Async.Cancellation) && networkRefreshFailure == null) {
                 networkRefreshFailure = Notification.error("Network Refresh Failed", rootMessage(failure), failure);
             }
-            if (afterRefresh != null) {
-                afterRefresh.run();
-            }
+            publishNetworks();
         }));
-    }
-
-    void refreshNetworks() {
-        networkRefreshRequired = true;
-        networkFetchGeneration++;
-        if (!isActiveScreen()) return;
-        networkRefreshRequired = false;
-        List<ServerScreenHost.NetworkView> previous = networkViews;
-        refreshNetworkViews(() -> {
-            if (!previous.equals(networkViews)) requestAllTabs();
-        });
     }
 
     void refreshNetworks(String dissolvedId) {
@@ -980,9 +1022,9 @@ public class ServerManagerScreen extends DesktopShellScreen {
     }
 
     private void invalidateNetwork(String dissolvedId) {
+        invalidateNetworkRequest();
+        accountNetworkViews = accountNetworkViews.stream().filter(network -> !network.id().equals(dissolvedId)).toList();
         networkViews = networkViews.stream().filter(network -> !network.id().equals(dissolvedId)).toList();
-        networkRefreshRequired = true;
-        networkFetchGeneration++;
     }
 
     private void loadIcons() {
@@ -1289,17 +1331,9 @@ public class ServerManagerScreen extends DesktopShellScreen {
 
     private void queueServerRefresh() {
         ScreenManager.getInstance().execute(() -> {
+            if (!reactiveRefreshEnabled) return;
             runtimeChange++;
-            if (!reactiveRefreshEnabled || serverRefreshQueued) {
-                return;
-            }
-            serverRefreshQueued = true;
-            refreshNetworkViews(() -> {
-                serverRefreshQueued = false;
-                if (reactiveRefreshEnabled) {
-                    loadServersForCurrentTab();
-                }
-            });
+            if (isActiveScreen() && !serverLoadsSuspended) loadServersForTab(tabs().getActiveTab());
         });
     }
 
@@ -1309,7 +1343,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
             inventoryChange++;
             startSources().changed();
             ensureCurrentRestudioInventory();
-            queueServerRefresh();
+            if (isActiveScreen() && !serverLoadsSuspended) loadServersForTab(tabs().getActiveTab());
         });
     }
 
@@ -1444,7 +1478,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
         ServerScreenHost host = serverHost();
         return new TabStamp(data, tab.getContainer(), host, remotelyClient.getApiClient(), config, host.accountIdentity(),
                 Objects.requireNonNullElse(host.authenticationSession(), ""), callbackGeneration, inventoryChange, runtimeChange, restudioChange,
-                restudioInventoryRevision, collaborationChange, presentationChange, tabChanges.getOrDefault(tab, 0L), networkViews);
+                restudioInventoryRevision, collaborationChange, presentationChange, tabChanges.getOrDefault(tab, 0L), networkViews, networkSetups);
     }
 
     private void restoreCurrentTab(TabsManager.Tab tab) {
@@ -1541,7 +1575,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
         TabsManager.Tab tab = load.tab;
         Container targetContainer = load.container;
         Object tabData = load.data;
-        List<ServerModels.ClientServerView> instances = new ArrayList<>(load.servers);
+        List<ServerModels.ClientServerView> instances = new ArrayList<>(load.visible);
 
         RemotelyConfigStore config = remotelyClient.getComposition().configManager();
         if ("RESTUDIO_MARKER".equals(tabData)) {
@@ -1606,9 +1640,14 @@ public class ServerManagerScreen extends DesktopShellScreen {
 
         Map<String, DesktopIconWidget<ServerModels.ClientServerView>> existingWidgets = new HashMap<>();
         Map<String, DesktopGroupWidget<ServerModels.ClientServerView>> existingGroups = new HashMap<>();
+        Map<String, SetupGroup> previews = new HashMap<>();
         DesktopIconWidget<ServerModels.ClientServerView> createButton = null;
 
         for (AnimatedWidget w : targetContainer.getWidgets()) {
+            if (w instanceof SetupGroup preview) {
+                previews.put(preview.getGroup().id(), preview);
+                continue;
+            }
             if (w instanceof DesktopGroupWidget<?> rawGroup) {
                 @SuppressWarnings("unchecked")
                 DesktopGroupWidget<ServerModels.ClientServerView> group = (DesktopGroupWidget<ServerModels.ClientServerView>) rawGroup;
@@ -1671,7 +1710,14 @@ public class ServerManagerScreen extends DesktopShellScreen {
                 remoteCards.add(previous != null && previous.widget == widget ? previous : new StatusCard(server, widget, load.host.state(server)));
             }
         }
-        toKeep = collapseServerGroups(toKeep, instances, context, existingGroups);
+        toKeep = collapseServerGroups(toKeep, context, existingGroups, previews);
+        Set<String> temporary = load.setups.isEmpty() ? Set.of() : new HashSet<>();
+        for (ServerScreenHost.NetworkSetup setup : load.setups) {
+            SetupGroup group = previews.get("network:" + setup.id());
+            if (group == null || !group.setup.equals(setup)) group = new SetupGroup(setup, serverIcon);
+            toKeep.add(group);
+            temporary.add(desktopWidgetKey(group));
+        }
         toKeep = DesktopLayout.retainOrder(targetContainer.getWidgets(), withPackCards(tab, toKeep), this::desktopWidgetKey);
 
         boolean isPteroTab = tabData instanceof ServerScreenHost.HostView host && host.panel();
@@ -1692,6 +1738,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
         String gridContext = "remotely:" + hostTabKey(tabData);
         if ("RESTUDIO_MARKER".equals(tabData) || "RECOLLAB_MARKER".equals(tabData)) gridContext += ":" + accountKey(serverHost().accountIdentity());
         toKeep = desktopWidgets(targetContainer, config, gridContext, this::desktopWidgetKey, toKeep, !isPteroTab && !collaboration ? "create" : null);
+        if (targetContainer.getLayout() instanceof DesktopLayout layout && layout.isGrid()) layout.grid().temporaryEntries(temporary);
         contextMenuRequestGeneration++;
         targetContainer.replaceWidgets(toKeep);
         if (tabData == null) {
@@ -1914,6 +1961,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
         private Map<String, DesktopIconWidget<ServerModels.ClientServerView>> prepared = new HashMap<>();
         private List<ServerModels.ClientServerView> servers = List.of();
         private List<ServerModels.ClientServerView> visible = List.of();
+        private List<ServerScreenHost.NetworkSetup> setups = List.of();
         private List<ServerModels.ClientServerView> missing = List.of();
         private Async<List<ServerModels.ClientServerView>> request;
         private Async<HostResult> hostRequest;
@@ -2017,7 +2065,13 @@ public class ServerManagerScreen extends DesktopShellScreen {
                 return;
             }
             this.servers = servers == null ? List.of() : List.copyOf(servers);
-            pendingServerViews.put(tab, this.servers);
+            setups = setupsFor(data);
+            visible = this.servers;
+            if (!setups.isEmpty()) {
+                Set<String> reserved = setups.stream().flatMap(setup -> setup.members().stream()).map(ServerScreenHost.NetworkSetup.Member::id).collect(Collectors.toSet());
+                visible = visible.stream().filter(server -> !reserved.contains(serverId(server))).toList();
+            }
+            pendingServerViews.put(tab, visible);
             Set<String> keys = new HashSet<>();
             for (AnimatedWidget widget : container.getWidgets()) {
                 if (widget instanceof DesktopGroupWidget<?> group) {
@@ -2029,7 +2083,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
                 }
             }
             missing = new ArrayList<>();
-            for (ServerModels.ClientServerView server : this.servers) {
+            for (ServerModels.ClientServerView server : visible) {
                 if (keys.add(getWidgetKey(server))) missing.add(server);
             }
             ScreenManager.getInstance().execute(missing.isEmpty() ? this::publish : this);
@@ -2138,8 +2192,42 @@ public class ServerManagerScreen extends DesktopShellScreen {
         }
     }
 
-    private List<AnimatedWidget> collapseServerGroups(List<AnimatedWidget> widgets, List<ServerModels.ClientServerView> instances, String context,
-                                                     Map<String, DesktopGroupWidget<ServerModels.ClientServerView>> existingGroups) {
+    private List<ServerScreenHost.NetworkSetup> setupsFor(Object data) {
+        if (networkSetups.isEmpty() || data != null && !(data instanceof ServerScreenHost.HostView)) return List.of();
+        String hostId = data instanceof ServerScreenHost.HostView host ? host.id() : "";
+        List<ServerScreenHost.NetworkSetup> visible = new ArrayList<>();
+        for (ServerScreenHost.NetworkSetup setup : networkSetups) {
+            List<ServerScreenHost.NetworkSetup.Member> members = setup.members().stream().filter(member -> hostId.equals(member.hostId())).toList();
+            if (!members.isEmpty()) visible.add(members.size() == setup.members().size() ? setup : new ServerScreenHost.NetworkSetup(setup.id(), setup.name(), members));
+        }
+        return visible;
+    }
+
+    private static final class SetupGroup extends DesktopGroupWidget<ServerScreenHost.NetworkSetup.Member> {
+        private final ServerScreenHost.NetworkSetup setup;
+
+        private SetupGroup(ServerScreenHost.NetworkSetup setup, Identifier serverIcon) {
+            super(new DesktopGroup("network:" + setup.id(), setup.name(), setup.members().stream().map(ServerScreenHost.NetworkSetup.Member::id).toList()),
+                    setup.members().stream().map(member -> {
+                        Identifier icon = member.proxy() ? Identifier.icon("network.png") : serverIcon;
+                        var widget = new DesktopIconWidget.Builder<>(member, icon, member.name()).build();
+                        widget.setHint(member.name() + " • Setting Up");
+                        return widget;
+                    }).toList(), null);
+            this.setup = setup;
+            setHint("Creating " + setup.name());
+        }
+
+        @Override
+        public boolean mouseReleased(ReMouseEvent event) {
+            if (!isMouseOver(event.x(), event.y())) return false;
+            if (event.button() == ReMouseButton.LEFT) setExpanded(!isExpanded());
+            return true;
+        }
+    }
+
+    private List<AnimatedWidget> collapseServerGroups(List<AnimatedWidget> widgets, String context,
+                                                     Map<String, DesktopGroupWidget<ServerModels.ClientServerView>> existingGroups, Map<String, SetupGroup> previews) {
         Map<String, DesktopIconWidget<ServerModels.ClientServerView>> icons = new LinkedHashMap<>();
         for (AnimatedWidget widget : widgets) {
             if (widget instanceof DesktopIconWidget<?> rawIcon && rawIcon.getItem() instanceof ServerModels.ClientServerView instance) {
@@ -2151,11 +2239,13 @@ public class ServerManagerScreen extends DesktopShellScreen {
         Map<String, DesktopGroup> groupsByMember = new HashMap<>();
         Map<String, DesktopGroupWidget<ServerModels.ClientServerView>> groupWidgets = new HashMap<>();
         for (ServerScreenHost.NetworkView network : networkViews) {
-            List<String> members = network.members().stream().filter(icons::containsKey).toList();
-            if (members.size() < 2) continue;
+            List<String> members = network.members().stream().filter(icons::containsKey).distinct().toList();
+            if (members.isEmpty()) continue;
             DesktopGroup group = new DesktopGroup("network:" + network.id(), network.name(), members);
             List<DesktopIconWidget<ServerModels.ClientServerView>> memberIcons = members.stream().map(icons::get).filter(Objects::nonNull).toList();
             DesktopGroupWidget<ServerModels.ClientServerView> groupWidget = DesktopGroupWidget.reconcile(existingGroups.get(group.id()), group, memberIcons, (widget, button) -> showServerGroupMenu(widget, network));
+            SetupGroup preview = previews.get(group.id());
+            if (preview != null && preview.isExpanded()) groupWidget.setExpanded(true);
             groupWidget.setRenameAction((widget, name) -> saveNetworkName(network, name));
             members.forEach(member -> groupsByMember.put(member, group));
             groupWidgets.put(group.id(), groupWidget);
@@ -2198,7 +2288,9 @@ public class ServerManagerScreen extends DesktopShellScreen {
     private void showServerGroupMenu(DesktopGroupWidget<ServerModels.ClientServerView> groupWidget, ServerScreenHost.NetworkView network) {
         ContextMenuWidget.Builder builder = new ContextMenuWidget.Builder(this);
         if (network != null) {
-            builder.addIconItem("Open Network", "network.png", () -> openNetworkOverview(network), groupWidget.getMembers().size() + " Servers");
+            builder.addIconItem("Open Network", "network.png", () -> openNetworkSection(network, NetworkOverviewScreen.Section.OVERVIEW), network.name());
+            builder.addIconItem("Network Resources", "resources.png", () -> openNetworkSection(network, NetworkOverviewScreen.Section.RESOURCES), "Manage Plugins And Mods");
+            builder.addSeparator();
         }
         for (DesktopIconWidget<ServerModels.ClientServerView> member : groupWidget.getMembers()) {
             ServerModels.ClientServerView instance = member.getItem();
@@ -2883,19 +2975,18 @@ public class ServerManagerScreen extends DesktopShellScreen {
         ServerScreenHost.NetworkJobView latestJob = serverHost().latestNetworkJob(network);
         boolean canResume = latestJob != null && latestJob.canResume();
         boolean canRollback = latestJob != null && latestJob.canRollback() && latestJob.interruptedOrFailed();
-        if (!canResume && !canRollback) {
-            builder.addIconItem(network.name(), "network.png", () -> openNetworkOverview(network), network.status());
-            return;
-        }
         builder.addSubmenu(network.name(), "network.png", page -> {
-            page.addIconItem("Open Network", "network.png", () -> openNetworkOverview(network), network.status());
+            for (NetworkOverviewScreen.Section section : NetworkOverviewScreen.Section.values()) {
+                page.addIconItem(section.label(), section.icon(), () -> openNetworkSection(network, section), network.name());
+            }
+            if (canResume || canRollback) page.addSeparator();
             if (canResume) {
                 page.addIconItem("Resume Network", "reload.png", () -> resumeNetworkJob(network), "Resume Network", ThemeManager.getAccent("calm"));
             }
             if (canRollback) {
                 page.addIconItem("Rollback Network", "history.png", () -> rollbackNetworkJob(network), "Rollback Network", ThemeManager.getAccent("danger"));
             }
-        }, network.status());
+        }, "Manage Network");
     }
 
     private List<ServerModels.ClientServerView> selectedServerInstances(DesktopIconWidget<ServerModels.ClientServerView> clickedWidget) {
@@ -2927,12 +3018,12 @@ public class ServerManagerScreen extends DesktopShellScreen {
         serverHost().application().setScreen(new NetworkCreationScreen(this, serverHost(), selected, NetworkCreationContext.from(serverHost(), target)));
     }
 
-    private void openNetworkOverview(ServerScreenHost.NetworkView network) {
-        if (network == null) {
+    private void openNetworkSection(ServerScreenHost.NetworkView network, NetworkOverviewScreen.Section section) {
+        if (networkAccountChanged() || networkViews.stream().noneMatch(view -> view.id().equals(network.id()))) {
             new Notification("Network Unavailable", Notification.Type.ERROR);
             return;
         }
-        serverHost().openNetworkSettings(this, network.id());
+        serverHost().openNetworkSettings(this, network.id(), section);
     }
 
     void showNetworkSettings(String networkId) {
@@ -2972,6 +3063,11 @@ public class ServerManagerScreen extends DesktopShellScreen {
         popup[0].show();
     }
 
+    private void reloadNetworkMembers(ServerScreenHost.NetworkView network) {
+        if (accountNetworkViews.stream().anyMatch(view -> view.id().equals(network.id()))) refreshNetworks();
+        loadServersForAllTabs();
+    }
+
     private void runAutomaticNetworkAttach(ServerScreenHost.NetworkView network, ServerModels.ClientServerView instance, boolean installReSync) {
         if (!canAttachNetworkBackend(network, instance)) {
             new Notification("Invalid Network Member", "Only Standalone Local Backends Can Join This Velocity Network", Notification.Type.WARN);
@@ -2993,7 +3089,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
             } else {
                 notification.update().message("Server Added").description(serverName(instance) + " Is Ready").type(Notification.Type.SUCCESS).loading(false).autoSlideOut(true).commit();
             }
-            loadServersForAllTabs();
+            reloadNetworkMembers(network);
         }));
     }
 
@@ -3068,7 +3164,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
                 return;
             }
             if (failure != null) Notification.error("Network Update Failed", rootMessage(failure), failure);
-            else { new Notification("Network Updated", name, Notification.Type.SUCCESS); loadServersForAllTabs(); }
+            else { new Notification("Network Updated", name, Notification.Type.SUCCESS); reloadNetworkMembers(network); }
         }));
     }
 
@@ -3171,7 +3267,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
             } else {
                 notification.update().message("Server Detached").description(serverName(instance) + " Is Standalone").type(Notification.Type.SUCCESS).loading(false).autoSlideOut(true).commit();
             }
-            loadServersForAllTabs();
+            reloadNetworkMembers(network);
         }));
     }
 
@@ -3262,7 +3358,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
                 }
                 notification.update().message("Group Added").description(joinedMembers.size() + " Servers Joined " + network.name()).type(Notification.Type.SUCCESS).loading(false).autoSlideOut(true).commit();
             }
-            loadServersForAllTabs();
+            reloadNetworkMembers(network);
         }));
     }
 
@@ -3276,6 +3372,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
     }
 
     private boolean canGroupServerDrop(AnimatedWidget dragged, AnimatedWidget target) {
+        if (dragged instanceof SetupGroup || target instanceof SetupGroup) return false;
         boolean draggable = dragged instanceof DesktopIconWidget<?> icon && icon.getItem() instanceof ServerModels.ClientServerView
                 || dragged instanceof DesktopGroupWidget<?> group && !group.getGroup().id().startsWith("network:");
         boolean targetable = target instanceof DesktopIconWidget<?> icon && icon.getItem() instanceof ServerModels.ClientServerView
@@ -4801,7 +4898,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
             if (remotelyClient.collaborationRuntime() != null) remotelyClient.collaborationRuntime().removeListener(collaborationListener);
             collaborationListening = false;
         }
-        serverRefreshQueued = false;
+        invalidateNetworkRequest();
         contextMenuRequestGeneration++;
         restudioFetchGeneration++;
         restudioFetchInFlight = false;
@@ -4833,6 +4930,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
 
     @Override
     public void onSuspended() {
+        if (networkFetchInFlight || authenticated()) invalidateNetworkRequest();
         if (creationChoices != null) disposeContextMenu(creationChoices.menu);
         watchStatus(false);
         StartSources sources = searchSources;
@@ -4867,6 +4965,8 @@ public class ServerManagerScreen extends DesktopShellScreen {
 
     private void refreshDisplayedInventory() {
         if (displayedOnce && instanceRefresh.refresh()) refreshInventoryViews();
+        else if (networkRefreshRequired || networkAccountChanged()) refreshNetworks();
+        else publishNetworks();
         displayedOnce = true;
         ensureCurrentRestudioInventory();
         loadServersForTab(tabs().getActiveTab());
@@ -4913,7 +5013,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
             }
         }
         if (reactiveRefreshEnabled && !remotelyClient.getComposition().searchClosed()) startSources().refresh();
-        if (networkRefreshRequired && isActiveScreen()) refreshNetworks();
+        if (networkRefreshRequired && !networkFetchInFlight && !serverLoadsSuspended && isActiveScreen()) refreshNetworks();
     }
 
     private void watchStatus(boolean active) {

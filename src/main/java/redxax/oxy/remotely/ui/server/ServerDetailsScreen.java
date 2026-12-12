@@ -11,8 +11,6 @@ import redxax.oxy.remotely.collaboration.CollaborationComposition;
 import redxax.oxy.remotely.collaboration.CollaborationGuestTarget;
 import redxax.oxy.remotely.data.flow.ReSyncNotificationLevel;
 import redxax.oxy.remotely.host.ApplicationHost;
-import redxax.oxy.remotely.network.NetworkDefinition;
-import redxax.oxy.remotely.network.NetworkRuntimeSnapshot;
 import redxax.oxy.remotely.session.TerminalSession;
 import redxax.oxy.remotely.session.TerminalObservation;
 import redxax.oxy.remotely.session.TerminalSessionManager.TargetStamp;
@@ -63,6 +61,7 @@ import restudio.rescreen.ui.rescreen.*;
 import restudio.rescreen.ui.rescreen.layout.ManagedLayout;
 import restudio.rescreen.render.FrameSchedule;
 import restudio.rescreen.theme.ThemeManager;
+import restudio.rescreen.ui.widgets.ContextMenuWidget;
 import restudio.rescreen.ui.widgets.IconButton;
 import restudio.rescreen.ui.widgets.IconMessage;
 import restudio.rescreen.ui.widgets.ItemSelectorWidget;
@@ -131,6 +130,9 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         TabContext active = getActiveContext();
         if (active != null && !active.views.isEmpty()) onViewChanged(active, active.views.get(Math.clamp(active.selectedViewIndex, 0, active.views.size() - 1)));
     });
+    private final Runnable networkChanged = () -> screenHost().application().execute(() -> {
+        if (!this.closed) invalidateNetworkMemberships();
+    });
     private boolean openDevelopmentOnStart;
     private boolean clearBrowserDetailStateOnRemove;
     private LifecycleButtonWidget startIconButton;
@@ -143,7 +145,6 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
     private boolean proxySuspended;
     private ToggleWidget developmentModeToggle;
     private boolean applyingDevelopmentMode;
-    private PopupWidget networkSummaryPopup;
     private PopupWidget serverHealthPopup;
     private ServerRecovery serverRecovery;
     private TabContext serverHealthPopupContext;
@@ -498,6 +499,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         if (serverHealthAuthStateListenerRegistered) {
             screenHost().removeAuthStateListener(serverHealthAuthStateListener);
             screenHost().removeInstanceChangeListener(terminalSourcesChanged);
+            screenHost().removeNetworkChangeListener(networkChanged);
         }
         serverHealthAuthStateListenerRegistered = false;
         serverHealthChecksInFlight.clear();
@@ -656,6 +658,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         if (!serverHealthAuthStateListenerRegistered) {
             screenHost().addAuthStateListener(serverHealthAuthStateListener);
             screenHost().addInstanceChangeListener(terminalSourcesChanged);
+            screenHost().addNetworkChangeListener(networkChanged);
             serverHealthAuthStateListenerRegistered = true;
         }
         if (resourcePoolController != null) {
@@ -3084,6 +3087,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
             if (closed) return;
             if (proxyContext != null) applyProxyStatus(proxyContext, null, null);
             closeProxyObservation();
+            invalidateNetworkMemberships();
             serverHealthChecksInFlight.clear();
             lifecycleHealthPrompts.clear();
             lifecycleTargetRequests.values().forEach(Async::cancel);
@@ -4336,75 +4340,10 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         return seconds + "s";
     }
 
-    private void showNetworkSummary(Object instance){
-        if (instance == null) return;
-        NetworkOverviewProvider provider = screenHost().networkOverviewProvider(remotelyClient);
-        String id = detailsTarget(instance).id();
-        if (!provider.available() || id.isBlank()) {
-            screenHost().unavailable(ServerScreenHost.Action.NETWORK_SETTINGS);
-            return;
+    private void invalidateNetworkMemberships() {
+        for (TabContext context : tabContexts.values()) {
+            if (context instanceof ServerTabStatusContext status) status.clearNetwork();
         }
-        provider.loadForServer(id).whenComplete((state, failure) -> screenHost().application().execute(() -> {
-            if (failure != null || state == null || state.network() == null) {
-                screenHost().application().notify("Network Unavailable", "Network Details Unavailable", ReSyncNotificationLevel.WARN, failure);
-                return;
-            }
-            if (networkSummaryPopup != null) networkSummaryPopup.hide();
-            NetworkDefinitionView network = new NetworkDefinitionView(state.network(), state.runtime(), id);
-            PopupWidget.Builder builder = new PopupWidget.Builder(network.name()).width(390).setResizable(false).setAntiOutOfBound(true);
-            builder.addRow("identity", "Server", infoButton(detailsTarget(instance).name(), "Server Identity"));
-            builder.addRow("role", "Role", infoButton(network.role(), "Network Role"));
-            builder.addRow("route", "Route", infoButton(network.route(), "Network Route"));
-            builder.addRow("presence", "Presence", infoButton(network.presence(), "ReSync Presence"));
-            builder.addRow("runtime", "Runtime", infoButton(network.runtime(), "Network Runtime"));
-            PopupWidget popup = builder.build();
-            popup.onClose = () -> {
-                if (networkSummaryPopup == popup) networkSummaryPopup = null;
-            };
-            addDrawableChild(popup);
-            popup.show();
-            networkSummaryPopup = popup;
-        }));
-    }
-
-    private AnimatedButton infoButton(String label, String hint) {
-        return new AnimatedButton.Builder().label(label == null || label.isBlank() ? "Unavailable" : label)
-                .hint(hint).active(false).accentType(ThemeManager.getAccent("calm")).build();
-    }
-
-    private record NetworkDefinitionView(String name, String role, String route, String presence, String runtime) {
-        private NetworkDefinitionView(NetworkDefinition network, NetworkRuntimeSnapshot snapshot, String instanceId) {
-            this(network.name(), role(network, instanceId), route(network, instanceId), presence(snapshot), runtime(snapshot));
-        }
-
-        private static String role(NetworkDefinition network, String instanceId) {
-            var member = network.members().stream().filter(candidate -> instanceId.equals(candidate.instanceId())).findFirst().orElse(null);
-            return member == null ? "Member" : member.isProxy() ? "Proxy" : formatNetworkRole(member.role().name());
-        }
-
-        private static String route(NetworkDefinition network, String instanceId) {
-            var member = network.members().stream().filter(candidate -> instanceId.equals(candidate.instanceId())).findFirst().orElse(null);
-            return member == null ? "Unavailable" : member.routeName() + " • " + member.address() + ":" + member.port();
-        }
-
-        private static String presence(NetworkRuntimeSnapshot snapshot) {
-            return snapshot != null && snapshot.connected() ? snapshot.players() + " Shared Players" : "Unavailable";
-        }
-
-        private static String runtime(NetworkRuntimeSnapshot snapshot) {
-            return snapshot == null ? "Unavailable" : formatNetworkRole(snapshot.state().name());
-        }
-    }
-
-    private static String formatNetworkRole(String value) {
-        String normalized = value == null ? "" : value.toLowerCase(Locale.ROOT).replace('_', ' ');
-        StringBuilder result = new StringBuilder(normalized.length());
-        boolean capitalize = true;
-        for (char character : normalized.toCharArray()) {
-            result.append(capitalize ? Character.toUpperCase(character) : character);
-            capitalize = character == ' ';
-        }
-        return result.toString();
     }
 
     private TabContext getActiveContext() {
@@ -4722,8 +4661,8 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         private long lastConnectionRequestAtMs;
         private boolean networkRequestInFlight;
         private long networkRequestSequence;
-        private long lastNetworkRequestAtMs;
-        private NetworkOverviewProvider.OverviewState networkState;
+        private long nextNetworkRequestAtMs;
+        private ServerScreenHost.NetworkView network;
         private final MetricsRequestGate metricsRequests = new MetricsRequestGate();
         private boolean metricsAdvertised;
 
@@ -4749,10 +4688,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
             connectionInfo = "Loading...";
             copiedUntilMs = 0;
             copyActionToken++;
-            networkRequestSequence++;
-            networkRequestInFlight = false;
-            lastNetworkRequestAtMs = 0;
-            networkState = null;
+            clearNetwork();
             metricsAdvertised = metricsAvailable();
         }
 
@@ -4774,14 +4710,16 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
             if (ramWidget == null) ramWidget = statusButton("Ram: -");
             if (!metricsAvailable()) clearMetrics();
             if (networkWidget == null) {
-                networkWidget = new IconButton.Builder().imagePath("velocity.png").label("")
-                        .hint("Network").autoWidthOnTextChange(true).size(0, 14).iconSize(12).iconPadding(2)
-                        .transparent(true).animateElevation(false).entranceAnimation(false).elevateOnFocused(false).build();
+                networkWidget = new IconButton.Builder().imagePath("network.png").label("")
+                        .autoWidthOnTextChange(true).size(0, 14).iconSize(12).iconPadding(2)
+                        .transparent(true).animateElevation(false).entranceAnimation(false).elevateOnFocused(false)
+                        .onClick(this::showNetworkMenu).build();
+                networkWidget.setOnRightClick(event -> showNetworkMenu());
             }
             updateConnectionWidget();
             updateNetworkWidget();
             builder.addLeftReserved(connectionWidget);
-            builder.addLeft(networkWidget);
+            builder.addLeftReserved(networkWidget);
             builder.addRight(uptimeWidget);
             builder.addRight(cpuWidget);
             builder.addRight(ramWidget);
@@ -4794,6 +4732,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
 
         private void refreshConnectionInfo(long nowMs) {
             resetTarget();
+            refreshNetworkInfo(nowMs);
             if (access() != null || !addressAvailable()) {
                 if (connectionRequestInFlight) connectionRequestSequence++;
                 connectionRequestInFlight = false;
@@ -4816,7 +4755,6 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
                         : value == null || value.isBlank() ? "Address Empty" : "Address Received");
                 updateConnectionInfo(failure == null ? value : "Unknown");
             }));
-            refreshNetworkInfo(nowMs);
         }
 
         private void updateConnectionInfo(String value) {
@@ -4878,46 +4816,59 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
             });
         }
 
+        private void clearNetwork() {
+            networkRequestSequence++;
+            networkRequestInFlight = false;
+            nextNetworkRequestAtMs = 0;
+            network = null;
+            updateNetworkWidget();
+        }
+
         private void refreshNetworkInfo(long nowMs) {
-            if (networkRequestInFlight || nowMs - lastNetworkRequestAtMs < NETWORK_REFRESH_MS) return;
-            Object target = target();
-            String serverId = detailsTarget(target).id();
-            NetworkOverviewProvider provider = screenHost().networkOverviewProvider(remotelyClient);
-            if (serverId.isBlank() || !provider.available()) {
-                networkState = null;
-                updateNetworkWidget();
+            if (access() != null || CollaborationComposition.isGuest(target())) {
+                if (network != null || networkRequestInFlight) clearNetwork();
                 return;
             }
+            if (networkRequestInFlight || nowMs < nextNetworkRequestAtMs) return;
+            Object target = target();
             networkRequestInFlight = true;
             long requestId = ++networkRequestSequence;
-            lastNetworkRequestAtMs = nowMs;
-            provider.loadForServer(serverId).whenComplete((state, failure) -> screenHost().application().execute(() -> {
+            nextNetworkRequestAtMs = nowMs + NETWORK_REFRESH_MS;
+            readServer(() -> screenHost().networkForServer(target)).whenComplete((view, failure) -> screenHost().application().execute(() -> {
                 if (requestId != networkRequestSequence) return;
                 networkRequestInFlight = false;
                 if (closed || target() != target || !tabContexts.containsValue(this)) return;
-                networkState = failure == null ? state : null;
+                network = failure == null ? view : null;
+                if (failure == null && detailsTarget(target).local()) nextNetworkRequestAtMs = Long.MAX_VALUE;
                 updateNetworkWidget();
             }));
         }
 
         private void updateNetworkWidget() {
             if (networkWidget == null) return;
-            NetworkOverviewProvider.OverviewState state = networkState;
-            if (state == null || state.network() == null) {
-                networkWidget.setVisible(false);
-                networkWidget.setOnClick(null);
-                return;
+            networkWidget.setVisible(network != null);
+            if (network == null) return;
+            networkWidget.setMessage(network.name());
+            networkWidget.setCompact(false);
+            networkWidget.setCompact(width < 420 || networkWidget.getWidth() > width / 4);
+            networkWidget.setHint("Manage " + network.name());
+        }
+
+        private void showNetworkMenu() {
+            if (closed || getActiveContext() != this || network == null) return;
+            String id = network.id();
+            Object target = target();
+            long account = serverHealthAccountGeneration;
+            ContextMenuWidget.Builder menu = new ContextMenuWidget.Builder(ServerDetailsScreen.this);
+            for (NetworkOverviewScreen.Section section : NetworkOverviewScreen.Section.values()) {
+                if (section == NetworkOverviewScreen.Section.SETTINGS) menu.addSeparator();
+                menu.addIconItem(section.label(), section.icon(), () -> {
+                    if (closed || getActiveContext() != this || target() != target || account != serverHealthAccountGeneration
+                            || network == null || !id.equals(network.id())) return;
+                    screenHost().openNetworkSettings(ServerDetailsScreen.this, id, section);
+                }, network.name());
             }
-            var network = state.network();
-            var member = network.members().stream().filter(value -> detailsTarget(target()).id().equals(value.instanceId())).findFirst().orElse(null);
-            var runtime = state.runtime();
-            String role = member == null ? "Member" : member.isProxy() ? "Proxy" : formatNetworkRole(member.role().name());
-            String players = runtime != null && runtime.connected() ? " • " + runtime.players() + " Players" : "";
-            networkWidget.setMessage(network.name() + " • " + role + players);
-            networkWidget.setHint(runtime != null && runtime.connected() ? "Network-Wide ReSync Presence"
-                    : runtime == null ? "Network Runtime" : "ReSync " + formatNetworkRole(runtime.state().name()));
-            networkWidget.setOnClick(() -> showNetworkSummary(target()));
-            networkWidget.setVisible(true);
+            showContextMenu(networkWidget.getX(), networkWidget.getY(), menu);
         }
 
         private MetricsRequest tryStartRequest(long nowMs) {
@@ -5114,6 +5065,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         if (serverHealthAuthStateListenerRegistered) {
             screenHost().removeAuthStateListener(serverHealthAuthStateListener);
             screenHost().removeInstanceChangeListener(terminalSourcesChanged);
+            screenHost().removeNetworkChangeListener(networkChanged);
             serverHealthAuthStateListenerRegistered = false;
         }
         cancelNewTerminalTargetRequest();
@@ -5123,10 +5075,6 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         if (terminalFilterRequest != null) terminalFilterRequest.cancel();
         terminalFilterRequest = null;
         hideServerHealthPopup();
-        if (networkSummaryPopup != null) {
-            networkSummaryPopup.hide();
-            networkSummaryPopup = null;
-        }
         serverHealthChecksInFlight.clear();
         serverHealthRepairRequests.invalidate();
         if (resourcePoolController != null) {
