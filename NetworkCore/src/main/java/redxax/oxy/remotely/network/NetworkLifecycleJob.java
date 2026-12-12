@@ -1,8 +1,10 @@
 package redxax.oxy.remotely.network;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
+import java.util.Set;
 import java.util.UUID;
 
 public record NetworkLifecycleJob(int schemaVersion, String jobId, String networkId, long networkRevision,
@@ -91,6 +93,23 @@ public record NetworkLifecycleJob(int schemaVersion, String jobId, String networ
 
     public boolean canResume() {
         return status == NetworkLifecycleStatus.INTERRUPTED || status == NetworkLifecycleStatus.FAILED;
+    }
+
+    public boolean matches(NetworkDefinition network) {
+        return network != null && networkId.equals(network.networkId()) && networkRevision == network.revision();
+    }
+
+    public boolean canResume(NetworkDefinition network, Iterable<NetworkLifecycleJob> history) {
+        if (!matches(network) || !canResume()) return false;
+        Set<String> targets = new HashSet<>();
+        for (NetworkLifecycleStep step : steps) targets.add(step.nodeId());
+        for (NetworkLifecycleJob other : history) {
+            if (!other.matches(network) || other.createdAt() <= createdAt || other.status() == NetworkLifecycleStatus.READY) continue;
+            for (NetworkLifecycleStep step : other.steps()) {
+                if (targets.contains(step.nodeId())) return false;
+            }
+        }
+        return true;
     }
 
     private NetworkLifecycleJob update(NetworkLifecycleStatus updatedStatus, String updatedMessage,

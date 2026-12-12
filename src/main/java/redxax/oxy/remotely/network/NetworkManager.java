@@ -4,9 +4,11 @@ import redxax.oxy.remotely.data.flow.ReSyncFrameTransport;
 import restudio.rescreen.platform.Async;
 
 import java.util.Collection;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.function.Consumer;
 
 public interface NetworkManager<T, R> extends AutoCloseable {
@@ -79,9 +81,14 @@ public interface NetworkManager<T, R> extends AutoCloseable {
     private static <T> T unsupported() { throw new UnsupportedOperationException("Network Capability Is Unavailable"); }
 
     static boolean shouldRecoverLifecycle(NetworkLifecycleJob job, NetworkDefinition network) {
-        if (job == null || network == null || job.status() != NetworkLifecycleStatus.SUCCEEDED || job.operation() == NetworkLifecycleOperation.DRAIN) return false;
+        if (job == null || network == null || !network.networkId().equals(job.networkId()) || job.status() != NetworkLifecycleStatus.SUCCEEDED
+                || job.operation() == NetworkLifecycleOperation.DRAIN) return false;
         NetworkDesiredState desiredState = job.operation() == NetworkLifecycleOperation.STOP ? NetworkDesiredState.STOPPED : NetworkDesiredState.RUNNING;
-        return network.revision() == job.networkRevision() || network.revision() == job.networkRevision() + 1 && network.desiredState() == desiredState;
+        if (!job.matches(network) && !(network.revision() == job.networkRevision() + 1 && network.desiredState() == desiredState)) return false;
+        if (job.steps().isEmpty() || job.operation() != NetworkLifecycleOperation.START && job.operation() != NetworkLifecycleOperation.STOP) return true;
+        Set<String> targets = new HashSet<>();
+        for (NetworkLifecycleStep step : job.steps()) targets.add(step.nodeId());
+        return network.members().stream().filter(NetworkMember::isManaged).allMatch(member -> targets.contains(member.nodeId()));
     }
 
     static <T, R> NetworkManager<T, R> unavailable() { return (NetworkManager<T, R>) UnavailableNetworkManager.INSTANCE; }

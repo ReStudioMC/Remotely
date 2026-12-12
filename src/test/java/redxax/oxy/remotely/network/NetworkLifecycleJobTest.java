@@ -30,6 +30,15 @@ class NetworkLifecycleJobTest {
 
         assertEquals(NetworkLifecycleStatus.INTERRUPTED, recovered.status());
         assertTrue(recovered.canResume());
+        assertTrue(reloaded.canResume(recovered, network));
+        assertFalse(reloaded.canResume(recovered, network.renamed("Updated")));
+        NetworkLifecycleJob newer = NetworkLifecycleJob.create(network, NetworkLifecycleOperation.STOP, "Test",
+                new NetworkLifecyclePlanner().planMember(network, network.members().get(1), NetworkLifecycleOperation.STOP),
+                () -> recovered.createdAt() + 1).withStatus(NetworkLifecycleStatus.SUCCEEDED, "Stopped");
+        assertFalse(NetworkManager.shouldRecoverLifecycle(newer, network));
+        repository.save(newer);
+        reloaded.reload();
+        assertFalse(reloaded.canResume(recovered, network));
     }
 
     @Test
