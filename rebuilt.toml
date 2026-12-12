@@ -1,0 +1,111 @@
+[modules."Remotely"]
+root = "."
+sources = ["src/main/java", "src/jvm/java"]
+resources = ["src/main/resources"]
+jar = "build/launch/application.jar"
+relocation = { coordinate = "org.yaml:snakeyaml:2.6", file = "build/relocated-inputs/remotely-snakeyaml-2.6.jar", source = "org.yaml.snakeyaml", target = "redxax.oxy.remotely.libs.snakeyaml" }
+projects = ["Remotely:NetworkCore", "Rebase", "ReScreen", "Remodel", "reproxy-connector", "ReSync:ReSyncCore", "ReScreen:core", "Rebase:access"]
+dependencies = []
+
+[modules."Remotely:NetworkCore"]
+root = "NetworkCore"
+sources = ["NetworkCore/src/main/java"]
+resources = ["NetworkCore/src/main/resources"]
+jar = "build/libs/NetworkCore-{version}.jar"
+projects = []
+dependencies = []
+
+[profiles.rma]
+root = "Remotely"
+version = "2.6.0"
+modules = ["ReScreen", "ReScreen:compileLiveAgentJava", "ReScreen:core", "ReSync:ReSyncCore", "Rebase", "Rebase:access", "Rebase:session-agent", "Rebase:session-agent:compileBootstrapJava", "Rebase:session-agent:compileJava9Java", "Remodel", "Remotely", "Remotely:NetworkCore", "reproxy-connector", "reproxy-rtc", "rertc-jvm"]
+runtime = ["Remotely:NetworkCore", "Rebase", "ReScreen", "Remodel", "reproxy-connector", "ReSync:ReSyncCore", "ReScreen:core", "Rebase:access"]
+requires = []
+
+[profiles.rmm]
+extends = "rma"
+omit = ["ReScreen:compileLiveAgentJava"]
+requires = []
+
+[targets]
+enabled = [
+    "1.20.1-fabric",
+    "1.21.1-fabric",
+    "1.21.1-neoforge",
+    "1.21.10-fabric",
+    "1.21.10-neoforge",
+    "1.21.11-fabric",
+    "1.21.11-neoforge",
+    "1.21.4-fabric",
+    "1.21.4-neoforge",
+    "1.21.5-fabric",
+    "1.21.5-neoforge",
+    "1.21.6-fabric",
+    "1.21.6-neoforge",
+    "1.21.8-fabric",
+    "1.21.8-neoforge",
+    "26.1-neoforge",
+    "26.1.2-fabric",
+    "26.2-fabric",
+    "26.2-neoforge",
+    "26.3-fabric",
+    "26.3-neoforge",
+    "26.4-fabric",
+    "26.4-neoforge",
+    "26.4-pre-1-fabric",
+    "26.4-pre-2-fabric",
+    "26.4-pre-3-fabric",
+    "26.4-rc-1-fabric",
+    "26.4-rc-2-fabric",
+    "26.4-snapshot-1-fabric",
+    "26.4-snapshot-10-fabric",
+    "26.4-snapshot-2-fabric",
+    "26.4-snapshot-3-fabric",
+    "26.4-snapshot-4-fabric",
+    "26.4-snapshot-5-fabric",
+    "26.4-snapshot-6-fabric",
+    "26.4-snapshot-7-fabric",
+    "26.4-snapshot-8-fabric",
+    "26.4-snapshot-9-fabric",
+]
+name = "Remotely"
+id = "remotely"
+description = "Minecraft IDE"
+source = "RemotelyMod/src/main/java"
+resources = "RemotelyMod/src/main/resources"
+outputs = "RemotelyMod/versions"
+
+[tests.server-settings]
+profile = "rma"
+selectors = [
+    "redxax.oxy.remotely.settings.server.ServerSettingsMetadataParserTest",
+    "redxax.oxy.remotely.settings.server.ServerSettingsRegistryTest",
+]
+
+[tasks.android]
+description = "Build the Remotely Android APK with the Android SDK"
+command = ["python3", "-B", "RemotelyAndroid/apk.py"]
+inputs = [
+    "RemotelyAndroid/apk.py", "RemotelyAndroid/AndroidTools.java", "RemotelyAndroid/dependencies.lock.json",
+    "RemotelyAndroid/src/main", "src/main/java", "NetworkCore/src/main/java", "src/main/resources",
+    "Rebase:android/src/main", "Rebase:src/main/java", "Rebase:src/jvm/java", "Rebase:access/src/main/java",
+    "Rebase:src/main/resources", "ReSync:ReSyncCore/src/main/java", "ReProxy:java/src/main/java",
+    "ReScreen:android/build.py", "ReScreen:android/AndroidSources.java", "ReScreen:android/dependencies.lock.json",
+    "ReScreen:android/src/main", "ReScreen:src/main/java", "ReScreen:core/src/main/java", "ReScreen:src/main/resources",
+    "ReScreen:src/browser/java/restudio/rescreen/platform/input/GlfwInputTranslator.java",
+    "ReScreen:src/browser/java/restudio/rescreen/util/ResourceManager.java",
+    "Remodel:src/main/java", "Remodel:src/main/resources", "ReRTC:src/main/kotlin",
+    "Rebuilt:native/resolve.py", "Rebuilt:native/host.py", "Rebuilt:native/compile.py"
+]
+outputs = ["Remotely-android-unsigned.apk"]
+inherit = ["ANDROID_HOME", "ANDROID_SDK_ROOT", "JAVA_HOME", "HOME", "USERPROFILE", "LOCALAPPDATA", "REBUILT_OFFLINE", "REBUILT_MAVEN_MIRROR", "REBUILT_JAVA_21_HOME", "RESTUDIO_ANDROID_CAPTURE", "RESTUDIO_ANDROID_SSH_CONTROLLER_DEV"]
+timeout = 900
+
+[tasks.android-debug]
+description = "Sign the Remotely APK with a disposable test key and verify the signature"
+command = ["python3", "-B", "RemotelyAndroid/sign.py"]
+needs = ["android"]
+inputs = ["RemotelyAndroid/sign.py", "ReScreen:android/build.py", "Rebuilt:native/resolve.py", "Rebuilt:native/host.py"]
+outputs = ["Remotely-android-debug.apk"]
+inherit = ["ANDROID_HOME", "ANDROID_SDK_ROOT", "JAVA_HOME", "HOME", "USERPROFILE", "LOCALAPPDATA", "REBUILT_JAVA_21_HOME"]
+timeout = 120
