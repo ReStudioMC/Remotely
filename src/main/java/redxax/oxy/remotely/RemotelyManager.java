@@ -298,7 +298,10 @@ public class RemotelyManager implements IRebaseManager, AutoCloseable {
             if (servicesDraining) throw new IllegalStateException("Remotely Services Are Closing");
             if (controllerConnected()) return CompletableFuture.completedFuture(null);
             start();
-            return controllerStartup.copy();
+            CompletableFuture<Void> startup = controllerStartup;
+            if (controllerConnection == null) return startup.copy();
+            return controllerConnection.handle((ignored, failure) -> controllerConnected())
+                    .thenCompose(ready -> ready ? CompletableFuture.completedFuture(null) : startup);
         } catch (RuntimeException failure) {
             return CompletableFuture.failedFuture(failure);
         }
