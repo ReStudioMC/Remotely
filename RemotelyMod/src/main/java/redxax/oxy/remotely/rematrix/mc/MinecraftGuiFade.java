@@ -18,7 +18,7 @@ import com.mojang.renderpearl.api.textures.GpuTextureView;
 //#elseif MC26_4 == 5
 //$$ import com.mojang.blaze3d.pipeline.RenderPipeline;
 //$$ import net.minecraft.client.renderer.pipeline.RenderPipelines;
-//#elseif MC >= 26.3
+//#elseif MC >= 26.3 && MC26_4 == 0
 import com.mojang.renderpearl.api.pipeline.RenderPipeline;
 import net.minecraft.client.renderer.RenderPipelines;
 //#else

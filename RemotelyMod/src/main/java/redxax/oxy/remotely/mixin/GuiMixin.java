@@ -69,9 +69,7 @@ public class GuiMixin {
         //$$ if (minecraft.screen != null) return;
         //#endif
 
-        //#if NEOFORGE && MC < 1.21.10
-        //$$ Main.setWindow(minecraft.getWindow().getWindow());
-        //#elseif MC >= 1.21.6 || MC >= 26.1
+        //#if MC >= 1.21.9
         Main.setWindow(minecraft.getWindow().handle());
         //#else
         //$$ Main.setWindow(minecraft.getWindow().getWindow());

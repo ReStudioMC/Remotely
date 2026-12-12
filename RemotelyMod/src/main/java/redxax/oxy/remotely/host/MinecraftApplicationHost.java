@@ -77,10 +77,10 @@ public class MinecraftApplicationHost extends ReScreenApplicationHost {
     }
 
     private long windowHandle() {
-        //#if NEOFORGE && MC < 1.21.10
-        //$$ return Minecraft.getInstance().getWindow().getWindow();
+        //#if MC < 1.21.9
+        //$$ return mc.getWindow().getWindow();
         //#else
-        return Minecraft.getInstance().getWindow().handle();
+        return mc.getWindow().handle();
         //#endif
     }
 
@@ -203,7 +203,7 @@ public class MinecraftApplicationHost extends ReScreenApplicationHost {
         }
         if (Config.desktopMode) {
             ScreenManager sm = ScreenManager.getInstance();
-            long handle = Minecraft.getInstance().getWindow().handle();
+            long handle = windowHandle();
             sm.setWindowHandle(handle);
             try {
                 Field f = Main.class.getDeclaredField("window");
@@ -225,11 +225,7 @@ public class MinecraftApplicationHost extends ReScreenApplicationHost {
         //$$ }
         //$$ if (Config.desktopMode) {
         //$$     ScreenManager sm = ScreenManager.getInstance();
-            //#if NEOFORGE && MC < 1.21.10
-            //$$ long handle = Minecraft.getInstance().getWindow().getWindow();
-            //#else
-            //$$ long handle = Minecraft.getInstance().getWindow().handle();
-            //#endif
+        //$$     long handle = windowHandle();
         //$$     sm.setWindowHandle(handle);
         //$$     try {
         //$$         Field f = Main.class.getDeclaredField("window");

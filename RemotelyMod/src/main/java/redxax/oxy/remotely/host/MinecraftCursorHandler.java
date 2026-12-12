@@ -144,9 +144,7 @@ public final class MinecraftCursorHandler implements CursorHandler {
     }
 
     private long windowHandle() {
-        //#if NEOFORGE && MC < 1.21.10
-        //$$ return minecraft.getWindow().getWindow();
-        //#elseif MC >= 1.21.6 || MC >= 26.1
+        //#if MC >= 1.21.9
         return minecraft.getWindow().handle();
         //#else
         //$$ return minecraft.getWindow().getWindow();

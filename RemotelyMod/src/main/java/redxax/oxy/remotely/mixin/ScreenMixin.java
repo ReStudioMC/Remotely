@@ -208,9 +208,7 @@ public abstract class ScreenMixin implements ICustomWidgetHolder {
         if (hasWidgets || renderCursor || renderPinned) {
             MouseCursor.beginFrame();
 
-            //#if NEOFORGE && MC < 1.21.10
-            //$$ Main.setWindow(Minecraft.getInstance().getWindow().getWindow());
-            //#elseif MC >= 1.21.6 || MC >= 26.1
+            //#if MC >= 1.21.9
             Main.setWindow(Minecraft.getInstance().getWindow().handle());
             //#else
             //$$ Main.setWindow(Minecraft.getInstance().getWindow().getWindow());

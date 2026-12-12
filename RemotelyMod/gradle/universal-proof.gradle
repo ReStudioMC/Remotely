@@ -128,7 +128,6 @@ tasks.register('universalProof') {
             neoForgeInfo = versionRange.replaceFirst('$1"' + supported + '"')
                     .replaceFirst(/(?m)^(modId="neoforge"\Rmandatory=true\RversionRange=)"[^"\r\n]+"$/, '$1"[1,)"')
                     .replace(mixinConfig, 'remotely.neoforge.mixins.json')
-                    .replace('logoFile="assets/Remotely.png"', 'logoFile="assets/Remotely.png"\niconFile="assets/Remotely.png"')
             def fabricLibs = [:]
             def neoForgeLibs = [:]
             zips.each { target, zip ->
