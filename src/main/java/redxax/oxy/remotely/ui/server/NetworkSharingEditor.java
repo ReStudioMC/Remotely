@@ -175,6 +175,11 @@ final class NetworkSharingEditor extends Container {
         servers.setTitleBadge(selected().size() + " / " + choices.size());
     }
 
+    void back() {
+        if (expanded) toggleAdvanced();
+        else close.run();
+    }
+
     private void toggleAdvanced() {
         expanded = !expanded;
         advanced.setSelected(expanded);

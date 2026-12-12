@@ -49,7 +49,7 @@ public class NetworkAdoptionScreen extends ReScreen implements DesktopWindowBeha
 
     private NetworkAdoptionScreen(Screen parent, RemotelyClient remotelyClient, Instance proxy, NetworkAdoptionReport report, String name) {
         this.parent = parent;
-        enableNavigation(parent);
+        enableNavigation(parent, this::close);
         this.remotelyClient = remotelyClient;
         this.proxy = proxy;
         this.report = report;

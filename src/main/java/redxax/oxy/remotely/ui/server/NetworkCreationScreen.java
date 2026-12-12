@@ -139,7 +139,7 @@ public class NetworkCreationScreen extends ReScreen implements DesktopWindowBeha
 
     public NetworkCreationScreen(Screen parent, ServerScreenHost host, List<ServerModels.ClientServerView> selected, NetworkCreationContext context) {
         this.parent = parent;
-        enableNavigation(parent);
+        enableNavigation(parent, this::close);
         this.host = host;
         this.context = Objects.requireNonNull(context, "Network Destination Is Required");
         this.selected = selected == null ? List.of() : selected.stream().filter(server -> server != null && !serverId(server).isBlank()).toList();

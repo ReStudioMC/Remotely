@@ -31,7 +31,13 @@ public class NetworkRoutingScreen extends ReScreen {
         this.parent = parent;
         this.remotelyClient = remotelyClient;
         this.networkId = networkId;
-        enableNavigation(parent);
+        enableNavigation(parent, this::close);
+    }
+
+    @Override
+    public void close() {
+        if (preparing || joinRules != null && joinRules.closeEditor()) return;
+        ScreenManager.getInstance().goBack(this, parent);
     }
 
     public String getDesktopAppId() {
@@ -64,7 +70,7 @@ public class NetworkRoutingScreen extends ReScreen {
         }
         if (groups == null) groups = List.copyOf(network.routingGroups());
         instances = Rebase.get().getInstanceManager().getAllInstances();
-        header().addLeft("close.png", () -> client.setScreen(parent), "Back")
+        header().addLeft("close.png", this::close, "Back")
                 .addRight("checkmark.png", this::review, "Review Routing")
                 .addRight("plus.png", () -> joinRules.editById(""), "Add Join Rule").build();
         Container routing = createContainer("network_routing", 6, 38, width - 12, Math.max(80, height - 44)).columns(1).padding(8).verticalSpacing(4).layout(new ManagedLayout()).scrolling(true).backgroundDrawing(true);

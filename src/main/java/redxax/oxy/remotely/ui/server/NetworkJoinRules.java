@@ -210,11 +210,13 @@ final class NetworkJoinRules {
         return editor == null;
     }
 
-    private void closeEditor() {
+    boolean closeEditor() {
+        if (editor == null) return false;
         editor = null;
         showRules();
         syncSearch();
         container.resetScroll();
+        return true;
     }
 
     private static TitledRowWidget row(String label, AnimatedWidget... widgets) {

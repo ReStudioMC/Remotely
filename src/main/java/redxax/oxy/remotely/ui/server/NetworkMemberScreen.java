@@ -97,7 +97,7 @@ public final class NetworkMemberScreen extends ReScreen implements DesktopWindow
     public NetworkMemberScreen(Screen parent, RemotelyClient client, NetworkOverviewProvider provider, String networkId,
                                NetworkDefinition network, boolean allowExternal) {
         this.parent = parent;
-        enableNavigation(parent);
+        enableNavigation(parent, this::close);
         this.remotelyClient = Objects.requireNonNull(client);
         this.host = client.getHost().serverScreenHost(client);
         this.provider = Objects.requireNonNull(provider);

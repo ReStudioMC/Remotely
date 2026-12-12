@@ -232,7 +232,7 @@ public class NetworkOverviewScreen extends ReScreen {
 
     public NetworkOverviewScreen(Screen parent, NetworkOverviewProvider provider, String networkId) {
         this.parent = parent;
-        enableNavigation(parent);
+        enableNavigation(parent, this::close);
         this.networkId = networkId;
         this.provider = provider == null ? NetworkOverviewProvider.unavailableProvider() : provider;
     }
@@ -245,9 +245,19 @@ public class NetworkOverviewScreen extends ReScreen {
 
     @Override
     public void close() {
-        PlayerGroupEditor editor = playerGroupEditors.get(container());
+        Container active = container();
+        PlayerGroupEditor editor = playerGroupEditors.get(active);
         if (editor != null) {
             tabs().removeTab(tabs().getTabs().indexOf(editor.tab));
+            return;
+        }
+        if (active == sharingContainer && sharingEditor != null) {
+            sharingEditor.back();
+            return;
+        }
+        if (active == routingContainer && joinRules != null && joinRules.closeEditor()) return;
+        if (active == overviewContainer && activityFeed != null && activityFeed.showingHistory()) {
+            activityFeed.closeHistory();
             return;
         }
         ScreenManager.getInstance().goBack(this, parent);
