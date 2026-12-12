@@ -1,7 +1,5 @@
 package redxax.oxy.remotely.network;
 
-import java.time.Duration;
-
 import restudio.resync.network.NetworkEvent;
 import restudio.resync.network.NetworkEventTopics;
 import restudio.resync.network.NetworkPlayerLifecycle;
@@ -9,6 +7,7 @@ import restudio.resync.network.NetworkPlayerLifecycleCodec;
 import restudio.resync.network.NetworkPlayerLifecycleType;
 
 import java.nio.file.Path;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -26,7 +25,22 @@ public class NetworkIncidentManager {
     private static final long HEAT_WINDOW_MILLIS = Duration.ofHours(24).toMillis();
     private static final Set<String> EXPECTED_DISCOVERY_FINDINGS = Set.of("member.external.unmanaged", "port.conflict.resolved-by-plan");
     private final NetworkIncidentRepository repository;
-    private final Map<String, List<NetworkIncident>> histories = new LinkedHashMap<>();
+    private final Map<String, History> histories = new LinkedHashMap<>();
+
+    private record History(List<NetworkIncident> incidents, List<NetworkIncident> open, long oldestResolved, List<NetworkIncident> transfers) {
+        static History of(List<NetworkIncident> values) {
+            List<NetworkIncident> sorted = values.stream().sorted(Comparator.comparingLong(NetworkIncident::updatedAt).reversed()).toList();
+            List<NetworkIncident> open = new ArrayList<>();
+            List<NetworkIncident> transfers = new ArrayList<>();
+            long oldest = Long.MAX_VALUE;
+            for (NetworkIncident incident : sorted) {
+                if (incident.status() == NetworkIncidentStatus.OPEN) open.add(incident);
+                else oldest = incident.updatedAt();
+                if (incident.type().equals("transfer.failure") && !incident.nodeId().isBlank()) transfers.add(incident);
+            }
+            return new History(sorted, List.copyOf(open), oldest, List.copyOf(transfers));
+        }
+    }
 
     public NetworkIncidentManager(Path applicationDirectory) {
         repository = new NetworkIncidentRepository(applicationDirectory);
@@ -40,10 +54,10 @@ public class NetworkIncidentManager {
             return;
         }
         long now = Instant.now().toEpochMilli();
-        Map<String, Condition> connection = new LinkedHashMap<>();
+        Map<String, NetworkCondition> connection = new LinkedHashMap<>();
         if (snapshot.state() == NetworkRuntimeConnectionState.RECONNECTING || snapshot.state() == NetworkRuntimeConnectionState.UNAVAILABLE) {
             NetworkIncidentSeverity severity = snapshot.state() == NetworkRuntimeConnectionState.UNAVAILABLE ? NetworkIncidentSeverity.CRITICAL : NetworkIncidentSeverity.WARNING;
-            connection.put("runtime.connection", new Condition("", "runtime.connection", severity, titleCase(snapshot.state().name()) + " Runtime", snapshot.message()));
+            connection.put("runtime.connection", new NetworkCondition("", "runtime.connection", severity, titleCase(snapshot.state().name()) + " Runtime", snapshot.message()));
         }
         reconcile(network.networkId(), NetworkIncidentSource.RUNTIME, "runtime.connection", connection, now);
         if (snapshot.state() == NetworkRuntimeConnectionState.DISABLED) {
@@ -52,36 +66,9 @@ public class NetworkIncidentManager {
         if (!snapshot.connected()) {
             return;
         }
-        Map<String, Condition> nodes = new LinkedHashMap<>();
+        Map<String, NetworkCondition> nodes = new LinkedHashMap<>();
         for (NetworkMember member : network.members()) {
-            if (!member.isProxy() && (!member.isManaged() || !member.resyncEnabled())) {
-                continue;
-            }
-            NetworkRuntimeNodePresence presence = snapshot.node(member.nodeId()).orElse(null);
-            if (presence == null) {
-                nodes.put("runtime.node.missing:" + member.nodeId(), new Condition(member.nodeId(), "runtime.node.missing", NetworkIncidentSeverity.WARNING, member.routeName() + " Has No Runtime Presence", "The Runtime Is Connected But This Node Has Not Reported Presence"));
-                continue;
-            }
-            if (presence.status() == NetworkRuntimeNodeStatus.OFFLINE || presence.status() == NetworkRuntimeNodeStatus.REVOKED) {
-                String detail = presence.observedAt() > 0 ? "Last Runtime Observation " + presence.observedAt() : "No Runtime Observation Yet";
-                nodes.put("runtime.node.status:" + member.nodeId(), new Condition(member.nodeId(), "runtime.node.status", NetworkIncidentSeverity.CRITICAL, member.routeName() + " Is " + titleCase(presence.status().name()), detail));
-                continue;
-            }
-            if (presence.mspt() >= 50 || presence.tps() >= 0 && presence.tps() < 18) {
-                NetworkIncidentSeverity severity = presence.mspt() >= 100 || presence.tps() >= 0 && presence.tps() < 15 ? NetworkIncidentSeverity.CRITICAL : NetworkIncidentSeverity.WARNING;
-                String detail = presence.mspt() >= 0 ? String.format(Locale.ROOT, "%.1f MSPT • %.1f TPS", presence.mspt(), presence.tps()) : String.format(Locale.ROOT, "%.1f TPS", presence.tps());
-                nodes.put("runtime.node.tick:" + member.nodeId(), new Condition(member.nodeId(), "runtime.performance.tick", severity, member.routeName() + " Is Falling Behind", detail));
-            }
-            if (presence.heapMaximum() > 0) {
-                double heap = (double) presence.heapUsed() / presence.heapMaximum();
-                if (heap >= 0.9) {
-                    NetworkIncidentSeverity severity = heap >= 0.97 ? NetworkIncidentSeverity.CRITICAL : NetworkIncidentSeverity.WARNING;
-                    nodes.put("runtime.node.memory:" + member.nodeId(), new Condition(member.nodeId(), "runtime.performance.memory", severity, member.routeName() + " Memory Is High", Math.round(heap * 100) + "% Heap Used"));
-                }
-            }
-            if (presence.capacity() > 0 && presence.players() >= presence.capacity()) {
-                nodes.put("runtime.node.capacity:" + member.nodeId(), new Condition(member.nodeId(), "runtime.capacity", NetworkIncidentSeverity.WARNING, member.routeName() + " Is At Capacity", presence.players() + "/" + presence.capacity() + " Players"));
-            }
+            NetworkCondition.collect(nodes, member, snapshot.liveNode(member.nodeId(), now).orElse(null), member.routeName());
         }
         reconcile(network.networkId(), NetworkIncidentSource.RUNTIME, "runtime.node.", nodes, now);
     }
@@ -91,7 +78,7 @@ public class NetworkIncidentManager {
             return;
         }
         long now = Instant.now().toEpochMilli();
-        Map<String, Condition> conditions = new LinkedHashMap<>();
+        Map<String, NetworkCondition> conditions = new LinkedHashMap<>();
         for (NetworkValidationIssue issue : discovery.issues()) {
             if (issue.severity() == NetworkValidationIssue.Severity.INFO || EXPECTED_DISCOVERY_FINDINGS.contains(issue.code())) {
                 continue;
@@ -99,7 +86,7 @@ public class NetworkIncidentManager {
             String nodeId = discovery.network().members().stream().filter(member -> member.nodeId().equals(issue.subject()) || member.instanceId().equals(issue.subject())).map(NetworkMember::nodeId).findFirst().orElse("");
             NetworkIncidentSeverity severity = issue.severity() == NetworkValidationIssue.Severity.ERROR ? NetworkIncidentSeverity.CRITICAL : NetworkIncidentSeverity.WARNING;
             String key = "discovery:" + issue.code() + ":" + issue.subject();
-            conditions.put(key, new Condition(nodeId, "discovery." + issue.code(), severity, readableCode(issue.code()), issue.message()));
+            conditions.put(key, new NetworkCondition(nodeId, "discovery." + issue.code(), severity, readableCode(issue.code()), issue.message()));
         }
         reconcile(discovery.network().networkId(), NetworkIncidentSource.DISCOVERY, "discovery:", conditions, now);
     }
@@ -112,7 +99,7 @@ public class NetworkIncidentManager {
         if (lifecycle.type() != NetworkPlayerLifecycleType.TRANSFER_FAILED) {
             return;
         }
-        List<NetworkIncident> incidents = new ArrayList<>(history(network.networkId()));
+        List<NetworkIncident> incidents = new ArrayList<>(history(network.networkId()).incidents());
         String key = "event.transfer.failure:" + event.eventId();
         if (incidents.stream().anyMatch(incident -> incident.key().equals(key))) {
             return;
@@ -127,22 +114,20 @@ public class NetworkIncidentManager {
     }
 
     public synchronized List<NetworkIncident> incidents(String networkId) {
-        List<NetworkIncident> retained = new ArrayList<>(history(networkId));
-        long now = Instant.now().toEpochMilli();
-        if (retained.removeIf(incident -> incident.status() == NetworkIncidentStatus.RESOLVED && incident.updatedAt() < now - RESOLVED_RETENTION_MILLIS)) {
-            persist(networkId, retained, now);
-        }
-        return retained.stream().sorted(Comparator.comparingLong(NetworkIncident::updatedAt).reversed()).toList();
+        return history(networkId).incidents();
     }
 
     public synchronized int openCount(String networkId) {
-        return (int) incidents(networkId).stream().filter(incident -> incident.status() == NetworkIncidentStatus.OPEN).count();
+        return history(networkId).open().size();
     }
 
     public synchronized Map<String, Integer> transferFailureHeat(String networkId) {
         long cutoff = Instant.now().toEpochMilli() - HEAT_WINDOW_MILLIS;
         Map<String, Integer> heat = new LinkedHashMap<>();
-        incidents(networkId).stream().filter(incident -> incident.type().equals("transfer.failure") && incident.updatedAt() >= cutoff && !incident.nodeId().isBlank()).forEach(incident -> heat.merge(incident.nodeId(), 1, Integer::sum));
+        for (NetworkIncident transfer : history(networkId).transfers()) {
+            if (transfer.updatedAt() < cutoff) break;
+            heat.merge(transfer.nodeId(), 1, Integer::sum);
+        }
         return Map.copyOf(heat);
     }
 
@@ -151,34 +136,37 @@ public class NetworkIncidentManager {
         repository.delete(networkId);
     }
 
-    private void reconcile(String networkId, NetworkIncidentSource source, String namespace, Map<String, Condition> active, long now) {
-        List<NetworkIncident> incidents = new ArrayList<>(history(networkId));
-        boolean changed = false;
-        for (Map.Entry<String, Condition> entry : active.entrySet()) {
-            Condition condition = entry.getValue();
-            NetworkIncident existing = incidents.stream().filter(incident -> incident.status() == NetworkIncidentStatus.OPEN && incident.source() == source && incident.key().equals(entry.getKey())).findFirst().orElse(null);
-            if (existing == null) {
-                incidents.add(NetworkIncident.open(networkId, entry.getKey(), condition.nodeId(), condition.type(), source, condition.severity(), condition.summary(), condition.detail(), now));
-                changed = true;
-            } else if (existing.severity() != condition.severity() || !existing.summary().equals(condition.summary()) || (!existing.detail().equals(condition.detail()) && now - existing.updatedAt() >= REFRESH_INTERVAL_MILLIS)) {
-                incidents.set(incidents.indexOf(existing), existing.refresh(condition.severity(), condition.summary(), condition.detail(), now));
-                changed = true;
-            }
+    private void reconcile(String networkId, NetworkIncidentSource source, String namespace, Map<String, NetworkCondition> active, long now) {
+        History current = history(networkId);
+        List<NetworkIncident> changed = null;
+        for (NetworkIncident incident : current.open()) {
+            if (incident.source() != source || !incident.key().startsWith(namespace)) continue;
+            NetworkCondition condition = active.get(incident.key());
+            NetworkIncident updated;
+            if (condition == null) {
+                updated = incident.resolve(now);
+            } else if (incident.severity() != condition.severity() || !incident.summary().equals(condition.summary())
+                    || !incident.detail().equals(condition.detail()) && now - incident.updatedAt() >= REFRESH_INTERVAL_MILLIS) {
+                updated = incident.refresh(condition.severity(), condition.summary(), condition.detail(), now);
+            } else continue;
+            if (changed == null) changed = new ArrayList<>(current.incidents());
+            changed.set(changed.indexOf(incident), updated);
         }
-        for (int index = 0; index < incidents.size(); index++) {
-            NetworkIncident incident = incidents.get(index);
-            if (incident.status() == NetworkIncidentStatus.OPEN && incident.source() == source && incident.key().startsWith(namespace) && !active.containsKey(incident.key())) {
-                incidents.set(index, incident.resolve(now));
-                changed = true;
-            }
+        for (Map.Entry<String, NetworkCondition> entry : active.entrySet()) {
+            if (current.open().stream().anyMatch(incident -> incident.source() == source && incident.key().equals(entry.getKey()))) continue;
+            NetworkCondition condition = entry.getValue();
+            if (changed == null) changed = new ArrayList<>(current.incidents());
+            changed.add(NetworkIncident.open(networkId, entry.getKey(), condition.nodeId(), condition.type(), source, condition.severity(), condition.summary(), condition.detail(), now));
         }
-        if (changed) {
-            persist(networkId, incidents, now);
-        }
+        if (changed != null) persist(networkId, changed, now);
     }
 
-    private List<NetworkIncident> history(String networkId) {
-        return histories.computeIfAbsent(networkId, repository::load);
+    private History history(String networkId) {
+        History history = histories.computeIfAbsent(networkId, id -> History.of(repository.load(id)));
+        long now = Instant.now().toEpochMilli();
+        if (history.oldestResolved() >= now - RESOLVED_RETENTION_MILLIS) return history;
+        persist(networkId, new ArrayList<>(history.incidents()), now);
+        return histories.get(networkId);
     }
 
     private void persist(String networkId, List<NetworkIncident> incidents, long now) {
@@ -189,7 +177,7 @@ public class NetworkIncidentManager {
             incidents.addAll(retained);
         }
         repository.save(networkId, incidents);
-        histories.put(networkId, new ArrayList<>(incidents));
+        histories.put(networkId, History.of(incidents));
     }
 
     private String readableCode(String code) {
@@ -205,8 +193,5 @@ public class NetworkIncidentManager {
             capitalize = character == ' ';
         }
         return result.toString();
-    }
-
-    private record Condition(String nodeId, String type, NetworkIncidentSeverity severity, String summary, String detail) {
     }
 }
