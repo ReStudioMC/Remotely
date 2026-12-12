@@ -78,6 +78,7 @@ public class NetworkRuntimeMonitor implements AutoCloseable {
         }
         String enrollmentToken(String networkId, String nodeId);
         String endpointStamp(String networkId);
+        default void routesStale(String networkId) {}
         Async<Endpoint> open(String networkId, NetworkRuntimePolicy policy);
         default boolean ready(String networkId, NetworkRuntimePolicy policy) { return policy.transportReady(); }
     }
@@ -524,7 +525,7 @@ public class NetworkRuntimeMonitor implements AutoCloseable {
         private final long createdAt = clock.millis();
         private volatile BinaryWebSocket client;
         private volatile boolean authorized;
-        private volatile boolean routesReady;
+        private volatile RouteState routes = RouteState.PENDING;
         private volatile long lastInbound;
         private volatile long lastHeartbeat;
 
@@ -822,12 +823,11 @@ public class NetworkRuntimeMonitor implements AutoCloseable {
         }
 
         private boolean ready() {
-            return current() && authorized() && routesReady && !connectionTimedOut();
+            return current() && authorized() && routes == RouteState.READY && !connectionTimedOut();
         }
 
         private boolean connectionTimedOut() {
-            return !routesReady && clock.millis() - createdAt >= CONNECT_TIMEOUT_MILLIS
-                || routesReady && clock.millis() - lastInbound >= CONNECT_TIMEOUT_MILLIS;
+            return clock.millis() - (routes == RouteState.PENDING ? createdAt : lastInbound) >= CONNECT_TIMEOUT_MILLIS;
         }
 
         private Target target() {
@@ -867,7 +867,7 @@ public class NetworkRuntimeMonitor implements AutoCloseable {
                 }
             }
             if (frame.type() == NetworkFrameType.RESPONSE && frame.context().requestId().equals("routes-" + target.revision())) {
-                routesReady = true;
+                routes = RouteState.READY;
                 publish(state(target.networkId(), NetworkRuntimeConnectionState.CONNECTED, "Runtime Routes Ready", false));
                 return;
             }
@@ -896,6 +896,13 @@ public class NetworkRuntimeMonitor implements AutoCloseable {
             }
             if (frame.type() == NetworkFrameType.ERROR) {
                 String message = new String(frame.payload(), StandardCharsets.UTF_8);
+                if (frame.context().requestId().equals("routes-" + target.revision()) && message.equals("Network Route Revision Is Stale")) {
+                    if (routes != RouteState.PENDING) return;
+                    routes = RouteState.STALE;
+                    publish(state(target.networkId(), NetworkRuntimeConnectionState.UNAVAILABLE, "Network Routes Changed. Reload The Network", false));
+                    access.routesStale(target.networkId());
+                    return;
+                }
                 if (frame.context().requestId().equals("routes-" + target.revision()) || frame.context().requestId().equals("session")) {
                     disconnected(this, message);
                     return;
@@ -913,10 +920,9 @@ public class NetworkRuntimeMonitor implements AutoCloseable {
         }
 
         private void authorize() {
-            if (!current()) return;
+            if (!current() || authorized) return;
             authorized = true;
             lastHeartbeat = 0;
-            routesReady = false;
             presenceDeltas.clear();
             publish(state(target.networkId(), NetworkRuntimeConnectionState.CONNECTING, "Hub Authenticated. Checking Network Routes", true));
             reconcileRoutes();
@@ -1076,6 +1082,8 @@ public class NetworkRuntimeMonitor implements AutoCloseable {
     private record Stamp(long revision, NetworkRuntimePolicy runtime, String endpointStamp) { }
 
     private record Refresh(long generation, List<NetworkDefinition> networks, Map<String, Stamp> stamps) { }
+
+    private enum RouteState { PENDING, READY, STALE }
 
     private record Target(String networkId, long revision, String hubNodeId, String operatorNodeId, NetworkRuntimePolicy runtime, String endpointStamp, String maintenanceRoute, List<NetworkRoute> routes, List<NetworkRoutingGroup> routingGroups, byte[] routePayload) {
         private Target(String networkId, long revision, String hubNodeId, String operatorNodeId, NetworkRuntimePolicy runtime, String endpointStamp, String maintenanceRoute, List<NetworkRoute> routes, List<NetworkRoutingGroup> routingGroups) {

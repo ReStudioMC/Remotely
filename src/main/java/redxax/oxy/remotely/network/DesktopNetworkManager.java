@@ -186,6 +186,11 @@ public final class DesktopNetworkManager implements NetworkManager<Instance, Por
             }
 
             @Override
+            public void routesStale(String networkId) {
+                AsyncTools.run(runtimeScheduler, DesktopNetworkManager.this::reload);
+            }
+
+            @Override
             public Async<NetworkRuntimeMonitor.Endpoint> open(String networkId, NetworkRuntimePolicy policy) {
                 return AsyncTools.supply(runtimeScheduler, () -> openRuntimeEndpoint(networkId, policy));
             }
