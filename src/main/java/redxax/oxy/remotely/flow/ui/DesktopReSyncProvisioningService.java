@@ -13,6 +13,7 @@ import restudio.rebase.content.jvm.DesktopContentNetwork;
 import restudio.rebase.content.jvm.VerifiedTransfer;
 import restudio.rebase.instance.Instance;
 import restudio.rebase.instance.InstanceState;
+import restudio.rebase.instance.loaders.ModLoader;
 import restudio.rebase.resource.InstanceResource;
 import restudio.rebase.restudio.api.models.ServerModels.ClientServerView;
 import restudio.rebase.update.ReVersionUtils;
@@ -650,6 +651,26 @@ public final class DesktopReSyncProvisioningService {
         return "plugins";
     }
 
+    private void checkExistingData(Instance instance, FileSystemProvider files, Path plugins) throws Exception {
+        if (instance.getModLoader() == ModLoader.VELOCITY) {
+            Path database = plugins.resolve("resyncvelocity/network/network.db");
+            if (files.supportsBoundedRead() && files.exists(database).get(10, TimeUnit.SECONDS)
+                && "SQLite format 3\0".equals(files.readBounded(database, 16).get(10, TimeUnit.SECONDS).text())) {
+                throw new IOException("Keep The Current Plugin Until You Export The Velocity SQLite Database To ReSync Network JSON");
+            }
+            return;
+        }
+        Path data = plugins.resolve("ReSync");
+        if (!files.exists(data).get(10, TimeUnit.SECONDS)
+            || files.exists(plugins.resolve(".resync-coordination/restore-control/active-root")).get(10, TimeUnit.SECONDS)) return;
+        String issue = ReSyncInstallationStatus.upgradeIssue(names(files, data), child -> names(files, data.resolve(child)));
+        if (!issue.isEmpty()) throw new IOException(issue);
+    }
+
+    private List<String> names(FileSystemProvider files, Path directory) {
+        return files.ls(directory).orTimeout(10, TimeUnit.SECONDS).join().stream().map(entry -> entry.path.getFileName().toString()).toList();
+    }
+
     void installVerified(Instance instance, FileSystemProvider files, NetworkTransferFeature transfer, Path plugins, ReSyncRelease release) throws Exception {
         String key = NetworkHostScope.resolve(instance) + ":" + plugins.toAbsolutePath().normalize();
         Installation installation = installations.computeIfAbsent(key, unused -> new Installation());
@@ -659,6 +680,7 @@ public final class DesktopReSyncProvisioningService {
             }
             installation.pending = null;
             recoverInstallation(instance, files, plugins, installation);
+            checkExistingData(instance, files, plugins);
             String checksum = safeText(release.checksum()).toLowerCase(Locale.ROOT);
             if (!checksum.matches("[a-f0-9]{64}") || !safeText(release.id()).matches("[A-Za-z0-9-]+")) {
                 throw new IOException("Release Identity Or Checksum Is Missing");

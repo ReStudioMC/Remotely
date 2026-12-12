@@ -120,7 +120,7 @@ public class NetworkDesiredStatePlanner {
         add(mutations, proxy, path, ConfigurationFormat.PROPERTIES, "network.display-name", "", network.name() + " Proxy", false, true, "Set ReSync Hub Name");
         add(mutations, proxy, path, ConfigurationFormat.PROPERTIES, "hub.bind-host", "", hubBind(runtime), false, true, "Set ReSync Hub Bind");
         add(mutations, proxy, path, ConfigurationFormat.PROPERTIES, "hub.port", "", String.valueOf(runtime.hubPort()), false, true, "Set ReSync Hub Port");
-        add(mutations, proxy, path, ConfigurationFormat.PROPERTIES, "hub.database", "", "network/network.db", false, true, "Set ReSync Hub Database");
+        add(mutations, proxy, path, ConfigurationFormat.PROPERTIES, "hub.database", "", "network/network.json", false, true, "Set ReSync Hub Database");
         add(mutations, proxy, path, ConfigurationFormat.PROPERTIES, "hub.maximum-frame-bytes", "", "1048576", false, true, "Set ReSync Frame Limit");
         add(mutations, proxy, path, ConfigurationFormat.PROPERTIES, "hub.maximum-payload-bytes", "", "524288", false, true, "Set ReSync Payload Limit");
         add(mutations, proxy, path, ConfigurationFormat.PROPERTIES, "hub.heartbeat-timeout-millis", "", "15000", false, true, "Set ReSync Heartbeat Timeout");
