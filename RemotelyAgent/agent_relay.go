@@ -355,7 +355,7 @@ func (s *agentRelaySession) readLoop() error {
 					s.handleRequest(request)
 				}(envelope)
 			default:
-				if err := s.send(agentRelayEnvelope{Type: "error", ID: envelope.ID, Error: "too many concurrent relay requests"}); err != nil {
+				if err := s.send(agentRelayEnvelope{Type: "response", ID: envelope.ID, Status: http.StatusTooManyRequests, Error: "too many concurrent relay requests"}); err != nil {
 					return err
 				}
 			}
@@ -375,7 +375,14 @@ func (s *agentRelaySession) handleRequest(request agentRelayEnvelope) {
 		_ = s.send(agentRelayEnvelope{Type: "response", ID: request.ID, Status: http.StatusBadGateway, Error: err.Error()})
 		return
 	}
+	if len(body) > 4*1024*1024 {
+		_ = s.send(agentRelayEnvelope{Type: "response", ID: request.ID, Status: http.StatusRequestEntityTooLarge, Error: "relay response exceeds limit"})
+		return
+	}
 	if err := s.send(agentRelayEnvelope{Type: "response", ID: request.ID, Status: status, Body: body}); err != nil {
+		return
+	}
+	if status != http.StatusAccepted {
 		return
 	}
 	var result struct {
@@ -411,22 +418,28 @@ func (s *agentRelaySession) watch(requestID, jobID, processID string) {
 		jobDone := jobID == ""
 		processDone := processID == ""
 		var offset int64
+		var previousProgress agentJobProgress
+		sentProgress := false
 		ticker := time.NewTicker(200 * time.Millisecond)
 		defer ticker.Stop()
 		for {
-			if jobID != "" {
+			if !jobDone {
 				snapshot, ok := s.relay.config.Service.jobs.snapshot(jobID)
 				if !ok {
 					_ = s.send(agentRelayEnvelope{Type: "progress", ID: requestID, JobID: jobID, Error: "job was not found"})
 					return
 				}
-				data, _ := json.Marshal(snapshot)
-				if s.send(agentRelayEnvelope{Type: "progress", ID: requestID, JobID: jobID, Data: data}) != nil {
-					return
+				if !sentProgress || previousProgress != snapshot.Progress {
+					data, _ := json.Marshal(snapshot.Progress)
+					if s.send(agentRelayEnvelope{Type: "progress", ID: requestID, JobID: jobID, Data: data}) != nil {
+						return
+					}
+					previousProgress = snapshot.Progress
+					sentProgress = true
 				}
 				jobDone = snapshot.Status == "completed" || snapshot.Status == "failed" || snapshot.Status == "canceled"
 			}
-			if processID != "" {
+			if !processDone {
 				process, ok := s.relay.config.Service.processes.get(processID)
 				if !ok {
 					_ = s.send(agentRelayEnvelope{Type: "progress", ID: requestID, ProcessID: processID, Error: "process was not found"})
