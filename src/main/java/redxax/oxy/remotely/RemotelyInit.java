@@ -218,7 +218,6 @@ public class RemotelyInit {
 
     public static void prepareWindow() {
         Common current = prepareWindow(RemotelyApplication.APP, null);
-        current.config.deferPanorama();
         StartupTiming.mark("remotely.config.apply.begin");
         Config.setConfigManagerWithoutThemeReload(current.config);
         Config.refreshBackground();

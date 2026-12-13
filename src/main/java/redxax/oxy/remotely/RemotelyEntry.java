@@ -152,7 +152,6 @@ public class RemotelyEntry extends ReStudioEntry {
             });
         }).thenCompose(active -> task.ui("Applying Desktop Settings", () -> {
             RemotelyInit.installCommon();
-            getRemotelyConfigManager().resumePanorama();
             active.install();
             StartupTiming.mark("remotely.session.start.ready");
         }))

@@ -75,7 +75,8 @@ public final class AndroidComposition {
                 () -> new PanoramaLibrary.Availability(true, "Saved In Remotely On This Device"), () -> application.pickPanorama(view));
         AndroidConfig config = new AndroidConfig(directory, panoramas);
         this.config = config;
-        config.deferPanorama();
+        Config.setConfigManagerWithoutThemeReload(config);
+        if (Config.wallpaper && Config.backgroundSource.isPanorama()) config.panoramaManager().refresh();
         ReStudio studio = ReStudio.getInstance();
         studio.setUseStagingApi(config.isStagingApiActive());
         studio.init(directory, "remotely-app", view::execute);
@@ -134,7 +135,6 @@ public final class AndroidComposition {
                 value -> application.connections(this, value), AndroidDiagnostics.enabled(application));
         host.notice(notice);
         notice.start();
-        config.resumePanorama();
         assetPreparation = Async.supplyAsync(() -> MinecraftAssetsManager.prepare(config, directory));
         assetPreparation.thenAccept(assets -> view.execute(() -> {
             if (closeAttempt != null) return;
