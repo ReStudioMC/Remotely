@@ -165,7 +165,7 @@ public final class DesktopRemotelyComposition {
             public Async<String> requestDrain(String path, String body, String hostProof) {
                 return ReStudioCommunityProviders.current().collaborationDrainRequest(path, body, hostProof);
             }
-        }), new JvmWebSocketTransport(CollaborationWire.MAX_FRAME_BYTES), Clock.system(), client.getComposition().scheduler(), account, account::subject,
+        }), JvmWebSocketTransport.deferred(CollaborationWire.MAX_FRAME_BYTES), Clock.system(), client.getComposition().scheduler(), account, account::subject,
                 () -> {
                     if (desktop.startup == null) return attached.thenApply(ignored -> openCollaborationRecovery(account, desktop));
                     Async<CollaborationRecovery> existing = opening.get();

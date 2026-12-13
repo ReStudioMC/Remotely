@@ -31,7 +31,6 @@ import java.io.InputStream;
 import java.io.StringReader;
 import java.io.StringWriter;
 import java.net.URI;
-import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.file.Files;
@@ -61,7 +60,6 @@ public final class DesktopReSyncProvisioningService {
     public static final int RESYNC_PORT = 12441;
     private static final String RESYNC_RELEASE_METADATA_URL = "https://restudiomc.net/api/releases/resync/latest?platform=universal";
     private static final long MAX_JAR_BYTES = 256L * 1024 * 1024;
-    private static final HttpClient RESYNC_HTTP_CLIENT = JvmHttpClients.shared();
     private static final Map<String, Installation> installations = new ConcurrentHashMap<>();
     private final Duration publicationTimeout;
     private final DesktopContentNetwork content = new DesktopContentNetwork();
@@ -465,7 +463,7 @@ public final class DesktopReSyncProvisioningService {
                 .timeout(Duration.ofSeconds(8))
                 .GET()
                 .build();
-            HttpResponse<String> response = RESYNC_HTTP_CLIENT.send(request, HttpResponse.BodyHandlers.ofString());
+            HttpResponse<String> response = JvmHttpClients.shared().send(request, HttpResponse.BodyHandlers.ofString());
             if (response.statusCode() < 200 || response.statusCode() >= 300 || response.body() == null || response.body().isBlank()) {
                 return null;
             }

@@ -13,7 +13,6 @@ import restudio.rebase.capability.CapabilityPrincipal;
 import restudio.rebase.capability.WorldMapCapabilities;
 import restudio.rebase.instance.Instance;
 import restudio.rebase.localcontrol.LifecycleManager;
-import restudio.rebase.platform.jvm.JvmHttpClients;
 import restudio.rebase.platform.jvm.JvmHttpTransport;
 import restudio.rebase.restudio.ReStudio;
 import restudio.rebase.restudio.api.models.ServerModels.ClientServerView;
@@ -37,8 +36,7 @@ import java.util.HashMap;
 import java.util.Map;
 
 public final class DesktopFlowManagerUiAdapter implements FlowManagerUiAdapter {
-    private static final JvmHttpTransport WORLD_MAP_HTTP = new JvmHttpTransport(
-            JvmHttpClients.shared(HttpClient.Redirect.NEVER, Duration.ofSeconds(10)));
+    private static final JvmHttpTransport WORLD_MAP_HTTP = new JvmHttpTransport(HttpClient.Redirect.NEVER, Duration.ofSeconds(10), Integer.MAX_VALUE);
 
     private final Map<String, ArrayDeque<Notification>> pendingWorldSaveNotifications = new HashMap<>();
 

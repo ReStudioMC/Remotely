@@ -143,7 +143,7 @@ public final class DesktopNetworkManager implements NetworkManager<Instance, Por
     private volatile String loadError = "";
 
     public DesktopNetworkManager(Path applicationDirectory) {
-        this(applicationDirectory, new JvmWebSocketTransport(), new JvmTaskScheduler(), new JvmClock(), true, false);
+        this(applicationDirectory, JvmWebSocketTransport.deferred(), new JvmTaskScheduler(), new JvmClock(), true, false);
     }
 
     public DesktopNetworkManager(Path applicationDirectory, TaskScheduler scheduler) {
@@ -151,7 +151,7 @@ public final class DesktopNetworkManager implements NetworkManager<Instance, Por
     }
 
     public DesktopNetworkManager(Path applicationDirectory, TaskScheduler scheduler, boolean lazyHistory) {
-        this(applicationDirectory, new JvmWebSocketTransport(), scheduler, new JvmClock(), false, lazyHistory);
+        this(applicationDirectory, JvmWebSocketTransport.deferred(), scheduler, new JvmClock(), false, lazyHistory);
     }
 
     public DesktopNetworkManager(Path applicationDirectory, WebSocketTransport webSocketTransport) {

@@ -335,7 +335,7 @@ import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 public final class DesktopServerHost implements ServerScreenHost {
-    private final HttpTransport weatherTransport = new JvmHttpTransport();
+    private final HttpTransport weatherTransport = JvmHttpTransport.deferred();
 
     @Override
     public HttpTransport weatherTransport() { return weatherTransport; }
@@ -1417,7 +1417,7 @@ public final class DesktopServerHost implements ServerScreenHost {
                 }
                 var profile = resolution.profile();
                 return new CollaborationReSyncHost.RelayEndpoint(profile.serverId(), profile.wsUrl(), profile.apiKey(), WebSocketOptions.empty());
-            }), new JvmWebSocketTransport(32 * 1024 * 1024), client.getComposition().scheduler(), client.getComposition().clock());
+            }), JvmWebSocketTransport.deferred(32 * 1024 * 1024), client.getComposition().scheduler(), client.getComposition().clock());
             execution.services(new CollaborationServices(new DesktopCollaborationSettings(instance, Rebase.get().getBackupManager(), Rebase.get().getInstanceManager(), client.getComposition().scheduler(), DesktopVersionSettingsAdapters.catalog(), new DesktopServerJvmSettingsProvider(instance)), reSync));
             execution.icons(iconProvider);
             Async<Server> request;

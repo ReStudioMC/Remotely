@@ -15,7 +15,7 @@ public final class DesktopMetadataRepository {
     }
 
     public static MetadataRepository create(Path cacheDirectory, String publicApi) {
-        return new MetadataRepository(new MetadataHttpTransport(new JvmHttpTransport(), publicApi),
+        return new MetadataRepository(new MetadataHttpTransport(JvmHttpTransport.deferred(), publicApi),
             new DesktopMetadataStorage(cacheDirectory));
     }
 }

@@ -17,9 +17,7 @@ import restudio.rebase.restudio.reporting.DesktopTesterReports;
 import restudio.rebase.restudio.reporting.TesterReports;
 import restudio.rebase.ui.widgets.DesktopTerminalModelProvider;
 import restudio.rebase.update.UpdateAvailablePopup;
-import restudio.rescreen.platform.IDrawContext;
 import restudio.rescreen.platform.Async;
-import restudio.rescreen.platform.lwjgl.DrawContextLwjgl;
 import restudio.rescreen.platform.lwjgl.MinecraftAssetSource;
 import restudio.rescreen.platform.desktop.StartupTiming;
 import restudio.rescreen.platform.desktop.DesktopStartup;
@@ -35,6 +33,7 @@ import restudio.rescreen.util.Notification;
 
 import java.io.FileNotFoundException;
 import java.io.IOException;
+import java.nio.file.Path;
 import java.time.LocalDate;
 import java.time.format.DateTimeFormatter;
 import java.util.List;
@@ -133,12 +132,14 @@ public class RemotelyEntry extends ReStudioEntry {
                         prepareAssets(config);
                         return null;
                     });
-                    return Async.allOf(common, preparedAssets);
-                }).thenCompose(ignored -> task.background("Preparing Desktop Services", () -> {
-            RemotelySession active = createSession();
-            session = active;
-            return active;
-        })).thenCompose(active -> {
+                    Async<RemotelySession> desktop = task.background("Preparing Desktop Services", () -> {
+                        RemotelySession active = createSession();
+                        session = active;
+                        active.composition().prepare();
+                        return active;
+                    });
+                    return Async.allOf(common, preparedAssets).thenCompose(done -> desktop);
+                }).thenCompose(active -> {
             Async<RemotelySession> prepared = task.background("Preparing Client", () -> {
                 StartupTiming.mark("remotely.session.start.begin");
                 active.prepare();
@@ -381,8 +382,13 @@ public class RemotelyEntry extends ReStudioEntry {
     }
 
     @Override
-    public IDrawContext getDrawContext() {
-        return new DrawContextLwjgl(new MinecraftAssetSource() {
+    protected Path desktopConfigRoot() {
+        return DesktopRemotelyPaths.appDir();
+    }
+
+    @Override
+    public MinecraftAssetSource minecraftAssets() {
+        return new MinecraftAssetSource() {
             @Override public String getMinecraftVersion() {
                 MinecraftAssetSource current = assets;
                 return current == null ? "" : current.getMinecraftVersion();
@@ -413,7 +419,7 @@ public class RemotelyEntry extends ReStudioEntry {
                 MinecraftAssetSource current = assets;
                 return current == null ? 0L : current.getRevision();
             }
-        });
+        };
     }
 
     @Override

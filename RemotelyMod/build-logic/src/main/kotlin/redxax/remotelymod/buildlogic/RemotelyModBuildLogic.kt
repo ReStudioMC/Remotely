@@ -1198,6 +1198,7 @@ private fun isJeditermCorePackage(name: String): Boolean {
 
 private fun isReScreenConflictingResource(name: String): Boolean {
     return name.startsWith("assets/minecraft/")
+            || name.startsWith("shaders/vulkan/")
             || name.startsWith("assets/twemoji/")
             || name.startsWith("assets/emoji_categories/")
             || name.startsWith("assets/emoji_remappings/")

@@ -23,6 +23,7 @@ import restudio.rebase.ui.widgets.DesktopTerminalModelProvider;
 import restudio.rebase.util.CredentialsManager;
 import restudio.rebase.util.Executors;
 import restudio.rescreen.Main;
+import restudio.rescreen.ReStudioEntry;
 import restudio.rescreen.config.Config;
 import restudio.rescreen.config.ConfigManager;
 import restudio.rescreen.logging.LogConsole;
@@ -41,8 +42,6 @@ import restudio.rescreen.ui.core.ScreenManager;
 
 import java.nio.file.Path;
 import java.time.Instant;
-import java.util.ArrayDeque;
-import java.util.Deque;
 import java.util.List;
 import java.util.Objects;
 import java.util.Map;
@@ -58,7 +57,7 @@ public class RemotelyInit {
     private static final String MAC_RELAUNCH_PROPERTY = "remotely.macos.firstThreadReady";
     private static final AtomicBoolean CLIENT_WARMED = new AtomicBoolean();
     private static final Object WINDOW_LOCK = new Object();
-    private static CompletableFuture<Common> windowPrewarm;
+    private static volatile CompletableFuture<Common> windowPrewarm;
     private static CompletableFuture<Translation.Prepared> translationPrewarm;
     private static final AtomicBoolean EMOJI_PREWARMED = new AtomicBoolean();
 
@@ -159,11 +158,31 @@ public class RemotelyInit {
             if (current.closed || current.stopping || current.prepared) return;
         }
         ensureIdentityTask(current);
-        ensureInstancesTask(current);
+        ensureInstancesTask(current).thenRun(() -> ensureManagerTask(current));
+    }
+
+    private static CompletableFuture<RemotelyManager> ensureManagerTask(Common current) {
+        synchronized (current) {
+            if (current.stopping || current.closed) return CompletableFuture.failedFuture(new Async.Cancellation());
+            if (current.managerTask == null) {
+                current.managerTask = CompletableFuture.supplyAsync(() -> prepareManager(current), Executors.IO);
+            }
+            return current.managerTask;
+        }
+    }
+
+    private static RemotelyManager prepareManager(Common current) {
+        JvmTaskScheduler scheduler = new JvmTaskScheduler();
+        current.scheduler = scheduler;
+        TaskSchedulers.configure(scheduler);
+        RemotelyManager manager = RemotelyManager.prepare(current.directory, current.config);
+        current.manager = manager;
+        return manager;
     }
 
     private static CompletableFuture<Void> ensureIdentityTask(Common current) {
         synchronized (current) {
+            if (current.stopping || current.closed) return CompletableFuture.failedFuture(new Async.Cancellation());
             if (current.identityTask == null || current.identityTask.isCompletedExceptionally()) {
                 current.identityTask = CompletableFuture.runAsync(() -> {
                     StartupTiming.mark("remotely.identity.begin");
@@ -177,6 +196,7 @@ public class RemotelyInit {
 
     private static CompletableFuture<Void> ensureInstancesTask(Common current) {
         synchronized (current) {
+            if (current.stopping || current.closed) return CompletableFuture.failedFuture(new Async.Cancellation());
             if (current.instancesTask == null || current.instancesTask.isCompletedExceptionally()) {
                 current.instancesTask = CompletableFuture.runAsync(() -> {
                     CredentialsManager.init(current.directory.toFile());
@@ -201,6 +221,7 @@ public class RemotelyInit {
         current.config.deferPanorama();
         StartupTiming.mark("remotely.config.apply.begin");
         Config.setConfigManagerWithoutThemeReload(current.config);
+        Config.refreshBackground();
         StartupTiming.mark("remotely.config.apply.ready");
     }
 
@@ -285,9 +306,8 @@ public class RemotelyInit {
             if (current.started) throw new IllegalStateException("Common Preparation Is Already Running");
             current.started = true;
         }
-        Deque<Runnable> acquired = new ArrayDeque<>();
         try {
-            prepareOwners(current, profilePresenter, acquired);
+            prepareOwners(current, profilePresenter);
             synchronized (current) { current.prepared = true; }
         } catch (RuntimeException | Error failure) {
             try {
@@ -299,23 +319,15 @@ public class RemotelyInit {
         }
     }
 
-    private static void prepareOwners(Common current, Consumer<Runnable> profilePresenter, Deque<Runnable> acquired) {
+    private static void prepareOwners(Common current, Consumer<Runnable> profilePresenter) {
         Async<Void> integrations = JvmIntegrationCatalog.initialize();
         Path remotelyDir = current.directory;
-        RemotelyConfigManager configManager = current.config;
         CompletableFuture<Translation.Prepared> translationTask = ensureTranslationTask();
         CompletableFuture<Void> identityTask = ensureIdentityTask(current);
         await(ensureInstancesTask(current));
 
-        JvmTaskScheduler scheduler = new JvmTaskScheduler();
-        current.scheduler = scheduler;
-        TaskSchedulers.configure(scheduler);
-        acquired.push(() -> { TaskSchedulers.clearIfCurrent(scheduler); scheduler.close(); synchronized (current) { if (current.scheduler == scheduler) current.scheduler = null; } });
-        RemotelyManager remotelyManager = RemotelyManager.prepare(remotelyDir, configManager);
-        current.manager = remotelyManager;
-        acquired.push(() -> { remotelyManager.close(); synchronized (current) { if (current.manager == remotelyManager) current.manager = null; } });
+        RemotelyManager remotelyManager = current.application == RemotelyApplication.APP ? await(ensureManagerTask(current)) : prepareManager(current);
         Rebase.initialize(remotelyManager);
-        acquired.push(() -> Rebase.release(remotelyManager));
         StartupTiming.mark("remotely.platform.create.begin");
         Rebase.Platform platform = JvmRebasePlatform.create();
         StartupTiming.mark("remotely.platform.create.ready");
@@ -328,7 +340,6 @@ public class RemotelyInit {
         StartupTiming.mark("remotely.schedules.begin");
         DesktopServerSchedules schedules = new DesktopServerSchedules(InstanceManager.getInstance());
         current.schedules = schedules;
-        acquired.push(() -> { schedules.close(); synchronized (current) { if (current.schedules == schedules) current.schedules = null; } });
         schedules.start();
         StartupTiming.mark("remotely.schedules.ready");
         StartupTiming.mark("remotely.restudio.instance.begin");
@@ -345,7 +356,6 @@ public class RemotelyInit {
         StartupTiming.mark("remotely.reproxy.begin");
         ReProxyAutoStartService reProxy = new ReProxyAutoStartService(InstanceManager.getInstance());
         current.reProxy = reProxy;
-        acquired.push(RemotelyInit::closeReProxy);
         try { reProxy.start(); }
         catch (RuntimeException failure) { ReLog.logger(LogTypes.APPLICATION).component(RemotelyInit.class).warn("ReProxy Auto Start Is Unavailable. Other Features Continue", failure); }
         StartupTiming.mark("remotely.reproxy.ready");
@@ -353,7 +363,6 @@ public class RemotelyInit {
         RemotelyPackContentIntegration.install();
         StartupTiming.mark("remotely.pack-content.ready");
         current.translation = await(translationTask);
-        acquired.push(() -> { synchronized (current) { current.translation = null; } });
         await(identityTask);
         StartupTiming.mark("remotely.bootstrap.ready");
     }
@@ -425,8 +434,9 @@ public class RemotelyInit {
             if (current.draining != null && !current.draining.isCompletedExceptionally()) return current.draining.copy();
             schedules = step(current, current.drains, "schedules", () -> current.schedules == null
                     ? CompletableFuture.completedFuture(null) : current.schedules.drain(Instant.now().plusSeconds(30)));
-            manager = step(current, current.drains, "manager", () -> current.manager == null
-                    ? CompletableFuture.completedFuture(null) : current.manager.drain());
+            CompletableFuture<Void> prepared = CompletableFuture.allOf(settled(current.identityTask), settled(current.instancesTask), settled(current.managerTask));
+            manager = step(current, current.drains, "manager", () -> prepared.thenCompose(ignored -> current.manager == null
+                    ? CompletableFuture.completedFuture(null) : current.manager.drain()));
             result = new CompletableFuture<>();
             current.draining = result;
         }
@@ -434,10 +444,20 @@ public class RemotelyInit {
         return result.copy();
     }
 
+    private static CompletableFuture<Void> settled(CompletableFuture<?> task) {
+        return task == null ? CompletableFuture.completedFuture(null) : task.handle((value, failure) -> null);
+    }
+
     public static void closeCommon() { closeCommonAsync().join(); }
 
     public static CompletableFuture<Void> closeCommonAsync() {
         Common current = common;
+        CompletableFuture<Common> pending = windowPrewarm;
+        if (current == null && pending != null) return pending.handle((loaded, failure) -> loaded).thenCompose(RemotelyInit::closeCommonAsync);
+        return closeCommonAsync(current);
+    }
+
+    private static CompletableFuture<Void> closeCommonAsync(Common current) {
         if (current == null) return CompletableFuture.completedFuture(null);
         CompletableFuture<Void> attempt;
         synchronized (current) {
@@ -475,6 +495,7 @@ public class RemotelyInit {
                     current.translation = null;
                     current.identityTask = null;
                     current.instancesTask = null;
+                    current.managerTask = null;
                 }
                 synchronized (WINDOW_LOCK) {
                     if (common == current) windowPrewarm = null;
@@ -508,16 +529,6 @@ public class RemotelyInit {
         return result;
     }
 
-    private static Throwable close(Throwable failure, Runnable cleanup) {
-        try {
-            cleanup.run();
-        } catch (RuntimeException | Error error) {
-            if (failure == null) return error;
-            failure.addSuppressed(error);
-        }
-        return failure;
-    }
-
     private static final class Common {
         private final RemotelyApplication application;
         private final Path directory;
@@ -533,6 +544,7 @@ public class RemotelyInit {
         private boolean closed;
         private CompletableFuture<Void> identityTask;
         private CompletableFuture<Void> instancesTask;
+        private CompletableFuture<RemotelyManager> managerTask;
         private CompletableFuture<Void> draining;
         private CompletableFuture<Void> closing;
         private final Map<String, CompletableFuture<Void>> drains = new ConcurrentHashMap<>();
@@ -599,6 +611,7 @@ public class RemotelyInit {
         if (!DesktopJvm.prepare(RemotelyInit.class, args, MAC_RELAUNCH_PROPERTY)) return;
         DesktopAwt.initialize();
         StartupTiming.mark("remotely.awt.ready");
+        ReStudioEntry.prepareDesktop();
         Main.setEntryClass(RemotelyEntry.class);
         Config.setConfigManagerWithoutThemeReload(new ConfigManager(null));
         StartupTiming.mark("remotely.platform.launch");
