@@ -31,10 +31,12 @@ import java.util.function.Supplier;
 public final class PlayerHudWidget extends AnimatedWidget implements WidgetCleanup {
     private static final int WIDTH = 182;
     private static final int HEIGHT = 49;
+    private static final int OFFHAND = 9;
+    private static final int FULL_WIDTH = WIDTH + 2 * 29;
     private static final int MAX_HEARTS = 1024;
     private final PaintFragment hudPaint = new PaintFragment();
-    private final MinecraftRenderItem[] hudItems = new MinecraftRenderItem[9];
-    private PlayerData hudData;
+    private final PaintFragment crosshairPaint = new PaintFragment();
+    private final MinecraftRenderItem[] hudItems = new MinecraftRenderItem[OFFHAND + 1];
     private MinecraftGameAssets hudAssets;
     private long hudAssetRevision = Long.MIN_VALUE;
     private boolean hudSprites;
@@ -42,11 +44,17 @@ public final class PlayerHudWidget extends AnimatedWidget implements WidgetClean
     private final String serverId;
     private final Supplier<MinecraftGameAssets> assetSource;
     private final Map<String, Sprite> sprites = new LinkedHashMap<>();
-    private final PlayerItem[] items = new PlayerItem[9];
-    private final MinecraftRenderItem[] renderedItems = new MinecraftRenderItem[9];
-    private final PlayerItemPreview.Stamp[] itemStamps = new PlayerItemPreview.Stamp[9];
-    private final String[] counts = new String[9];
-    private final MinecraftTooltip[] tooltips = new MinecraftTooltip[9];
+    private final PlayerItem[] items = new PlayerItem[OFFHAND + 1];
+    private final MinecraftRenderItem[] renderedItems = new MinecraftRenderItem[OFFHAND + 1];
+    private final PlayerItemPreview.Stamp[] itemStamps = new PlayerItemPreview.Stamp[OFFHAND + 1];
+    private final String[] counts = new String[OFFHAND + 1];
+    private final MinecraftTooltip[] tooltips = new MinecraftTooltip[OFFHAND + 1];
+    private boolean expanded;
+    private boolean offhandRight;
+    private boolean creative;
+    private boolean spectator;
+    private String heart = "heart_";
+    private boolean hungry;
     private boolean tooltipsEnabled;
     private int hoveredSlot = -1;
     private PlayerData hoveredData;
@@ -93,6 +101,57 @@ public final class PlayerHudWidget extends AnimatedWidget implements WidgetClean
     }
 
     @Override protected boolean livePaint() { return false; }
+    @Override protected boolean scalesContentWithRenderGeometry() { return expanded || super.scalesContentWithRenderGeometry(); }
+
+    void setExpanded(boolean value) {
+        if (expanded == value) return;
+        expanded = value;
+        clearHovered();
+        if (!value) {
+            clearRenderAdjustment();
+            setHeight(preferredHeight());
+        }
+        publishHud(true);
+    }
+
+    int placeExpanded(int x, int y, int width, int height, boolean leftHanded) {
+        if (offhandRight != leftHanded) {
+            offhandRight = leftHanded;
+            publishHud(true);
+        }
+        float raster = ScreenManager.getInstance().getGuiScale();
+        int limit = Math.max(1, (int) Math.min(width * raster / 320, height * raster / 240));
+        float scale = Math.min(Math.min(width / (float) FULL_WIDTH, height / (float) HEIGHT), Math.min(limit, Math.max(2, Math.round(raster))) / raster);
+        int rows = creative ? 24 : preferredHeight();
+        float left = x + (width - FULL_WIDTH * scale) * .5f;
+        float top = y + height - rows * scale;
+        setWidth(FULL_WIDTH);
+        setHeight(rows);
+        setPosition(Math.round(left), Math.round(top));
+        setRenderAdjustment(left - getX(), top - getY(), FULL_WIDTH * (scale - 1), rows * (scale - 1));
+        return spectator ? y + height : (int) top;
+    }
+
+    float expandedScale() { return renderWidth() / FULL_WIDTH; }
+
+    void crosshair(IDrawContext context, int x, int y, int width, int height) {
+        if (spectator) return;
+        float scale = expandedScale();
+        float cx = x + width * .5f, cy = y + height * .5f;
+        context.getMatrices().push();
+        try {
+            context.getMatrices().translate(cx - 7.5f * scale, cy - 7.5f * scale, 0);
+            context.getMatrices().scale(scale, scale, 1);
+            if (sprites.containsKey("crosshair")) {
+                crosshairPaint.prepare(context, assetRevision, 0, 0, 15, 15, paint -> draw(paint, "crosshair", 0, 0));
+                context.drawFragment(crosshairPaint, 0, 0);
+            } else {
+                context.drawInvertedRect(0, 7, 15, 8);
+                context.drawInvertedRect(7, 0, 8, 7);
+                context.drawInvertedRect(7, 8, 8, 15);
+            }
+        } finally { context.getMatrices().pop(); }
+    }
 
     public void setTooltipsEnabled(boolean enabled) {
         tooltipsEnabled = enabled;
@@ -101,33 +160,70 @@ public final class PlayerHudWidget extends AnimatedWidget implements WidgetClean
 
     public void update(PlayerData value) {
         if (data == value) return;
+        PlayerData previous = data;
         clearHovered();
         data = value;
-        armor = armorValue(value);
+        if (previous == null || value == null || previous.inventory() != value.inventory() || previous.offhand() != value.offhand()) updateItems();
+        boolean modeChanged = previous == null || value == null || !Objects.equals(previous.gameMode(), value.gameMode());
+        if (modeChanged) {
+            creative = value != null && "creative".equalsIgnoreCase(value.gameMode());
+            spectator = value != null && "spectator".equalsIgnoreCase(value.gameMode());
+        }
+        boolean effectsChanged = previous == null || value == null || previous.effects() != value.effects();
+        if (effectsChanged) {
+            String nextHeart = "heart_";
+            boolean nextHungry = false;
+            if (value != null) for (var effect : value.effects()) {
+                if (effect.id() == null) continue;
+                switch (effect.id()) {
+                    case "minecraft:poison", "poison" -> nextHeart = "poison_";
+                    case "minecraft:wither", "wither" -> { if (!nextHeart.equals("poison_")) nextHeart = "wither_"; }
+                    case "minecraft:hunger", "hunger" -> nextHungry = true;
+                }
+            }
+            effectsChanged = !nextHeart.equals(heart) || nextHungry != hungry;
+            heart = nextHeart;
+            hungry = nextHungry;
+        }
+        int nextArmor = value != null && previous != null && value.attributes() == previous.attributes() ? armor : armorValue(value);
+        if (previous != null && value != null && nextArmor == armor && previous.health() == value.health() && previous.absorption() == value.absorption()
+                && (previous.attributes() == value.attributes() || previous.maximumHealth() == value.maximumHealth())
+                && previous.food() == value.food() && previous.experienceLevel() == value.experienceLevel()
+                && previous.experienceProgress() == value.experienceProgress() && previous.selectedSlot() == value.selectedSlot()) {
+            publishHud(modeChanged || effectsChanged);
+            return;
+        }
+        armor = nextArmor;
         health = value == null || !Double.isFinite(value.health()) ? 0 : (int) Math.ceil(Math.clamp(value.health(), 0, MAX_HEARTS * 2));
         absorption = value == null ? 0 : (int) Math.ceil(Math.min(value.absorption(), MAX_HEARTS * 2));
         healthHearts = value == null ? 10 : Math.max(1, (int) Math.ceil(Math.min(Math.max(value.maximumHealth(), health), MAX_HEARTS * 2) / 2));
         totalHearts = Math.min(MAX_HEARTS, healthHearts + (absorption + 1) / 2);
         heartRows = (totalHearts + 9) / 10;
         rowSpacing = Math.max(3, 12 - heartRows);
-        setHeight(preferredHeight());
-        level = data != null && data.experienceLevel() > 0 ? String.valueOf(data.experienceLevel()) : "";
-        fontRevision = Long.MIN_VALUE;
-        PlayerItem[] nextItems = new PlayerItem[9];
+        setHeight(expanded && creative ? 24 : preferredHeight());
+        if (previous == null || value == null || previous.experienceLevel() != value.experienceLevel()) {
+            level = data != null && data.experienceLevel() > 0 ? String.valueOf(data.experienceLevel()) : "";
+            fontRevision = Long.MIN_VALUE;
+        }
+        publishHud(true);
+    }
+
+    private void updateItems() {
+        PlayerItem[] nextItems = new PlayerItem[OFFHAND + 1];
         if (data != null && data.inventory() != null) {
             for (PlayerItem item : data.inventory()) {
-                if (item != null && item.slot() >= 0 && item.slot() < nextItems.length) nextItems[item.slot()] = item;
+                if (item != null && item.slot() >= 0 && item.slot() < OFFHAND) nextItems[item.slot()] = item;
             }
+            if (!data.offhand().isEmpty()) nextItems[OFFHAND] = data.offhand().getFirst();
         }
         for (int slot = 0; slot < items.length; slot++) {
             PlayerItem item = nextItems[slot];
             PlayerItemPreview.Stamp stamp = PlayerItemPreview.stamp(serverId, item);
-            if (items[slot] == item && Objects.equals(itemStamps[slot], stamp)) continue;
+            if (Objects.equals(items[slot], item) && Objects.equals(itemStamps[slot], stamp)) continue;
             items[slot] = item;
             refreshItem(slot, item, stamp);
             counts[slot] = item != null && item.count() > 1 ? String.valueOf(item.count()) : "";
         }
-        publishHud();
     }
 
     @Override
@@ -141,29 +237,28 @@ public final class PlayerHudWidget extends AnimatedWidget implements WidgetClean
         super.preparePaintData();
         refreshAssets();
         refreshItems();
-        publishHud();
+        publishHud(false);
     }
 
     @Override
     protected void drawContent(IDrawContext context, int mouseX, int mouseY) {
         clearHovered();
-        if (data == null) return;
+        if (data == null || expanded && spectator) return;
         int x = getX() + (getWidth() - WIDTH) / 2;
         int bottom = getY() + getHeight();
         hudPaint.prepare(context, hudRevision, getX(), getY(), getWidth(), getHeight(), paint -> drawHud(paint, x, bottom));
         context.drawFragment(hudPaint, getX(), getY());
-        if (data.inventory() != null) recordHovered(context, mouseX, mouseY, x, bottom);
+        recordHovered(context, mouseX, mouseY, x, bottom);
     }
 
-    private void publishHud() {
-        boolean changed = hudData != data || hudAssets != assets || hudAssetRevision != assetRevision || hudSprites != assetSprites;
+    private void publishHud(boolean barsChanged) {
+        boolean changed = barsChanged || hudAssets != assets || hudAssetRevision != assetRevision || hudSprites != assetSprites;
         if (!changed) {
             for (int slot = 0; slot < renderedItems.length; slot++) {
                 if (hudItems[slot] != renderedItems[slot]) { changed = true; break; }
             }
         }
         if (!changed) return;
-        hudData = data;
         hudAssets = assets;
         hudAssetRevision = assetRevision;
         hudSprites = assetSprites;
@@ -173,6 +268,26 @@ public final class PlayerHudWidget extends AnimatedWidget implements WidgetClean
     }
 
     private void drawHud(IDrawContext paint, int x, int bottom) {
+        if (!expanded || !creative) drawStatus(paint, x, bottom);
+        draw(paint, "hotbar", x, bottom - 22);
+        if (data.selectedSlot() >= 0 && data.selectedSlot() < OFFHAND) draw(paint, "selection", x - 1 + data.selectedSlot() * 20, bottom - 23);
+        for (int slot = 0; slot < (expanded ? renderedItems.length : OFFHAND); slot++) {
+            MinecraftRenderItem item = renderedItems[slot];
+            if (item == null || item.isEmpty()) continue;
+            int itemX = x + 3 + slot * 20;
+            if (slot == OFFHAND) {
+                draw(paint, offhandRight ? "offhand_right" : "offhand_left", offhandRight ? x + WIDTH : x - 29, bottom - 23);
+                itemX = offhandRight ? x + WIDTH + 10 : x - 26;
+            }
+            paint.drawItem(item, itemX, bottom - 19, 0);
+            if (!counts[slot].isEmpty()) {
+                int countWidth = TextRenderer.getWidth(counts[slot]);
+                paint.drawText(counts[slot], itemX + 17 - countWidth, bottom - 10, 0xFFFFFFFF, true);
+            }
+        }
+    }
+
+    private void drawStatus(IDrawContext paint, int x, int bottom) {
         int heartY = bottom - 39;
         if (armor > 0) {
             for (int index = 0; index < 10; index++) {
@@ -187,7 +302,7 @@ public final class PlayerHudWidget extends AnimatedWidget implements WidgetClean
                 draw(paint, "heart_empty", heartX, rowY);
                 int amount = index < healthHearts ? health - index * 2 : absorption - (index - healthHearts) * 2;
                 if (amount > 0) {
-                    String type = index < healthHearts ? "heart_" : "absorption_";
+                    String type = index < healthHearts || "wither_".equals(heart) ? heart : "absorption_";
                     draw(paint, type + (amount > 1 ? "full" : "half"), heartX, rowY);
                 }
             }
@@ -196,39 +311,22 @@ public final class PlayerHudWidget extends AnimatedWidget implements WidgetClean
             int food = Math.clamp(data.food(), 0, 20);
             for (int index = 0; index < 10; index++) {
                 int foodX = x + WIDTH - 9 - index * 8;
-                draw(paint, "food_empty", foodX, heartY);
-                if (food > index * 2) draw(paint, food > index * 2 + 1 ? "food_full" : "food_half", foodX, heartY);
+                draw(paint, hungry ? "hunger_empty" : "food_empty", foodX, heartY);
+                if (food > index * 2 + 1) draw(paint, hungry ? "hunger_full" : "food_full", foodX, heartY);
+                else if (food == index * 2 + 1) draw(paint, hungry ? "hunger_half" : "food_half", foodX, heartY);
             }
         }
         if (Float.isFinite(data.experienceProgress()) && data.experienceProgress() >= 0) {
             draw(paint, "experience_empty", x, bottom - 29);
             int progress = (int) Math.min(WIDTH, Math.floor(183f * Math.clamp(data.experienceProgress(), 0f, 1f)));
-            if (progress > 0) {
-                float clipX = paint.scissorFollowsMatrices() ? 0 : renderX() - getX();
-                float clipY = paint.scissorFollowsMatrices() ? 0 : renderY() - getY();
-                paint.pushScissorState();
-                try {
-                    paint.enableScissor(x + clipX, bottom - 29 + clipY, x + progress + clipX, bottom - 24 + clipY);
-                    draw(paint, "experience_full", x, bottom - 29);
-                } finally {
-                    paint.popScissorState();
-                }
+            Sprite bar = sprites.get("experience_full");
+            if (progress > 0 && bar != null) {
+                int source = Math.max(1, Math.round((float) bar.regionWidth() * progress / WIDTH));
+                MinecraftUiPreviewRenderer.drawAssetRegion(paint, assets, bar.reference(), x, bottom - 29, progress, bar.height(),
+                        bar.u(), bar.v(), source, bar.regionHeight(), bar.textureWidth(), bar.textureHeight());
             }
         }
         drawLevel(paint, bottom - 35);
-        if (data.inventory() == null) return;
-        draw(paint, "hotbar", x, bottom - 22);
-        if (data.selectedSlot() >= 0 && data.selectedSlot() < 9) draw(paint, "selection", x - 1 + data.selectedSlot() * 20, bottom - 23);
-        for (int slot = 0; slot < renderedItems.length; slot++) {
-            MinecraftRenderItem item = renderedItems[slot];
-            if (item == null || item.isEmpty()) continue;
-            int itemX = x + 3 + slot * 20;
-            paint.drawItem(item, itemX, bottom - 19, 0);
-            if (!counts[slot].isEmpty()) {
-                int countWidth = TextRenderer.getWidth(counts[slot]);
-                paint.drawText(counts[slot], itemX + 17 - countWidth, bottom - 10, 0xFFFFFFFF, true);
-            }
-        }
     }
 
     private void clearHovered() {
@@ -245,8 +343,12 @@ public final class PlayerHudWidget extends AnimatedWidget implements WidgetClean
         if (width <= 0 || height <= 0) return;
         float localX = getX() + (mouseX - renderX()) * getWidth() / width;
         float localY = getY() + (mouseY - renderY()) * getHeight() / height;
-        if (localY < bottom - 21 || localY >= bottom - 1 || localX < x + 1 || localX >= x + 181) return;
-        int slot = (int) ((localX - x - 1) / 20);
+        if (localY < bottom - 21 || localY >= bottom - 1) return;
+        int slot;
+        int offhandX = offhandRight ? x + WIDTH + 8 : x - 28;
+        if (expanded && localX >= offhandX && localX < offhandX + 20) slot = OFFHAND;
+        else if (localX >= x + 1 && localX < x + 181) slot = (int) ((localX - x - 1) / 20);
+        else return;
         MinecraftRenderItem item = renderedItems[slot];
         if (item == null || item.isEmpty()) return;
         hoveredSlot = slot;
@@ -332,6 +434,7 @@ public final class PlayerHudWidget extends AnimatedWidget implements WidgetClean
 
     private void refreshItems() {
         for (int slot = 0; slot < items.length; slot++) {
+            if (itemStamps[slot] == null) continue;
             PlayerItem item = items[slot];
             PlayerItemPreview.Stamp stamp = PlayerItemPreview.stamp(serverId, item);
             if (!Objects.equals(itemStamps[slot], stamp)) refreshItem(slot, item, stamp);
@@ -355,19 +458,30 @@ public final class PlayerHudWidget extends AnimatedWidget implements WidgetClean
         assetRevision = revision;
         assetSprites = available;
         sprites.clear();
+        crosshairPaint.clear();
+        sprite("crosshair", "hud/crosshair", 15, 15, "icons.png", 0, 0);
         sprite("hotbar", "hud/hotbar", 182, 22, "widgets.png", 0, 0);
         sprite("selection", "hud/hotbar_selection", 24, 23, "widgets.png", 0, 22);
+        sprite("offhand_left", "hud/hotbar_offhand_left", 29, 24, "widgets.png", 24, 22);
+        sprite("offhand_right", "hud/hotbar_offhand_right", 29, 24, "widgets.png", 53, 22);
         sprite("armor_empty", "hud/armor_empty", 9, 9, "icons.png", 16, 9);
         sprite("armor_half", "hud/armor_half", 9, 9, "icons.png", 25, 9);
         sprite("armor_full", "hud/armor_full", 9, 9, "icons.png", 34, 9);
         sprite("heart_empty", "hud/heart/container", 9, 9, "icons.png", 16, 0);
         sprite("heart_full", "hud/heart/full", 9, 9, "icons.png", 52, 0);
         sprite("heart_half", "hud/heart/half", 9, 9, "icons.png", 61, 0);
+        sprite("poison_full", "hud/heart/poisoned_full", 9, 9, "icons.png", 88, 0);
+        sprite("poison_half", "hud/heart/poisoned_half", 9, 9, "icons.png", 97, 0);
+        sprite("wither_full", "hud/heart/withered_full", 9, 9, "icons.png", 124, 0);
+        sprite("wither_half", "hud/heart/withered_half", 9, 9, "icons.png", 133, 0);
         sprite("absorption_full", "hud/heart/absorbing_full", 9, 9, "icons.png", 160, 0);
         sprite("absorption_half", "hud/heart/absorbing_half", 9, 9, "icons.png", 169, 0);
         sprite("food_empty", "hud/food_empty", 9, 9, "icons.png", 16, 27);
         sprite("food_full", "hud/food_full", 9, 9, "icons.png", 52, 27);
         sprite("food_half", "hud/food_half", 9, 9, "icons.png", 61, 27);
+        sprite("hunger_empty", "hud/food_empty_hunger", 9, 9, "icons.png", 133, 27);
+        sprite("hunger_full", "hud/food_full_hunger", 9, 9, "icons.png", 88, 27);
+        sprite("hunger_half", "hud/food_half_hunger", 9, 9, "icons.png", 97, 27);
         sprite("experience_empty", "hud/experience_bar_background", 182, 5, "icons.png", 0, 64);
         sprite("experience_full", "hud/experience_bar_progress", 182, 5, "icons.png", 0, 69);
     }
@@ -402,7 +516,7 @@ public final class PlayerHudWidget extends AnimatedWidget implements WidgetClean
     public void cleanup() {
         clearHovered();
         hudPaint.clear();
-        hudData = null;
+        crosshairPaint.clear();
         hudAssets = null;
         hudAssetRevision = Long.MIN_VALUE;
         hudSprites = false;

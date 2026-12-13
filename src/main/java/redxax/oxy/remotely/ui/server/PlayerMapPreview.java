@@ -8,6 +8,7 @@ import redxax.oxy.remotely.data.flow.player.PlayerFacetState;
 import redxax.oxy.remotely.data.flow.ReSyncFlowClient;
 import redxax.oxy.remotely.data.player.management.PlayerManagementSnapshot;
 import redxax.oxy.remotely.data.player.model.PlayerHead;
+import redxax.restudio.Remodel.minecraft.MinecraftRenderPlatform;
 import restudio.rebase.minecraft.MinecraftPlayerLocation;
 import restudio.rebase.minecraft.player.PlayerLocation;
 import restudio.rebase.ui.worldmap.WorldMapProvider;
@@ -26,6 +27,7 @@ import restudio.rescreen.ui.core.ScreenManager;
 import restudio.rescreen.ui.core.WidgetCleanup;
 import restudio.rescreen.ui.widgets.AnimatedWidget;
 import restudio.rescreen.util.Identifier;
+import restudio.resync.protocol.PlayerSceneView;
 
 import java.util.HashMap;
 import java.util.HashSet;
@@ -52,6 +54,7 @@ final class PlayerMapPreview extends AnimatedWidget implements WidgetCleanup {
     private boolean connected;
     private boolean reading;
     private boolean activeMap;
+    private boolean activeSurface;
     private boolean closed;
     private long generation;
     private long refreshAt;
@@ -132,9 +135,28 @@ final class PlayerMapPreview extends AnimatedWidget implements WidgetCleanup {
         return flows == null || serverId == null || serverId.isBlank() ? null : flows.existingFlowClient(serverId);
     }
 
-    void active(boolean value) {
-        if (closed || activeMap == value) return;
+    WorldMapSession surface(UUID id) {
+        return activeSurface && liveManager != null && id.equals(player) && liveManager == manager()
+                && Objects.equals(liveServerId, screen.controller.getReSyncServerId()) ? session : null;
+    }
+
+    void suspend() {
+        active(false, false);
+        if (session != null && MinecraftRenderPlatform.terrainRange() < PlayerSceneView.LANDSCAPE_RANGE) release();
+    }
+
+    void active(boolean value, boolean surface) {
+        if (closed) return;
+        if (activeMap == value && activeSurface == surface) {
+            if (surface && !value) syncSession();
+            return;
+        }
+        if (session != null) {
+            if (activeMap && !value) session.renderer().suspendView();
+            if (activeSurface && !surface) session.renderer().requestSurface(world, List.of());
+        }
         activeMap = value;
+        activeSurface = surface;
         syncSession();
         if (value && session != null) session.renderer().retryPendingTiles();
         if (!value) onViewportExit();
@@ -147,15 +169,16 @@ final class PlayerMapPreview extends AnimatedWidget implements WidgetCleanup {
     }
 
     private void syncSession(FlowManager flows, String serverId, ReSyncFlowClient flow) {
+        boolean active = activeMap || activeSurface;
         boolean assigned = flows != null && serverId != null && !serverId.isBlank();
-        if (activeMap && position != null && session != null && assigned && (liveManager != flows || !serverId.equals(liveServerId))) {
+        if (active && position != null && session != null && assigned && (liveManager != flows || !serverId.equals(liveServerId))) {
             release();
             target(player, position.x(), position.z());
         }
         boolean online = ReSyncWorldMapDataProvider.available(flow);
         boolean reconnected = online && !connected;
         connected = online;
-        if (session == null && activeMap && position != null) {
+        if (session == null && active && position != null) {
             if (assigned) {
                 live = new ReSyncWorldMapDataProvider(flows, serverId);
                 live.setActive(connected);
@@ -166,8 +189,8 @@ final class PlayerMapPreview extends AnimatedWidget implements WidgetCleanup {
             session = WorldMapProvider.current().open(source, world, null, null);
             session.renderer().setVisibleOnly(true);
         }
-        if (live != null) live.setActive(activeMap && connected);
-        if (reconnected && activeMap && session != null) session.renderer().retryPendingTiles();
+        if (live != null) live.setActive(active && connected);
+        if (reconnected && active && session != null) session.renderer().retryPendingTiles();
     }
 
     @Override public void tick() {

@@ -33,6 +33,7 @@ final class PlayerAppearance implements AutoCloseable {
     private boolean invisible;
     private boolean presented;
     private boolean dirty = true;
+    private boolean projectedEquipment;
 
     PlayerAppearance(UnifiedPlayer player, PlayerManagerController controller) {
         this.player = player;
@@ -69,6 +70,8 @@ final class PlayerAppearance implements AutoCloseable {
     }
 
     void setAnimation(MinecraftPlayerAnimation animation) { model.setPlayerAnimation(animation); }
+
+    void setLiveRenderer(EntityPreviewWidget.LiveRenderer renderer) { model.setLiveRenderer(renderer); }
 
     private String serverId() { return controller == null ? "" : controller.getReSyncServerId(); }
 
@@ -134,11 +137,14 @@ final class PlayerAppearance implements AutoCloseable {
 
     private void prepareModel() {
         if (!Objects.equals(name, player.getName())) selectSkin();
+        if (!dirty && !projectedEquipment) return;
         String server = items.isEmpty() ? "" : serverId();
+        projectedEquipment = false;
         for (Map.Entry<String, PlayerItem> entry : items.entrySet()) {
             String slot = entry.getKey();
             PlayerItem source = entry.getValue();
             PlayerItemPreview.Stamp stamp = PlayerItemPreview.stamp(server, source);
+            projectedEquipment |= stamp != null;
             Equipment current = equipment.get(slot);
             if (current != null && current.source() == source && Objects.equals(current.stamp(), stamp)) continue;
             MinecraftRenderItem rendered = PlayerItemPreview.render(source, PlayerItemPreview.projection(server, source));

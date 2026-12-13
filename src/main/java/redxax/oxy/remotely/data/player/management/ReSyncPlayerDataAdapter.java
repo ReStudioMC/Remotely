@@ -37,8 +37,8 @@ public final class ReSyncPlayerDataAdapter {
         return adapt(data, null, observedAt, connectionGeneration, null, null);
     }
 
-    private static PlayerDataContribution adapt(Map<String, Object> data, Map<String, Object> worldLocation, long observedAt,
-                                                long connectionGeneration, PlayerDataContribution previous, String inventoryStreamId) {
+    public static PlayerDataContribution adapt(Map<String, Object> data, Map<String, Object> worldLocation, long observedAt,
+                                               long connectionGeneration, PlayerDataContribution previous, String inventoryStreamId) {
         if (data == null || data.isEmpty()) return null;
         long inventoryRevision = PlayerTrackingJson.revision(data, "inventoryRevision", -1L);
         long stateRevision = PlayerTrackingJson.revision(data, "stateRevision", 0L);

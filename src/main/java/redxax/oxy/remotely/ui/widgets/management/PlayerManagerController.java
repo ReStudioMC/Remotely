@@ -131,7 +131,7 @@ public class PlayerManagerController {
     private volatile int playerActionsLoadToken = 0;
     private final Set<PlayerWatch> reSyncWatches = new HashSet<>();
     private final Set<HistoryWatch> historyWatches = new HashSet<>();
-    private ReSyncFlowClient reSyncWatchClient;
+    private volatile ReSyncFlowClient reSyncWatchClient;
     private final Map<String, UnifiedPlayer> operationPlayers = BrowserSafeState.map();
     private final PlayerOperationRouter operationRouter = new PlayerOperationRouter();
     private final List<Consumer<PlayerListSnapshot>> playerListeners = BrowserSafeState.list();
@@ -1638,6 +1638,8 @@ public class PlayerManagerController {
         watch.bind(reSyncWatchClient);
         return watch;
     }
+
+    ReSyncFlowClient playerRecordingClient() { return reSyncWatchClient; }
 
     ReSyncFlowClient playerVisualClient() {
         FlowManager manager = RemotelyClient.INSTANCE == null ? null : RemotelyClient.INSTANCE.getFlowManager();

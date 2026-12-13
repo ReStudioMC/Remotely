@@ -211,6 +211,14 @@ public class InventoryWidget extends AnimatedWidget implements WidgetCleanup, Wi
     }
 
     public void setData(PlayerData data, long revision, String owner, boolean animate) {
+        setData(data, revision, owner, animate, data);
+    }
+
+    void preview(PlayerData display) {
+        if (appearance != null) appearance.update(display);
+    }
+
+    void setData(PlayerData data, long revision, String owner, boolean animate, PlayerData display) {
         if (closed) return;
         if (!Objects.equals(admittedOwner, owner)) {
             resetInteraction();
@@ -232,7 +240,7 @@ public class InventoryWidget extends AnimatedWidget implements WidgetCleanup, Wi
         if (sourceData == data && sourceRevision == revision) return;
         boolean resident = owner != null && revision >= 0L && sourceRevision == revision && sourceData != null && data != null;
         sourceData = data;
-        if (appearance != null) appearance.update(data);
+        preview(display);
         if (resident) return;
         sourceRevision = revision;
         Map<PlayerItem, PlayerItem> previousItems = admittedItems;
@@ -382,6 +390,10 @@ public class InventoryWidget extends AnimatedWidget implements WidgetCleanup, Wi
 
     void setPlayerAnimation(MinecraftPlayerAnimation animation) {
         if (appearance != null) appearance.setAnimation(animation);
+    }
+
+    void setLiveRenderer(EntityPreviewWidget.LiveRenderer renderer) {
+        if (appearance != null) appearance.setLiveRenderer(renderer);
     }
 
     @Override
@@ -1306,7 +1318,7 @@ public class InventoryWidget extends AnimatedWidget implements WidgetCleanup, Wi
         clearDrag();
     }
 
-    private boolean canStack(PlayerItem first, PlayerItem second) {
+    boolean canStack(PlayerItem first, PlayerItem second) {
         return first != null && second != null && Objects.equals(first.id(), second.id()) && first.maxStackSize() == second.maxStackSize()
                 && stackTag(first).equals(stackTag(second));
     }
@@ -1332,7 +1344,7 @@ public class InventoryWidget extends AnimatedWidget implements WidgetCleanup, Wi
         return item == null ? 0 : item.maxStackSize();
     }
 
-    private String equipmentSlot(PlayerItem item) {
+    String equipmentSlot(PlayerItem item) {
         if (item == null || item.id() == null) return null;
         String id = item.id();
         if (id.endsWith("_helmet") || id.endsWith("_head") || id.endsWith("_skull") || id.equals("minecraft:carved_pumpkin")) return "helmet";

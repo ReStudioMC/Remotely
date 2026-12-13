@@ -85,18 +85,15 @@ public final class PlayerChatOverlay {
     }
 
     public void draw(IDrawContext context, int x, int y, int width, int height, float opacity) {
+        draw(context, x, y, width, height, opacity, false);
+    }
+
+    public void draw(IDrawContext context, int x, int y, int width, int height, float opacity, boolean typing) {
         if (context == null || width <= 8 || height < LINE_HEIGHT || messages.isEmpty()) return;
         float visible = Float.isFinite(opacity) ? Math.clamp(opacity, 0f, 1f) : 0f;
         if (visible == 0f) return;
         long now = System.nanoTime();
-        while (!messages.isEmpty() && age(messages.getLast(), now) >= 200) {
-            messages.removeLast();
-            version++;
-        }
-        if (messages.isEmpty()) {
-            layout = null;
-            return;
-        }
+        if (!typing && age(messages.getFirst(), now) >= 200) return;
         syncAssets();
         List<Line> lines = layout(width - 8).lines();
         int count = Math.min(lines.size(), height / LINE_HEIGHT);
@@ -105,7 +102,7 @@ public final class PlayerChatOverlay {
             context.enableScissor(x, y, x + width, y + height);
             for (int index = count - 1; index >= 0; index--) {
                 Line line = lines.get(index);
-                double fade = Math.clamp((1d - age(line.message(), now) / 200d) * 10d, 0d, 1d);
+                double fade = typing ? 1d : Math.clamp((1d - age(line.message(), now) / 200d) * 10d, 0d, 1d);
                 fade = fade * fade * visible;
                 int alpha = (int) (255 * fade);
                 if (alpha == 0) continue;

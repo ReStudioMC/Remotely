@@ -7,6 +7,7 @@ import redxax.oxy.remotely.ui.widgets.management.PlayerActionMenu;
 import redxax.oxy.remotely.ui.widgets.management.PlayerDetails;
 import redxax.oxy.remotely.ui.widgets.management.PlayerManagerController.ActionValue;
 import redxax.oxy.remotely.ui.widgets.management.PlayerManagerController.Actions;
+import restudio.rebase.ui.worldmap.WorldMapSession;
 import restudio.rescreen.ui.core.WidgetCleanup;
 import restudio.rescreen.ui.rescreen.Container;
 import restudio.rescreen.ui.widgets.TitledRowWidget;
@@ -182,7 +183,14 @@ final class PlayerOverviewSection implements AutoCloseable {
         container.updateWidgetPositions();
     }
 
-    void active(boolean value) { map.active(value && !nearby.isCollapsed); }
+    void updateMap(PlayerManagementSnapshot value) {
+        if (!closed && screen.player.getUuid().equals(value.player().getUuid())) map.update(value);
+    }
+
+    void active(boolean value) { map.active(value && !nearby.isCollapsed, screen.previewActive() && screen.player.isOnline()); }
+    void suspend() { map.suspend(); }
+
+    WorldMapSession surface(UUID id) { return map.surface(id); }
     @Override public void close() { closed = true; controls.close(); map.cleanup(); }
     private record Command(MountableButtonWidget widget, PopupWidget.PopupRow row) {}
 }

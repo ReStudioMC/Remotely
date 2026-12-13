@@ -10,16 +10,16 @@ import java.util.UUID;
 public record PlayerVisualEvent(UUID playerId, long sequence, long timestamp, String action, boolean offHand,
                                 boolean swing, boolean leftHanded, int durationTicks, MinecraftPlayerAnimation.Pose pose, String message, String component,
                                 MinecraftPlayerAnimation.Look look, PlayerContainerSnapshot.Update container, long serverTick, long receivedNanos,
-                                long motionEpoch, String useItem, int connectionGeneration) {
+                                long motionEpoch, String useItem, int connectionGeneration, PlayerSceneUpdate scene, boolean sprinting, boolean flying, boolean onGround) {
     public PlayerVisualEvent(UUID playerId, long sequence, long timestamp, String action, boolean offHand,
                              boolean swing, boolean leftHanded, int durationTicks, MinecraftPlayerAnimation.Pose pose) {
-        this(playerId, sequence, timestamp, action, offHand, swing, leftHanded, durationTicks, pose, "", "", null, null, -1, System.nanoTime(), -1, "", -1);
+        this(playerId, sequence, timestamp, action, offHand, swing, leftHanded, durationTicks, pose, "", "", null, null, -1, System.nanoTime(), -1, "", -1, null, false, false, true);
     }
 
     public PlayerVisualEvent(UUID playerId, long sequence, long timestamp, String action, boolean offHand,
                              boolean swing, boolean leftHanded, int durationTicks, MinecraftPlayerAnimation.Pose pose, String message, String component,
                              MinecraftPlayerAnimation.Look look, PlayerContainerSnapshot.Update container) {
-        this(playerId, sequence, timestamp, action, offHand, swing, leftHanded, durationTicks, pose, message, component, look, container, -1, System.nanoTime(), -1, "", -1);
+        this(playerId, sequence, timestamp, action, offHand, swing, leftHanded, durationTicks, pose, message, component, look, container, -1, System.nanoTime(), -1, "", -1, null, false, false, true);
     }
 
     private static MinecraftPlayerAnimation.Rowing rowing(JsonObject json) {
@@ -66,7 +66,8 @@ public record PlayerVisualEvent(UUID playerId, long sequence, long timestamp, St
         return new PlayerVisualEvent(id, FlowJson.longValue(json, "sequence", 0), FlowJson.longValue(json, "timestamp", 0), action,
                 "off".equals(FlowJson.string(json, "hand", "main")), FlowJson.bool(json, "swing", false), FlowJson.bool(json, "leftHanded", false),
                 Math.clamp(FlowJson.integer(json, "durationTicks", 6), 1, 1200), pose, FlowJson.string(json, "message", ""), FlowJson.string(json, "component", ""), look, "containerOpen".equals(action) || "containerUpdate".equals(action)
-                        ? PlayerContainerSnapshot.read(json, "containerUpdate".equals(action)) : null, serverTick, sampled,
-                FlowJson.longValue(json, "motionEpoch", -1), FlowJson.string(json, "useItem", ""), generation);
+                        ? PlayerContainerSnapshot.read(json, "containerUpdate".equals(action)) : null, serverTick, received,
+                FlowJson.longValue(json, "motionEpoch", -1), FlowJson.string(json, "useItem", ""), generation, null,
+                FlowJson.bool(json, "sprinting", false), FlowJson.bool(json, "flying", false), FlowJson.bool(json, "onGround", true));
     }
 }

@@ -47,6 +47,9 @@ public final class PlayerContainerPreview {
     private PlayerContainerSnapshot snapshot;
     private Map<Integer, PlayerItem> slots = Map.of();
     private Layout layout;
+    private float left, top, scale;
+    private InventoryWidget controlled;
+    private PlayerContainerClicks clicks;
     private MinecraftGameAssets assets;
     private long assetRevision = Long.MIN_VALUE;
     private long readinessRevision = Long.MIN_VALUE;
@@ -81,7 +84,7 @@ public final class PlayerContainerPreview {
         if (snapshot == value) return;
         clearHover();
         boolean titleChanged = snapshot == null || !snapshot.title().equals(value.title()) || !snapshot.component().equals(value.component());
-        boolean changed = snapshot == null || snapshot.id() != value.id() || !snapshot.key().equals(value.key()) || snapshot.topSize() != value.topSize() || snapshot.slotCount() != value.slotCount()
+        boolean changed = snapshot == null || (snapshot.id() != 0 && snapshot.id() != value.id()) || !snapshot.key().equals(value.key()) || snapshot.topSize() != value.topSize() || snapshot.slotCount() != value.slotCount()
                 || !snapshot.entityType().equals(value.entityType()) || !snapshot.properties().getOrDefault("horseStrength", 0).equals(value.properties().getOrDefault("horseStrength", 0))
                 || !snapshot.properties().getOrDefault("horseChested", 0).equals(value.properties().getOrDefault("horseChested", 0));
         snapshot = value;
@@ -94,13 +97,49 @@ public final class PlayerContainerPreview {
         if (value.cursor() != null) slots.put(-1, value.cursor());
         slots.replaceAll((slot, item) -> item.equals(this.slots.get(slot)) ? this.slots.get(slot) : item);
         this.slots = Map.copyOf(slots);
-        moves.admit(this.slots, animate && !changed);
+        if (controlled == null) moves.admit(this.slots, animate && !changed);
+        else if (changed || clicks == null) clicks = new PlayerContainerClicks(controlled, layout.menu(), value, this.slots);
+        else clicks.update(value.revision(), this.slots);
         if (titleChanged) updateTitle();
     }
 
+    void control(InventoryWidget inventory) {
+        if (controlled == inventory) return;
+        controlled = inventory;
+        moves.clear();
+        clicks = inventory == null || snapshot == null ? null : new PlayerContainerClicks(inventory, layout.menu(), snapshot, slots);
+    }
+
+    void predict(int serial, long menuId, String command, int rawSlot, int button) {
+        if (clicks == null || snapshot.id() != menuId || command == null || rawSlot == -1) return;
+        clicks.predict(serial, command, rawSlot, button);
+        clearHover();
+        FrameSchedule.request();
+    }
+
+    void acknowledge(int serial, boolean success, long revision) {
+        if (clicks != null && clicks.acknowledge(serial, success, revision)) {
+            clearHover();
+            FrameSchedule.request();
+        }
+    }
+
+    int rawSlot(double mouseX, double mouseY) {
+        if (layout == null || scale <= 0) return -1;
+        float x = (float) (mouseX - left) / scale, y = (float) (mouseY - top) / scale;
+        if (x < 0 || y < 0 || x >= layout.width() || y >= layout.height()) return -999;
+        PlayerItemMoves.Point point = slotAt(x, y);
+        if (point != null) {
+            for (int i = 0; i < snapshot.slotCount(); i++) if (point == layout.positions().get(i)) return i;
+        }
+        return -1;
+    }
+
     public void clear() {
+        scale = 0;
         clearHover();
         snapshot = null;
+        clicks = null;
         layout = null;
         slots = Map.of();
         title = List.of();
@@ -122,12 +161,16 @@ public final class PlayerContainerPreview {
     }
 
     public void draw(IDrawContext context, float x, float y, int width, int height, float mouseX, float mouseY) {
+        draw(context, x, y, width, height, mouseX, mouseY, 1f);
+    }
+
+    void draw(IDrawContext context, float x, float y, int width, int height, float mouseX, float mouseY, float guiScale) {
         clearHover();
         if (snapshot == null || layout == null || context == null || width <= 0 || height <= 0) return;
         syncAssets();
-        float scale = Math.min(1f, Math.min(width / (float) layout.width(), height / (float) layout.height()));
-        float left = x + (width - layout.width() * scale) / 2f;
-        float top = y + (height - layout.height() * scale) / 2f;
+        scale = Math.min(guiScale, Math.min(width / (float) layout.width(), height / (float) layout.height()));
+        left = x + (width - layout.width() * scale) / 2f;
+        top = y + (height - layout.height() * scale) / 2f;
         float localX = (mouseX - left) / scale;
         float localY = (mouseY - top) / scale;
         context.pushScissorState();
@@ -137,20 +180,44 @@ public final class PlayerContainerPreview {
             context.getMatrices().translate(left, top, 0);
             context.getMatrices().scale(scale, scale, 1f);
             background(context);
+            if (controlled != null && layout.menu().equals("player")) controlled.renderPlayer(context, 26, 8, 50, 70, localX, localY, 1.8f);
             properties(context);
             labels(context);
-            for (Map.Entry<Integer, PlayerItem> entry : slots.entrySet()) {
+            PlayerItemMoves.Point target = slotAt(localX, localY);
+            boolean highlight = target != null && target != layout.positions().get(-1);
+            if (highlight) highlight(context, target, "container/slot_highlight_back");
+            Map<Integer, PlayerItem> visible = clicks == null ? slots : clicks.visible();
+            for (Map.Entry<Integer, PlayerItem> entry : visible.entrySet()) {
+                if (controlled != null && entry.getKey() == -1) continue;
                 PlayerItemMoves.Point point = layout.positions().get(entry.getKey());
                 if (point == null) continue;
                 PlayerItem displayed = moves.display(entry.getKey(), entry.getValue());
                 item(context, displayed, point.x(), point.y());
-                if (displayed != null && localX >= point.x() && localX < point.x() + 18 && localY >= point.y() && localY < point.y() + 18) hovered = items.get(displayed);
+                if (displayed != null && point == target) hovered = items.get(displayed);
             }
+            if (highlight) highlight(context, target, "container/slot_highlight_front");
             moves.draw(layout.positions()::get, (item, px, py) -> item(context, item, px, py));
+            if (controlled != null && visible.get(-1) != null) {
+                hovered = null;
+                item(context, visible.get(-1), localX - 9, localY - 9);
+            }
         } finally {
             context.getMatrices().pop();
             context.popScissorState();
         }
+    }
+
+    private PlayerItemMoves.Point slotAt(float x, float y) {
+        if (!(x >= 0 && x < layout.width() && y >= 0 && y < layout.height())) return null;
+        for (int slot = controlled != null || snapshot.cursor() == null ? 0 : -1; slot < snapshot.slotCount(); slot++) {
+            PlayerItemMoves.Point point = layout.positions().get(slot);
+            if (point != null && x >= point.x() && x < point.x() + 18 && y >= point.y() && y < point.y() + 18) return point;
+        }
+        return null;
+    }
+
+    private void highlight(IDrawContext context, PlayerItemMoves.Point point, String sprite) {
+        sprite(context, sprite, (int) point.x() - 3, (int) point.y() - 3, 24, 24, 0, 0, 24, 24);
     }
 
     public void clearHover() { hovered = null; }
@@ -179,6 +246,10 @@ public final class PlayerContainerPreview {
     }
 
     private void labels(IDrawContext context) {
+        if (layout.menu().equals("player")) {
+            context.drawText("Crafting", 97, 8, 0xFF404040, false);
+            return;
+        }
         if (layout.menu().equals("beacon")) {
             context.drawText("Primary Power", 62 - TextRenderer.tr.getWidth("Primary Power") / 2, 10, 0xFFE0E0E0, false);
             context.drawText("Secondary Power", 169 - TextRenderer.tr.getWidth("Secondary Power") / 2, 10, 0xFFE0E0E0, false);
@@ -389,6 +460,13 @@ public final class PlayerContainerPreview {
             inventoryY = 31 + rows * 18;
             grid(points, 0, 9, rows, 8, 18);
         } else switch (key) {
+            case "player" -> {
+                texture = "inventory";
+                put(points, 0, 154, 28);
+                grid(points, 1, 2, 2, 98, 18);
+                grid(points, 5, 1, 4, 8, 8);
+                put(points, 45, 77, 62);
+            }
             case "generic_3x3" -> { texture = "dispenser"; grid(points, 0, 3, 3, 62, 17); }
             case "hopper" -> grid(points, 0, 5, 1, 44, 20);
             case "shulker_box" -> grid(points, 0, 9, 3, 8, 18);

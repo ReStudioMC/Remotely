@@ -63,6 +63,7 @@ import restudio.resync.player.PlayerHistoryFeed;
 import redxax.oxy.remotely.data.flow.player.PlayerDossier;
 import redxax.oxy.remotely.data.flow.player.PlayerFacetState;
 import redxax.oxy.remotely.data.flow.player.PlayerTrackingJson;
+import redxax.oxy.remotely.data.flow.player.PlayerSceneUpdate;
 import redxax.oxy.remotely.data.flow.player.PlayerVisualEvent;
 import redxax.oxy.remotely.data.flow.player.PlayerStreamStatus;
 import redxax.oxy.remotely.data.flow.world.WorldChannelMessage;
@@ -156,6 +157,8 @@ import restudio.resync.flow.protocol.ResourcePresentationIntent;
 import restudio.resync.flow.resource.ResourcePayloadCodecs;
 import restudio.resync.flow.storage.CoreGraphAssetCodec;
 import restudio.resync.flow.type.TypedValue;
+import restudio.resync.protocol.PlayerControl;
+import restudio.resync.protocol.PlayerSceneView;
 import restudio.resync.protocol.ReSyncProtocolContract.FlowContract;
 import restudio.resync.resource.ReSyncResourceKey;
 
@@ -690,6 +693,7 @@ public class ReSyncFlowClient {
         private PlayerLiveApplication(String streamId) { this.streamId = streamId; }
     }
     private final Map<UUID, List<AutoCloseable>> watchedPlayers = BrowserSafeState.map();
+    private final Map<String, PlayerSceneUpdate.Stream> playerScenes = BrowserSafeState.map();
     private final Map<UUID, List<Consumer<PlayerVisualEvent>>> playerVisualListeners = BrowserSafeState.map();
     private final Map<String, HistoryWatch> playerHistoryWatches = BrowserSafeState.map();
     private record HistoryWatch(String id, UUID player, Set<String> categories, Consumer<PlayerTrackingUpdate> listener) {}
@@ -11370,7 +11374,7 @@ public class ReSyncFlowClient {
                     }
                 }
             } else {
-                callbacks.add(() -> touchPlayerStream(serverTick, 0, null));
+                if (!"player_scene".equals(type)) callbacks.add(() -> touchPlayerStream(serverTick, 0, null));
                 handlePlayerTrackingEnvelope(envelope, received, serverTick, callbacks);
             }
             submitPlayerCallbacks(callbacks);
@@ -11704,10 +11708,21 @@ public class ReSyncFlowClient {
             callbacks.add(() -> touchPlayerStream(serverTick, -1, metrics));
             return;
         }
-        if ("player_visual".equals(type)) {
+        if ("player_visual".equals(type) || "player_scene".equals(type)) {
             ConnectionSource source = inboundSource.get();
-            PlayerVisualEvent event = PlayerVisualEvent.read(envelope, received, serverTick,
-                source == null ? currentConnectionGeneration() : source.generation(), sampledNanos);
+            int generation = source == null ? currentConnectionGeneration() : source.generation();
+            PlayerVisualEvent event;
+            if ("player_scene".equals(type)) {
+                PlayerSceneUpdate.Stream stream = playerScenes.get(FlowJson.string(envelope, "v", ""));
+                if (stream == null) return;
+                try {
+                    event = stream.read(envelope, generation, serverTick, received);
+                } catch (RuntimeException invalid) {
+                    rejectPlayerStreamDelivery(generation);
+                    return;
+                }
+                if (event == null) return;
+            } else event = PlayerVisualEvent.read(envelope, received, serverTick, generation, sampledNanos);
             List<Consumer<PlayerVisualEvent>> recipients;
             synchronized (this) {
                 List<Consumer<PlayerVisualEvent>> listeners = playerVisualListeners.get(event.playerId());
@@ -11787,7 +11802,7 @@ public class ReSyncFlowClient {
             });
             return;
         }
-        if ("player_control_response".equals(type)) {
+        if ("player_control_response".equals(type) || "player_recording".equals(type)) {
             String requestId = envelope.has("requestId") ? envelope.get("requestId").getAsString() : "";
             Async<JsonObject> pending = pendingPlayerControlRequests.get(requestId);
             if (pending != null) {
@@ -18900,6 +18915,46 @@ public class ReSyncFlowClient {
 
     public boolean supportsPlayerVisuals() { return FlowJson.bool(getPlayerControlCapabilities(), "playerVisuals", false); }
 
+    public boolean previewScene(UUID playerId, String viewId, float yaw, float pitch, float distance, float aspect, float fov, boolean enabled) {
+        int generation = subscriptions.generation();
+        if (!enabled) playerScenes.remove(viewId);
+        if (generation < 0 || shutdownRequested || FlowJson.integer(getPlayerControlCapabilities(), "playerSceneVersion", 0) != PlayerSceneView.VERSION) return false;
+        if (enabled && (!Float.isFinite(yaw) || !Float.isFinite(pitch) || !Float.isFinite(distance) || !Float.isFinite(aspect) || !Float.isFinite(fov))) return false;
+        PlayerSceneUpdate.Stream stream = playerScenes.get(viewId);
+        boolean fresh = enabled && (stream == null || !stream.current(playerId, generation));
+        if (fresh) {
+            stream = new PlayerSceneUpdate.Stream(playerId, viewId, generation);
+            playerScenes.put(viewId, stream);
+        }
+        JsonObject request = new JsonObject();
+        request.addProperty("viewId", viewId);
+        if (enabled) {
+            request.addProperty("yaw", yaw);
+            request.addProperty("pitch", pitch);
+            request.addProperty("distance", distance);
+            request.addProperty("aspect", aspect);
+            if (distance == 0 && fov != PlayerSceneView.EYE_FOV) request.addProperty("fov", fov);
+        }
+        if (enabled && !fresh) request.addProperty("action", "camera");
+        else {
+            request.addProperty("action", "previewScene");
+            if (enabled) {
+                request.addProperty("compactCells", true);
+                request.addProperty("sampleLight", true);
+                request.addProperty("waterFaces", true);
+                request.addProperty("actorLimit", PlayerSceneView.MAX_ACTORS);
+                request.addProperty("objects", true);
+                request.addProperty("displays", true);
+            }
+            request.addProperty("playerId", playerId.toString());
+            request.addProperty("enabled", enabled);
+        }
+        boolean sent = sendScopedControlData(numericChannel("player_tracking", PLAYER_TRACKING_CHANNEL_ID),
+                JsonTreeParser.write(request).getBytes(StandardCharsets.UTF_8), generation);
+        if (!sent && fresh) playerScenes.remove(viewId, stream);
+        return sent;
+    }
+
     public boolean supportsPlayerHistory() { return FlowJson.integer(getPlayerControlCapabilities(), "playerHistoryVersion", 0) == PlayerHistoryFeed.VERSION; }
 
     public synchronized AutoCloseable watchPlayerHistory(UUID player, Set<String> categories, Consumer<PlayerTrackingUpdate> listener) {
@@ -19079,6 +19134,20 @@ public class ReSyncFlowClient {
         request.addProperty("requestId", requestId);
         request.addProperty("action", action);
         if (playerId != null) request.addProperty("playerId", playerId.toString());
+        return requestPlayerControl(request);
+    }
+
+    public boolean sendPlayerInput(JsonObject request, int generation) {
+        return isPlayerStreamCurrent(generation) && sendScopedControlData(numericChannel("player_tracking", PLAYER_TRACKING_CHANNEL_ID),
+                JsonTreeParser.write(request).getBytes(StandardCharsets.UTF_8), generation);
+    }
+
+    public Async<JsonObject> requestPlayerControl(JsonObject request) {
+        String requestId = FlowJson.string(request, "requestId", "");
+        if (requestId.isBlank()) return Async.failed(new IllegalArgumentException("Missing Player Request ID"));
+        String action = FlowJson.string(request, "action", "");
+        PendingSendPriority priority = PlayerControl.INPUT.equals(action) || PlayerControl.STOP.equals(action) || PlayerControl.START.equals(action)
+                ? PendingSendPriority.CONTROL : PendingSendPriority.STANDARD;
         Async<JsonObject> result = Async.pending();
         int generation;
         synchronized (outboundLock) {
@@ -19088,7 +19157,8 @@ public class ReSyncFlowClient {
             }
             generation = activeTransportGeneration;
             synchronized (pendingPlayerControlRequests) {
-                pendingPlayerControlRequests.put(requestId, result);
+                if (pendingPlayerControlRequests.putIfAbsent(requestId, result) != null)
+                    return Async.failed(new IllegalArgumentException("Duplicate Player Request ID"));
             }
         }
         AutoCloseable channel;
@@ -19121,7 +19191,7 @@ public class ReSyncFlowClient {
             synchronized (outboundLock) {
                 admitted = pendingPlayerControlRequests.get(requestId) == result && !result.isDone()
                     && !shutdownRequested && activeTransportGeneration == generation
-                    && admitPendingSendPlanLocked(null, Math.max(1, bytes.length), PendingSendPriority.STANDARD, null, generation,
+                    && admitPendingSendPlanLocked(null, Math.max(1, bytes.length), priority, null, generation,
                         () -> new PendingSendPlan(() -> {
                             synchronized (outboundLock) {
                                 if (pendingPlayerControlRequests.get(requestId) != result || result.isDone()) return true;
@@ -24115,6 +24185,7 @@ public class ReSyncFlowClient {
         failure = runShutdownStep(failure, subscriptions::close);
         failure = runShutdownStep(failure, watchedPlayers::clear);
         failure = runShutdownStep(failure, playerVisualListeners::clear);
+        failure = runShutdownStep(failure, playerScenes::clear);
         failure = runShutdownStep(failure, playerHistoryWatches::clear);
         failure = runShutdownStep(failure, pluginChannelSubscriptions::clear);
         studioDataWatch = null;
