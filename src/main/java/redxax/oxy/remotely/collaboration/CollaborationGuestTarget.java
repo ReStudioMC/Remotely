@@ -199,10 +199,11 @@ public final class CollaborationGuestTarget implements ServerDetailsTarget, Auto
         receipts = new CollaborationReceipts(access, CODECS);
         contentTransport = new ControllerTransport() {
             @Override public <T> Async<T> get(String path, Class<T> type) { return controllerTransport.get(path, type); }
+            @SuppressWarnings("unchecked")
             @Override public <Q, T> Async<T> post(String path, Q request, Class<T> type) {
                 Async<T> response = controllerTransport.post(path, request, type);
                 if (type != ControllerOperation.class || !(request instanceof ControllerCall<?> call)) return response;
-                return response.exceptionallyCompose(failure -> recoverContentOperation(call, failure).thenApply(type::cast));
+                return response.exceptionallyCompose(failure -> recoverContentOperation(call, failure).thenApply(operation -> (T) operation));
             }
         };
         content = new ContentClient(contentTransport);

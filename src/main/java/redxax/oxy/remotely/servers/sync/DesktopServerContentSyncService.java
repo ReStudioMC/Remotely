@@ -1168,7 +1168,7 @@ public final class DesktopServerContentSyncService implements AutoCloseable, Ser
                 files = snapshot.entries().stream().filter(entry -> entry.kind() == TreeEntry.Kind.FILE && triggers.includes(entry.path()))
                         .filter(entry -> {
                             Path path = Path.of(entry.path());
-                            return selection.includes(path, true) && !LocalInstanceSyncSource.isTemporaryOrPartialFile(path);
+                            return selection.includes(entry.path(), true) && !LocalInstanceSyncSource.isTemporaryOrPartialFile(path);
                         }).map(entry -> new WatchFile(entry.witness(), entry.sha256())).toList();
                 observed = snapshot;
             }
