@@ -468,7 +468,7 @@ public final class ServerPackContent implements MinecraftRenderScope {
                 Async<PackArchive> result = Async.pending();
                 dispatch(() -> {
                     if (!current(ticket)) { result.complete(null); return; }
-                    try { result.complete(PackArchive.read(bytes)); }
+                    try { result.complete(PackArchive.read(bytes, assets.getMinecraftVersion())); }
                     catch (IOException invalid) { result.completeExceptionally(invalid); }
                 }, result::completeExceptionally);
                 return result;
