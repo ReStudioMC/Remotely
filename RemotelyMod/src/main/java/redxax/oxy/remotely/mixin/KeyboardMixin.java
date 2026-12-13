@@ -45,6 +45,7 @@ public class KeyboardMixin {
     @Unique
     private boolean remotely$handleToggle(int action, int key, int modifiers) {
         if (key != InputConstants.KEY_X) return false;
+        if (InitializationManager.isReady() && ScreenManager.getInstance().inputCaptured()) return false;
         if (action == InputConstants.PRESS) {
             //#if MC >= 26.3
             remotely$toggleDown = (modifiers & InputConstants.MOD_ALT) != 0
@@ -69,7 +70,7 @@ public class KeyboardMixin {
 
     @Unique
     private boolean remotely$shouldOpenReSync(int key, int modifiers) {
-        if (key == InputConstants.KEY_X) return false;
+        if (key == InputConstants.KEY_X || ScreenManager.getInstance().inputCaptured()) return false;
         ReKeyEvent event = remotely$keyEvent(key, modifiers);
         ReKey configuredKey = GlfwInputTranslator.key(Config.resyncKeyCode);
         return event.modifiers().alt() && !event.modifiers().shift() && !event.modifiers().control() && event.key() == configuredKey;

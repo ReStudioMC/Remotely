@@ -554,7 +554,7 @@ public class RematrixScreen extends Screen {
     }
 
     private boolean scaleScroll(double verticalAmount) {
-        if (!isControlDown()) {
+        if (sm.inputCaptured() || !isControlDown()) {
             return false;
         }
         Config.targetScaleFactor = Math.max(1f, Math.min(4f, Config.targetScaleFactor + (verticalAmount > 0 ? 1f : -1f)));
@@ -568,7 +568,7 @@ public class RematrixScreen extends Screen {
     }
 
     private boolean scaleScroll(ReKey key, ReModifierState modifiers) {
-        if (!modifiers.control()) {
+        if (sm.inputCaptured() || !modifiers.control()) {
             return false;
         }
         if (key == ReKey.KP_ADD || key == ReKey.EQUAL) {
