@@ -103,7 +103,7 @@ public final class JvmReProxyConnectorCapability implements ReProxyConnectorCapa
         if (runtime == null) throw new IllegalArgumentException("Connector Limits Are Missing");
         ReProxyConnector.Limits defaults = ReProxyConnector.Limits.defaults();
         int queue = runtime.queuedBytes();
-        return new ReProxyConnector.Limits(runtime.maxStreams(), runtime.maxUdpFlows(), runtime.maxEndpoints(), defaults.maxFrameBytes(), defaults.maxDatagramBytes(),
+        return new ReProxyConnector.Limits(runtime.maxStreams(), runtime.maxUdpFlows(), runtime.maxEndpoints(), Math.min(defaults.maxFrameBytes(), queue), defaults.maxDatagramBytes(),
                 Math.min(defaults.maxFlowQueueBytes(), queue), defaults.maxFlowQueuePackets(), Math.min(defaults.maxSendQueueBytes(), queue), defaults.maxSendQueueFrames(),
                 defaults.connectTimeout(), defaults.authenticationTimeout(), defaults.writeTimeout(), Duration.ofMillis(runtime.datagramAgeMillis()),
                 runtime.admissionsPerSecond(), runtime.packetsPerSecond(), Long.parseLong(runtime.bytesPerSecond()), runtime.pendingHandshakes());

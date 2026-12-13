@@ -19,6 +19,11 @@ import (
 	"unicode/utf8"
 )
 
+const (
+	reProxyTCPCredit = 23
+	reProxyFrameCost = 160
+)
+
 type AgentReProxyGrant struct {
 	LifecycleID string `json:"lifecycleId"`
 	Protocol    string `json:"protocol"`
@@ -138,6 +143,7 @@ type agentReProxySession struct {
 	maxPackets       int64
 	maxBytes         int64
 	maxAdmissions    int
+	tcpWindow        int
 	datagramAge      time.Duration
 	window           time.Time
 	packets          int64
@@ -171,6 +177,8 @@ type agentReProxyFlow struct {
 	readSent       bool
 	writeEOF       bool
 	writeRequested bool
+	credit         int
+	creditReady    chan struct{}
 	queued         int64
 }
 
@@ -757,7 +765,7 @@ func (s *agentReProxySession) run() {
 	token := s.command.Ticket.Token
 	s.command.Ticket.Token = ""
 	s.mu.Unlock()
-	auth, _ := json.Marshal(map[string]any{"version": 2, "sessionId": s.command.SessionID, "generation": s.command.Generation, "token": token})
+	auth, _ := json.Marshal(map[string]any{"version": 2, "tcpCredit": true, "sessionId": s.command.SessionID, "generation": s.command.Generation, "token": token})
 	if err = socket.writeMessage(2, reProxyFrame(1, 0, auth)); err != nil {
 		s.fail(err)
 		return
@@ -855,6 +863,7 @@ func (s *agentReProxySession) frame(kind byte, id uint64, payload []byte) error 
 			Generation    string `json:"generation"`
 			RouteRevision string `json:"routeRevision"`
 			Lease         string `json:"leaseExpiresAt"`
+			TCPWindow     string `json:"tcpWindow"`
 		}
 		if json.Unmarshal(payload, &auth) != nil || auth.SessionID != s.command.SessionID || auth.Generation != s.command.Generation {
 			return errors.New("ReProxy Authentication Fence Mismatch")
@@ -862,6 +871,13 @@ func (s *agentReProxySession) frame(kind byte, id uint64, payload []byte) error 
 		lease, err := time.Parse(time.RFC3339Nano, auth.Lease)
 		if err != nil || !lease.After(time.Now()) {
 			return errors.New("ReProxy Authority Lease Expired")
+		}
+		if auth.TCPWindow != "" {
+			window, err := strconv.Atoi(auth.TCPWindow)
+			if err != nil || window <= reProxyFrameCost || window > 256*1024 {
+				return errors.New("Invalid ReProxy TCP Window")
+			}
+			s.tcpWindow = window
 		}
 		s.authenticated = true
 		s.state = "PREPARING"
@@ -969,11 +985,32 @@ func (s *agentReProxySession) frame(kind byte, id uint64, payload []byte) error 
 		flow := &agentReProxyFlow{id: id, target: target, queue: make(chan agentReProxyPacket, 64), done: make(chan struct{}), last: time.Now()}
 		s.flows[id] = flow
 		if protocol == 1 {
+			if s.tcpWindow != 0 {
+				flow.credit = s.tcpWindow
+				flow.creditReady = make(chan struct{}, 1)
+			}
 			s.streams++
 		} else {
 			s.udp++
 		}
 		go s.openFlow(flow)
+	case reProxyTCPCredit:
+		if id == 0 || s.tcpWindow == 0 || len(payload) != 4 {
+			return errors.New("Unexpected ReProxy TCP Credit")
+		}
+		flow := s.flows[id]
+		if flow == nil {
+			return nil
+		}
+		size := binary.BigEndian.Uint32(payload)
+		if flow.creditReady == nil || size == 0 || size > uint32(s.tcpWindow-flow.credit) {
+			return errors.New("Invalid ReProxy TCP Credit")
+		}
+		flow.credit += int(size)
+		select {
+		case flow.creditReady <- struct{}{}:
+		default:
+		}
 	case 7, 12, 14, 8, 9, 13:
 		if id == 0 {
 			return errors.New("Invalid ReProxy Flow ID")
@@ -1252,7 +1289,24 @@ func (s *agentReProxySession) readFlow(flow *agentReProxyFlow, conn net.Conn) {
 		if flow.target.protocol == 2 {
 			_ = conn.SetReadDeadline(time.Now().Add(60 * time.Second))
 		}
-		count, err := conn.Read(buffer)
+		limit := len(buffer)
+		if flow.creditReady != nil {
+			for {
+				s.mu.Lock()
+				available := flow.credit - reProxyFrameCost
+				s.mu.Unlock()
+				if available > 0 {
+					limit = min(limit, available)
+					break
+				}
+				select {
+				case <-flow.creditReady:
+				case <-flow.done:
+					return
+				}
+			}
+		}
+		count, err := conn.Read(buffer[:limit])
 		if count > 0 || flow.target.protocol == 2 && err == nil {
 			s.mu.Lock()
 			if s.stopped || s.flows[flow.id] != flow {
@@ -1278,6 +1332,9 @@ func (s *agentReProxySession) readFlow(flow *agentReProxyFlow, conn net.Conn) {
 				continue
 			}
 			sent := s.enqueueLocked(kind, flow.id, buffer[:count])
+			if sent && flow.creditReady != nil {
+				flow.credit -= count + reProxyFrameCost
+			}
 			s.transferred += int64(count)
 			if kind == 12 {
 				s.packets++

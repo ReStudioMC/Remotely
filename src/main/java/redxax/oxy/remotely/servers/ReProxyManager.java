@@ -52,7 +52,7 @@ public final class ReProxyManager {
     private static final String QUICK_ENDPOINT_KEY = "reproxy.quickJavaEndpointId";
     private static final String CREATION_KEY = "reproxy.creationIntent";
     private static final Gson GSON = new GsonBuilder().disableHtmlEscaping().create();
-    private static final int MAX_RECONNECTS = 5;
+    private static final int MAX_RECONNECTS = 6;
     private static final BrowserWork.Executor work = BrowserWork.serialExecutor("ReProxy ");
     private static final Map<String, Entry> entries = new HashMap<>();
     private static volatile Map<String, Status> statuses = Map.of();
@@ -299,9 +299,11 @@ public final class ReProxyManager {
         boolean connecting;
         boolean settled = true;
         boolean activated;
+        boolean wasOnline;
         String activatedRevision = "";
         int attempts;
         long socketGeneration;
+        long refreshing = -1;
 
         Entry(String key, Server instance) {
             this(key, instance, false);
@@ -1658,22 +1660,25 @@ public final class ReProxyManager {
 
     private static void connect(Entry entry) {
         if (!current(entry) || entry.retiring || entry.connection == null || entry.connecting || entry.handle != null) return;
+        if (entry.retry != null) {
+            entry.retry.cancel();
+            entry.retry = null;
+        }
         entry.connecting = true;
         entry.phase = "CONNECTING";
         entry.reason = "";
         long socketGeneration = ++entry.socketGeneration;
         publish();
-        observe(entry, entry.api.ticket(entry.connection.id()), ticket -> {
-            if (socketGeneration != entry.socketGeneration) return;
+        observeSocket(entry, entry.api.ticket(entry.connection.id()), ticket -> {
             try {
                 if (!entry.connection.id().equals(ticket.connectionId())) throw new IllegalStateException("Connector Ticket Belongs To Another Connection");
                 ReProxyConnectorCapability.Handle handle = connector.open(ticket, entry.binding, entry.connection.endpoints(), new ReProxyConnectorCapability.Listener() {
                     @Override
                     public void authenticated() { event(entry, socketGeneration, () -> { entry.phase = "AUTHENTICATED"; publish(); }); }
                     @Override
-                    public void activated(String revision) { event(entry, socketGeneration, () -> { entry.activatedRevision = revision; online(entry); }); }
+                    public void activated(String revision) { event(entry, socketGeneration, () -> serving(entry, revision)); }
                     @Override
-                    public void changed(String revision) { event(entry, socketGeneration, () -> { entry.activatedRevision = revision; refresh(entry); }); }
+                    public void changed(String revision) { event(entry, socketGeneration, () -> serving(entry, revision)); }
                     @Override
                     public void failed(Throwable error) { event(entry, socketGeneration, () -> disconnected(entry, error)); }
                     @Override
@@ -1683,8 +1688,7 @@ public final class ReProxyManager {
                 entry.handle = handle;
                 handle.ready().whenComplete((ignored, error) -> event(entry, socketGeneration, () -> {
                     if (error == null) {
-                        if (entry.activatedRevision.isBlank()) entry.activatedRevision = ticket.routeRevision();
-                        online(entry);
+                        if (entry.activatedRevision.isBlank()) serving(entry, ticket.routeRevision());
                     } else disconnected(entry, error);
                 }));
             } catch (Throwable error) {
@@ -1693,9 +1697,15 @@ public final class ReProxyManager {
         }, error -> disconnected(entry, error));
     }
 
+    private static void serving(Entry entry, String revision) {
+        if (entry.activatedRevision.equals(revision)) return;
+        entry.activatedRevision = revision;
+        online(entry);
+        refresh(entry);
+    }
+
     private static void online(Entry entry) {
         if (!current(entry)) return;
-        boolean first = !entry.activated;
         entry.connecting = false;
         entry.activated = entry.connection != null && Objects.equals(entry.activatedRevision, entry.connection.routeRevision());
         if (!entry.activated) { entry.phase = "UPDATING"; publish(); return; }
@@ -1703,8 +1713,10 @@ public final class ReProxyManager {
         entry.reason = "";
         entry.attempts = 0;
         publish();
-        if (entry.settled) entry.ready.complete(null);
-        if (first) refresh(entry);
+        if (entry.settled) {
+            entry.wasOnline = true;
+            entry.ready.complete(null);
+        }
     }
 
     private static void disconnected(Entry entry, Throwable error) {
@@ -1718,25 +1730,31 @@ public final class ReProxyManager {
         entry.reason = message(error);
         entry.phase = "RECONNECTING";
         if (entry.retiring) { publish(); return; }
-        if (error instanceof ReProxyClient.Failure failure && failure.status() != 429 && failure.status() != 503) {
+        if (error instanceof ReProxyClient.Failure failure && !failure.retryable()) {
             fail(entry, error);
             return;
         }
-        if (++entry.attempts > MAX_RECONNECTS) {
+        if (!entry.wasOnline && entry.attempts >= MAX_RECONNECTS) {
             fail(entry, new IllegalStateException("Reconnect Failed: " + entry.reason));
             return;
         }
+        entry.attempts = Math.min(MAX_RECONNECTS, entry.attempts + 1);
         publish();
         try {
+            long generation = entry.socketGeneration;
+            long delay = Math.min(30, 3L << (entry.attempts - 1));
+            if (error instanceof ReProxyClient.Failure failure) delay = Math.max(delay, failure.retryAfterSeconds());
+            if (delay > 600) { fail(entry, error); return; }
             entry.retry = TaskSchedulers.current().schedule(() -> work.execute(() -> {
-                if (!current(entry)) return;
+                if (!current(entry) || entry.retiring || generation != entry.socketGeneration) return;
                 entry.retry = null;
-                observe(entry, entry.api.connection(entry.connection.id()), connection -> {
+                observeSocket(entry, entry.api.connection(entry.connection.id()), connection -> {
+                    if (older(connection, entry.connection)) { connect(entry); return; }
                     if (!"ENABLED".equals(connection.desiredState())) { cancel(entry, "Connection Stopped"); return; }
                     accept(entry, connection);
                     connect(entry);
                 }, failure -> disconnected(entry, failure));
-            }), Duration.ofSeconds(Math.min(30, entry.attempts * 3L)));
+            }), Duration.ofSeconds(delay));
         } catch (Throwable failure) {
             fail(entry, failure);
         }
@@ -1745,8 +1763,9 @@ public final class ReProxyManager {
     public static void connectionChanged(Connection connection) {
         if (connection == null) return;
         work.execute(() -> {
-            invalidate(connection);
             Entry entry = byConnection(connection.id());
+            if (older(connection, knownConnections.get(connection.id())) || entry != null && older(connection, entry.connection)) return;
+            invalidate(connection);
             if (entry == null) return;
             if (!"ENABLED".equals(connection.desiredState())) { cancel(entry, "Connection Stopped"); return; }
             accept(entry, connection);
@@ -1772,10 +1791,18 @@ public final class ReProxyManager {
     }
 
     private static void refresh(Entry entry) {
-        observe(entry, entry.api.connection(entry.connection.id()), connection -> {
+        if (entry.refreshing == entry.socketGeneration || entry.retiring) return;
+        entry.refreshing = entry.socketGeneration;
+        String revision = entry.activatedRevision;
+        observeSocket(entry, entry.api.connection(entry.connection.id()), connection -> {
+            entry.refreshing = -1;
+            if (!revision.equals(entry.activatedRevision)) { refresh(entry); return; }
+            if (older(connection, entry.connection)) return;
             if (!"ENABLED".equals(connection.desiredState())) cancel(entry, "Connection Stopped");
             else { accept(entry, connection); if (entry.activated) online(entry); else publish(); }
         }, error -> {
+            entry.refreshing = -1;
+            if (!revision.equals(entry.activatedRevision)) { refresh(entry); return; }
             if (error instanceof ReProxyClient.Failure failure && (failure.status() == 401 || failure.status() == 403 || failure.status() == 404)) {
                 cancel(entry, message(error));
             } else {
@@ -1785,7 +1812,15 @@ public final class ReProxyManager {
         });
     }
 
+    private static boolean older(Connection next, Connection current) {
+        if (current == null || !current.id().equals(next.id())) return false;
+        String left = Objects.toString(next.revision(), "");
+        String right = Objects.toString(current.revision(), "");
+        return left.length() == right.length() ? left.compareTo(right) < 0 : left.length() < right.length();
+    }
+
     private static void accept(Entry entry, Connection connection) {
+        if (older(connection, entry.connection)) return;
         if (connection.binding() == null) throw new IllegalStateException("Connection Binding Is Missing");
         if (entry.binding != null && !entry.binding.id().equals(connection.binding().id())) throw new IllegalStateException("Connection Binding Changed");
         if (entry.instance != null && !matches(entry.instance, connection.binding())) throw new IllegalStateException("Connection Belongs To A Different Server");
@@ -1825,7 +1860,7 @@ public final class ReProxyManager {
         String server = "LOCAL".equals(binding.kind()) ? "local:" + binding.instanceId() : binding.serverId();
         if (server == null || server.isBlank()) return;
         Connection previous = knownConnections.get(connection.id());
-        if (connection.equals(previous)) return;
+        if (connection.equals(previous) || older(connection, previous)) return;
         summaryGeneration++;
         summary = null;
         Map<String, Connection> known = new HashMap<>(knownConnections);
@@ -2016,14 +2051,18 @@ public final class ReProxyManager {
     }
 
     private static <T> void observe(Entry entry, Async<T> request, Consumer<T> success) {
-        observe(entry, request, success, error -> fail(entry, error));
+        observe(entry, request, success, error -> fail(entry, error), -1);
     }
 
-    private static <T> void observe(Entry entry, Async<T> request, Consumer<T> success, Consumer<Throwable> failure) {
-        trackOriginal(entry.key, request);
+    private static <T> void observeSocket(Entry entry, Async<T> request, Consumer<T> success, Consumer<Throwable> failure) {
+        observe(entry, request, success, failure, entry.socketGeneration);
+    }
+
+    private static <T> void observe(Entry entry, Async<T> request, Consumer<T> success, Consumer<Throwable> failure, long socket) {
+        trackOriginal(entry.key, socket < 0 ? request : request.handle((value, error) -> null));
         entry.request = request;
         request.whenComplete((value, error) -> work.execute(() -> {
-            if (!current(entry)) return;
+            if (!current(entry) || socket >= 0 && (socket != entry.socketGeneration || entry.retiring)) return;
             try {
                 if (error == null) success.accept(value);
                 else failure.accept(error);
