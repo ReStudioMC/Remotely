@@ -148,7 +148,7 @@ final class BrowserServerFileTransfer {
             completeFile(sources, index, source, upload, directory, sent, total, progress, active, activeUpload, result);
             return;
         }
-        Async<ChunkBatch> read = readBatch(source, upload.chunkSize);
+        Async<ChunkBatch> read = readBatch(source, upload.chunkSize, scheduler);
         active[0] = read;
         read.whenComplete((batch, failure) -> {
             if (result.isDone()) return;
@@ -247,15 +247,15 @@ final class BrowserServerFileTransfer {
         return result;
     }
 
-    private Async<ChunkBatch> readBatch(TransferSource source, int limit) {
+    static Async<ChunkBatch> readBatch(TransferSource source, int limit, TaskScheduler scheduler) {
         Async<ChunkBatch> result = Async.pending();
-        fillBatch(source, limit, new ByteArrayOutputStream(limit), result);
+        fillBatch(source, limit, new ByteArrayOutputStream(limit), result, scheduler);
         return result;
     }
 
-    private void fillBatch(TransferSource source, int limit, ByteArrayOutputStream output, Async<ChunkBatch> result) {
+    private static void fillBatch(TransferSource source, int limit, ByteArrayOutputStream output, Async<ChunkBatch> result, TaskScheduler scheduler) {
         if (result.isDone()) return;
-        Async<TransferSource.Chunk> next = nextChunk(source);
+        Async<TransferSource.Chunk> next = nextChunk(source, scheduler);
         result.onCancel(next::cancel);
         next.whenComplete((chunk, failure) -> {
             if (result.isDone()) return;
@@ -275,7 +275,7 @@ final class BrowserServerFileTransfer {
             output.write(bytes, 0, bytes.length);
             boolean last = chunk == null || chunk.last();
             if (last || output.size() == limit) result.complete(new ChunkBatch(output.toByteArray(), last));
-            else fillBatch(source, limit, output, result);
+            else fillBatch(source, limit, output, result, scheduler);
         });
     }
 
@@ -287,7 +287,7 @@ final class BrowserServerFileTransfer {
         result.fail(failure);
     }
 
-    private Async<TransferSource.Chunk> nextChunk(TransferSource source) {
+    private static Async<TransferSource.Chunk> nextChunk(TransferSource source, TaskScheduler scheduler) {
         Async<TransferSource.Chunk> result = Async.pending();
         TaskScheduler.ScheduledTask[] scheduled = new TaskScheduler.ScheduledTask[1];
         Async<?>[] sourceRequest = new Async<?>[1];
@@ -335,7 +335,7 @@ final class BrowserServerFileTransfer {
         return name.chars().anyMatch(character -> character < 32 || character == 127);
     }
 
-    private record ChunkBatch(byte[] bytes, boolean last) {
+    record ChunkBatch(byte[] bytes, boolean last) {
     }
 
     interface UploadApi {

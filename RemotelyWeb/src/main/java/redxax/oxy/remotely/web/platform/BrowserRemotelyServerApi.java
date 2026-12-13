@@ -3523,12 +3523,17 @@ public final class BrowserRemotelyServerApi implements RemotelyServerApi, Hosted
                 if (upload.offset >= upload.size) {
                     return post(uploadPath(binding, upload.uploadId) + "/complete", Map.of(), BrowserRemotelyServerApi::developerFileResult);
                 }
-                return source.next().thenCompose(chunk -> {
-                    if (chunk.bytes().length == 0 && upload.offset < upload.size) return Async.failed(new IllegalStateException("Upload Ended Before Its Declared Size"));
+                if (upload.chunkSize <= 0 || upload.chunkSize > 1024 * 1024) return Async.failed(new IllegalStateException("Invalid Upload Chunk Size"));
+                return BrowserServerFileTransfer.readBatch(source, upload.chunkSize, scheduler).<DeveloperUploadView>thenCompose(chunk -> {
+                    if (owner.isDone()) return Async.failed(new Async.Cancellation());
+                    if (chunk.bytes().length == 0 || chunk.bytes().length > upload.size - upload.offset
+                            || chunk.last() && chunk.bytes().length != upload.size - upload.offset) {
+                        return Async.failed(new IllegalStateException("Upload Size Does Not Match Source"));
+                    }
                     long offset = upload.offset;
                     BiConsumer<Long, Long> chunkProgress = progress == null ? null
                             : (loaded, ignored) -> progress.accept(completed + offset + Math.min(chunk.bytes().length, loaded), total);
-                    return deliverUploadChunk(binding, upload.uploadId, offset, chunk.bytes(), chunkProgress);
+                    return deliverUploadChunk(binding, upload.uploadId, offset, chunk.bytes(), chunkProgress, owner, 0, requestIdempotencyKey("PUT", null));
                 }).thenCompose(next -> {
                     if (progress != null) progress.accept(completed + next.offset, total);
                     return uploadChunk(source, next, completed, total, progress, owner);
@@ -3540,15 +3545,33 @@ public final class BrowserRemotelyServerApi implements RemotelyServerApi, Hosted
             }
 
             private Async<DeveloperUploadView> deliverUploadChunk(Workspace.Binding binding, UUID uploadId, long offset, byte[] bytes,
-                                                                   BiConsumer<Long, Long> progress) {
-                return putUploadChunk(binding, uploadId, offset, bytes, progress)
-                        .exceptionallyCompose(failure -> get(uploadPath(binding, uploadId), BrowserRemotelyServerApi::developerUpload))
+                                                                   BiConsumer<Long, Long> progress, Async<Void> owner, int attempt, String key) {
+                if (owner.isDone()) return Async.failed(new Async.Cancellation());
+                return putUploadChunkOnce(binding, uploadId, offset, bytes, progress, true, key)
+                        .exceptionallyCompose(failure -> {
+                            if (failure instanceof RemotelyCapabilityException error && error.status() == 429) {
+                                if (attempt >= 2) return Async.failed(failure);
+                                return retryUploadChunk(binding, uploadId, offset, bytes, progress, owner, attempt, key, Duration.ofSeconds(61));
+                            }
+                            return get(uploadPath(binding, uploadId), BrowserRemotelyServerApi::developerUpload)
+                                    .thenCompose(current -> current.offset == offset && attempt >= 2 ? Async.failed(failure) : Async.completed(current));
+                        })
                         .thenCompose(current -> {
-                            long end = offset + bytes.length;
-                            if (current.offset == end) return Async.completed(current);
-                            if (current.offset == offset) return deliverUploadChunk(binding, uploadId, offset, bytes, progress);
-                            return Async.failed(new IllegalStateException("Upload Resume Offset Is Invalid"));
+                            if (current.offset == offset + bytes.length) return Async.completed(current);
+                            if (current.offset != offset || attempt >= 2) return Async.failed(new IllegalStateException("Upload Resume Offset Is Invalid"));
+                            return retryUploadChunk(binding, uploadId, offset, bytes, progress, owner, attempt, key, Duration.ofMillis(250L << attempt));
                         });
+            }
+
+            private Async<DeveloperUploadView> retryUploadChunk(Workspace.Binding binding, UUID uploadId, long offset, byte[] bytes,
+                                                                 BiConsumer<Long, Long> progress, Async<Void> owner, int attempt, String key, Duration delay) {
+                Async<DeveloperUploadView> retry = Async.pending();
+                scheduler.schedule(() -> deliverUploadChunk(binding, uploadId, offset, bytes, progress, owner, attempt + 1, key)
+                        .whenComplete((next, failure) -> {
+                            if (failure != null) retry.fail(failure);
+                            else retry.complete(next);
+                        }), delay);
+                return retry;
             }
 
             private Async<Void> streamDownload(DeveloperDownloadTicket ticket, TransferSink sink,
@@ -4671,11 +4694,6 @@ public final class BrowserRemotelyServerApi implements RemotelyServerApi, Hosted
 
     private <T> Async<T> put(String endpoint, Object body, BrowserJsonDecoder<T> decoder) {
         return request("PUT", endpoint, json(body == null ? Map.of() : body)).thenApply(response -> decode(BrowserJson.object(response), decoder));
-    }
-
-    private Async<DeveloperUploadView> putUploadChunk(DeveloperCapabilityProvider.Workspace.Binding binding, UUID uploadId, long offset, byte[] bytes,
-                                                       BiConsumer<Long, Long> progress) {
-        return putUploadChunkOnce(binding, uploadId, offset, bytes, progress, true, requestIdempotencyKey("PUT", null));
     }
 
     private Async<DeveloperUploadView> putUploadChunkOnce(DeveloperCapabilityProvider.Workspace.Binding binding, UUID uploadId, long offset,
