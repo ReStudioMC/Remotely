@@ -4,32 +4,38 @@ import redxax.oxy.remotely.agent.resync.ReSyncAgentScope;
 import restudio.rebase.agent.AgentProfile;
 import restudio.rebase.agent.AgentClient;
 import restudio.rebase.agent.AgentThread;
+import restudio.rebase.agent.AgentThreadStore;
 import restudio.rebase.agent.AgentUpdate;
 import restudio.rescreen.platform.IDrawContext;
 import restudio.rescreen.platform.input.ReMouseEvent;
 import restudio.rescreen.ui.core.ScreenManager;
 import restudio.rescreen.ui.widgets.MountableButtonWidget;
 import restudio.rescreen.ui.widgets.PopupWidget.PopupRow;
-import restudio.rescreen.ui.widgets.SquareButtonWidget;
-import restudio.rescreen.util.Identifier;
+import restudio.rescreen.ui.widgets.IconButton;
 import restudio.rescreen.util.Notification;
 
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 
 final class AgentThreads implements AutoCloseable {
-    private static final int MAX_TITLE_UPDATES = 64;
-    private static final int MAX_TITLE = 72;
+    private static final DateTimeFormatter TIME = DateTimeFormatter.ofPattern("MMM d, HH:mm").withZone(ZoneId.systemDefault());
     private final Supplier<AgentClient> source;
+    private final BooleanSupplier active;
     private final Runnable selected;
     private final Supplier<String> server;
     private final Map<String, Entry> entries = new LinkedHashMap<>();
-    private final List<PopupRow> empty = List.of(new PopupRow.Builder("No Conversations Yet").id("no-conversations").build());
+    private final List<PopupRow> empty;
+    private final MountableButtonWidget placeholder;
     private AgentClient service;
+    private AgentThreadStore.Owner identity;
     private List<PopupRow> rows;
     private long revision;
     private long listing;
@@ -40,36 +46,56 @@ final class AgentThreads implements AutoCloseable {
     private int deleteBottom;
     private boolean closed;
 
-    AgentThreads(Supplier<AgentClient> source, Supplier<String> server, Runnable selected) {
+    AgentThreads(Supplier<AgentClient> source, Supplier<String> server, BooleanSupplier active, Runnable selected) {
         this.server = server;
+        this.active = active;
         this.source = Objects.requireNonNull(source, "source");
         this.selected = Objects.requireNonNull(selected, "selected");
+        placeholder = new MountableButtonWidget.Builder("No Conversations Yet").description("Send A Message To Start").build();
+        placeholder.setEnableHoverColors(false);
+        placeholder.setCursorHoverReactive(false);
+        empty = List.of(new PopupRow.Builder("", placeholder).id("no-conversations").build());
         rows = empty;
     }
 
     List<PopupRow> rows() { return rows; }
     long revision() { return revision; }
 
+    static boolean hasRun(AgentThread thread) {
+        if (thread == null) return false;
+        AgentThread.Transcript transcript = thread.transcript();
+        if (transcript == null || !thread.transcriptCurrent(transcript)) return false;
+        return transcript.hasEarlier() || thread.snapshot().turn().startedAt() > 0 || transcript.updates().stream().anyMatch(update -> update.truncated()
+                || (update.type().equals("user_message_chunk") || update.type().equals("agent_message_chunk"))
+                && (!update.text().isBlank() || !update.payload().content().isEmpty()));
+    }
+
     void tick() {
         if (closed) return;
         AgentClient next = source.get();
-        if (service != next) {
+        AgentThreadStore.Owner nextIdentity = next == null ? null : next.conversationOwner();
+        if (service != next || !Objects.equals(identity, nextIdentity)) {
             entries.values().forEach(Entry::retire);
             entries.clear();
             service = next;
+            identity = nextIdentity;
             deleteLocked = false;
         }
-        List<AgentThread> sessions = service == null ? List.of() : service.sessions();
+        AgentClient.History history = service == null ? null : service.historyState();
+        boolean loading = history != null && history.state() == AgentClient.HistoryState.LOADING;
+        boolean failed = history != null && history.state() == AgentClient.HistoryState.FAILED;
+        List<AgentThread> sessions = service == null || failed || identity == null ? List.of() : service.sessions();
         AgentThread current = service == null ? null : service.session();
         String scope = server.get();
         listing++;
         List<PopupRow> visible = new ArrayList<>(sessions.size());
         for (int index = sessions.size() - 1; index >= 0; index--) {
             AgentThread owner = sessions.get(index);
-            if (current != owner && !owner.started()) continue;
             if (!ReSyncAgentScope.matches(scope, owner.settings())) continue;
+            if (loading && !admitted(owner, history.state())) continue;
             AgentThread.Snapshot snapshot = owner.snapshot();
             Entry entry = entries.get(snapshot.id());
+            if ((entry == null || entry.owner != owner || entry.admitted == null || !owner.transcriptCurrent(entry.admitted)) && !hasRun(owner)) continue;
             if (entry == null || entry.owner != owner) {
                 if (entry != null) entry.retire();
                 entry = new Entry(service, owner, snapshot.id());
@@ -84,11 +110,24 @@ final class AgentThreads implements AutoCloseable {
             entry.retire();
             return true;
         });
+        if (visible.isEmpty()) {
+            placeholder.setName(loading ? "Loading Conversations" : failed ? "Conversations Unavailable" : "No Conversations Yet");
+            placeholder.setDescription(loading || failed ? history.detail() : "Send A Message To Start");
+        }
         List<PopupRow> nextRows = visible.isEmpty() ? empty : visible;
         if (!rows.equals(nextRows)) {
             rows = List.copyOf(nextRows);
             revision++;
         }
+    }
+
+    private boolean admitted(AgentThread thread, AgentClient.HistoryState state) {
+        if (state == AgentClient.HistoryState.READY) return true;
+        if (state != AgentClient.HistoryState.LOADING) return false;
+        try {
+            var context = thread.observedContext();
+            return context != null && identity.userId().equals(context.userId()) && context.authority().current();
+        } catch (IllegalStateException unavailable) { return false; }
     }
 
     @Override
@@ -120,7 +159,8 @@ final class AgentThreads implements AutoCloseable {
         private String status = "";
         private String label = "";
         private boolean current;
-        private boolean running;
+        private AgentThread.Turn turn;
+        private String prompts = "";
         private boolean retired;
         private boolean deleting;
 
@@ -137,49 +177,59 @@ final class AgentThreads implements AutoCloseable {
             boolean readable = owner.transcriptCurrent(projection);
             int count = readable ? owner.queuedCount() : 0;
             if (readable && admitted == projection && profile == snapshot.profile() && ordinal == number && current == selected
-                    && running == snapshot.turn().pending() && state == snapshot.state() && queued == count) return;
+                    && snapshot.turn().equals(turn) && state == snapshot.state() && queued == count) return;
             current = selected;
-            running = snapshot.turn().pending();
+            turn = snapshot.turn();
             state = snapshot.state();
             queued = count;
             if (profile != snapshot.profile() || ordinal != number) {
                 profile = snapshot.profile();
                 ordinal = number;
-                fallback = shortText(profile.title()) + " Conversation " + ordinal;
+                fallback = "Conversation " + ordinal;
             }
             if (!readable) clearTitle();
             else {
-                if (!projection.name().isBlank()) title = projection.name();
-                else if (projection.updates() != history) title = title(projection.updates());
+                if (history != projection.updates() || admitted == null || !admitted.name().equals(projection.name())) {
+                    history = projection.updates();
+                    title = projection.name();
+                    int countPrompts = 0;
+                    long previous = -1;
+                    boolean partial = projection.hasEarlier();
+                    for (AgentUpdate update : history) {
+                        partial |= update.truncated();
+                        if (!update.type().equals("user_message_chunk")) continue;
+                        if (title.isBlank() && !update.text().isBlank()) title = preview(update.text());
+                        if (update.turnId() == 0 || update.turnId() != previous) countPrompts++;
+                        previous = update.turnId();
+                    }
+                    prompts = countPrompts == 0 ? "" : countPrompts + (partial ? "+ Prompts" : countPrompts == 1 ? " Prompt" : " Prompts");
+                }
                 admitted = projection;
-                history = projection.updates();
+                List<String> info = new ArrayList<>();
+                if (turn.pending()) info.add("Running");
+                if (queued > 0) info.add(queued + " Queued");
+                info.add(profile.title());
+                if (!prompts.isEmpty()) info.add(prompts);
+                long activity = Math.max(turn.endedAt(), turn.startedAt());
+                if (activity > 0) info.add(TIME.format(Instant.ofEpochMilli(activity)));
+                status = String.join(" · ", info);
             }
-            String activity = running ? "Running" : switch (state) {
-                case CONNECTING -> "Connecting";
-                case READY -> "Ready";
-                case NEW -> "Not Connected";
-                case DISCONNECTED -> "Disconnected";
-                case FAILED -> "Connection Failed";
-                case CLOSED -> "Closed";
-            };
-            status = (current ? "Current · " : "") + activity + (queued > 0 ? " · " + queued + " Queued" : "");
             label();
-            String hint = profile.title() + " · " + status;
-            if (!hint.equals(button.getHint())) button.setHint(hint);
             boolean enabled = readable && snapshot.state() != AgentThread.State.CLOSED;
             button.setSelected(current);
-            button.delete.setActive(enabled && !deleting && !deleteLocked);
             if (button.isActive() != enabled) {
                 button.setActive(enabled);
                 revision++;
             }
+            button.delete.setActive(button.canDelete());
         }
 
         private void label() {
-            String value = status + " · " + (title.isBlank() ? fallback : title);
+            String name = title.isBlank() ? fallback : title;
+            String value = name + "\n" + status;
             if (!value.equals(label)) {
                 label = value;
-                button.setName(title.isBlank() ? fallback : title);
+                button.setName(name);
                 button.setDescription(status);
                 revision++;
             }
@@ -187,29 +237,31 @@ final class AgentThreads implements AutoCloseable {
 
         private boolean current() {
             return !retired && !closed && service == host && source.get() == host && entries.get(id) == this
-                    && admitted != null && host.conversationOwner() != null && owner.transcriptCurrent(admitted);
+                    && admitted != null && identity != null && identity.equals(host.conversationOwner()) && owner.transcriptCurrent(admitted);
         }
 
         private boolean available() {
-            return current() && host.sessions().contains(owner) && ReSyncAgentScope.matches(server.get(), owner.settings());
+            return active.getAsBoolean() && current() && host.sessions().contains(owner) && ReSyncAgentScope.matches(server.get(), owner.settings());
         }
 
         private void select() {
             try {
-                if (!available()) {
+                if (!available() || !admitted(owner, host.historyState().state())) {
                     clearTitle();
                     label();
                     return;
                 }
-                if (host.selectSession(id) == owner) selected.run();
+                if (host.selectSession(id) != owner) return;
             } catch (RuntimeException unavailable) {
                 clearTitle();
                 label();
+                return;
             }
+            selected.run();
         }
 
         private void delete() {
-            if (deleteLocked || deleting || !available()) return;
+            if (deleteLocked || deleting || !available() || host.historyState().state() != AgentClient.HistoryState.READY) return;
             deleteLocked = true;
             deleteLeft = button.delete.getX() - 2;
             deleteTop = button.delete.getY() - 2;
@@ -233,6 +285,8 @@ final class AgentThreads implements AutoCloseable {
 
         private void clearTitle() {
             title = "";
+            status = "";
+            prompts = "";
             history = null;
             admitted = null;
         }
@@ -248,14 +302,12 @@ final class AgentThreads implements AutoCloseable {
 
     private final class ThreadButton extends MountableButtonWidget {
         private final Entry entry;
-        private final SquareButtonWidget delete;
+        private final IconButton delete;
 
         private ThreadButton(Entry entry) {
             super("", null, null, new ArrayList<>(), entry::select);
             this.entry = entry;
-            delete = new SquareButtonWidget.Builder().identifier(Identifier.icon("delete.png")).hint("Delete Conversation")
-                    .onClick(entry::delete).animateLayout(false).animateElevation(false).entranceAnimation(false).build();
-            delete.setCollaborationEnabled(false);
+            delete = AgentPane.icon("delete.png", "Delete Conversation", entry::delete);
             addMountedWidget(delete);
             selectable = true;
             entranceAnimationEnabled = false;
@@ -266,7 +318,7 @@ final class AgentThreads implements AutoCloseable {
 
         @Override
         public void tick() {
-            delete.setActive(isActive() && !entry.deleting && !deleteLocked);
+            delete.setActive(canDelete());
             if (entry.history != null && !entry.current()) {
                 entry.clearTitle();
                 entry.label();
@@ -276,7 +328,11 @@ final class AgentThreads implements AutoCloseable {
 
         private void pointer(double x, double y) {
             if (deleteLocked && (x < deleteLeft || x > deleteRight || y < deleteTop || y > deleteBottom)) deleteLocked = false;
-            delete.setActive(isActive() && !entry.deleting && !deleteLocked);
+            delete.setActive(canDelete());
+        }
+
+        private boolean canDelete() {
+            return isActive() && !entry.deleting && !deleteLocked && entry.host.historyState().state() == AgentClient.HistoryState.READY;
         }
 
         @Override
@@ -293,34 +349,22 @@ final class AgentThreads implements AutoCloseable {
         }
     }
 
-    private static String title(List<AgentUpdate> history) {
-        for (int index = 0; index < Math.min(MAX_TITLE_UPDATES, history.size()); index++) {
-            AgentUpdate update = history.get(index);
-            if (!update.type().equals("user_message_chunk")) continue;
-            String text = shortText(update.text().replaceAll("@\\{([^{}|]+)\\|[^{}]+}", "@$1"));
-            if (!text.isBlank()) return text;
-        }
-        return "";
-    }
-
-    private static String shortText(String text) {
+    private static String preview(String message) {
+        String text = message.replaceAll("@\\{([^{}|]+)\\|[^{}]+}", "@$1");
         StringBuilder result = new StringBuilder();
         boolean space = false;
-        int limit = Math.min(text.length(), MAX_TITLE * 4);
         int index = 0;
-        while (index < limit && result.length() < MAX_TITLE) {
+        while (index < text.length()) {
             int codePoint = text.codePointAt(index);
             index += Character.charCount(codePoint);
             if (Character.isWhitespace(codePoint) || Character.isISOControl(codePoint)) {
                 space = !result.isEmpty();
                 continue;
             }
-            if (space && result.length() < MAX_TITLE - 1) result.append(' ');
+            if (space) result.append(' ');
             space = false;
-            if (result.length() + Character.charCount(codePoint) > MAX_TITLE) break;
             result.appendCodePoint(codePoint);
         }
-        if (index < text.length() && !result.isEmpty()) result.append('…');
         return result.toString();
     }
 }

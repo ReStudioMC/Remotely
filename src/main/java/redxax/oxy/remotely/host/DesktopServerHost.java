@@ -17,6 +17,7 @@ import redxax.oxy.remotely.network.HostedNetworkPendingStore;
 import redxax.oxy.remotely.network.protocol.NetworkOperationStatus;
 
 import redxax.oxy.remotely.RemotelyClient;
+import redxax.oxy.remotely.StartupLane;
 import redxax.oxy.remotely.collaboration.CollaborationComposition;
 import redxax.oxy.remotely.RemotelyManager;
 import restudio.rebase.collaboration.CollaborationServices;
@@ -280,7 +281,7 @@ import redxax.oxy.remotely.ui.settings.controllers.ReProxySettingsController;
 import restudio.rebase.ui.screens.explorer.FileExplorerScreen;
 import restudio.rebase.ui.widgets.IconCustomizerWidget;
 import restudio.rebase.ui.widgets.TerminalWidget;
-import redxax.oxy.remotely.ui.server.PlayerManagementScreen;
+import redxax.oxy.remotely.ui.server.WorldHistoryNavigation;
 import restudio.rescreen.ui.core.Screen;
 import restudio.rescreen.ui.core.ScreenManager;
 import restudio.rescreen.platform.http.HttpTransport;
@@ -344,6 +345,7 @@ public final class DesktopServerHost implements ServerScreenHost {
     private static final String HOSTED_NETWORK_PREFIX = "hosted:";
     private static final String SSH_UPDATE_DETAIL = "Running Servers Stay Online When The Host Supports Live Updates. Otherwise The Update Waits.";
     private final RemotelyClient client;
+    private final StartupLane startupLane;
     private final Map<Instance, ContentResourceUi> controllerResources = new IdentityHashMap<>();
     private final Map<Instance, ControllerUiAccess> controllerResourceAccess = new IdentityHashMap<>();
     private final Map<Instance, JvmSettingsEdit> jvmSettingsEdits = new IdentityHashMap<>();
@@ -489,11 +491,16 @@ public final class DesktopServerHost implements ServerScreenHost {
     private final Map<String, SshControllerStatus> sshControllers = new ConcurrentHashMap<>();
 
     public DesktopServerHost(RemotelyClient client) {
+        this(client, null);
+    }
+
+    public DesktopServerHost(RemotelyClient client, StartupLane startupLane) {
         this.client = Objects.requireNonNull(client, "client");
+        this.startupLane = startupLane;
         this.iconProvider = client.getComposition().serverIconProvider();
         this.iconManager = new ServerIconManager(iconProvider);
         this.pendingHostedNetworks = new HostedNetworkPendingStore(client.getComposition().configManager());
-        preparedServers = InstanceManager.getInstance().getAllInstances().stream().filter(this::isAttachedLocalServer).toList();
+        preparedServers = startupLane == null ? InstanceManager.getInstance().getAllInstances().stream().filter(this::isAttachedLocalServer).toList() : List.of();
     }
 
     public void install() {
@@ -506,7 +513,8 @@ public final class DesktopServerHost implements ServerScreenHost {
         addAuthStateListener(this::clearHostedRefresh);
         addAuthStateListener(this::refreshControllerOwners);
         addInstanceChangeListener(this::refreshControllerOwners);
-        watchRestudioInventory();
+        if (startupLane == null) watchRestudioInventory();
+        else startupLane.defer(1, "restudio-live", this::watchRestudioInventory);
         if (Rebase.get() instanceof RemotelyManager manager) manager.restoreConsent(restoreConsent);
         CollaborationComposition composition = client.collaboration();
         if (composition != null) {
@@ -541,14 +549,24 @@ public final class DesktopServerHost implements ServerScreenHost {
         addAuthStateListener(this::clearPluginForwarding);
         addAuthStateListener(reProxyAuthGeneration::incrementAndGet);
         ReProxyManager.configureCreation(() -> new ReProxyManager.CreationAdmission(hostedAccount(), reProxyCreationAdmission()));
-        List<Instance> servers = preparedServers;
-        client.getComposition().scheduler().execute(() -> {
-            for (Instance instance : servers) {
+        if (startupLane == null) {
+            List<Instance> servers = preparedServers;
+            client.getComposition().scheduler().execute(() -> reconcilePreparedPluginForwarding(servers));
+        } else {
+            startupLane.defer(2, "plugin-forwarding", () -> {
                 if (closed) return;
-                pluginForwarding(instance).reconcile();
-            }
-            if (closed) closePluginForwarding();
-        });
+                List<Instance> servers = InstanceManager.getInstance().getAllInstances().stream().filter(this::isAttachedLocalServer).toList();
+                reconcilePreparedPluginForwarding(servers);
+            });
+        }
+    }
+
+    private void reconcilePreparedPluginForwarding(List<Instance> servers) {
+        for (Instance instance : servers) {
+            if (closed) return;
+            pluginForwarding(instance).reconcile();
+        }
+        if (closed) closePluginForwarding();
     }
 
     private synchronized void installCollaboration(CollaborationComposition composition) {
@@ -4583,8 +4601,14 @@ public final class DesktopServerHost implements ServerScreenHost {
         NetworkCreationRequest request = new NetworkCreationRequest(name, proxy.getInstanceId(), entryPort, backends, firewallVerified,
                 List.of(), Map.of(), setup == null ? null : setup.id());
         List<Instance> reSyncTargets = new ArrayList<>();
-        if (installReSync || backends.stream().anyMatch(NetworkCreationMember::resyncEnabled)) reSyncTargets.add(proxy);
-        backends.stream().filter(NetworkCreationMember::resyncEnabled).map(member -> instancesById.get(member.instanceId())).filter(Objects::nonNull).forEach(reSyncTargets::add);
+        boolean hasCompatibleBackend = false;
+        for (NetworkCreationMember member : backends) {
+            Instance backend = instancesById.get(member.instanceId());
+            if (member.management() != NetworkMemberManagement.MANAGED || !networkMemberSupportsReSync(backend)) continue;
+            hasCompatibleBackend = true;
+            if (member.resyncEnabled()) reSyncTargets.add(backend);
+        }
+        if (hasCompatibleBackend && (installReSync || !reSyncTargets.isEmpty())) reSyncTargets.addFirst(proxy);
         return manager.prepareCreation(request, instances, List.of())
                 .thenCompose(prepared -> manager.runPreparedCreation(prepared, instances, "Server Manager", reProxyAddress,
                                 addressAccount, requestId, addressAdmission)
@@ -4705,7 +4729,7 @@ public final class DesktopServerHost implements ServerScreenHost {
         if (target.getInstanceId().equals(proxy.getInstanceId()) || target.isProxyServer() || !canManageNetworkMember(target)) {
             return Async.failed(new IllegalStateException("Backend Server Must Be Standalone And Allow Configuration Changes"));
         }
-        boolean resync = installReSync || normalized.endsWith("-resync");
+        boolean resync = (installReSync || normalized.endsWith("-resync")) && networkMemberSupportsReSync(target);
         String route = uniqueRoute(network, target.getName());
         String address = NetworkHostScope.resolve(proxy).equals(NetworkHostScope.resolve(target)) ? "" : backendAddress(target);
         Async<Void> setup = resync ? installReSync(List.of(proxy, target)) : Async.completed(null);
@@ -4762,6 +4786,7 @@ public final class DesktopServerHost implements ServerScreenHost {
                 continue;
             }
             setup = setup.thenCompose(ignored -> Async.supplyAsync(() -> {
+                if (!networkMemberSupportsReSync(target)) return null;
                 ReSyncProvisioningService.OperationResult result = provisioning.installLatest(target);
                 if (!result.success()) throw new IllegalStateException(target.getName() + ": " + result.failureMessage());
                 return null;
@@ -4795,7 +4820,8 @@ public final class DesktopServerHost implements ServerScreenHost {
             String route = occurrence == 1 ? baseRoute : baseRoute + "-" + occurrence;
             String address = NetworkHostScope.resolve(proxy).equals(NetworkHostScope.resolve(backend)) ? "" : backendAddress(backend);
             NetworkMemberRole role = index++ == 0 ? NetworkMemberRole.LOBBY : NetworkMemberRole.GAMEPLAY;
-            members.add(new NetworkCreationMember(backend.getInstanceId(), route, role, address, 0, 0, resyncEnabled, NetworkMemberManagement.MANAGED));
+            members.add(new NetworkCreationMember(backend.getInstanceId(), route, role, address, 0, 0,
+                    resyncEnabled && backend.getLimboSoftware() == null, NetworkMemberManagement.MANAGED));
         }
         return members;
     }
@@ -6977,7 +7003,7 @@ public final class DesktopServerHost implements ServerScreenHost {
             String id = serverId(server);
             Instance bridge = id == null || id.isBlank() ? null : restudioBridgeInstances.get(id);
             if (bridge != null && id.equals(restudioIdentifier(bridge))) {
-                application().setScreen(PlayerManagementScreen.worldMap(current, bridge, "world", client.getFlowManager(), id));
+                WorldHistoryNavigation.openMap(current, bridge, "world", client.getFlowManager(), id);
             } else {
                 FlowManagerUiAdapter.forHost(application()).openWorldMap(client.getFlowManager(), application(), id, server, "world", current);
             }
@@ -6990,7 +7016,7 @@ public final class DesktopServerHost implements ServerScreenHost {
         }
         ApplicationHost app = application();
         String id = serverId(server);
-        Runnable open = () -> app.setScreen(PlayerManagementScreen.worldMap(current, instance, "world", client.getFlowManager(), id));
+        Runnable open = () -> WorldHistoryNavigation.openMap(current, instance, "world", client.getFlowManager(), id);
         if (isSshInstance(instance)) {
             readySshServer(instance).whenComplete((backend, failure) -> app.execute(() -> {
                 if (closed || current != null && !ScreenManager.getInstance().isScreenActive(current) || resolve(server) != instance) return;
@@ -7193,6 +7219,12 @@ public final class DesktopServerHost implements ServerScreenHost {
                 : ActionAvailability.disabled("Server Requires Standalone Membership And Atomic Configuration Access");
     }
 
+    @Override
+    public boolean networkMemberSupportsReSync(Object server) {
+        Instance target = server instanceof ServerModels.ClientServerView view ? resolve(view) : instance(server);
+        return target == null || target.getLimboSoftware() == null;
+    }
+
     private boolean canDeleteStandalone(Instance instance) {
         if (instance == null || instance.getState() == InstanceState.INSTALLING) {
             return false;
@@ -7232,7 +7264,7 @@ public final class DesktopServerHost implements ServerScreenHost {
     }
 
     private static boolean isVelocityProxy(Instance instance) {
-        return instance != null && instance.isProxyServer()
+        return instance != null && instance.isProxyServer() && instance.getLimboSoftware() == null
                 && (instance.getModLoader() == ModLoader.VELOCITY
                 || instance.getServerSoftwareCompatibility().stream().anyMatch(value -> "velocity".equalsIgnoreCase(value)));
     }

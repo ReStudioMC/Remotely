@@ -24,9 +24,11 @@ final class AgentDirectoryIcon extends MountableButtonWidget {
     }
 
     void bindIcon(String source, String stamp) {
+        if (this.source.equals(source) && this.stamp.equals(stamp)) return;
         this.source = source;
         this.stamp = stamp;
         cache.admit(source, stamp, pixels());
+        invalidatePaint();
     }
 
     private static int pixels() {
@@ -35,8 +37,15 @@ final class AgentDirectoryIcon extends MountableButtonWidget {
 
     @Override protected void drawContent(IDrawContext context, int mouseX, int mouseY) {
         super.drawContent(context, mouseX, mouseY);
+        if (source.isBlank()) return;
         MarkdownImage image = cache.image(source, stamp, pixels());
-        if (image != null) image.draw(context, getX() + 3, getY() + (getHeight() - SIZE) / 2, SIZE, SIZE);
+        if (image == null || image.failed() || image.width() <= 0 || image.height() <= 0) return;
+        int x = getX() + 3;
+        int y = getY() + (getHeight() - SIZE) / 2;
+        float scale = (float) SIZE / Math.max(image.width(), image.height());
+        float width = image.width() * scale;
+        float height = image.height() * scale;
+        image.draw(context, x + (SIZE - width) / 2, y + (SIZE - height) / 2, width, height);
     }
 
     static final class Cache {

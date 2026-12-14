@@ -90,6 +90,12 @@ public final class BrowserFlowManagerUiAdapter implements FlowManagerUiAdapter {
         return ControllerWorldMapUi.source(server, worldName, live, source);
     }
 
+    @Override public Object worldMapAuthority(Object server) {
+        if (CollaborationComposition.isGuest(server)) return null;
+        var direct = directWorkspace.apply(BrowserServerScreenHost.asServerView(server));
+        return direct == null ? BrowserLaunchSession.authorityKey() : direct;
+    }
+
     private record HostedMap(URI origin, String authority, CapabilityPrincipal principal, Supplier<HttpHeaders> authorization) { }
 
     private static HostedMap hostedMap(String serverId, ClientServerView server) {

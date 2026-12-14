@@ -57,7 +57,7 @@ public class OptionCatalogCache {
     static final int MAX_CORE_KEYS = 256;
     static final int MAX_CORE_ITEMS = 100_000;
     private static final String KEY_SEPARATOR = "\0";
-    private static volatile OptionCatalogCache INSTANCE = new OptionCatalogCache();
+    private static volatile OptionCatalogCache INSTANCE;
     private final Storage storage;
     private final Work work;
     private final Clock clock;
@@ -181,7 +181,12 @@ public class OptionCatalogCache {
     }
 
     public static OptionCatalogCache getInstance() {
-        return INSTANCE;
+        OptionCatalogCache current = INSTANCE;
+        if (current != null) return current;
+        synchronized (OptionCatalogCache.class) {
+            if (INSTANCE == null) INSTANCE = new OptionCatalogCache();
+            return INSTANCE;
+        }
     }
 
     public CoreAdmission admit(CoreKey key, boolean forceRefresh) {

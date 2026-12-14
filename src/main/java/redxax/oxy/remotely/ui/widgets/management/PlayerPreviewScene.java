@@ -1,34 +1,37 @@
 package redxax.oxy.remotely.ui.widgets.management;
 
 import redxax.oxy.remotely.data.flow.ReSyncFlowClient;
-import redxax.oxy.remotely.data.flow.player.PlayerSceneUpdate;
-import redxax.oxy.remotely.data.flow.player.PlayerSceneUpdate.Actor;
 import redxax.oxy.remotely.data.flow.player.PlayerSceneUpdate.Block;
 import redxax.oxy.remotely.data.flow.player.PlayerSceneUpdate.Target;
+import redxax.oxy.remotely.data.flow.player.PlayerSceneUpdate;
 import redxax.oxy.remotely.flow.data.FlowJson;
+import redxax.oxy.remotely.ui.widgets.management.SceneActors.Neighbor;
+import redxax.oxy.remotely.ui.widgets.management.SceneActors.Position;
 import redxax.restudio.Remodel.math.Matrix4f;
 import redxax.restudio.Remodel.minecraft.MinecraftPlayerAnimation;
 import redxax.restudio.Remodel.minecraft.MinecraftRenderEntity;
 import redxax.restudio.Remodel.minecraft.MinecraftScene;
 import restudio.rebase.ui.worldmap.WorldMapSession;
-import restudio.rescreen.game.PlayerSkins;
+import restudio.rescreen.config.Config;
+import restudio.rescreen.game.MinecraftGameAssets;
 import restudio.rescreen.platform.IDrawContext;
-import restudio.rescreen.util.Identifier;
+import restudio.rescreen.platform.input.ReScrollEvent;
 import restudio.resync.protocol.PlayerControl;
 import restudio.resync.protocol.PlayerSceneView;
 
 import java.util.ArrayDeque;
-import java.util.ArrayList;
-import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.function.Supplier;
+
+import static redxax.oxy.remotely.ui.widgets.management.SceneActors.wrap;
 
 final class PlayerPreviewScene {
-    static final long CONTROL_TICK = 50_000_000L;
+    static final long CONTROL_TICK = SceneActors.CONTROL_TICK;
+    private static final float WORLD_PITCH = 54f;
+    private static final float WORLD_DISTANCE = 6.1f;
     private static final Matrix4f IDENTITY = new Matrix4f();
-    private static long nextViewId;
     private final UUID playerId;
     private final MinecraftScene scene = new MinecraftScene();
     private final PlayerBiomeBlend blend = new PlayerBiomeBlend();
@@ -36,22 +39,24 @@ final class PlayerPreviewScene {
     private final PlayerLandscape landscape = new PlayerLandscape(scene, blend);
     private final Position player = new Position();
     private final PlayerPreviewEffects effects = new PlayerPreviewEffects(scene);
-    private final List<Neighbor> departing = new ArrayList<>();
+    private final SceneActors actors;
+    private final SceneMedia media;
+    private boolean sounds, sentSounds;
     private float skyTime;
     private long skySample;
     private List<Block> blocks = List.of();
     private List<Block> pendingBlocks;
     private int pendingGeneration;
-    private Map<UUID, Neighbor> neighbors = Map.of();
     private MinecraftScene.Node subject;
     private ReSyncFlowClient client;
-    private String viewId;
+    private volatile String viewId;
     private long nextRequest;
     private long requestedAt;
     private float sentYaw;
     private float sentPitch;
     private float sentDistance;
     private float sentAspect;
+    private float maxAspect = PlayerSceneView.MAX_ASPECT;
     private float sentFov;
     private float eyeFov = PlayerSceneView.EYE_FOV;
     private float movementFov = 1;
@@ -75,6 +80,7 @@ final class PlayerPreviewScene {
     private float clearance = PlayerSceneView.MAX_DISTANCE;
     private long releaseAt;
     private boolean firstPerson;
+    private boolean worldView, arriving;
     private boolean playback;
     private boolean controlled;
     private float controlYaw, controlPitch;
@@ -96,7 +102,9 @@ final class PlayerPreviewScene {
     private long skySurfaceRevision = Long.MIN_VALUE;
     private String skyFallback;
 
-    PlayerPreviewScene(UUID playerId) {
+    PlayerPreviewScene(UUID playerId, Supplier<MinecraftGameAssets> assets) {
+        actors = new SceneActors(playerId, scene);
+        media = new SceneMedia(assets);
         this.playerId = playerId;
         scene.particles().biomes((x, z) -> blend.at(originX + x, originZ + z, surface.biome()));
         scene.grid(false);
@@ -110,10 +118,12 @@ final class PlayerPreviewScene {
         landscape.session(session);
     }
 
-    boolean ready() { return epoch >= 0 && (eyeHeight > 0 || subject != null); }
+    static boolean supportsWorld(ReSyncFlowClient source) {
+        return source != null && FlowJson.integer(source.getPlayerControlCapabilities(), "playerSceneVersion", 0) == PlayerSceneView.VERSION;
+    }
 
-    boolean supportsFirstPerson() {
-        return client != null && FlowJson.integer(client.getPlayerControlCapabilities(), "playerFirstPersonVersion", 0) >= 1;
+    static boolean supportsFirstPerson(ReSyncFlowClient source) {
+        return supportsWorld(source) && FlowJson.integer(source.getPlayerControlCapabilities(), "playerFirstPersonVersion", 0) >= 1;
     }
 
     String viewId() { return viewId; }
@@ -162,6 +172,26 @@ final class PlayerPreviewScene {
     }
 
     boolean firstPerson() { return firstPerson; }
+    boolean worldView() { return worldView; }
+    boolean hasWorldFrame() { return epoch >= 0; }
+
+    void worldView(boolean enabled) {
+        if (worldView == enabled) return;
+        worldView = enabled;
+        targetYaw = yawOffset = targetPitch = pitchOffset = 0;
+        distance = desired = targetDistance = enabled ? WORLD_DISTANCE : PlayerSceneView.DISTANCE;
+        nextRequest = 0;
+        if (!enabled) stop();
+    }
+
+    void arrive(float yaw) {
+        if (!Config.animationsEnabled || !worldView) return;
+        arriving = true;
+        targetPitch = pitchOffset = PlayerSceneView.MAX_PITCH - WORLD_PITCH;
+        targetYaw = yawOffset = Float.isFinite(yaw) ? Math.clamp(wrap(-yaw - 180), -18f, 18f) : 0;
+        distance = desired = targetDistance = PlayerSceneView.MAX_DISTANCE;
+    }
+
     int aimTick() { return aimTick; }
 
     void attack(int serial, boolean creative) {
@@ -174,7 +204,7 @@ final class PlayerPreviewScene {
     void hit(int serial, String entity, float speed) {
         if (strike == null || serial != strike.serial) return;
         if (!entity.isEmpty() && !strike.contact) {
-            for (Neighbor neighbor : neighbors.values()) {
+            for (Neighbor neighbor : actors.active()) {
                 if (!neighbor.source.id().toString().equals(entity)) continue;
                 Position p = neighbor.position;
                 strike.contact(p.x, p.y + (neighbor.source.baby() ? .35f : .7f), p.z);
@@ -193,11 +223,12 @@ final class PlayerPreviewScene {
     boolean viewingEyes() { return eyeHeight > 0; }
     int fieldOfView() { return Math.round(eyeFov); }
 
-    void firstPerson(boolean enabled) {
-        if (enabled == firstPerson || enabled && !supportsFirstPerson()) return;
+    void firstPerson(boolean enabled, ReSyncFlowClient source) {
+        if (enabled == firstPerson || enabled && !supportsFirstPerson(source)) return;
+        if (arriving) resetCamera();
         firstPerson = enabled;
         if (enabled) {
-            wideView = FlowJson.integer(client.getPlayerControlCapabilities(), "playerFirstPersonVersion", 0) >= 2;
+            wideView = FlowJson.integer(source.getPlayerControlCapabilities(), "playerFirstPersonVersion", 0) >= 2;
             if (!wideView) eyeFov = Math.min(eyeFov, PlayerSceneView.EYE_FOV);
         }
         nextRequest = 0;
@@ -206,27 +237,52 @@ final class PlayerPreviewScene {
     void orbit(float dx, float dy) {
         if (firstPerson) return;
         targetYaw = wrap(yawOffset + Math.clamp(wrap(targetYaw - yawOffset) + dx, -175, 175));
-        targetPitch = Math.clamp(targetPitch + dy, PlayerSceneView.MIN_PITCH - PlayerSceneView.PITCH, PlayerSceneView.MAX_PITCH - PlayerSceneView.PITCH);
+        float base = worldView ? WORLD_PITCH : PlayerSceneView.PITCH;
+        targetPitch = Math.clamp(targetPitch + dy, PlayerSceneView.MIN_PITCH - base, PlayerSceneView.MAX_PITCH - base);
     }
 
-    void zoom(double factor) {
-        if (!Double.isFinite(factor) || factor <= 0) return;
+    static double zoomFactor(ReScrollEvent event) {
+        if (!event.isPinch() && (event.isTouch() || event.verticalAmount() == 0)) return 0;
+        return event.isPinch() ? 1 / event.scaleFactor() : Math.exp(-event.verticalAmount() * (event.isDirect() ? .005 : .12));
+    }
+
+    boolean zoom(double factor) {
         if (firstPerson) {
             double slope = Math.tan(Math.toRadians(eyeFov) * .5);
-            eyeFov = Math.clamp((float) Math.toDegrees(2 * Math.atan(slope * factor)), PlayerSceneView.MIN_EYE_FOV,
+            float next = Math.clamp((float) Math.toDegrees(2 * Math.atan(slope * factor)), PlayerSceneView.MIN_EYE_FOV,
                     wideView ? PlayerSceneView.MAX_EYE_FOV : PlayerSceneView.EYE_FOV);
-            return;
+            if (next == eyeFov) return false;
+            eyeFov = next;
+            return true;
         }
-        targetDistance = Math.clamp((float) (targetDistance * factor), PlayerSceneView.MIN_DISTANCE, PlayerSceneView.MAX_DISTANCE);
+        float next = Math.clamp((float) (targetDistance * factor), PlayerSceneView.MIN_DISTANCE, PlayerSceneView.MAX_DISTANCE);
+        if (next == targetDistance) return false;
+        targetDistance = next;
+        return true;
     }
 
     void resetCamera() {
+        arriving = false;
         if (firstPerson) {
             eyeFov = PlayerSceneView.EYE_FOV;
             return;
         }
         targetYaw = targetPitch = 0;
-        targetDistance = PlayerSceneView.DISTANCE;
+        targetDistance = worldView ? WORLD_DISTANCE : PlayerSceneView.DISTANCE;
+    }
+
+    boolean sounds() { return sounds; }
+
+    void sounds(boolean enabled) {
+        if (sounds == enabled || playback || controlled) return;
+        sounds = enabled;
+        if (!enabled) media.stop();
+        nextRequest = 0;
+    }
+
+    void close() {
+        stop();
+        media.close();
     }
 
     void stop() {
@@ -281,10 +337,8 @@ final class PlayerPreviewScene {
         requestedAt = System.nanoTime();
         effects.clear();
         scene.particles().clear();
-        departing.forEach(Neighbor::close);
-        departing.clear();
-        neighbors.values().forEach(Neighbor::close);
-        neighbors = Map.of();
+        actors.clear();
+        media.stop();
         blocks = List.of();
         pendingBlocks = null;
         subject = null;
@@ -299,13 +353,7 @@ final class PlayerPreviewScene {
     void preview(PlayerSceneUpdate next, long time, long motionEpoch) {
         if (!playback || epoch < 0 || motionEpoch != epoch || !next.world().equals(world)) return;
         player.preview(next.x() - originX, next.y() - originY, next.z() - originZ, null, time);
-        if (next.actors() == null) return;
-        for (Actor actor : next.actors()) {
-            Neighbor neighbor = neighbors.get(actor.id());
-            if (neighbor != null && neighbor.matches(actor)) {
-                neighbor.position.preview(actor.x() - originX, actor.y() - originY, actor.z() - originZ, actor, time);
-            }
-        }
+        actors.preview(next.actors(), time);
     }
 
     void update(PlayerSceneUpdate update, long motionEpoch, long displayTime, int generation) {
@@ -320,6 +368,7 @@ final class PlayerPreviewScene {
             originY = (int) Math.floor(update.y());
             originZ = (int) Math.floor(update.z());
             scene.worldOrigin(originX, originY, originZ);
+            actors.origin(originX, originY, originZ);
         }
         scene.cloudTime(update.cloudTime(), displayTime);
         scene.moonPhase(update.moonPhase());
@@ -369,61 +418,27 @@ final class PlayerPreviewScene {
             scene.particles().biome(biome == null ? surface.biome() : biome);
             pendingGeneration = generation;
         }
-        for (PlayerSceneUpdate.Damage damage : update.damage()) {
-            Neighbor neighbor = neighbors.get(damage.id());
-            if (neighbor == null) continue;
-            neighbor.hit = displayTime;
-            if (damage.lethal()) neighbor.death = displayTime;
-        }
-        if (update.actors() != null) updateNeighbors(update.actors(), displayTime);
-        for (PlayerSceneUpdate.Particle particle : update.particles()) {
-            scene.particles().emit(particle.type(), (float) (particle.x() - originX), (float) (particle.y() - originY), (float) (particle.z() - originZ),
-                    particle.dx(), particle.dy(), particle.dz(), particle.speed(), particle.count(), particle.color(), particle.material(), displayTime / 50_000_000d, particle.scale());
-        }
+        actors.update(update.actors(), update.damage(), displayTime);
+        media.emit(scene, update, originX, originY, originZ, displayTime, true, sounds, update.x(), update.y() + 1.6, update.z(), null);
     }
 
-    private void updateNeighbors(List<Actor> actors, long displayTime) {
-        if (actors.size() == neighbors.size()) {
-            int index = 0;
-            for (Neighbor neighbor : neighbors.values()) {
-                Actor actor = actors.get(index);
-                if (!neighbor.source.id().equals(actor.id()) || !neighbor.matches(actor)) break;
-                index++;
-            }
-            if (index == actors.size()) {
-                for (Actor actor : actors) neighbors.get(actor.id()).move(actor, displayTime);
-                return;
-            }
-        }
-        Map<UUID, Neighbor> next = new LinkedHashMap<>();
-        for (Actor actor : actors) {
-            if (playerId.equals(actor.id()) || next.containsKey(actor.id())) continue;
-            Neighbor neighbor = neighbors.get(actor.id());
-            if (neighbor == null || !neighbor.matches(actor)) neighbor = new Neighbor(actor, displayTime);
-            neighbor.move(actor, displayTime);
-            next.put(actor.id(), neighbor);
-        }
-        neighbors.forEach((id, previous) -> {
-            if (next.get(id) == previous) return;
-            if (previous.death == 0 && !previous.object || next.containsKey(id)) previous.close();
-            else {
-                if (departing.size() == PlayerSceneView.MAX_ACTORS) departing.removeFirst().close();
-                previous.until = previous.death != 0 ? previous.death + 1_000_000_000L : displayTime;
-                departing.add(previous);
-            }
-        });
-        bodiesDirty = true;
-        neighbors = next;
+    void prepare(ReSyncFlowClient source, float yaw, float aspect) {
+        long now = MinecraftPlayerAnimation.now();
+        if (epoch < 0 && now >= nextRequest) request(source, now, wrap(yaw + 180 + yawOffset), WORLD_PITCH + pitchOffset, aspect);
     }
 
     boolean draw(IDrawContext context, MinecraftRenderEntity entity, float x, float y, float width, float height, ReSyncFlowClient source, long motionEpoch) {
-        if (!playback && source == null || motionEpoch < 0) return false;
+        if (!playback && source == null) return false;
         int w = Math.round(width), h = Math.round(height);
         if (w < 1 || h < 1) return false;
         long now = MinecraftPlayerAnimation.now();
         MinecraftPlayerAnimation.View view = entity.animation().view();
-        float aspect = Math.clamp((float) Math.ceil(1000d * w / h) / 1000f, PlayerSceneView.MIN_ASPECT, PlayerSceneView.MAX_ASPECT);
-        if (client != null && epoch < 0 && now - requestedAt >= 3_000_000_000L) stop();
+        float aspect = (float) w / h;
+        if (client != null && epoch < 0 && now - requestedAt >= 3_000_000_000L) {
+            boolean eyes = firstPerson;
+            stop();
+            if (eyes) firstPerson(true, source);
+        }
         float seconds = lastFrame == 0 ? 0 : Math.clamp((now - lastFrame) / 1_000_000_000f, 0, .1f);
         lastFrame = now;
         float response = 1 - (float) Math.exp(-14 * seconds);
@@ -433,10 +448,12 @@ final class PlayerPreviewScene {
         pitchOffset += pitchStep;
         if (Math.abs(wrap(targetYaw - yawOffset)) < .01f) yawOffset = targetYaw;
         if (Math.abs(targetPitch - pitchOffset) < .01f) pitchOffset = targetPitch;
-        float yaw = wrap(view.anchorYaw() + yawOffset);
-        float pitch = Math.clamp(PlayerSceneView.PITCH + view.cameraPitch() + pitchOffset, PlayerSceneView.MIN_PITCH, PlayerSceneView.MAX_PITCH);
+        float yaw = wrap((worldView ? view.eyeYaw() + 180 : view.anchorYaw()) + yawOffset);
+        float pitch = Math.clamp((worldView ? WORLD_PITCH : PlayerSceneView.PITCH + view.cameraPitch()) + pitchOffset,
+                PlayerSceneView.MIN_PITCH, PlayerSceneView.MAX_PITCH);
         if (!playback && now >= nextRequest) request(source, now, yaw, pitch, aspect);
-        if (epoch != motionEpoch) return false;
+        if (motionEpoch < 0 || epoch != motionEpoch) return false;
+        if (arriving) resetCamera();
         while (!postures.isEmpty() && postures.getFirst().time <= now) apply(postures.removeFirst());
         boolean eyes = viewingEyes();
         MinecraftPlayerAnimation.Pose pose = entity.animation().pose();
@@ -483,25 +500,9 @@ final class PlayerPreviewScene {
                 bodiesDirty = true;
             }
         }
-        for (Neighbor neighbor : neighbors.values()) bodiesDirty |= neighbor.prepare(now, seconds);
-        for (int i = departing.size() - 1; i >= 0; i--) {
-            Neighbor neighbor = departing.get(i);
-            boolean returned = neighbors.containsKey(neighbor.source.id());
-            if (returned || now >= neighbor.until) {
-                if (!returned && neighbor.death != 0) neighbor.poof(now);
-                departing.remove(i).close();
-                bodiesDirty = true;
-            } else bodiesDirty |= neighbor.prepare(now, seconds);
-        }
+        bodiesDirty |= actors.advance(now, seconds, true);
         if (bodiesDirty) {
-            if (neighbors.isEmpty() && departing.isEmpty()) scene.bodies(eyes ? List.of() : List.of(subject));
-            else {
-                List<MinecraftScene.Node> bodies = new ArrayList<>(neighbors.size() + departing.size() + 1);
-                if (!eyes) bodies.add(subject);
-                for (Neighbor neighbor : neighbors.values()) if (neighbor.node != null) bodies.add(neighbor.node);
-                for (Neighbor neighbor : departing) if (neighbor.node != null) bodies.add(neighbor.node);
-                scene.bodies(bodies);
-            }
+            scene.bodies(actors.bodies(eyes ? null : subject));
             bodiesDirty = false;
         }
         desired += (targetDistance - desired) * response;
@@ -531,9 +532,20 @@ final class PlayerPreviewScene {
             }
             focus = distance;
             fov = PlayerSceneView.fov(distance, desired);
-            double azimuth = Math.toRadians(yaw), run = Math.cos(Math.toRadians(pitch)) * focus;
+            double azimuth = Math.toRadians(yaw), elevation = Math.toRadians(pitch), run = Math.cos(elevation) * focus;
             eyeX -= Math.sin(azimuth) * run;
             eyeZ += Math.cos(azimuth) * run;
+            if (worldView) {
+                float lift = Math.min(headLift(pose), focus * .15f);
+                cy += lift;
+                double rise = Math.sin(elevation) * focus - lift;
+                pitch = (float) Math.toDegrees(Math.atan2(rise, run));
+                focus = (float) Math.hypot(run, rise);
+            }
+        }
+        if (!playback && aspect > maxAspect) {
+            double slope = Math.tan(Math.toRadians(fov) * .5) * maxAspect / aspect;
+            fov = Math.max(2f, (float) Math.toDegrees(2 * Math.atan(slope)));
         }
         MinecraftScene.Camera camera = scene.camera();
         if (camera.yaw() != yaw || camera.pitch() != pitch || camera.x() != cx || camera.y() != cy || camera.z() != cz
@@ -586,29 +598,37 @@ final class PlayerPreviewScene {
         return true;
     }
 
+    private static float headLift(MinecraftPlayerAnimation.Pose pose) {
+        if (pose != null && (pose.sleeping() || pose.dead() || pose.swimming() || pose.fallFlying())) return 0;
+        return (pose != null && pose.crouching() ? 1.27f : 1.55f) - PlayerSceneView.CENTER_Y;
+    }
+
     private void request(ReSyncFlowClient source, long now, float yaw, float pitch, float aspect) {
+        if (client == null) {
+            int limit = FlowJson.integer(source.getPlayerControlCapabilities(), "playerSceneMaxAspect", (int) PlayerSceneView.MAX_ASPECT);
+            maxAspect = Math.clamp(limit, PlayerSceneView.MAX_ASPECT, PlayerSceneView.MAX_LIVE_ASPECT);
+        }
+        aspect = Math.clamp((float) Math.ceil(aspect * 1000f) / 1000f, PlayerSceneView.MIN_ASPECT, maxAspect);
         float angle = firstPerson ? 0 : Math.round(wrap(yaw + Math.clamp(wrap(targetYaw - yawOffset), -9, 9)) * 2) * .5f;
         float tilt = firstPerson ? 0 : Math.round(Math.clamp(pitch + Math.clamp(targetPitch - pitchOffset, -5, 5), PlayerSceneView.MIN_PITCH, PlayerSceneView.MAX_PITCH) * 2) * .5f;
         float zoom = firstPerson ? 0 : Math.round(targetDistance * 100) / 100f;
         float fov = firstPerson && wideView ? Math.min(PlayerSceneView.MAX_VIEW_FOV, (float) Math.ceil(eyeFov * movementFov)) : PlayerSceneView.EYE_FOV;
-        if (client != null && sentYaw == angle && sentPitch == tilt && sentDistance == zoom && sentAspect == aspect && sentFov == fov) return;
-        if (viewId == null) viewId = Long.toString(++nextViewId, 36);
-        if (!source.previewScene(playerId, viewId, angle, tilt, zoom, aspect, fov, true)) {
+        if (client != null && sentSounds == sounds && sentYaw == angle && sentPitch == tilt && sentDistance == zoom && sentAspect == aspect && sentFov == fov) return;
+        if (viewId == null) viewId = ReSyncFlowClient.nextSceneId();
+        var layers = sounds ? PlayerSceneUpdate.Layers.AUDIBLE : PlayerSceneUpdate.Layers.PREVIEW;
+        if (!source.previewScene(playerId, viewId, angle, tilt, zoom, aspect, fov, true, layers)) {
             nextRequest = now + 2_000_000_000L;
             return;
         }
         if (client == null) requestedAt = now;
         client = source;
+        sentSounds = sounds;
         sentYaw = angle;
         sentPitch = tilt;
         sentDistance = zoom;
         sentAspect = aspect;
         sentFov = fov;
         nextRequest = now + 50_000_000L;
-    }
-
-    private static float wrap(float angle) {
-        return angle - 360 * (float) Math.floor((angle + 180) / 360);
     }
 
     private final class Strike {
@@ -634,7 +654,7 @@ final class PlayerPreviewScene {
                 distance = intersect(bx, by, bz, target.width(), target.height(), target.depth());
             }
             float closest = Math.min(distance, 3);
-            for (Neighbor neighbor : neighbors.values()) {
+            for (Neighbor neighbor : actors.active()) {
                 if (neighbor.object || neighbor.death != 0 || neighbor.node == null) continue;
                 Position p = neighbor.position;
                 float radius = neighbor.source.baby() ? .12f : .24f;
@@ -701,208 +721,6 @@ final class PlayerPreviewScene {
             }
             if (speed < 1) chip();
             scene.breaking(current, (int) (tick * Math.max(speed, 0) * 10));
-        }
-    }
-
-    private static final class Position {
-        private record Sample(float x, float y, float z, float yaw, float headYaw, float pitch, long start, long time) {}
-        private final ArrayDeque<Sample> samples = new ArrayDeque<>();
-        private Sample previous;
-        private float velocityX, velocityZ;
-        private boolean steady, projected;
-        private long observed, presented;
-        private float x, y, z, yaw, headYaw, pitch;
-
-        void preview(double x, double y, double z, Actor actor, long time) {
-            Sample last = samples.isEmpty() ? previous : samples.getLast();
-            if (last == null || time <= last.time || Math.abs(x - last.x) + Math.abs(y - last.y) + Math.abs(z - last.z) > 5) return;
-            move(x, y, z, actor, time, false);
-        }
-
-        void move(double x, double y, double z, Actor actor, long time, boolean reset) {
-            Sample last = samples.isEmpty() ? previous : samples.getLast();
-            float yaw = actor == null ? 0 : actor.yaw(), head = actor == null ? 0 : actor.headYaw(), pitch = actor == null ? 0 : actor.pitch();
-            if (!reset && last != null) {
-                if (time < observed) return;
-                if (!projected && last.x == (float) x && last.y == (float) y && last.z == (float) z && last.yaw == yaw && last.headYaw == head && last.pitch == pitch) {
-                    observed = time;
-                    return;
-                }
-            }
-            long start = last != null && time == last.time ? last.start : observed;
-            if (!reset && samples.isEmpty() && start < presented && time > presented && (projected || time - start <= 2 * CONTROL_TICK + CONTROL_TICK / 2)) {
-                if (projected) previous = new Sample(this.x, this.y, this.z, 0, 0, 0, presented, presented);
-                start = presented;
-            }
-            projected = false;
-            Sample next = new Sample((float) x, (float) y, (float) z, yaw, head, pitch, start, time);
-            observed = time;
-            if (reset || last == null || Math.abs(next.x - last.x) + Math.abs(next.y - last.y) + Math.abs(next.z - last.z) > (actor != null && actor.tag().containsKey("age") ? 16 : 5)) {
-                samples.clear();
-                presented = time;
-                previous = next;
-                steady = false;
-                velocityX = velocityZ = 0;
-            } else {
-                if (time == last.time && !samples.isEmpty()) samples.removeLast();
-                if (samples.size() == 5) previous = samples.removeFirst();
-                samples.addLast(next);
-            }
-        }
-
-        void takeControl(long now) {
-            steady = projected = false;
-            velocityX = velocityZ = 0;
-            observed = now;
-            if (samples.isEmpty()) return;
-            Sample latest = samples.getLast();
-            samples.clear();
-            previous = new Sample(x, y, z, 0, 0, 0, now, now);
-            observed = now + CONTROL_TICK;
-            samples.add(new Sample(latest.x, latest.y, latest.z, 0, 0, 0, now, observed));
-        }
-
-        boolean advance(long now) { return advance(now, 2 * CONTROL_TICK, false); }
-
-        private void velocity(Sample next, long cadence) {
-            long span = next.time - previous.time;
-            if (span < cadence / 2 || span > cadence * 5 / 2 || next.start > previous.time || next.y != previous.y) {
-                steady = false;
-                velocityX = velocityZ = 0;
-                return;
-            }
-            float scale = (float) CONTROL_TICK / span;
-            float dx = (next.x - previous.x) * scale, dz = (next.z - previous.z) * scale;
-            float speed = dx * dx + dz * dz;
-            steady = speed > .001f && speed < 1 && Math.abs(velocityX - dx) + Math.abs(velocityZ - dz) < .025f;
-            velocityX = dx;
-            velocityZ = dz;
-        }
-
-        boolean advance(long now, long cadence, boolean live) {
-            presented = now;
-            while (!samples.isEmpty() && samples.getFirst().time <= now) {
-                Sample sample = samples.removeFirst();
-                if (live) velocity(sample, cadence);
-                previous = sample;
-            }
-            Sample next = samples.peekFirst();
-            float nx = previous.x, ny = previous.y, nz = previous.z, angle = previous.yaw;
-            headYaw = previous.headYaw;
-            pitch = previous.pitch;
-            if (next != null) {
-                long span = next.time - next.start;
-                if (span > 2 * cadence + CONTROL_TICK / 2) span = cadence;
-                float t = span <= 0 ? 1 : Math.clamp(1f - (float) (next.time - now) / span, 0, 1);
-                nx += (next.x - nx) * t;
-                ny += (next.y - ny) * t;
-                nz += (next.z - nz) * t;
-                angle += wrap(next.yaw - angle) * t;
-                headYaw += wrap(next.headYaw - headYaw) * t;
-                pitch += (next.pitch - pitch) * t;
-            } else if (live && steady && observed == previous.time && now > observed) {
-                float lead = Math.min(.5f, (float) (now - observed) / CONTROL_TICK);
-                nx += velocityX * lead;
-                nz += velocityZ * lead;
-                projected = true;
-            }
-            if (x == nx && y == ny && z == nz && yaw == angle) return false;
-            x = nx;
-            y = ny;
-            z = nz;
-            yaw = angle;
-            return true;
-        }
-    }
-
-    private final class Neighbor {
-        private Actor source;
-        private final boolean object;
-        private final long appeared;
-        private final int initialAge;
-        private long hit, death, until, landed;
-        private final Position position = new Position();
-        private final MinecraftPlayerAnimation.View view = new MinecraftPlayerAnimation.View();
-        private final MinecraftPlayerAnimation animation = new MinecraftPlayerAnimation(0, 6, false, false, null, null, view);
-        private float walk;
-        private float speed;
-        private final PlayerSkins.Entry skin;
-        private final Matrix4f rotation = new Matrix4f();
-        private float yaw = Float.NaN;
-        private MinecraftScene.Body body;
-        private MinecraftScene.Node node;
-
-        Neighbor(Actor source, long time) {
-            this.source = source;
-            appeared = time;
-            object = source.tag().containsKey("age");
-            initialAge = source.tag().get("age") instanceof Number age ? age.intValue() : 0;
-            skin = "minecraft:player".equals(source.type()) ? PlayerSkins.acquire(PlayerSkins.identity(source.name(), source.id())) : null;
-        }
-
-        boolean matches(Actor actor) {
-            return source.type().equals(actor.type()) && source.name().equals(actor.name());
-        }
-
-        void move(Actor actor, long time) {
-            if (source.baby() != actor.baby() || !source.tag().equals(actor.tag())) {
-                if (object && !Objects.equals(source.tag().get("inGround"), actor.tag().get("inGround")))
-                    landed = Boolean.TRUE.equals(actor.tag().get("inGround")) ? time : 0;
-                body = null;
-            }
-            source = actor;
-            position.move(actor.x() - originX, actor.y() - originY, actor.z() - originZ, actor, time, false);
-        }
-
-        boolean prepare(long now, float seconds) {
-            float x = position.x, z = position.z;
-            if (object && now < appeared) return false;
-            boolean moved = position.advance(now);
-            if (object) {
-                float shake = landed == 0 || now < landed ? 0 : Math.max(0, 7 - (now - landed) / 50_000_000f);
-                view.setObject(position.yaw, position.pitch, initialAge + (now - appeared) / 50_000_000f, shake);
-            } else animate(now, seconds, x, z, moved);
-            Identifier image = skin == null ? null : skin.image();
-            if (body == null || !Objects.equals(body.entity().skin(), image)) {
-                body = new MinecraftScene.Body(new MinecraftRenderEntity(source.type(), source.name(), null, image, false, source.baby(), source.tag(), animation));
-                node = null;
-            }
-            if (!moved && node != null) return false;
-            if (!object && yaw != position.yaw) {
-                yaw = position.yaw;
-                rotation.identity().rotateY((float) Math.toRadians(180 - yaw));
-            }
-            node = new MinecraftScene.Node("$neighbor", body, rotation, "fixed", false, 0, position.x, position.y, position.z);
-            return true;
-        }
-
-        private void animate(long now, float seconds, float x, float z, boolean moved) {
-            if (node != null && seconds > 0 && (moved || speed > 0)) {
-                float distance = (float) Math.hypot(position.x - x, position.z - z);
-                float target = distance > 5 ? 0 : Math.min(1, distance / (seconds * 5));
-                speed += (target - speed) * (1 - (float) Math.exp(-10 * seconds));
-                if (speed < .0001f) speed = 0;
-                walk += speed * 20 * seconds;
-            }
-            view.set(0, position.pitch, position.headYaw, 180);
-            view.setMotion(walk, speed, 0, 0);
-            if (hit != 0 || death != 0) {
-                float hurt = hit == 0 || now < hit ? 0 : Math.max(0, 10 - (now - hit) / 50_000_000f);
-                float elapsed = death == 0 || now < death ? 0 : Math.min(20, (now - death) / 50_000_000f);
-                view.setDamage(hurt, elapsed);
-                if (now - hit >= 500_000_000L) hit = 0;
-            }
-        }
-
-        void poof(long now) {
-            position.advance(now);
-            float scale = source.baby() ? .5f : 1;
-            scene.particles().emit("poof", position.x, position.y + .5f * scale, position.z, .35f * scale, .3f * scale, .35f * scale,
-                    .02f, 20, -1, null, (death + 1_000_000_000L) / 50_000_000d);
-        }
-
-        void close() {
-            if (skin != null) skin.close();
         }
     }
 }

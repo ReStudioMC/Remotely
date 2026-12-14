@@ -14,6 +14,7 @@ import restudio.rebase.agent.AuthorityFence;
 import restudio.rebase.agent.AgentContext;
 import restudio.rebase.ui.screens.editor.FileEditorScreen;
 import restudio.rescreen.render.TextRenderer;
+import restudio.rescreen.ui.widgets.PopupWidget;
 import restudio.rescreen.ui.widgets.PopupWidget.PopupRow;
 import restudio.rescreen.ui.core.ScreenManager;
 import restudio.rescreen.ui.core.Widget;
@@ -27,7 +28,6 @@ import restudio.rescreen.ui.rescreen.Container;
 import restudio.rescreen.ui.rescreen.ReScreen;
 import restudio.rescreen.ui.rescreen.SidePanel;
 import restudio.rescreen.ui.rescreen.layout.ManagedLayout;
-import restudio.rescreen.ui.widgets.AnimatedButton;
 import restudio.rescreen.ui.widgets.AnimatedWidget;
 import restudio.rescreen.ui.widgets.ContextMenuWidget;
 import restudio.rescreen.ui.widgets.MountableButtonWidget;
@@ -48,10 +48,14 @@ import java.util.LinkedHashSet;
 import java.util.Objects;
 import java.util.Locale;
 import java.util.Set;
+import java.util.function.BooleanSupplier;
 import java.util.function.IntSupplier;
 import java.util.function.Supplier;
 
+import static redxax.oxy.remotely.agent.ui.AgentPane.icon;
+
 public final class AgentSidePanel implements FileEditorScreen.Extension {
+    private static final Identifier LOADING = Identifier.animatedIcon("loadingBlue");
     private static final int MIN_WIDTH = 220;
     private final ReScreen screen;
     private final AgentAssistant assistant;
@@ -86,6 +90,7 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
     private String returnPage = "";
     private boolean setupDirty;
     private AgentClient popupService;
+    private final AgentGallery gallery;
     private final AgentTranscript transcript;
     private AgentThread transcriptOwner;
     private AgentThread.Transcript admittedTranscript;
@@ -98,6 +103,9 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
     private final Set<AgentThread> submitting = new HashSet<>();
     private Map<String, AgentFocus> displayedReferences = Map.of();
     private final IconButton agent;
+    private final IconButton updateAgent;
+    private final IconButton newChat;
+    private final IconButton threadNewChat;
     private final IconButton history;
     private final IconButton saving;
     private long savingUntil;
@@ -107,7 +115,7 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
     private AgentThread actionOwner;
     private AgentThread.Turn actionTurn;
     private final IconButton toggle;
-    private final AnimatedButton attention;
+    private final IconButton attention;
     private final RowWidget choices;
     private final RowWidget actions;
     private Map<String, List<AgentForm>> sections;
@@ -140,6 +148,8 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
     private String displayedHistoryFailure = "";
     private boolean syncing;
     private boolean closed;
+    private PopupWidget filePopup;
+    private BooleanSupplier fileCurrent;
     private AgentForm popup;
     private String layoutStamp = "";
     private String composerBounds = "";
@@ -167,23 +177,31 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
         section = icon("settings.png", "Settings", this::settingsMenu);
         browse = icon("search.png", "Choose Agent", this::agentsMenu);
         refresh = icon("reload.png", "Refresh Agents", this::directoryRefresh);
-        navigation = new RowWidget.Builder().addWidget(section, browse, new RowWidget.Builder().build(), refresh, back).padding(4).size(260, 18).build();
+        threadNewChat = icon("newchat.png", "New Chat", this::newChat);
+        navigation = new RowWidget.Builder().addWidget(section, threadNewChat, browse, new RowWidget.Builder().build(), refresh, back).padding(4).size(260, 18).build();
         navigation.setFixedWidth(section, () -> section.isVisible() ? 18 : 0);
+        navigation.setFixedWidth(threadNewChat, () -> threadNewChat.isVisible() ? 18 : 0);
         navigation.setFixedWidth(browse, () -> browse.isVisible() ? 18 : 0);
         navigation.setFixedWidth(refresh, () -> refresh.isVisible() ? 18 : 0);
         navigation.setFixedWidth(back, () -> 18);
         navigation.setVisible(false);
+        directory = new AgentDirectoryPanel(assistant::service, this::setup, () -> { setupDirty = true; refreshDetails(); }, this::displaySetup,
+                this::directoryAction, profile -> profileSelected(profile, false));
+        directory.compact();
         ContextMenuWidget.Builder settings = new ContextMenuWidget.Builder(screen);
         settings.addItem("Instructions", this::instructions, "Edit Instructions For This Agent");
-        for (String name : List.of("Connection", "Tools And Access", "Integrations", "Tasks", "Activity")) settings.addItem(name, () -> show(name), "Open " + name);
+        settings.addItem("Connection", () -> show("Connection"), "Connection And Permissions");
+        settings.addItem("Tools And Access", () -> show("Tools And Access"), "Manage ReStudio Tools");
+        settings.addItem("Integrations", directory::integrations, "Manage MCP Servers");
+        for (String name : List.of("Tasks", "Activity")) settings.addItem(name, () -> show(name), "Open " + name);
         settingsMenu = settings.build();
         agentsMenu = new ContextMenuWidget.Builder(screen)
                 .addItem("Find Agent", () -> setup("Agents"), "Find An Agent")
                 .addItem("Saved Agents", () -> setup("Navigation"), "Open Saved Agents")
                 .addItem("Manual Agent", this::directoryManual, "Add An Agent").build();
-        directory = new AgentDirectoryPanel(assistant::service, this::setup, () -> { setupDirty = true; refreshDetails(); }, this::displaySetup, this::profileSelected);
-        directory.compact();
-        controls = new AgentSettingsController(assistant::service, this::display);
+        controls = new AgentSettingsController(assistant::service, this::display, this::replaceChat,
+                id -> !assistant.promptDraft(id).isBlank() || !assistant.references(id).isEmpty());
+        controls.integrations(directory::integrations);
         modelPicker = new AgentModelPicker(screen, this::canPickModel);
         connection = new AgentConnectionPanel(assistant::service, this::refreshDetails, this::compose, this::display, this::instructions, modelPicker);
         sections = new LinkedHashMap<>(controls.sections());
@@ -198,8 +216,9 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
             combined.addAll(values);
             sections.put(id, List.copyOf(combined));
         });
-        threads = new AgentThreads(assistant::service, () -> focus.serverId(), this::sessionSelected);
-        transcript = new AgentTranscript(screen, this::reviewLink, this::projectionCurrent);
+        threads = new AgentThreads(assistant::service, () -> focus.serverId(), () -> page.equals("Threads") && activePanel(), this::sessionSelected);
+        gallery = new AgentGallery(screen, this::galleryCurrent);
+        transcript = new AgentTranscript(screen, gallery, this::reviewLink, this::reviewImage, this::projectionCurrent);
         transcript.capabilities(this::capabilityTitle);
         transcript.embeds((host, embed) -> {
             if (ReSyncAgentScope.restricted(focus.serverId()) && (!focus.serverId().equals(embed.server()) || !AgentEmbeds.reSync(embed.kind()))) {
@@ -227,6 +246,7 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
         composer = new AgentComposer(value -> {
             if (!syncing) { displayedDraft = displayedDraft.withText(value); assistant.draft(sessionId, displayedDraft); }
         }, this::submit, this::queryMentions, this::chooseMention);
+        composer.gallery(gallery);
         composer.focusOwner(this::focusComposer);
         modelPicker.attach(composer);
         composer.attachmentsChanged(value -> {
@@ -236,20 +256,27 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
         attachmentsMenu = new ContextMenuWidget.Builder(screen).addItem("Attach Files", composer::selectFiles, "Choose Images Or Files")
                 .addItem("Mention Context", this::mention, "Mention A File Or Context").build();
         agent = icon("Regen.png", "Choose Agent", this::chooseAgent);
+        updateAgent = icon("update.png", "Update Agent", () -> {
+            if (page.isEmpty() && activePanel()) directory.updateSelected();
+        });
+        updateAgent.setVisible(false);
         SquareButtonWidget more = new SquareButtonWidget.Builder().identifier(Identifier.icon("settings.png")).hint("Regen Options").onClick(this::more).size(18, 18).build();
         more.setCollaborationEnabled(false);
+        newChat = icon("newchat.png", "New Chat", this::newChat);
         history = icon("history.png", "Threads", () -> show("Threads"));
         saving = icon("save.png", "Saving Conversations", () -> {});
         saving.setActive(false);
         saving.setClickableSurface(false);
         saving.setCursorHoverReactive(false);
         saving.setOpacity(0f);
-        attention = button("Continue Setup", this::openAttention);
-        choices = new RowWidget.Builder().addWidget(agent, attention, new RowWidget.Builder().build(), saving, history, more).padding(4).size(260, 18).build();
+        attention = icon("reload.png", "Continue Setup", this::openAttention);
+        choices = new RowWidget.Builder().addWidget(agent, updateAgent, attention, new RowWidget.Builder().build(), saving, newChat, history, more).padding(4).size(260, 18).build();
         choices.setFixedWidth(saving, () -> 18);
+        choices.setFixedWidth(newChat, () -> 18);
         choices.setFixedWidth(history, () -> 18);
         choices.setFixedWidth(agent, () -> 18);
-        choices.setFixedWidth(attention, () -> attention.isVisible() ? Math.max(0, Math.min(width(attention), choices.getWidth() - 18 * 4 - 20)) : 0);
+        choices.setFixedWidth(updateAgent, () -> updateAgent.isVisible() ? 18 : 0);
+        choices.setFixedWidth(attention, () -> attention.isVisible() ? 18 : 0);
         send = icon("start.png", "Send", this::sendOrStop);
         fast = AgentModelPicker.accentButton("Fast", this::toggleFastMode);
         SquareButtonWidget attach = new SquareButtonWidget.Builder().identifier(Identifier.icon("mention.png")).hint("Attach Files Or Mention Context").onClick(this::attachments).size(18, 18).build();
@@ -291,6 +318,8 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
         panel.onUserVisibilityChanged(value -> {
             assistant.expanded(value);
             if (!value) {
+                gallery.close();
+                directory.cancelSelection();
                 controls.panelHidden();
                 composer.setFocused(false);
                 toolbar.setFocused(false);
@@ -324,23 +353,6 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
 
     public SidePanel panel() { return panel; }
     public AgentSidePanel renderedByOwner() { panel.renderedByOwner(); return this; }
-
-    private static AnimatedButton button(String label, Runnable action) {
-        AnimatedButton button = new AnimatedButton.Builder().label(label).onClick(action).size(TextRenderer.cachedWidth(label) + 10, 18).build();
-        button.setAnimateLayout(false);
-        button.entranceAnimationEnabled = false;
-        button.setCollaborationEnabled(false);
-        return button;
-    }
-
-    private static IconButton icon(String path, String hint, Runnable action) {
-        IconButton button = new IconButton.Builder().imagePath(path).iconSize(16).hint(hint).onClick(action).size(18, 18)
-                .animateLayout(false).animateElevation(false).roundedCorners(false).entranceAnimation(false).build();
-        button.setCollaborationEnabled(false);
-        return button;
-    }
-
-    private static int width(AnimatedButton button) { return TextRenderer.cachedWidth(button.getMessage()) + 10; }
 
     private int paneWidth() { return Math.max(1, panel.container().getEffectiveWidth() - panel.container().getPadding() * 2); }
     private int approvalsWidth() { return Math.max(1, approvalsBox.getEffectiveWidth() - approvalsBox.getPadding() * 2); }
@@ -447,6 +459,8 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
         boolean visible = assistant.showRegenButtons();
         attachToggle(visible);
         if (!visible) {
+            gallery.close();
+            directory.cancelSelection();
             controls.panelHidden();
             if (panel.isAvailable()) {
                 panel.hideImmediately();
@@ -462,6 +476,7 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
         }
         if (!panel.isAvailable()) panel.collapsed(!assistant.expanded()).show();
         if (!screen.isSidePanelShown(panel)) {
+            gallery.close();
             if (composer.isFocused()) composer.setFocused(false);
             modelPicker.dismiss();
         }
@@ -483,8 +498,7 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
         boolean catalogReady = availability == null || availability.available();
         String catalogFailure = catalogReady ? "" : availability.detail();
         controls.tick();
-        connection.tick();
-        directory.tick();
+        directory.tick(screen.isSidePanelShown(panel), page.equals("setup:Agents"));
         if (page.equals("Threads") && screen.isSidePanelShown(panel)) {
             threads.tick();
             if (threadsRevision != threads.revision()) {
@@ -524,22 +538,29 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
             List<AgentComposer.Context> contexts = new ArrayList<>();
             AgentFocus server = assistant.serverFocus(focus.serverId());
             if (!server.kind().isBlank() && !focus.kind().equals("server")) {
-                contexts.add(new AgentComposer.Context(server.key(), server.label(), server.icon() == null ? Identifier.icon("server.png") : server.icon(), server.serverId()));
+                contexts.add(new AgentComposer.Context(server.key(), server.label(), server.icon() == null ? Identifier.icon("terminal.png") : server.icon(), server.serverId()));
             }
             contexts.add(new AgentComposer.Context(focus.key(), focus.label(), focus.icon() == null ? Identifier.icon(focusIcon(focus.kind())) : focus.icon(), focus.detail()));
             composer.contexts(contexts);
             toggle.setHint("Regen\n" + focus.label() + (focus.path().isEmpty() ? "" : "\n" + focus.path()));
             composer.refreshTags();
         }
-        if (screen.isSidePanelShown(panel)) controls.backgroundFromPanel(focus.serverId());
-        else controls.panelHidden();
+        if (activePanel()) controls.backgroundFromPanel(focus.serverId(), page.isEmpty());
+        else {
+            directory.cancelSelection();
+            controls.panelHidden();
+        }
+        connection.tick();
         AgentClient service = assistant.service();
         AgentThread activeSession = service == null ? null : service.session();
         AgentThread session = activeSession != null && ReSyncAgentScope.matches(focus.serverId(), activeSession.settings()) ? activeSession : null;
         AgentClient.History historyState = service == null ? null : service.historyState();
         boolean historyLoading = historyState != null && historyState.state() == AgentClient.HistoryState.LOADING;
         boolean historyReady = historyState == null || historyState.state() == AgentClient.HistoryState.READY;
-        history.setActive(historyReady);
+        history.setActive(historyReady || historyLoading && service.conversationOwner() != null);
+        newChat.setActive(historyReady && !controls.connectionPending());
+        threadNewChat.setActive(newChat.isActive());
+        threadNewChat.setVisible(page.equals("Threads"));
         if (!historyReady) modelPicker.dismiss();
         long now = System.nanoTime();
         if (service == null || !historyReady || !service.historyFailure().isBlank()) savingUntil = 0;
@@ -565,11 +586,18 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
         AgentThread.Snapshot snapshot = session == null ? null : session.snapshot();
         AgentProfile selectedProfile = service == null ? null : service.directory().snapshot().selectedProfile();
         AgentProfile profile = snapshot == null ? selectedProfile : snapshot.profile();
+        AgentSettingsController.Replacement replacement = AgentSettingsController.replacement(service, snapshot);
+        String upgrade = directory.updateHint(profile);
+        updateAgent.setVisible(!upgrade.isEmpty());
+        if (!upgrade.isEmpty()) {
+            updateAgent.setHint(upgrade);
+            updateAgent.setActive(directory.canUpdate());
+        }
         agent.setHint(profile == null ? "Choose Agent" : "Choose Agent\n" + profile.title());
         String nextId = snapshot == null ? "" : snapshot.id();
         if (mentionAuthority != null && (!mentionAuthority.current() || service != mentionService || !nextId.equals(mentionSession))) clearMentions();
         boolean restricted = ReSyncAgentScope.restricted(focus.serverId());
-        if (!restricted) assistant.selected(nextId);
+        if (!restricted && historyReady) assistant.selected(nextId);
         composer.contextIdentity(new DraftContext(displayedOwner, nextId));
         boolean available = session == activeSession && (!restricted || session != null && service.targets().snapshot().server(focus.serverId()) != null);
         composer.setActive(historyReady && available);
@@ -591,17 +619,24 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
                 || completionControls != (session == null ? -1 : session.controls().revision())
                 || composer.queryPrefix() == '@' && completionResources != assistant.resourceReferences(fileServers, focus))) queryMentions(completionQuery);
         bindQueue(session);
-        transcript.running(snapshot != null && snapshot.turn().pending());
-        AgentThread.Transcript projection = session == null ? null : session.transcript();
-        transcriptOwner = session;
-        admittedTranscript = projection;
-        transcript.history(session, nextId, projection == null ? List.of() : projection.updates());
-        transcript.activity(snapshot != null && snapshot.turn().pending()
-                ? snapshot.turn().state() == AgentThread.TurnState.STARTING || snapshot.turn().startedAt() == 0 ? "Starting Up"
-                : snapshot.turn().state() == AgentThread.TurnState.CANCELLING ? "Stopping…"
-                : session != null && (!session.controls().permissions().isEmpty() || session.approvals().stream().anyMatch(value -> value.state().name().equals("PENDING")))
-                ? "Waiting For Approval" : "Working" : "", snapshot == null ? 0 : snapshot.turn().id(),
-                snapshot == null ? 0 : snapshot.turn().startedAt(), snapshot == null ? 0 : snapshot.turn().endedAt());
+        boolean showTranscript = page.isEmpty() && screen.isSidePanelShown(panel);
+        if (showTranscript) {
+            transcript.running(snapshot != null && snapshot.turn().pending());
+            AgentThread.Transcript projection = session == null ? null : session.transcript();
+            transcriptOwner = session;
+            admittedTranscript = projection;
+            transcript.history(session, nextId, projection);
+            transcript.activity(snapshot != null && snapshot.turn().pending()
+                    ? snapshot.turn().state() == AgentThread.TurnState.STARTING || snapshot.turn().startedAt() == 0 ? "Starting Up"
+                    : snapshot.turn().state() == AgentThread.TurnState.CANCELLING ? "Stopping…"
+                    : session != null && (!session.controls().permissions().isEmpty() || session.approvals().stream().anyMatch(value -> value.state().name().equals("PENDING")))
+                    ? "Waiting For Approval" : "Working" : "", snapshot == null ? 0 : snapshot.turn().id(),
+                    snapshot == null ? 0 : snapshot.turn().startedAt(), snapshot == null ? 0 : snapshot.turn().endedAt());
+        } else if (transcriptOwner != null && transcriptOwner != session) {
+            transcriptOwner = null;
+            admittedTranscript = null;
+            transcript.history(null, "", null);
+        }
         boolean pending = snapshot != null && snapshot.turn().pending();
         actionOwner = session;
         actionTurn = snapshot == null ? null : snapshot.turn();
@@ -613,11 +648,12 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
         }
         String shortcuts = defaultMode == AgentThread.SendMode.QUEUE ? "Enter To Queue. Ctrl + Enter To Steer. Shift + Enter For A New Line" : "Enter To Steer. Ctrl + Enter To Queue. Shift + Enter For A New Line";
         boolean confirming = submitting.contains(session);
+        boolean opening = snapshot != null && snapshot.state() == AgentThread.State.CONNECTING && session.observedContext() == null;
         String action = pending ? snapshot.turn().state() == AgentThread.TurnState.CANCELLING ? "Stopping" : snapshot.turn().cancellable() ? "Stop" : "Starting"
-                : confirming ? "Retry Original Send" : "Send";
+                : confirming ? "Retry Original Send" : opening ? "Connecting" : "Send";
         send.setHint(action + "\n" + shortcuts);
         send.setActive(available && historyReady && catalogReady && snapshot != null && (snapshot.state() == AgentThread.State.READY || snapshot.state() == AgentThread.State.CONNECTING)
-                && (pending ? snapshot.turn().cancellable() : confirming || !composer.prompt().isBlank() && !composer.busy()));
+                && (pending ? snapshot.turn().cancellable() : replacement == null && (confirming || !opening && !composer.prompt().isBlank() && !composer.busy())));
         AgentConnectionPanel.FastMode fastMode = connection.fastMode();
         fast.setVisible(fastMode != AgentConnectionPanel.FastMode.UNAVAILABLE);
         fast.setSelected(fastMode == AgentConnectionPanel.FastMode.ON);
@@ -632,19 +668,21 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
             if (historyReady && !historyFailure.isBlank()) new Notification("Conversation Save Failed", historyFailure, Notification.Type.INFO);
         }
         String connectionFailure = controls.connectionFailure(service, selectedProfile);
-        boolean connecting = controls.connectionPending() || snapshot != null && snapshot.state() == AgentThread.State.CONNECTING;
-        boolean savedRecovery = snapshot != null && session.recoveryAvailable();
+        boolean connecting = controls.connectionPending() || replacement == null && snapshot != null && snapshot.state() == AgentThread.State.CONNECTING;
+        boolean savedRecovery = replacement == null && snapshot != null && session.recoveryAvailable();
         String detail = service == null ? "The Agent Service Is Unavailable" : !catalogReady ? catalogFailure : historyState != null && !historyReady ? historyState.detail() : !historyFailure.isBlank() ? historyFailure
-                : !connectionFailure.isBlank() ? connectionFailure : snapshot != null ? snapshot.detail() : profile != null ? profile.title() : "Choose An Agent To Begin";
+                : !connectionFailure.isBlank() ? connectionFailure : replacement != null ? replacement.detail : snapshot != null ? snapshot.detail() : profile != null ? profile.title() : "Choose An Agent To Begin";
         boolean requires = !catalogReady || !historyReady || !historyFailure.isBlank() || !nextAttention.isEmpty() || connecting
-                || !connectionFailure.isBlank() || snapshot == null || snapshot.state() != AgentThread.State.READY;
+                || !connectionFailure.isBlank() || replacement != null || snapshot == null || snapshot.state() != AgentThread.State.READY;
         attention.setActive(service != null && !historyLoading && (!catalogReady ? availability.admission() == AgentServerRegistry.Admission.FAILED
                 : !connecting || savedRecovery || !nextAttention.isEmpty()));
-        attention.setText(!catalogReady ? availability.admission() == AgentServerRegistry.Admission.FAILED ? "Retry Server Catalog" : "Loading Servers"
+        String attentionAction = !catalogReady ? availability.admission() == AgentServerRegistry.Admission.FAILED ? "Retry Server Catalog" : "Loading Servers"
                 : service == null ? "Agents Unavailable" : historyLoading ? "Loading Conversations" : !historyReady ? "Retry Loading" : !historyFailure.isBlank() ? "Retry Saving"
-                : savedRecovery ? "Continue With Saved Context" : !nextAttention.isEmpty() ? "Sign In" : connecting ? "Connecting"
-                : snapshot == null && selectedProfile == null ? "Choose Agent" : snapshot != null && snapshot.state() == AgentThread.State.DISCONNECTED && connectionFailure.isBlank() ? "Reconnect" : "Retry Connection");
-        attention.setHint(detail);
+                : replacement != null && !connecting ? replacement.label : savedRecovery ? "Continue With Saved Context" : !nextAttention.isEmpty() ? "Sign In" : connecting ? "Connecting"
+                : snapshot == null && selectedProfile == null ? "Choose Agent" : snapshot != null && snapshot.state() == AgentThread.State.DISCONNECTED && connectionFailure.isBlank() ? "Reconnect" : "Retry Connection";
+        attention.setIcon(!attention.isActive() ? LOADING : Identifier.icon(replacement != null ? replacement.icon : !nextAttention.isEmpty() ? "person.png"
+                : savedRecovery ? "history.png" : snapshot == null && selectedProfile == null ? "search.png" : "reload.png"));
+        attention.setHint(detail.isBlank() || attentionAction.equals(detail) ? attentionAction : attentionAction + "\n" + detail);
         if (!nextAttention.equals(attentionStamp)) {
             attentionStamp = nextAttention;
             if (!nextAttention.isEmpty()) { panel.expand(); assistant.expanded(true); }
@@ -652,7 +690,7 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
         boolean chatting = page.isEmpty();
         if (!chatting) modelPicker.dismiss();
         boolean historyEmpty = transcript.empty();
-        transcript.setVisible(chatting && !historyEmpty);
+        transcript.setVisible(showTranscript && !historyEmpty);
         empty.setVisible(chatting && historyEmpty);
         String provider = session != null && !session.controls().identity().title().isBlank() ? session.controls().identity().title() : profile == null ? "" : profile.title();
         String providerLine = provider.isBlank() ? "" : "\n" + provider;
@@ -671,12 +709,15 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
         composer.setVisible(chatting);
         queuedRows.values().forEach(row -> { if (row.widget.isVisible() != chatting) row.widget.setVisible(chatting); });
         if (choices.isVisible() != chatting) choices.setVisible(chatting);
-        attention.setVisible(chatting && requires);
+        boolean recovering = replacement == null && session != null && controls.recovering(session) && historyReady && catalogReady && historyFailure.isBlank()
+                && connectionFailure.isBlank() && nextAttention.isBlank() && !savedRecovery;
+        attention.setVisible(chatting && requires && !recovering);
         if (navigation.isVisible() == chatting) navigation.setVisible(!chatting);
-        section.setVisible(!chatting && !page.startsWith("setup:") && !page.equals("review") && !page.equals("Threads"));
-        section.setHint("Settings\n" + page);
-        browse.setVisible(page.startsWith("setup:"));
-        refresh.setVisible(page.startsWith("setup:"));
+        boolean setup = page.startsWith("setup:") && !page.equals("setup:Integrations");
+        section.setVisible(!chatting && !setup && !page.equals("review") && !page.equals("Threads"));
+        section.setHint("Settings\n" + (page.equals("setup:Integrations") ? "Integrations" : page));
+        browse.setVisible(setup);
+        refresh.setVisible(page.equals("setup:Agents") || page.equals("setup:Navigation"));
         if (!chatting) details.tick();
         approvals.tick();
         if (approvals.revision() != approvalsRevision) {
@@ -687,6 +728,8 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
         mountWidgets();
         allocate(panel.container());
         layout();
+        if (filePopup != null && (!filePopup.isVisible() || !fileCurrent.getAsBoolean())) closeFilePopup();
+        gallery.tick();
     }
 
     private void mountWidgets() {
@@ -717,6 +760,7 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
             case "folder" -> "folder.png";
             case "player" -> "steve.png";
             case "resync" -> "ReSync.png";
+            case "server" -> "terminal.png";
             default -> "server.png";
         };
     }
@@ -730,7 +774,19 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
     }
 
     private boolean canPickModel() {
-        return !closed && assistant.showRegenButtons() && page.isEmpty() && history.isActive() && screen.isSidePanelShown(panel);
+        if (closed || !assistant.showRegenButtons() || !page.isEmpty() || !screen.isSidePanelShown(panel)) return false;
+        AgentClient owner = assistant.service();
+        return owner != null && owner.historyState().state() == AgentClient.HistoryState.READY;
+    }
+
+    private boolean activePanel() {
+        ScreenManager manager = ScreenManager.getInstance();
+        return !closed && screen.isSidePanelShown(panel) && manager.isScreenActive(screen) && manager.windowFocused();
+    }
+
+    private boolean directoryAction(AnimatedWidget row) {
+        boolean setup = page.startsWith("setup:") || page.equals("review") && popup != null && popup.isVisible();
+        return setup && activePanel() && row.isVisible() && row.isActive() && mounted.contains(row) && details.widgets().contains(row);
     }
 
     private void hidePanelMenus() {
@@ -768,13 +824,14 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
 
     private void submit(boolean alternate) {
         AgentClient service = assistant.service();
-        if (service != null && !service.targets().ready()) return;
+        if (service != null && (!service.targets().ready() || service.historyState().state() != AgentClient.HistoryState.READY)) return;
         AgentThread session = service == null ? null : service.session();
         if (session == null) { chooseAgent(); return; }
         assistant.refresh();
         if (service != assistant.service() || session != service.session() || !session.snapshot().id().equals(sessionId)
                 || !Objects.equals(displayedUser, assistant.user()) || !Objects.equals(displayedOwner, assistant.owner())
                 || !displayedDraft.equals(assistant.promptDraft(sessionId)) || composer.busy()) return;
+        if (AgentSettingsController.replacement(service, session.snapshot()) != null) return;
         if (submitting.contains(session)) { session.confirmSubmission(); return; }
         AgentPrompt value = composer.prompt();
         if (value.isBlank() || !value.equals(displayedDraft)) return;
@@ -918,6 +975,20 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
         }
     }
 
+    private void replaceChat(AgentSettingsController.Replacement replacement) {
+        if (replacement == AgentSettingsController.Replacement.NEW_CHAT) newChat();
+        else chooseAgent();
+    }
+
+    private void newChat() {
+        if (!activePanel()) return;
+        AgentClient owner = assistant.service();
+        AgentProfile selected = owner == null ? null : owner.directory().snapshot().selectedProfile();
+        if (selected == null) { chooseAgent(); return; }
+        modelPicker.dismiss();
+        profileSelected(selected, true);
+    }
+
     private void chooseAgent() {
         if (closed || !assistant.showRegenButtons()) return;
         if (assistant.service() == null) {
@@ -925,8 +996,6 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
             return;
         }
         setup("Agents");
-        directory.firstOpen();
-        directory.enter("Registry");
     }
 
     private void directoryManual() { directory.manual(); }
@@ -935,10 +1004,7 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
 
     private void setup(String id) {
         if (closed || !assistant.showRegenButtons()) return;
-        if (id.equals("Conversation")) {
-            sessionSelected();
-            return;
-        }
+        directory.cancelSelection();
         page = "setup:" + (id.equals("Registry") || id.equals("Home") ? "Agents" : id);
         popup = null;
         updateSetup();
@@ -947,15 +1013,19 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
         tick();
     }
 
-    private void profileSelected() {
-        if (closed || !assistant.showRegenButtons()) return;
+    private void profileSelected(AgentProfile profile, boolean newChat) {
+        if (!activePanel() || !assistant.showRegenButtons()) return;
+        AgentClient owner = assistant.service();
+        if (owner == null || !profile.equals(owner.directory().snapshot().selectedProfile())) return;
         conversation();
-        controls.profileSelectedFromPanel(focus.serverId());
+        controls.profileSelectedFromPanel(profile, newChat);
+        tick();
     }
 
     private void sessionSelected() {
         controls.sessionSelectedFromPanel();
         conversation();
+        tick();
     }
 
     private void updateSetup() {
@@ -968,10 +1038,11 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
         } else {
             for (AgentForm section : directory.sections().getOrDefault(id, List.of())) rows.addAll(section.getRows());
         }
-        details.bind(id.equals("Navigation") ? "Saved Agents" : id.equals("Profiles") ? "Agent Settings" : "Choose Agent", rows);
+        details.bind(id.equals("Navigation") ? "Saved Agents" : id.equals("Profiles") ? "Agent Settings" : id.equals("Integrations") ? "Integrations" : "Choose Agent", rows);
     }
 
     private void conversation() {
+        directory.cancelSelection();
         toolbar.setFocused(false);
         choices.setFocused(false);
         navigation.setFocused(false);
@@ -1004,6 +1075,11 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
         AgentThread owner = service.session();
         if (owner != null) {
             AgentThread.Snapshot captured = owner.snapshot();
+            AgentSettingsController.Replacement replacement = AgentSettingsController.replacement(service, captured);
+            if (replacement != null) {
+                if (!controls.connectionPending()) replaceChat(replacement);
+                return;
+            }
             if (owner.recoveryAvailable()) {
                 try { service.continueWithSavedContext(owner, captured.generation()); }
                 catch (RuntimeException unavailable) { new Notification.Builder().message("Conversation Not Continued").description(Objects.requireNonNullElse(unavailable.getMessage(), "Reconnect To Continue"))
@@ -1038,12 +1114,14 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
 
     private void show(String id) {
         if (closed || !assistant.showRegenButtons()) return;
+        directory.cancelSelection();
         modelPicker.dismiss();
         page = id;
         popup = null;
         bindSections(id);
         panel.expand();
         layoutStamp = "";
+        if (id.equals("Threads")) tick();
     }
 
     private void bindSections(String id) {
@@ -1079,6 +1157,7 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
             } catch (RuntimeException unavailable) { popupSession = null; return; }
         }
         if (!page.equals("review")) returnPage = page;
+        directory.cancelSelection();
         modelPicker.dismiss();
         page = "review";
         popup = value;
@@ -1257,6 +1336,10 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
         layoutStamp = "";
     }
 
+    private boolean galleryCurrent() {
+        return !closed && page.isEmpty() && screen.isSidePanelShown(panel) && Objects.equals(displayedOwner, assistant.owner());
+    }
+
     private boolean projectionCurrent() {
         if (closed) return false;
         AgentClient service = assistant.service();
@@ -1265,27 +1348,85 @@ public final class AgentSidePanel implements FileEditorScreen.Extension {
                 && transcript.matches(admittedTranscript.sessionId(), admittedTranscript.updates());
     }
 
-    private void reviewLink(String value) {
-        if (!projectionCurrent()) return;
-        AgentThread original = assistant.service().session();
-        AgentThread.Transcript originalHistory = admittedTranscript;
+    private void reviewImage(String value) { reviewLink(value, true); }
+
+    private void reviewLink(String value) { reviewLink(value, false); }
+
+    private void reviewLink(String value, boolean image) {
+        if (!projectionCurrent() || value == null || value.isBlank()) return;
+        AgentThread original = transcriptOwner;
+        AuthorityFence.VisibilityStamp access;
+        try {
+            AuthorityFence.Stamp origin = original.context().authority();
+            access = origin.fence().visibility(origin);
+        } catch (RuntimeException unavailable) { return; }
+        BooleanSupplier current = () -> !closed && access.current() && transcriptOwner == original
+                && assistant.service() != null && assistant.service().session() == original;
         URI uri;
         try { uri = URI.create(value); }
-        catch (IllegalArgumentException invalid) { return; }
-        if (!("https".equalsIgnoreCase(uri.getScheme()) || "http".equalsIgnoreCase(uri.getScheme())) || uri.getHost() == null || uri.getRawUserInfo() != null) {
-            new Notification("Link Unavailable", "Only Web Links Can Be Opened From Agent Messages", Notification.Type.INFO);
+        catch (IllegalArgumentException invalid) { uri = null; }
+        if (uri != null && ("https".equalsIgnoreCase(uri.getScheme()) || "http".equalsIgnoreCase(uri.getScheme()))
+                && uri.getHost() != null && uri.getRawUserInfo() == null) {
+            if (image || !AgentLocalFile.mime(uri.getPath()).isEmpty()) {
+                String path = uri.getPath();
+                gallery.openUrl(path.isBlank() ? uri.getHost() : path.substring(path.lastIndexOf('/') + 1), value, current);
+                return;
+            }
+            display(new AgentForm.Builder("Open External Link")
+                    .addRow("url", "", new MountableButtonWidget.Builder(value).description("This Link Was Supplied By The Agent")
+                            .addWidget(icon("external.png", "Open Link", () -> {
+                                if (current.getAsBoolean()) ScreenManager.getInstance().hostActions().openBrowser(value);
+                            })).build())
+                    .build());
             return;
         }
-        display(new AgentForm.Builder("Open External Link")
-                .addRow("url", "", new MountableButtonWidget.Builder(value).description("This Link Was Supplied By The Agent").build())
-                .addRow("open", "", button("Open Link", () -> { if (!closed && assistant.service().session() == original && original.transcriptCurrent(originalHistory)) ScreenManager.getInstance().hostActions().openBrowser(value); }))
-                .build());
+        AgentLocalFile file = AgentLocalFile.resolve(value, AgentLocalFile.workspace(original));
+        if (file == null) {
+            new Notification("Link Unavailable", "Choose A Local File Or A Web Link", Notification.Type.INFO);
+            return;
+        }
+        closeFilePopup();
+        if (image || file.image()) {
+            gallery.open(file.name(), file.mime(), file::bytes, current);
+            return;
+        }
+        String detail = file.line() > 0 ? "Line " + file.line() : "This Path Was Supplied By The Agent";
+        MountableButtonWidget path = new MountableButtonWidget.Builder(file.path()).description(detail).iconPath(file.icon()).build();
+        path.setHint(file.path());
+        fileCurrent = () -> galleryCurrent() && current.getAsBoolean();
+        filePopup = new PopupWidget.Builder("Open Local File").width(Math.min(390, screen.width - 12)).setAntiOutOfBound(true)
+                .addRow(new PopupRow.Builder("", path).minHeight(30).build())
+                .addRow(new PopupRow.Builder("", new MountableButtonWidget.Builder("Open").iconPath(file.icon())
+                        .description(file.folder() ? "Browse Folder" : "Open In Remotely")
+                        .onClick(() -> {
+                            closeFilePopup();
+                            file.open(screen, false, current);
+                        }).build()).minHeight(30).build())
+                .addRow(new PopupRow.Builder("", new MountableButtonWidget.Builder("Reveal In Explorer").iconPath("explorer.png")
+                        .description("Show The Location On This Device").onClick(() -> {
+                            closeFilePopup();
+                            file.open(screen, true, current);
+                        }).build()).minHeight(30).build())
+                .build().setOwnerScreen(screen);
+        filePopup.setCollaborationEnabled(false);
+        filePopup.setX((screen.width - filePopup.getWidth()) / 2);
+        filePopup.setY((screen.height - filePopup.getHeight()) / 2);
+        filePopup.show();
+    }
+
+    private void closeFilePopup() {
+        if (filePopup == null) return;
+        filePopup.hideImmediately();
+        filePopup = null;
+        fileCurrent = null;
     }
 
     @Override
     public void close() {
         if (closed) return;
         closed = true;
+        closeFilePopup();
+        gallery.cleanup();
         toggle.setActive(false);
         screen.header().remove(toggle);
         screen.removeSidePanel(panel);

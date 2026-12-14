@@ -3,7 +3,10 @@ package redxax.oxy.remotely.host.agents;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import restudio.rebase.agent.AgentCommandFailure;
+import restudio.rebase.agent.runtime.AgentHost;
 import restudio.rebase.agent.runtime.AgentSocketSecurity;
+import restudio.rebase.content.jvm.VerifiedTransfer;
 
 import java.io.File;
 import java.io.ByteArrayOutputStream;
@@ -25,7 +28,9 @@ import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.PosixFilePermission;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.LinkedHashSet;
 import java.util.LinkedHashMap;
@@ -35,12 +40,19 @@ import java.util.Map;
 import java.util.Set;
 import java.util.Comparator;
 import java.time.Duration;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
 
 final class DesktopAgentFiles {
     static final long MAX_FILE = 512L * 1024 * 1024;
-    private static final int RESIDENT_STAMPS = 64;
-    private static final Map<String, String> STAMPS = new LinkedHashMap<>(16, 0.75f, true);
+    private static final int MAX_DIGESTS = 32768;
+    private record Proof(String hash, Integer mode) { }
+    private static final Map<VerifiedTransfer.Stamp, Proof> DIGESTS = new LinkedHashMap<>(128, 0.75f, true);
+    private static final Map<VerifiedTransfer.Stamp, Object> READING = new HashMap<>();
     static final String INVENTORY_FILE = "payload.inventory";
     private static final long MAX_PAYLOAD = 2L * 1024 * 1024 * 1024;
     private static final int MAX_INVENTORY = 16 * 1024 * 1024;
@@ -145,44 +157,19 @@ final class DesktopAgentFiles {
 
     static String digest(String value) { return HexFormat.of().formatHex(sha().digest(value.getBytes(StandardCharsets.UTF_8))); }
 
-    static String fileDigest(Path path) throws IOException {
-        if (!Files.isRegularFile(path) || Files.size(path) > MAX_FILE) throw new IOException("Agent File Is Missing Or Exceeds Its Limit");
-        MessageDigest digest = sha();
-        try (InputStream input = Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS)) {
-            byte[] bytes = new byte[32768];
-            long size = 0;
-            int count;
-            while ((count = input.read(bytes)) != -1) {
-                if ((size += count) > MAX_FILE) throw new IOException("Agent File Exceeds Its Limit");
-                digest.update(bytes, 0, count);
-            }
-        }
-        return HexFormat.of().formatHex(digest.digest());
-    }
+    static String fileDigest(Path path) throws IOException { return fileDigest(path, () -> false); }
 
     static String fileDigest(Path path, BooleanSupplier cancelled) throws IOException {
-        return payloadHash(path, MAX_FILE, new long[]{0}, cancelled, System.nanoTime() + Duration.ofMinutes(3).toNanos());
+        return payloadHash(path, MAX_FILE, new AtomicLong(), cancelled, System.nanoTime() + Duration.ofMinutes(3).toNanos(), new byte[65536]);
     }
 
     static String stamp(Path path) throws IOException {
         Path target = path.toRealPath();
         BasicFileAttributes before = Files.readAttributes(target, BasicFileAttributes.class);
         String identity = target + "\n" + before.size() + "\n" + before.lastModifiedTime() + "\n" + before.fileKey();
-        synchronized (STAMPS) {
-            String resident = STAMPS.get(identity);
-            if (resident != null) return resident;
-        }
-        String digest = fileDigest(target);
-        BasicFileAttributes after = Files.readAttributes(target, BasicFileAttributes.class);
-        if (before.size() != after.size() || !before.lastModifiedTime().equals(after.lastModifiedTime()) || !String.valueOf(before.fileKey()).equals(String.valueOf(after.fileKey()))) {
-            throw new IOException("Agent File Changed During Discovery");
-        }
-        String stamp = digest(identity + "\n" + digest);
-        synchronized (STAMPS) {
-            STAMPS.put(identity, stamp);
-            if (STAMPS.size() > RESIDENT_STAMPS) STAMPS.remove(STAMPS.keySet().iterator().next());
-        }
-        return stamp;
+        String hash = fileDigest(target);
+        sameFile(before, Files.readAttributes(target, BasicFileAttributes.class));
+        return digest(identity + "\n" + hash);
     }
 
     private static MessageDigest sha() {
@@ -268,6 +255,16 @@ final class DesktopAgentFiles {
         return List.copyOf(result);
     }
 
+    static boolean launcherAvailable(List<String> argv) {
+        if (argv.isEmpty()) return false;
+        Path executable = Path.of(argv.getFirst());
+        if (!executable.isAbsolute() || !Files.isRegularFile(executable) || !Files.isExecutable(executable)) return false;
+        try {
+            AgentHost.Command.requireEntryPoint(argv);
+            return true;
+        } catch (AgentCommandFailure missing) { return false; }
+    }
+
     static String commandStamp(List<String> argv) throws IOException {
         List<String> facts = new ArrayList<>(argv);
         facts.add(stamp(Path.of(argv.getFirst())));
@@ -299,9 +296,10 @@ final class DesktopAgentFiles {
         if (!Files.isDirectory(root, LinkOption.NOFOLLOW_LINKS) || Files.isSymbolicLink(root)) throw new IOException("Managed Agent Installation Directory Is Missing");
         privateDirectory(root);
         if (runtimes.size() > 8) throw new IOException("Managed Agent Runtime Count Exceeds Its Limit");
-        long[] total = {0};
+        AtomicLong total = new AtomicLong();
         long[] names = {0};
         long[] metadata = {8};
+        byte[] buffer = new byte[65536];
         List<Payload> entries = new ArrayList<>();
         Set<Path> runtimeTargets = new LinkedHashSet<>();
         for (Path runtime : runtimes) {
@@ -309,7 +307,42 @@ final class DesktopAgentFiles {
             if (!runtime.isAbsolute()) throw new IOException("Managed Runtime Path Must Be Absolute");
             runtimeTargets.add(runtime.toRealPath());
         }
-        Files.walkFileTree(root, Set.of(), 32, new SimpleFileVisitor<>() {
+        class Scan extends SimpleFileVisitor<Path> implements AutoCloseable {
+            private final ExecutorService workers = windows() ? Executors.newFixedThreadPool(8, Thread.ofPlatform().daemon().name("agent-files-", 0).factory()) : null;
+            private final ThreadLocal<byte[]> buffers = ThreadLocal.withInitial(() -> new byte[65536]);
+            private final ArrayDeque<Future<Payload>> pending = new ArrayDeque<>();
+
+            private Payload read(Path file, String name, BasicFileAttributes attributes, byte[] bytes) throws IOException {
+                Proof proof = payload(file, MAX_FILE, total, cancelled, deadline, bytes, true);
+                sameFile(attributes, Files.readAttributes(file, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS));
+                return new Payload(name, "file", attributes.size(), proof.hash(), "", "", proof.mode());
+            }
+
+            private void file(Path file, String name, BasicFileAttributes attributes) throws IOException {
+                if (workers == null) add(read(file, name, attributes, buffer));
+                else {
+                    if (pending.size() >= 32) awaitFile();
+                    pending.addLast(workers.submit(() -> read(file, name, attributes, buffers.get())));
+                }
+            }
+
+            private void awaitFile() throws IOException {
+                try { add(pending.removeFirst().get()); }
+                catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException("Managed Agent Verification Was Cancelled", interrupted);
+                } catch (ExecutionException failed) {
+                    if (failed.getCause() instanceof IOException failure) throw failure;
+                    throw new IOException("Managed Agent Verification Failed", failed.getCause());
+                }
+            }
+
+            @Override public void close() {
+                if (workers == null) return;
+                workers.shutdownNow();
+                workers.close();
+            }
+
             private String name(Path path) throws IOException {
                 String name = root.relativize(path).toString().replace(File.separatorChar, '/');
                 if (name.isEmpty()) return name;
@@ -345,10 +378,7 @@ final class DesktopAgentFiles {
                 }
                 name = name(file);
                 if (attributes.isRegularFile()) {
-                    String hash = payloadHash(file, MAX_FILE, total, cancelled, deadline);
-                    BasicFileAttributes after = Files.readAttributes(file, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
-                    sameFile(attributes, after);
-                    add(new Payload(name, "file", attributes.size(), hash, "", "", mode(file)));
+                    file(file, name, attributes);
                 } else if (attributes.isSymbolicLink()) {
                     Path link = Files.readSymbolicLink(file);
                     Path target = file.toRealPath();
@@ -363,13 +393,17 @@ final class DesktopAgentFiles {
                 } else throw new IOException("Managed Agent Payload Contains Unsupported Files Or Exceeds Its Depth Limit");
                 return FileVisitResult.CONTINUE;
             }
-        });
+        }
+        try (Scan scan = new Scan()) {
+            Files.walkFileTree(root, Set.of(), 32, scan);
+            while (!scan.pending.isEmpty()) scan.awaitFile();
+        }
         int index = 0;
         for (Path runtime : runtimes) {
             if (entries.size() >= 30000) throw new IOException("Managed Agent Payload Entry Count Exceeds Its Limit");
             checkInventory(cancelled, deadline);
             Path target = runtime.toRealPath();
-            String hash = payloadHash(target, MAX_FILE, total, cancelled, deadline);
+            String hash = payloadHash(target, MAX_FILE, total, cancelled, deadline, buffer);
             Payload entry = new Payload(Integer.toString(index++), "runtime", Files.size(target), hash, runtime.toString(), target.toString(), mode(target));
             if ((metadata[0] += inventoryEntrySize(entry)) > MAX_INVENTORY) throw new IOException("Managed Agent Inventory Exceeds Its Byte Limit");
             entries.add(entry);
@@ -403,37 +437,89 @@ final class DesktopAgentFiles {
         return List.copyOf(result);
     }
 
-    static void verifyInventory(Path root, JsonObject receipt, String expected, BooleanSupplier cancelled) throws IOException {
+    static void verifyRecord(Path root, JsonObject receipt, String expected, BooleanSupplier cancelled) throws IOException {
         if (!receipt.has("schema") || receipt.get("schema").getAsInt() != 2 || !expected.matches("[0-9a-f]{64}")) {
             throw new IOException("This Managed Agent Needs A New Reviewed Installation With A Payload Inventory");
         }
         long deadline = System.nanoTime() + Duration.ofMinutes(3).toNanos();
-        String stored = payloadHash(root.resolve(INVENTORY_FILE), MAX_INVENTORY, new long[]{0}, cancelled, deadline);
-        if (!expected.equals(stored) || !expected.equals(receipt.get("payloadHash").getAsString()) || !expected.equals(inventory(root, runtimePaths(receipt), cancelled).digest())) {
+        String stored = payloadHash(root.resolve(INVENTORY_FILE), MAX_INVENTORY, new AtomicLong(), cancelled, deadline, new byte[65536]);
+        if (!expected.equals(stored) || !expected.equals(receipt.get("payloadHash").getAsString())) {
+            throw new IOException("Managed Agent Inventory Changed. Refresh And Review Its Distribution Again");
+        }
+    }
+
+    static void verifyInventory(Path root, JsonObject receipt, String expected, BooleanSupplier cancelled) throws IOException {
+        verifyRecord(root, receipt, expected, cancelled);
+        if (!expected.equals(inventory(root, runtimePaths(receipt), cancelled).digest())) {
             throw new IOException("Managed Agent Payload Changed. Refresh And Review Its Distribution Again");
         }
     }
 
-    private static String payloadHash(Path path, long maximum, long[] total, BooleanSupplier cancelled, long deadline) throws IOException {
-        BasicFileAttributes before = Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
-        if (!before.isRegularFile() || before.size() > maximum) throw new IOException("Managed Agent File Is Missing Or Exceeds Its Limit");
+    private static VerifiedTransfer.Stamp witness(Path path) throws IOException {
+        try { return VerifiedTransfer.witness(path); }
+        catch (IOException | UnsupportedOperationException unavailable) {
+            BasicFileAttributes attrs = Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+            if (!attrs.isRegularFile() || attrs.isSymbolicLink()) throw new IOException("Managed Agent File Is Unavailable", unavailable);
+            return new VerifiedTransfer.Stamp(String.valueOf(attrs.fileKey()), attrs.size(), attrs.lastModifiedTime(), attrs.creationTime(), null);
+        }
+    }
+
+    private static String payloadHash(Path path, long maximum, AtomicLong total, BooleanSupplier cancelled, long deadline, byte[] buffer) throws IOException {
+        return payload(path, maximum, total, cancelled, deadline, buffer, false).hash();
+    }
+
+    private static Proof payload(Path path, long maximum, AtomicLong total, BooleanSupplier cancelled, long deadline, byte[] buffer, boolean includeMode) throws IOException {
+        checkInventory(cancelled, deadline);
+        VerifiedTransfer.Stamp before = witness(path);
+        if (before.length() < 0 || before.length() > maximum || total.addAndGet(before.length()) > MAX_PAYLOAD) {
+            throw new IOException("Managed Agent Payload Exceeds Its Byte Limit");
+        }
+        if (before.changed() == null || before.identity().isBlank()) return readProof(path, before, cancelled, deadline, buffer, includeMode, null);
+        Object gate;
+        synchronized (DIGESTS) {
+            Proof cached = DIGESTS.get(before);
+            if (cached != null && (!includeMode || cached.mode() != null)) return cached;
+            gate = READING.computeIfAbsent(before, ignored -> new Object());
+        }
+        synchronized (gate) {
+            try {
+                checkInventory(cancelled, deadline);
+                Proof cached;
+                synchronized (DIGESTS) { cached = DIGESTS.get(before); }
+                Proof proof = readProof(path, before, cancelled, deadline, buffer, includeMode, cached);
+                synchronized (DIGESTS) {
+                    if (proof.mode() != null || !DIGESTS.containsKey(before)) DIGESTS.put(before, proof);
+                    if (DIGESTS.size() > MAX_DIGESTS) DIGESTS.remove(DIGESTS.keySet().iterator().next());
+                }
+                return proof;
+            } finally {
+                synchronized (DIGESTS) { READING.remove(before, gate); }
+            }
+        }
+    }
+
+    private static Proof readProof(Path path, VerifiedTransfer.Stamp before, BooleanSupplier cancelled, long deadline,
+                                   byte[] buffer, boolean includeMode, Proof cached) throws IOException {
+        String hash = cached != null ? cached.hash() : readHash(path, before.length(), cancelled, deadline, buffer);
+        Integer mode = cached == null ? null : cached.mode();
+        if (includeMode && mode == null) mode = mode(path);
+        if (!before.equals(witness(path))) throw new IOException("Managed Agent File Changed While It Was Read");
+        return new Proof(hash, mode);
+    }
+
+    private static String readHash(Path path, long expected, BooleanSupplier cancelled, long deadline, byte[] buffer) throws IOException {
         MessageDigest digest = sha();
         long size = 0;
-        try (var channel = Files.newByteChannel(path, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS);
-             InputStream input = Channels.newInputStream(channel)) {
-            byte[] buffer = new byte[32768];
-            int count;
+        try (InputStream input = Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS)) {
             while (true) {
                 checkInventory(cancelled, deadline);
-                count = input.read(buffer);
+                int count = input.read(buffer);
                 if (count == -1) break;
-                if (count == 0) throw new IOException("Managed Agent Payload Read Made No Progress");
-                if ((size += count) > maximum || (total[0] += count) > MAX_PAYLOAD) throw new IOException("Managed Agent Payload Exceeds Its Byte Limit");
+                if (count == 0 || (size += count) > expected) throw new IOException("Managed Agent File Changed While It Was Read");
                 digest.update(buffer, 0, count);
             }
         }
-        sameFile(before, Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS));
-        if (size != before.size()) throw new IOException("Managed Agent File Changed While It Was Read");
+        if (size != expected) throw new IOException("Managed Agent File Changed While It Was Read");
         return HexFormat.of().formatHex(digest.digest());
     }
 
@@ -445,10 +531,14 @@ final class DesktopAgentFiles {
     }
 
     private static int mode(Path path) throws IOException {
-        if (!path.getFileSystem().supportedFileAttributeViews().contains("posix") || !Files.getFileStore(path).supportsFileAttributeView("posix")) return Files.isExecutable(path) ? 1 : 0;
-        int value = 0;
-        for (PosixFilePermission permission : Files.getPosixFilePermissions(path, LinkOption.NOFOLLOW_LINKS)) value |= 1 << permission.ordinal();
-        return value;
+        if (path.getFileSystem().supportedFileAttributeViews().contains("posix")) {
+            try {
+                int value = 0;
+                for (PosixFilePermission permission : Files.getPosixFilePermissions(path, LinkOption.NOFOLLOW_LINKS)) value |= 1 << permission.ordinal();
+                return value;
+            } catch (UnsupportedOperationException ignored) { }
+        }
+        return Files.isExecutable(path) ? 1 : 0;
     }
 
     private static byte[] encodeInventory(List<Payload> entries) throws IOException {

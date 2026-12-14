@@ -2,6 +2,7 @@ package redxax.oxy.remotely.data.flow;
 
 import restudio.rebase.resync.ReSyncDecodedFrame;
 import restudio.rebase.resync.ReSyncFrameCodec;
+import restudio.rebase.resync.RetraceClient;
 
 import java.time.Duration;
 import restudio.rescreen.platform.Async;
@@ -80,6 +81,7 @@ import restudio.rescreen.logging.ReLogger;
 import restudio.rescreen.config.Config;
 import restudio.rescreen.platform.Clock;
 import restudio.rescreen.platform.TaskScheduler;
+import restudio.rescreen.render.FrameSchedule;
 import restudio.rescreen.ui.core.ScreenManager;
 import restudio.rescreen.util.JsonTreeParser;
 import restudio.rescreen.ui.core.Screen;
@@ -159,6 +161,7 @@ import restudio.resync.flow.storage.CoreGraphAssetCodec;
 import restudio.resync.flow.type.TypedValue;
 import restudio.resync.protocol.PlayerControl;
 import restudio.resync.protocol.PlayerSceneView;
+import restudio.resync.protocol.Retrace;
 import restudio.resync.protocol.ReSyncProtocolContract.FlowContract;
 import restudio.resync.resource.ReSyncResourceKey;
 
@@ -191,7 +194,7 @@ import java.util.function.Consumer;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
-public class ReSyncFlowClient {
+public class ReSyncFlowClient implements RetraceClient {
     public static volatile boolean TEMP_LIFECYCLE_DEBUG = false;
 
     public static void traceLifecycle(String serverId, String stage, Object... fields) {
@@ -632,7 +635,7 @@ public class ReSyncFlowClient {
     private final Map<String, Async<JsonObject>> pendingPlayerControlRequests = BrowserSafeState.map();
     private volatile PlayerControlSnapshot playerControlCapabilities;
     private record PlayerControlSnapshot(ConnectionSource source, JsonObject document, boolean operationsKnown,
-                                         Set<String> operations) {
+                                         Set<String> operations, Set<Retrace.Action> retrace) {
         private static PlayerControlSnapshot read(ConnectionSource source, JsonObject document) {
             boolean known = document.has("operations") && document.get("operations").isJsonArray();
             Set<String> operations = new HashSet<>();
@@ -643,7 +646,16 @@ public class ReSyncFlowClient {
                     }
                 }
             }
-            return new PlayerControlSnapshot(source, document, known, Set.copyOf(operations));
+            Set<Retrace.Action> actions = new HashSet<>();
+            if (FlowJson.integer(document, "retraceVersion", 0) == Retrace.VERSION && document.get("retraceActions") instanceof JsonArray advertised) {
+                for (JsonElement element : advertised) {
+                    if (!element.isJsonPrimitive() || !element.getAsJsonPrimitive().isString()) continue;
+                    try {
+                        actions.add(Retrace.Action.valueOf(element.getAsString()));
+                    } catch (IllegalArgumentException ignored) {}
+                }
+            }
+            return new PlayerControlSnapshot(source, document, known, Set.copyOf(operations), Set.copyOf(actions));
         }
     }
     private volatile PlayerStreamState playerStream = new PlayerStreamState(-1, PlayerStreamStatus.EMPTY);
@@ -693,7 +705,9 @@ public class ReSyncFlowClient {
         private PlayerLiveApplication(String streamId) { this.streamId = streamId; }
     }
     private final Map<UUID, List<AutoCloseable>> watchedPlayers = BrowserSafeState.map();
-    private final Map<String, PlayerSceneUpdate.Stream> playerScenes = BrowserSafeState.map();
+    private record SceneView(PlayerSceneUpdate.Stream decoder, PlayerSceneUpdate.Layers layers) {}
+    private final Map<String, SceneView> playerScenes = BrowserSafeState.map();
+    private final List<Consumer<JsonArray>> blockListeners = BrowserSafeState.list();
     private final Map<UUID, List<Consumer<PlayerVisualEvent>>> playerVisualListeners = BrowserSafeState.map();
     private final Map<String, HistoryWatch> playerHistoryWatches = BrowserSafeState.map();
     private record HistoryWatch(String id, UUID player, Set<String> categories, Consumer<PlayerTrackingUpdate> listener) {}
@@ -11713,16 +11727,24 @@ public class ReSyncFlowClient {
             int generation = source == null ? currentConnectionGeneration() : source.generation();
             PlayerVisualEvent event;
             if ("player_scene".equals(type)) {
-                PlayerSceneUpdate.Stream stream = playerScenes.get(FlowJson.string(envelope, "v", ""));
+                SceneView stream = playerScenes.get(FlowJson.string(envelope, "v", ""));
                 if (stream == null) return;
                 try {
-                    event = stream.read(envelope, generation, serverTick, received);
+                    event = stream.decoder().read(envelope, generation, serverTick, received);
                 } catch (RuntimeException invalid) {
                     rejectPlayerStreamDelivery(generation);
                     return;
                 }
                 if (event == null) return;
             } else event = PlayerVisualEvent.read(envelope, received, serverTick, generation, sampledNanos);
+            if (envelope.get("mapBlocks") instanceof JsonArray blocks && blocks.size() > 0 && blocks.size() <= 32) {
+                List<Consumer<JsonArray>> targets;
+                synchronized (this) { targets = List.copyOf(blockListeners); }
+                callbacks.add(() -> {
+                    if (generation >= 0 && !isPlayerStreamCurrent(generation)) return;
+                    for (var target : targets) target.accept(blocks);
+                });
+            }
             List<Consumer<PlayerVisualEvent>> recipients;
             synchronized (this) {
                 List<Consumer<PlayerVisualEvent>> listeners = playerVisualListeners.get(event.playerId());
@@ -11744,6 +11766,7 @@ public class ReSyncFlowClient {
                         || !source.accepts(activeTransportGeneration)) return;
                     playerControlCapabilities = capabilities;
                 }
+                FrameSchedule.request();
                 touchPlayerStream(serverTick, -1, null);
                 startPlayerClock(source);
                 if (!supported && supportsPlayerVisuals()) {
@@ -11802,7 +11825,7 @@ public class ReSyncFlowClient {
             });
             return;
         }
-        if ("player_control_response".equals(type) || "player_recording".equals(type)) {
+        if ("player_control_response".equals(type) || "player_recording".equals(type) || "retrace".equals(type)) {
             String requestId = envelope.has("requestId") ? envelope.get("requestId").getAsString() : "";
             Async<JsonObject> pending = pendingPlayerControlRequests.get(requestId);
             if (pending != null) {
@@ -18915,15 +18938,28 @@ public class ReSyncFlowClient {
 
     public boolean supportsPlayerVisuals() { return FlowJson.bool(getPlayerControlCapabilities(), "playerVisuals", false); }
 
+    private static long sceneIds;
+    private final MapSceneFeed mapScenes = new MapSceneFeed(this);
+
+    public static synchronized String nextSceneId() { return Long.toString(++sceneIds, 36); }
+    public MapSceneFeed mapScenes() { return mapScenes; }
+    int sceneGeneration() { return subscriptions.generation(); }
+    public boolean supportsSceneLayers() { return FlowJson.integer(getPlayerControlCapabilities(), "playerSceneLayers", 0) >= 1; }
+
     public boolean previewScene(UUID playerId, String viewId, float yaw, float pitch, float distance, float aspect, float fov, boolean enabled) {
+        return previewScene(playerId, viewId, yaw, pitch, distance, aspect, fov, enabled, PlayerSceneUpdate.Layers.PREVIEW);
+    }
+
+    public boolean previewScene(UUID playerId, String viewId, float yaw, float pitch, float distance, float aspect, float fov, boolean enabled, PlayerSceneUpdate.Layers layers) {
+        if (enabled && layers.mapView() && !supportsSceneLayers()) return false;
         int generation = subscriptions.generation();
         if (!enabled) playerScenes.remove(viewId);
         if (generation < 0 || shutdownRequested || FlowJson.integer(getPlayerControlCapabilities(), "playerSceneVersion", 0) != PlayerSceneView.VERSION) return false;
         if (enabled && (!Float.isFinite(yaw) || !Float.isFinite(pitch) || !Float.isFinite(distance) || !Float.isFinite(aspect) || !Float.isFinite(fov))) return false;
-        PlayerSceneUpdate.Stream stream = playerScenes.get(viewId);
-        boolean fresh = enabled && (stream == null || !stream.current(playerId, generation));
+        SceneView stream = playerScenes.get(viewId);
+        boolean fresh = enabled && (stream == null || !stream.decoder().current(playerId, generation));
         if (fresh) {
-            stream = new PlayerSceneUpdate.Stream(playerId, viewId, generation);
+            stream = new SceneView(new PlayerSceneUpdate.Stream(playerId, viewId, generation), layers);
             playerScenes.put(viewId, stream);
         }
         JsonObject request = new JsonObject();
@@ -18935,7 +18971,7 @@ public class ReSyncFlowClient {
             request.addProperty("aspect", aspect);
             if (distance == 0 && fov != PlayerSceneView.EYE_FOV) request.addProperty("fov", fov);
         }
-        if (enabled && !fresh) request.addProperty("action", "camera");
+        if (enabled && !fresh && !layers.mapView() && layers.equals(stream.layers())) request.addProperty("action", "camera");
         else {
             request.addProperty("action", "previewScene");
             if (enabled) {
@@ -18944,6 +18980,13 @@ public class ReSyncFlowClient {
                 request.addProperty("waterFaces", true);
                 request.addProperty("actorLimit", PlayerSceneView.MAX_ACTORS);
                 request.addProperty("objects", true);
+                if (supportsSceneLayers()) {
+                    request.addProperty("mapView", layers.mapView());
+                    if (layers.mapView()) request.addProperty("entityTicks", layers.entityTicks());
+                    request.addProperty("entities", layers.entities());
+                    request.addProperty("particles", layers.particles());
+                    request.addProperty("sounds", layers.sounds());
+                }
                 request.addProperty("displays", true);
             }
             request.addProperty("playerId", playerId.toString());
@@ -18952,6 +18995,7 @@ public class ReSyncFlowClient {
         boolean sent = sendScopedControlData(numericChannel("player_tracking", PLAYER_TRACKING_CHANNEL_ID),
                 JsonTreeParser.write(request).getBytes(StandardCharsets.UTF_8), generation);
         if (!sent && fresh) playerScenes.remove(viewId, stream);
+        if (enabled && sent && !fresh && !layers.equals(stream.layers())) playerScenes.replace(viewId, stream, new SceneView(stream.decoder(), layers));
         return sent;
     }
 
@@ -18999,6 +19043,13 @@ public class ReSyncFlowClient {
         int generation = subscriptions.generation();
         if (generation >= 0) sendScopedControlData(numericChannel("player_tracking", PLAYER_TRACKING_CHANNEL_ID),
                 JsonTreeParser.write(request).getBytes(StandardCharsets.UTF_8), generation);
+    }
+
+    synchronized AutoCloseable watchMapBlocks(Consumer<JsonArray> listener) {
+        blockListeners.add(listener);
+        return () -> {
+            synchronized (this) { blockListeners.remove(listener); }
+        };
     }
 
     public synchronized AutoCloseable watchPlayerVisuals(UUID playerId, Consumer<PlayerVisualEvent> listener) {
@@ -19064,10 +19115,15 @@ public class ReSyncFlowClient {
         }, () -> sendPlayerTrackingAction("unwatch", playerId));
     }
 
-    public AutoCloseable watchMap() {
-        if (shutdownRequested) return () -> {};
+    public AutoCloseable watchMap() { return mapScenes.movement(1); }
+
+    AutoCloseable watchMovement() {
         return watchPlayerResource(ReSyncSubscriptions.Resource.MAP_LOCATIONS, "", () -> sendPlayerTrackingAction("watchMap", null),
-            () -> sendPlayerTrackingAction("unwatchMap", null));
+                () -> sendPlayerTrackingAction("unwatchMap", null));
+    }
+
+    void updateMovement() {
+        subscriptions.refresh(new ReSyncSubscriptions.Key(ReSyncSubscriptions.Resource.MAP_LOCATIONS, ""));
     }
 
     public AutoCloseable watchServerSettings() {
@@ -19142,7 +19198,47 @@ public class ReSyncFlowClient {
                 JsonTreeParser.write(request).getBytes(StandardCharsets.UTF_8), generation);
     }
 
+    @Override public Set<Retrace.Action> retraceActions() {
+        PlayerControlSnapshot snapshot = playerControlCapabilities;
+        return snapshot != null && isPlayerTrackingConnected() && snapshot.source() == connectionSource(currentConnectionGeneration())
+            ? snapshot.retrace() : Set.of();
+    }
+
+    @Override public Async<Retrace.Reply> retrace(Retrace.Request request) {
+        PlayerControlSnapshot snapshot = playerControlCapabilities;
+        if (snapshot == null || !snapshot.retrace().contains(request.action()) || !isPlayerTrackingConnected()
+                || snapshot.source() != connectionSource(currentConnectionGeneration())) {
+            return Async.completed(Retrace.refuse(request, Retrace.Status.UNSUPPORTED, "History Is Unavailable"));
+        }
+        String id = request.params() instanceof Retrace.Repair repair && request.action() != Retrace.Action.RECEIPT
+            ? repair.mutationId().toString() : UUID.randomUUID().toString();
+        return Async.supplyAsync(() -> {
+            JsonObject envelope = new JsonObject();
+            envelope.addProperty("type", "retrace");
+            envelope.addProperty("requestId", id);
+            envelope.addProperty("action", request.action().name());
+            envelope.addProperty("data", Retrace.encode(request));
+            return envelope;
+        }).thenCompose(envelope -> requestPlayerControl(envelope, snapshot,
+            request.action() == Retrace.Action.RESTORE && request.params() instanceof Retrace.Bundle part && part.last() ? 150 : 5)).thenApplyAsync(reply -> {
+            if (!"retrace".equals(FlowJson.string(reply, "type", "")) || !id.equals(FlowJson.string(reply, "requestId", ""))
+                    || !request.action().name().equals(FlowJson.string(reply, "action", ""))) {
+                throw new IllegalArgumentException("Invalid History Reply");
+            }
+            if (!FlowJson.bool(reply, "success", false)) throw new IllegalStateException(FlowJson.string(reply, "error", "History Request Failed"));
+            Retrace.Reply page = Retrace.decodeReply(FlowJson.string(reply, "data", "")).checked(request);
+            if (snapshot.source() != connectionSource(currentConnectionGeneration()) || !retraceActions().contains(request.action())) {
+                return Retrace.refuse(request, Retrace.Status.STALE, "History Access Changed");
+            }
+            return page;
+        });
+    }
+
     public Async<JsonObject> requestPlayerControl(JsonObject request) {
+        return requestPlayerControl(request, null, 5);
+    }
+
+    private Async<JsonObject> requestPlayerControl(JsonObject request, PlayerControlSnapshot scope, int timeout) {
         String requestId = FlowJson.string(request, "requestId", "");
         if (requestId.isBlank()) return Async.failed(new IllegalArgumentException("Missing Player Request ID"));
         String action = FlowJson.string(request, "action", "");
@@ -19156,6 +19252,9 @@ public class ReSyncFlowClient {
                     shutdownRequested ? "ReSync client is shut down" : "ReSync Unavailable"));
             }
             generation = activeTransportGeneration;
+            if (scope != null && (scope != playerControlCapabilities || scope.source() != connectionSource(generation))) {
+                return Async.failed(new IllegalStateException("History Access Changed"));
+            }
             synchronized (pendingPlayerControlRequests) {
                 if (pendingPlayerControlRequests.putIfAbsent(requestId, result) != null)
                     return Async.failed(new IllegalArgumentException("Duplicate Player Request ID"));
@@ -19178,14 +19277,14 @@ public class ReSyncFlowClient {
         try {
             heartbeatScheduler.schedule(() -> {
                 Async<JsonObject> pending = pendingPlayerControlRequests.get(requestId);
-                if (pending != null) {
+                if (pending == result) {
                     submitConnectionCallback(null,
                         () -> settlePlayerControlRequest(requestId, pending, null,
                             new IllegalStateException("ReSync Player Request Timed Out")), true, true,
                         () -> settlePlayerControlRequest(requestId, pending, null,
                             new IllegalStateException("The ReSync player request could not be settled.")));
                 }
-            }, Duration.ofSeconds(5));
+            }, Duration.ofSeconds(timeout));
             byte[] bytes = gson.toJson(request).getBytes(StandardCharsets.UTF_8);
             boolean admitted;
             synchronized (outboundLock) {
@@ -19253,6 +19352,7 @@ public class ReSyncFlowClient {
         }
         JsonObject request = new JsonObject();
         request.addProperty("action", action);
+        if ("watchMap".equals(action)) request.addProperty("movementTicks", mapScenes.movementTicks());
         if (playerId != null) request.addProperty("playerId", playerId.toString());
         byte[] jsonBytes = JsonTreeParser.write(request).getBytes(StandardCharsets.UTF_8);
         int generation = subscriptions.generation();
@@ -24184,6 +24284,7 @@ public class ReSyncFlowClient {
         failure = runShutdownStep(failure, activeCoreListCorrelations::clear);
         failure = runShutdownStep(failure, subscriptions::close);
         failure = runShutdownStep(failure, watchedPlayers::clear);
+        failure = runShutdownStep(failure, blockListeners::clear);
         failure = runShutdownStep(failure, playerVisualListeners::clear);
         failure = runShutdownStep(failure, playerScenes::clear);
         failure = runShutdownStep(failure, playerHistoryWatches::clear);

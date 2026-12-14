@@ -31,6 +31,7 @@ final class PlayerReplayControls {
     private String total;
     private double shownRate;
     private int mode = -1;
+    private boolean uncertainTerrain;
 
     PlayerReplayControls(Supplier<PlayerReplay> source, Runnable back) {
         this.source = source;
@@ -144,8 +145,13 @@ final class PlayerReplayControls {
         if (recording != replay.current()) {
             reset();
             recording = replay.current();
-            list.setHint(recording.bytes() < 0 ? "Recordings (Esc)" : "Recordings (Esc) · " + recording.size());
+            uncertainTerrain = !replay.uncertainTerrain();
             total = duration(recording.durationTicks());
+        }
+        if (uncertainTerrain != replay.uncertainTerrain()) {
+            uncertainTerrain = replay.uncertainTerrain();
+            list.setHint("Recordings (Esc)" + (recording.bytes() < 0 ? "" : " · " + recording.size())
+                    + (uncertainTerrain ? "\nLegacy Recording · Exact Terrain Visibility Unavailable" : ""));
         }
         layout(x, y, width);
         int last = recording.durationTicks() - 1;

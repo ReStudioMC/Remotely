@@ -1,7 +1,7 @@
 package redxax.oxy.remotely.ui.widgets.management;
 
 final class PlayerMotionClock {
-    private static final long TICK = PlayerPreviewScene.CONTROL_TICK;
+    private static final long TICK = SceneActors.CONTROL_TICK;
     private static final long MAX_DRIFT = 1_500_000L;
     private long anchor = -1;
     private long time;

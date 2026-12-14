@@ -7,14 +7,12 @@ import redxax.oxy.remotely.util.BrowserSafeState;
 import redxax.oxy.remotely.util.TaskSchedulers;
 
 import redxax.oxy.remotely.RemotelyClient;
-import redxax.oxy.remotely.DesktopRemotelyPaths;
 import redxax.oxy.remotely.data.player.model.PlayerHead;
 import redxax.oxy.remotely.data.player.model.UnifiedPlayer;
 import redxax.oxy.remotely.host.DesktopServerHost;
 import redxax.oxy.remotely.network.DesktopNetworkManager;
 import redxax.oxy.remotely.network.DesktopNetworkAccess;
 import redxax.oxy.remotely.ui.server.ServerIconManager;
-import redxax.oxy.remotely.ui.server.DesktopServerIconProvider;
 import redxax.oxy.remotely.ui.widgets.management.PlayerManagerController;
 import redxax.oxy.remotely.ui.widgets.ServerPlayerEvents.Event;
 import restudio.rebase.Rebase;
@@ -73,6 +71,7 @@ public final class ServerPulseTitleExtension extends ExpandableWindowTitleWidget
         }
     }
 
+    private static final long INITIAL_REFRESH_DELAY_MS = 4_000L;
     private static final long REFRESH_INTERVAL_MS = 5_000L;
     private static final long DISCOVERY_INTERVAL_MS = 30_000L;
     private static final long EVENT_DURATION_MS = 4_200L;
@@ -83,8 +82,10 @@ public final class ServerPulseTitleExtension extends ExpandableWindowTitleWidget
     private static final int EVENT_HORIZONTAL_PADDING = 5;
     private final RemotelyClient client;
     private final DesktopServerHost serverHost;
+    private final boolean deferInitialRefresh;
+    private boolean initialRefreshScheduled;
     private final BrowserSafeState.BooleanValue refreshing = new BrowserSafeState.BooleanValue();
-    private final ServerIconManager iconManager = new ServerIconManager(new DesktopServerIconProvider(DesktopRemotelyPaths.appDir()));
+    private final ServerIconManager iconManager;
     private final Map<UUID, PlayerHead> playerFaces = new HashMap<>();
     private final Map<String, PlayerSubscription> subscriptions = new HashMap<>();
     private final ServerPlayerEvents playerEvents = new ServerPlayerEvents(this::playerScope, this::usesNetworkPlayerEvents, this::updateSnapshotPlayers, event -> invalidatePaint());
@@ -107,9 +108,15 @@ public final class ServerPulseTitleExtension extends ExpandableWindowTitleWidget
     private float expandedContentOpacity = 1f;
 
     public ServerPulseTitleExtension(RemotelyClient client, DesktopServerHost serverHost, DesktopNetworkManager networkManager) {
+        this(client, serverHost, networkManager, false);
+    }
+
+    public ServerPulseTitleExtension(RemotelyClient client, DesktopServerHost serverHost, DesktopNetworkManager networkManager, boolean deferInitialRefresh) {
         super(WindowTitleBarRenderer.BUTTON_WIDTH, WindowTitleBarRenderer.BUTTON_HEIGHT);
         this.client = client;
         this.serverHost = serverHost;
+        this.deferInitialRefresh = deferInitialRefresh;
+        this.iconManager = new ServerIconManager(client.getComposition().serverIconProvider());
         bindNetworkEvents(networkManager);
         emptyRow.entranceAnimationEnabled = false;
         selectable = true;
@@ -251,9 +258,12 @@ public final class ServerPulseTitleExtension extends ExpandableWindowTitleWidget
         if (closed || !manager.presentationActive()) return;
         Object scope = new Object();
         refreshScope = scope;
+        Duration initialDelay = deferInitialRefresh && !initialRefreshScheduled
+                ? Duration.ofMillis(INITIAL_REFRESH_DELAY_MS) : Duration.ZERO;
+        initialRefreshScheduled = true;
         refreshTimer = TaskSchedulers.current().scheduleAtFixedRate(() -> manager.executeQuiet(() -> {
             if (!closed && refreshScope == scope && isVisible()) requestRefresh(System.currentTimeMillis(), scope);
-        }), Duration.ZERO, Duration.ofMillis(REFRESH_INTERVAL_MS));
+        }), initialDelay, Duration.ofMillis(REFRESH_INTERVAL_MS));
     }
 
     private void requestRefresh(long now, Object scope) {
@@ -271,14 +281,12 @@ public final class ServerPulseTitleExtension extends ExpandableWindowTitleWidget
     }
 
     private Async<List<Instance>> discoverInstances(long now) {
-        InstanceManager manager = Rebase.get().getInstanceManager();
         Async<?> discovery = Async.completed(null);
         if (now >= nextDiscoveryAt) {
             nextDiscoveryAt = now + DISCOVERY_INTERVAL_MS;
-            for (RemoteHost host : manager.getRemoteHosts()) {
-                manager.fetchRemoteInstances(host);
+            if (serverHost.authenticated() && serverHost.restudioInstances().isEmpty()) {
+                discovery = AsyncTools.withTimeout(serverHost.restudioServers(), TaskSchedulers.current(), Duration.ofSeconds(8)).exceptionally(ignored -> null);
             }
-            discovery = AsyncTools.withTimeout(serverHost.restudioServers(), TaskSchedulers.current(), Duration.ofSeconds(8)).exceptionally(ignored -> null);
         }
         return discovery.thenApply(ignored -> knownInstances().stream().filter(this::shouldProbe).toList());
     }
@@ -338,7 +346,7 @@ public final class ServerPulseTitleExtension extends ExpandableWindowTitleWidget
     }
 
     private Async<ResourceUsage> resourceUsage(Instance instance) {
-        ServerBackend backend = instance.getBackend();
+        ServerBackend backend = isLifecycleActive(instance.getState()) ? instance.getBackend() : instance.currentBackend();
         if (backend == null) return Async.completed(emptyUsage());
         return backend.getFeature(ResourceUsageFeature.class).map(ResourceUsageFeature::getResourcesAsync).orElseGet(() -> Async.completed(emptyUsage()));
     }

@@ -20,7 +20,7 @@ import redxax.oxy.remotely.data.flow.ReSyncStorage;
 public class NodeRegistryTombstoneCache {
     private static final int CACHE_SCHEMA_VERSION = 3;
     private static final int PREVIOUS_CACHE_SCHEMA_VERSION = 2;
-    private static final NodeRegistryTombstoneCache INSTANCE = new NodeRegistryTombstoneCache();
+    private static volatile NodeRegistryTombstoneCache INSTANCE;
     private final Gson gson = new Gson();
     private final ReSyncStorage cacheStorage;
     private final ReSyncStorage quarantineStorage;
@@ -28,6 +28,7 @@ public class NodeRegistryTombstoneCache {
     private final Map<String, String> invalidationReasons = new HashMap<>();
     private final Map<String, String> quarantinedServers = new HashMap<>();
     private boolean quarantineStateUnreadable;
+    private boolean loaded;
 
     private NodeRegistryTombstoneCache() {
         this(ReSyncStorage.legacy("remotely.node-registry-tombstones"),
@@ -41,14 +42,25 @@ public class NodeRegistryTombstoneCache {
     NodeRegistryTombstoneCache(ReSyncStorage cacheStorage, ReSyncStorage quarantineStorage) {
         this.cacheStorage = cacheStorage != null ? cacheStorage : ReSyncStorage.memory("remotely.node-registry-tombstones");
         this.quarantineStorage = quarantineStorage != null ? quarantineStorage : ReSyncStorage.memory("remotely.node-registry-tombstones-quarantine");
+    }
+
+    private void ensureLoaded() {
+        if (loaded) return;
+        loaded = true;
         load();
     }
 
     public static NodeRegistryTombstoneCache getInstance() {
-        return INSTANCE;
+        NodeRegistryTombstoneCache current = INSTANCE;
+        if (current != null) return current;
+        synchronized (NodeRegistryTombstoneCache.class) {
+            if (INSTANCE == null) INSTANCE = new NodeRegistryTombstoneCache();
+            return INSTANCE;
+        }
     }
 
     public synchronized List<NodePluginPayload> get(String serverId) {
+        ensureLoaded();
         if (serverId == null || serverQuarantined(serverId)) {
             return List.of();
         }
@@ -58,6 +70,7 @@ public class NodeRegistryTombstoneCache {
     }
 
     public synchronized TombstoneSnapshot snapshot(String serverId) {
+        ensureLoaded();
         if (serverId == null || serverQuarantined(serverId)) {
             return TombstoneSnapshot.empty();
         }
@@ -66,10 +79,12 @@ public class NodeRegistryTombstoneCache {
     }
 
     public synchronized boolean isQuarantined(String serverId) {
+        ensureLoaded();
         return serverId != null && serverQuarantined(serverId);
     }
 
     public synchronized boolean restore(String serverId, TombstoneSnapshot snapshot) {
+        ensureLoaded();
         if (serverId == null || serverQuarantined(serverId)) {
             return false;
         }
@@ -120,6 +135,7 @@ public class NodeRegistryTombstoneCache {
     }
 
     public synchronized boolean invalidateServer(String serverId, String reason) {
+        ensureLoaded();
         if (serverId == null) {
             return false;
         }
@@ -147,6 +163,7 @@ public class NodeRegistryTombstoneCache {
     public synchronized boolean replace(String serverId, String registryChecksum,
                                         NodeRegistry.SnapshotAuthority authority, String projectionIdentity,
                                         List<NodePluginPayload> payloads) {
+        ensureLoaded();
         if (serverId == null || serverQuarantined(serverId) && authority == null) {
             return false;
         }
@@ -215,6 +232,7 @@ public class NodeRegistryTombstoneCache {
     }
 
     public synchronized boolean clear(String serverId) {
+        ensureLoaded();
         if (serverId == null) {
             return false;
         }

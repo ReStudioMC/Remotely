@@ -70,6 +70,7 @@ import restudio.rescreen.platform.Clock;
 import restudio.rescreen.platform.TaskScheduler;
 import restudio.rescreen.ui.core.Screen;
 import restudio.rescreen.ui.core.ScreenManager;
+import restudio.rescreen.platform.KeyValueStore;
 import restudio.rescreen.ui.screens.DesktopWindowsOverlay;
 import restudio.rescreen.ui.widgets.ScreenWindowWidget;
 import restudio.rescreen.config.Config;
@@ -108,6 +109,7 @@ import restudio.resync.flow.protocol.ResourceOperationKind;
 import restudio.resync.flow.protocol.ResourceRenameRequest;
 import restudio.resync.flow.resource.ResourcePayloadCodecs;
 import restudio.resync.protocol.ProjectFolderLayout;
+import restudio.resync.protocol.Retrace;
 import restudio.resync.protocol.ReSyncProtocolContract;
 
 import java.io.ByteArrayOutputStream;
@@ -852,6 +854,7 @@ public class FlowManager {
     private final BrowserSafeState.IntegerValue creationJournalCleanupAttempts = new BrowserSafeState.IntegerValue();
     private final Object creationJournalPersistenceLock = new Object();
     private final Object resourceActivationLock = new Object();
+    private final Map<String, Retrace.Request> pendingRepairs = BrowserSafeState.map();
     private final Map<String, JsonObject> serverCapabilities = BrowserSafeState.map();
     private final Map<String, JsonObject> messageLogPages = BrowserSafeState.map();
     private final Object triggerBindingsLock = new Object();
@@ -1285,7 +1288,6 @@ public class FlowManager {
         }
         creationJournalScheduler.setRemoveOnCancelPolicy(true);
         creationJournalScheduler.setExecuteExistingDelayedTasksAfterShutdownPolicy(false);
-        loadCreationJournal();
     }
 
     public void install() {
@@ -1297,7 +1299,10 @@ public class FlowManager {
     }
 
     public static FlowManager getInstance() {
-        return INSTANCE.get();
+        FlowManager current = INSTANCE.get();
+        if (current != null) return current;
+        RemotelyClient client = RemotelyClient.INSTANCE;
+        return client == null ? null : client.getFlowManager();
     }
 
     public RemotelyClient getClient() {
@@ -1357,6 +1362,38 @@ public class FlowManager {
 
     private static Object studioApi(RemotelyServerApi apiClient) {
         return apiClient == null ? null : apiClient.studioApi();
+    }
+
+    private KeyValueStore repairStore;
+    private final Set<String> loadedRepairs = new HashSet<>();
+
+    public synchronized Retrace.Request pendingRepair(String serverId) {
+        if (closed) return null;
+        if (repairStore == null) repairStore = ScreenManager.getInstance().getHostActionHandler().persistentStore("pending-repairs");
+        if (loadedRepairs.add(serverId)) {
+            String saved = repairStore.read(serverId);
+            if (saved != null && !saved.isBlank()) {
+                Retrace.Request request = Retrace.decodeRequest(saved);
+                if (request.params() instanceof Retrace.Repair && request.action() != Retrace.Action.RECEIPT) pendingRepairs.put(serverId, request);
+            }
+        }
+        return pendingRepairs.get(serverId);
+    }
+
+    public synchronized boolean beginRepair(String serverId, Retrace.Request request) {
+        if (closed || !(request.params() instanceof Retrace.Repair)) return false;
+        Retrace.Request pending = pendingRepair(serverId);
+        if (pending != null) return pending.equals(request);
+        repairStore.write(serverId, Retrace.encode(request));
+        pendingRepairs.put(serverId, request);
+        return true;
+    }
+
+    public synchronized void settleRepair(String serverId, Retrace.Request request) {
+        if (request.equals(pendingRepairs.get(serverId))) {
+            repairStore.remove(serverId);
+            pendingRepairs.remove(serverId);
+        }
     }
 
     public ReSyncFlowClient existingFlowClient(String serverId) {
@@ -1671,6 +1708,7 @@ public class FlowManager {
         failure = attemptShutdownCleanup(failure, preparingCoreTemplateIntents::clear);
         failure = attemptShutdownCleanup(failure, deferredCoreTemplateIntents::clear);
         failure = attemptShutdownCleanup(failure, coreTemplateResponses::clear);
+        failure = attemptShutdownCleanup(failure, pendingRepairs::clear);
         failure = attemptShutdownCleanup(failure, () -> serverCapabilities.clear());
         failure = attemptShutdownCleanup(failure, () -> messageLogPages.clear());
         failure = attemptShutdownCleanup(failure, () -> {

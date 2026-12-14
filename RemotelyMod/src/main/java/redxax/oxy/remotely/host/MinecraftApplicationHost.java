@@ -25,6 +25,9 @@ import restudio.rescreen.platform.desktop.DesktopGalleryMediaProvider;
 import restudio.rescreen.platform.ITextRenderer;
 import restudio.rescreen.platform.MarkdownMedia;
 import restudio.rescreen.platform.ReScreenRuntime;
+import restudio.rescreen.platform.desktop.DesktopSoundHandler;
+import restudio.rescreen.util.SoundHandler;
+import restudio.rescreen.util.SoundUtils;
 import restudio.rescreen.platform.ScreenResourceHandler;
 import restudio.rescreen.platform.assets.ImageAssetRegistry;
 import restudio.rescreen.platform.desktop.DesktopImageAssetRegistry;
@@ -52,9 +55,21 @@ public class MinecraftApplicationHost extends ReScreenApplicationHost {
     private final MinecraftGameAssets baseGameAssets = MinecraftNativeGameAssets.vanilla();
     private final ITextRenderer textRenderer = new MinecraftTextRendererAdapter();
     private final ReScreenRuntime runtime = new MinecraftReScreenRuntime();
+    private DesktopSoundHandler sound;
+
+    public void closeAudio() {
+        if (sound == null) return;
+        if (SoundUtils.handler() == sound) SoundUtils.setHandler(null);
+        sound.shutdown();
+        sound = null;
+    }
 
     public void installRuntime() {
         MinecraftRenderPlatform.install(new DesktopMinecraftRenderAccess());
+        if (SoundUtils.handler() == SoundHandler.NONE) {
+            sound = new DesktopSoundHandler();
+            SoundUtils.setHandler(sound);
+        }
         ReInputEventFactory.setNativeMapper(runtime.nativeInputMapper());
         UiTasks.setUiThreadChecker(mc::isSameThread);
         ScreenManager.getInstance().installRuntime(runtime);

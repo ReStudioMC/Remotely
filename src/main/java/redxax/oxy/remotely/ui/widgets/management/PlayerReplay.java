@@ -1,6 +1,5 @@
 package redxax.oxy.remotely.ui.widgets.management;
 
-import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import redxax.oxy.remotely.data.flow.ReSyncFlowClient;
 import redxax.oxy.remotely.data.flow.player.PlayerVisualEvent;
@@ -9,9 +8,15 @@ import redxax.restudio.Remodel.minecraft.MinecraftPlayerAnimation;
 import restudio.rebase.minecraft.player.PlayerData;
 import restudio.rebase.ui.worldmap.WorldMapSession;
 import restudio.rescreen.platform.Async;
+import restudio.rescreen.rebit.ReBit;
 import restudio.rescreen.render.FrameSchedule;
 import restudio.rescreen.ui.core.ScreenManager;
 import restudio.resync.protocol.PlayerRecording;
+import restudio.resync.protocol.ReplayBundle;
+import restudio.resync.protocol.Retrace;
+
+import java.io.IOException;
+import java.io.UncheckedIOException;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -30,20 +35,17 @@ final class PlayerReplay implements AutoCloseable {
     private final Listener listener;
     private final PlayerReplaySurface surface = new PlayerReplaySurface();
     private final Map<Integer, Page> pages = new HashMap<>();
-    private List<Recording> recordings = List.of();
-    private Recording active, current;
+    private Recording current;
+    private ReplayBundle.Reader bundle;
     private Page showing;
     private volatile Fetch fetching;
     private JsonObject command;
-    private long nextStatus;
-    private boolean checking;
-    private int page, cursor, total = -1, totalTicks;
-    private long totalBytes, since;
-    private String order = "newest";
+    private long renewAt;
+    private int cursor;
     private volatile int target = -1;
     private long clock = ORIGIN, last;
     private double speed = 1;
-    private boolean more, paused, closed, seeking;
+    private boolean paused, closed, seeking;
     private PlayerVisualEvent admittedPose;
 
     interface Listener {
@@ -55,7 +57,7 @@ final class PlayerReplay implements AutoCloseable {
         void error(String message);
     }
 
-    record Recording(String id, String name, long startedAt, int durationTicks, boolean active, int pages, long bytes) {
+    record Recording(UUID player, String id, String name, long startedAt, int durationTicks, boolean active, int pages, long bytes) {
         String size() { return size(bytes); }
 
         static String size(long bytes) {
@@ -65,14 +67,37 @@ final class PlayerReplay implements AutoCloseable {
             return hundredths / 100 + "." + (hundredths % 100 < 10 ? "0" : "") + hundredths % 100 + " MB";
         }
 
-        String details() {
-            String label = (active ? "Recording · " : "") + PlayerReplayControls.duration(durationTicks);
-            if (bytes >= 0) label += " · " + size();
-            return active ? label : label + " · " + name;
-        }
     }
 
-    private record Page(int index, PlayerReplayPage replay) {}
+    private ReplayScreen.Target incident;
+    private record Page(int index, PlayerReplayPage replay, Retrace.Cut[] cuts) {
+        Page(int index, PlayerReplayPage replay) { this(index, replay, new Retrace.Cut[PAGE_TICKS]); }
+        Retrace.Cut cut(int tick) { return cuts[tick % PAGE_TICKS]; }
+    }
+
+    static boolean playback(ReSyncFlowClient source) {
+        if (source == null) return false;
+        JsonObject caps = source.getPlayerControlCapabilities();
+        return caps != null && FlowJson.integer(caps, "playerRecordingVersion", 0) == PlayerRecording.VERSION
+            && FlowJson.bool(caps, "playerRecordingPlayback", true);
+    }
+
+    boolean authorized() {
+        if (standalone()) return true;
+        if (!playback(client)) return false;
+        if (incident instanceof ReplayScreen.Moment moment) {
+            return ReplayScreen.canFind(client) && (moment.world() == null || client.retraceActions().contains(Retrace.Action.INSPECT));
+        }
+        return true;
+    }
+
+    void open(ReplayScreen.Target incident) {
+        this.incident = incident;
+        if (!authorized()) { error(new IllegalStateException("Recording Playback Unavailable")); return; }
+        if (incident instanceof ReplayScreen.Moment moment) {
+            open("find", moment.recording() == null ? null : moment.recording().toString(), moment.millis());
+        } else open("open", incident.recording().toString(), 0);
+    }
 
     PlayerReplay(UUID player, ReSyncFlowClient client, Listener listener) {
         this.player = player;
@@ -80,16 +105,9 @@ final class PlayerReplay implements AutoCloseable {
         this.listener = listener;
     }
 
-    List<Recording> recordings() { return recordings; }
-    int page() { return page; }
-    int total() { return total; }
-    int totalTicks() { return totalTicks; }
-    long totalBytes() { return totalBytes; }
-    boolean more() { return more; }
-    Recording active() { return active; }
+    boolean uncertainTerrain() { return showing != null && !showing.replay().visibility(); }
     Recording current() { return current; }
     boolean busy() { return command != null; }
-    String pending() { return FlowJson.string(command, "action", ""); }
     boolean loading() { return target >= 0; }
     boolean paused() { return paused; }
     int tick() { return loading() ? target : cursor; }
@@ -98,77 +116,52 @@ final class PlayerReplay implements AutoCloseable {
     WorldMapSession surface() { return surface.session; }
     static long time(int tick) { return ORIGIN + tick * TICK; }
 
-    void list(int page) { if (page >= 0) submit("list", null, page); }
+    boolean standalone() { return bundle != null; }
 
-    void filter(long since, String order) {
-        if (closed || busy() || current != null) return;
-        this.since = since;
-        this.order = order;
-        list(0);
-    }
-
-    void start() { if (active == null) submit("start", null, 0); }
-    void stop() { if (active != null) submit("stop", active.id(), 0); }
-    void open(String id) { if (id != null && !id.isBlank()) submit("open", id, 0); }
-    void delete(String id) {
-        if (id == null || recordings.stream().noneMatch(entry -> !entry.active() && id.equals(entry.id()))) return;
-        submit("delete", id, page);
-    }
-
-    void refreshActive() {
-        Recording entry = active;
-        if (closed || entry == null || entry.bytes() < 0 || current != null || busy() || checking) return;
-        long now = System.nanoTime();
-        if (now < nextStatus) return;
-        nextStatus = now + PAGE_TICKS * TICK;
-        checking = true;
-        send(request("status", entry.id())).thenApply(reply -> metadata(FlowJson.object(reply, "recording")))
-                .whenComplete((updated, failure) -> ScreenManager.getInstance().execute(() -> {
-            checking = false;
-            if (failure != null || closed || busy() || entry != active) return;
-            if (!entry.id().equals(updated.id()) || entry.equals(updated)) return;
-            if (!updated.active()) {
-                active = null;
-                list(page);
-                return;
-            }
-            if (total >= 0 && page == 0) {
-                totalTicks += updated.durationTicks() - entry.durationTicks();
-                totalBytes += updated.bytes() - entry.bytes();
-            }
-            active = updated;
-            recordings = recordings.stream().map(item -> item.id().equals(entry.id()) ? updated : item).toList();
-            listener.changed();
-        }));
+    void open(ReplayBundle.Reader reader) {
+        if (closed || current != null || busy()) { reader.close(); return; }
+        var header = reader.header();
+        if (!player.equals(header.player())) throw new IllegalArgumentException("Incorrect Recording Owner");
+        bundle = reader;
+        current = new Recording(header.player(), header.recording().toString(), header.name(), header.startedAt(), header.durationTicks(), false, header.pages(), reader.size());
+        paused = false;
+        seek(0);
     }
 
     private JsonObject request(String action, String id) {
+        return request(action, player, id);
+    }
+
+    static JsonObject request(String action, UUID player, String id) {
         JsonObject request = new JsonObject();
         request.addProperty("type", "player_recording");
         request.addProperty("action", action);
-        request.addProperty("playerId", player.toString());
+        if (player != null) request.addProperty("playerId", player.toString());
         request.addProperty("requestId", UUID.randomUUID().toString());
         if (id != null) request.addProperty("recordingId", id);
         return request;
     }
 
     private Async<JsonObject> send(JsonObject request) {
+        return send(client, request);
+    }
+
+    static Async<JsonObject> send(ReSyncFlowClient client, JsonObject request) {
         return client.requestPlayerControl(request).thenApply(reply -> {
             if (!FlowJson.bool(reply, "success", false)) throw new IllegalStateException(FlowJson.string(reply, "error", "Recording Request Failed"));
             if (!request.get("requestId").equals(reply.get("requestId")) || !request.get("action").equals(reply.get("action"))
-                    || !request.get("playerId").equals(reply.get("playerId"))) throw new IllegalArgumentException("Invalid Recording Reply");
+                    || !FlowJson.string(request, "playerId", "").equals(FlowJson.string(reply, "playerId", ""))) {
+                throw new IllegalArgumentException("Invalid Recording Reply");
+            }
             return reply;
         });
     }
 
-    private void submit(String action, String id, int index) {
+    private void open(String action, String id, long since) {
         if (closed || busy() || current != null) return;
         JsonObject request = request(action, id);
-        if ("list".equals(action)) {
-            request.addProperty("page", index);
-            request.addProperty("since", since);
-            request.addProperty("order", order);
-        }
+        boolean find = "find".equals(action);
+        if (find) request.addProperty("since", since);
         command = request;
         send(request).whenComplete((reply, failure) -> ScreenManager.getInstance().execute(() -> {
             if (closed || request != command) return;
@@ -178,52 +171,27 @@ final class PlayerReplay implements AutoCloseable {
                 return;
             }
             try {
-                if ("list".equals(action)) {
-                    List<Recording> entries = new ArrayList<>();
-                    for (JsonElement entry : FlowJson.array(reply, "recordings")) entries.add(metadata(entry.getAsJsonObject()));
-                    recordings = List.copyOf(entries);
-                    page = FlowJson.integer(reply, "page", index);
-                    total = FlowJson.integer(reply, "total", -1);
-                    totalBytes = FlowJson.longValue(reply, "totalBytes", 0);
-                    totalTicks = FlowJson.integer(reply, "totalTicks", 0);
-                    if (page == 0) {
-                        active = entries.stream().filter(Recording::active).findFirst().orElse(null);
-                        nextStatus = System.nanoTime() + PAGE_TICKS * TICK;
-                    }
-                    more = FlowJson.bool(reply, "more", false);
-                } else if ("delete".equals(action)) {
-                    if (!id.equals(FlowJson.string(reply, "recordingId", ""))) throw new IllegalArgumentException("Incorrect Recording");
-                    recordings = recordings.stream().filter(entry -> !id.equals(entry.id())).toList();
-                    list(recordings.isEmpty() && !more ? Math.max(0, index - 1) : index);
-                    return;
-                } else {
-                    Recording entry = metadata(FlowJson.object(reply, "recording"));
-                    String expected = id == null ? request.get("requestId").getAsString() : id;
-                    if (!expected.equals(entry.id())) throw new IllegalArgumentException("Incorrect Recording");
-                    if ("open".equals(action)) {
-                        if (entry.active() || entry.durationTicks() <= 0 || entry.pages() != 1 + (entry.durationTicks() - 1) / PAGE_TICKS)
-                            throw new IllegalArgumentException("Recording Is Not Ready");
-                        current = entry;
-                        paused = false;
-                        seek(0);
-                        return;
-                    }
-                    active = entry.active() ? entry : null;
-                    list(0);
-                    return;
-                }
+                Recording entry = metadata(FlowJson.object(reply, "recording"), player);
+                if (id != null && !id.equals(entry.id())) throw new IllegalArgumentException("Incorrect Recording");
+                if (!authorized()) throw new IllegalStateException("Recording Access Changed");
+                if (entry.active() || entry.durationTicks() <= 0 || entry.pages() != 1 + (entry.durationTicks() - 1) / PAGE_TICKS)
+                    throw new IllegalArgumentException("Recording Is Not Ready");
+                int frame = find ? FlowJson.integer(reply, "tick", -1) : 0;
+                if (frame < 0 || frame >= entry.durationTicks()) throw new IllegalArgumentException("Invalid Recording Time");
+                current = entry;
+                paused = !(incident instanceof ReplayScreen.Saved);
+                seek(frame);
             } catch (RuntimeException invalid) {
                 error(invalid);
-                return;
             }
-            listener.changed();
         }));
         listener.changed();
     }
 
-    private Recording metadata(JsonObject item) {
-        if (!player.toString().equals(FlowJson.string(item, "playerId", ""))) throw new IllegalArgumentException("Incorrect Recording Owner");
-        return new Recording(UUID.fromString(FlowJson.string(item, "id", "")).toString(), FlowJson.string(item, "name", ""),
+    static Recording metadata(JsonObject item, UUID expected) {
+        UUID player = UUID.fromString(FlowJson.string(item, "playerId", ""));
+        if (expected != null && !expected.equals(player)) throw new IllegalArgumentException("Incorrect Recording Owner");
+        return new Recording(player, UUID.fromString(FlowJson.string(item, "id", "")).toString(), FlowJson.string(item, "name", ""),
                 FlowJson.longValue(item, "startedAt", 0), FlowJson.integer(item, "durationTicks", 0),
                 FlowJson.bool(item, "active", false), FlowJson.integer(item, "pages", 0), FlowJson.longValue(item, "bytes", -1));
     }
@@ -253,8 +221,17 @@ final class PlayerReplay implements AutoCloseable {
     }
 
     void advance() {
-        if (current == null || loading() || paused) return;
+        if (current == null) return;
         long now = System.nanoTime();
+        if (renewAt != 0 && now >= renewAt && !standalone() && authorized()) {
+            Recording entry = current;
+            renewAt = now + 60_000_000_000L;
+            send(request("open", entry.id())).whenComplete((reply, failure) -> ScreenManager.getInstance().execute(() -> {
+                if (entry != current || closed || failure == null) return;
+                renewAt = System.nanoTime() + 10_000_000_000L;
+            }));
+        }
+        if (loading() || paused) return;
         long elapsed = Math.clamp((long) ((now - last) * speed), 0, 5 * TICK);
         last = now;
         long next = Math.min(time(current.durationTicks()), clock + elapsed);
@@ -326,6 +303,12 @@ final class PlayerReplay implements AutoCloseable {
         }
         int tick = target;
         target = -1;
+        if (showing == null && incident instanceof ReplayScreen.Moment moment && moment.world() != null
+                && (page.cut(tick) == null || !moment.world().sameWorld(page.cut(tick)))) {
+            clear();
+            error(new IllegalArgumentException("Recorded Frame Is Unavailable"));
+            return;
+        }
         showing = page;
         pages.keySet().removeIf(key -> Math.abs(key - index) > 1);
         last = System.nanoTime();
@@ -411,6 +394,7 @@ final class PlayerReplay implements AutoCloseable {
         final List<String> parts = new ArrayList<>();
         PlayerReplaySurface.State baseline;
         int length;
+        final Retrace.Cut[] cuts = new Retrace.Cut[PAGE_TICKS];
 
         Fetch(Recording recording, int index, PlayerReplayPage previous) {
             this.recording = recording;
@@ -425,21 +409,59 @@ final class PlayerReplay implements AutoCloseable {
         }
 
         void next() {
+            ReplayBundle.Reader offline = bundle;
+            if (offline != null) {
+                Async.supplyAsync(() -> {
+                    if (obsolete()) return null;
+                    try {
+                        if (baseline == null) baseline = PlayerReplaySurface.baseline(recording.id(), index, PlayerRecording.decodePage(offline.baseline(index)));
+                        if (obsolete()) return null;
+                        return new Page(index, PlayerReplayPage.read(player, recording, index, PlayerRecording.decodePage(offline.page(index)), previous, baseline));
+                    } catch (IOException failure) {
+                        throw new UncheckedIOException(failure);
+                    }
+                }).whenComplete(this::finish);
+                return;
+            }
             Async.supplyAsync(() -> {
                 if (obsolete()) return Async.<JsonObject>completed(null);
+                if (!authorized()) throw new IllegalStateException("Recording Access Changed");
                 JsonObject request = request("page", recording.id());
                 request.addProperty("page", index);
                 request.addProperty("part", parts.size());
                 request.addProperty("packedTerrain", true);
+                request.addProperty("recordingVisibilityVersion", 1);
+                request.addProperty("playerRecordingSparseVersion", 1);
                 if (baseline == null) request.addProperty("baseline", true);
                 return send(request);
             }).thenCompose(result -> result).whenComplete(this::part);
         }
 
+        private boolean rolling;
+
         void part(JsonObject reply, Throwable failure) {
             if (obsolete() || failure != null || reply == null) {
                 finish(null, failure);
                 return;
+            }
+            rolling = FlowJson.bool(reply, "rolling", false);
+            if (baseline != null && parts.isEmpty() && reply.has("cuts")) {
+                try {
+                    int previousTime = -1;
+                    for (var item : FlowJson.array(reply, "cuts")) {
+                        var fence = item.getAsJsonObject();
+                        int at = fence.get("time").getAsInt() - index * PAGE_TICKS;
+                        if (at <= previousTime || at >= PAGE_TICKS) throw new IllegalArgumentException("Invalid Recording Cut");
+                        var c = fence.getAsJsonObject("cut");
+                        var cut = new Retrace.Cut(UUID.fromString(c.get("authority").getAsString()), ReBit.readJsonInteger(FlowJson.value(c.get("incarnation"))),
+                            c.get("dimension").getAsString(), ReBit.readJsonInteger(FlowJson.value(c.get("tick"))), ReBit.readJsonInteger(FlowJson.value(c.get("sequence"))));
+                        cuts[at] = cut;
+                        previousTime = at;
+                    }
+                } catch (RuntimeException invalid) {
+                    finish(null, invalid);
+                    return;
+                }
             }
             String data = FlowJson.string(reply, "data", "");
             if (FlowJson.integer(reply, "page", -1) != index || FlowJson.integer(reply, "part", -1) != parts.size()
@@ -464,7 +486,14 @@ final class PlayerReplay implements AutoCloseable {
                     baseline = PlayerReplaySurface.baseline(recording.id(), index, encoded);
                     return null;
                 }
-                return new Page(index, PlayerReplayPage.read(player, recording, index, encoded, previous, baseline));
+                var decoded = PlayerReplayPage.read(player, recording, index, encoded, previous, baseline);
+                for (int i = 0; i < PAGE_TICKS && index * PAGE_TICKS + i < recording.durationTicks(); i++) {
+                    if (cuts[i] == null && i > 0) cuts[i] = cuts[i - 1];
+                    if (cuts[i] != null && !cuts[i].dimension().equals(decoded.at(index * PAGE_TICKS + i).scene().scene().world())) {
+                        throw new IllegalArgumentException("Recording Dimension Changed");
+                    }
+                }
+                return new Page(index, decoded, cuts);
             }).whenComplete((page, problem) -> {
                 if (problem != null) finish(null, new IllegalArgumentException("Recording Is Damaged Or Unsupported", problem));
                 else if (checkpoint && baseline != null && !obsolete()) next();
@@ -478,7 +507,13 @@ final class PlayerReplay implements AutoCloseable {
 
         void done(Page page, Throwable failure) {
             if (fetching != this) return;
+            if (!authorized()) {
+                clear();
+                error(new IllegalStateException("Recording Access Changed"));
+                return;
+            }
             fetching = null;
+            if (rolling && page != null) renewAt = System.nanoTime() + 60_000_000_000L;
             if (page != null && (loading() || showing != null && Math.abs(showing.index() - index) <= 1)) pages.put(index, page);
             if (!loading()) {
                 if (showing != null && showing.index() + 1 != index) prefetch();
@@ -504,15 +539,11 @@ final class PlayerReplay implements AutoCloseable {
         listener.changed();
     }
 
-    void leave() {
-        if (closed) return;
-        if ("open".equals(pending()) || "list".equals(pending())) command = null;
-        clear();
-        listener.changed();
-    }
-
     private void clear() {
+        if (bundle != null) bundle.close();
+        bundle = null;
         current = null;
+        renewAt = 0;
         fetching = null;
         showing = null;
         admittedPose = null;

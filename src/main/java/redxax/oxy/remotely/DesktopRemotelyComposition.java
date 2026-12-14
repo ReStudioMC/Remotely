@@ -53,6 +53,7 @@ import restudio.rescreen.logging.LogSource;
 import restudio.rescreen.logging.LogTypes;
 import restudio.rescreen.platform.Clock;
 import restudio.rescreen.platform.Async;
+import restudio.rescreen.platform.TaskScheduler;
 import restudio.rescreen.platform.desktop.StartupTiming;
 import restudio.rescreen.debug.Profiler;
 import restudio.rescreen.platform.desktop.DesktopStartup;
@@ -69,6 +70,7 @@ import redxax.oxy.remotely.util.DesktopTaskIdentities;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
@@ -97,7 +99,7 @@ public final class DesktopRemotelyComposition {
         DesktopMemory.configure();
         DesktopState desktop = new DesktopState(startup, lane);
         DesktopTaskIdentities.install();
-        CodeCompletionRegistry.installDefaults();
+        if (lane == null) CodeCompletionRegistry.installDefaults();
         ReSyncFlowClientFactory flowClientFactory = DesktopReSyncFlowClientFactory.create();
         ReSyncFlowClientFactory.installDesktop(flowClientFactory);
         DesktopReSyncDirectSockets.install();
@@ -173,8 +175,11 @@ public final class DesktopRemotelyComposition {
                     Async<CollaborationRecovery> recovery = attached.thenApplyAsync(ignored -> openCollaborationRecovery(account, desktop));
                     opening.set(recovery);
                     return recovery;
-                }, DesktopCollaborationDownloads::download);
+                }, DesktopCollaborationDownloads::download, desktop.lane == null);
         result.onPreparing(ignored -> desktop.requireCollaborationStartup());
+        if (desktop.lane != null) {
+            desktop.lane.defer(1, "collaboration", result::retryRecovery);
+        }
         result.onClose(() -> {
             Async<CollaborationRecovery> recovery = opening.getAndSet(null);
             if (recovery != null) recovery.cancel();
@@ -238,6 +243,7 @@ public final class DesktopRemotelyComposition {
         private Runnable networksChanged;
         private Runnable rpcChanged;
         private DiscordRpcService rpc;
+        private TaskScheduler.ScheduledTask rpcDelay;
         private Async<Void> rpcWork = Async.completed(null);
         private DesktopControllerUpdates controllerUpdates;
         private Runnable controllerObserved;
@@ -276,7 +282,7 @@ public final class DesktopRemotelyComposition {
                 if (client.getHost() instanceof ReScreenApplicationHost host) {
                     long hosting = Profiler.start();
                     StartupTiming.mark("remotely.desktop.host-prepare.begin");
-                    try { host.prepare(client); }
+                    try { host.prepare(client, lane); }
                     finally {
                         Profiler.end("remotely.desktop.host-prepare", hosting);
                         StartupTiming.mark("remotely.desktop.host-prepare.settled");
@@ -314,7 +320,7 @@ public final class DesktopRemotelyComposition {
                 }
                 if (!client.getComposition().capabilities().has(RemotelyComposition.Capability.DESKTOP_INTEGRATIONS)
                         || !client.getHost().supportsDesktopIntegrations()) return;
-                if (client.getComposition().configManager() instanceof RemotelyConfigManager config) {
+                if (lane == null && client.getComposition().configManager() instanceof RemotelyConfigManager config) {
                     long discord = Profiler.start();
                     StartupTiming.mark("remotely.desktop.discord.begin");
                     try {
@@ -393,17 +399,45 @@ public final class DesktopRemotelyComposition {
                 client.observeControllerUpdateShortcut(controllerUpdates::handleCheckShortcut);
             }
             if (Rebase.get() instanceof RemotelyManager manager) {
+                controllerUpdates.observeRecovery(manager.controller().projection());
                 controllerObserved = manager.observeController(starting -> controllerUpdates.watch(starting, manager::start));
             } else controllerUpdates.check();
             synchronized (DesktopRemotelyComposition.class) {
                 installed = this;
                 if (rpc != null) DiscordRpcBridge.install(rpc);
             }
-            if (rpc == null) return;
+            if (rpc == null) {
+                if (lane != null && instances != null
+                        && client.getComposition().capabilities().has(RemotelyComposition.Capability.DESKTOP_INTEGRATIONS)
+                        && client.getHost().supportsDesktopIntegrations()
+                        && client.getComposition().configManager() instanceof RemotelyConfigManager config) {
+                    rpcDelay = client.getComposition().scheduler().schedule(() -> startDelayedDiscord(client, config), Duration.ofSeconds(12));
+                }
+                return;
+            }
+            activateDiscord(rpc);
+        }
+
+        private void startDelayedDiscord(RemotelyClient client, RemotelyConfigManager config) {
+            if (closed) return;
+            DiscordRpcService created;
+            synchronized (this) {
+                if (closed || rpc != null) return;
+                created = new DiscordRpcService(config, instances);
+                rpc = created;
+                rpcChanged = changed(client, created::refreshTrackedInstances);
+            }
+            synchronized (DesktopRemotelyComposition.class) {
+                if (!closed && installed == this) DiscordRpcBridge.install(created);
+            }
+            if (!closed) activateDiscord(created);
+        }
+
+        private void activateDiscord(DiscordRpcService service) {
             instances.addChangeListener(rpcChanged);
-            rpc.setManagerActive();
+            service.setManagerActive();
             rpcWork = Async.supplyAsync(() -> {
-                if (!closed) rpc.start();
+                if (!closed) service.start();
                 return null;
             });
             rpcWork.whenComplete((ignored, failure) -> {
@@ -413,6 +447,7 @@ public final class DesktopRemotelyComposition {
 
         private void close(RemotelyClient client) {
             closed = true;
+            if (rpcDelay != null) rpcDelay.cancel();
             if (lane != null) lane.close();
             if (controllerObserved != null) controllerObserved.run();
             client.observeControllerUpdateShortcut(null);

@@ -594,7 +594,7 @@ public final class ServerPackContent implements MinecraftRenderScope {
             ticket = generation;
             while (loading < 4 && !pending.isEmpty()) { work.add(pending.removeFirst()); loading++; }
         }
-        for (String path : work) load(path, ticket, 0, -1, fontPath(path) ? List.of() : null);
+        for (String path : work) load(path, ticket, 0, -1, fontPath(path) || path.endsWith("/sounds.json") ? List.of() : null);
     }
 
     private void load(String path, long ticket, int index, int folder, List<Map<String, Object>> providers) {
@@ -605,7 +605,8 @@ public final class ServerPackContent implements MinecraftRenderScope {
         }
         if (source == null) {
             Asset asset = null;
-            try { if (providers != null && !providers.isEmpty()) asset = new Asset(MinecraftPackAsset.font(providers)); }
+            try { if (providers != null && !providers.isEmpty()) asset = new Asset(fontPath(path)
+                    ? MinecraftPackAsset.font(providers) : MinecraftPackAsset.sounds(providers)); }
             catch (RuntimeException invalid) { diagnose(ticket, "", path, invalid); }
             finish(path, ticket, asset);
             return;
@@ -650,7 +651,14 @@ public final class ServerPackContent implements MinecraftRenderScope {
 
     private void loaded(String path, long ticket, int index, String provider, Asset asset, List<Map<String, Object>> providers) {
         if (providers == null) { finish(path, ticket, asset); return; }
-        try { providers = MinecraftPackAsset.addFont(providers, asset.value); }
+        try {
+            if (fontPath(path)) providers = MinecraftPackAsset.addFont(providers, asset.value);
+            else {
+                if (providers.size() >= 16) throw new IllegalArgumentException("Too Many Sound Definitions");
+                providers = new ArrayList<>(providers);
+                providers.add(asset.value.json());
+            }
+        }
         catch (RuntimeException invalid) { diagnose(ticket, provider, path, invalid); }
         load(path, ticket, index + 1, -1, providers);
     }
@@ -1012,6 +1020,19 @@ public final class ServerPackContent implements MinecraftRenderScope {
                 if (!result.complete(ready)) ready.close();
             });
             return result;
+        }
+        @Override public List<Map<String, Object>> soundDefinitions(String namespace) {
+            String path = namespace + "/sounds.json";
+            MinecraftGameAssets fallback;
+            Asset packed;
+            synchronized (ServerPackContent.this) {
+                packed = admitted.get(path);
+                fallback = base;
+            }
+            if (packed == null && request(path)) throw new RenderPending();
+            List<Map<String, Object>> layers = new ArrayList<>(fallback == null ? List.of() : fallback.soundDefinitions(namespace));
+            if (packed != null) layers.add(packed.value.json());
+            return layers;
         }
         @Override public boolean supportsWorkerReads() {
             MinecraftGameAssets current = base;

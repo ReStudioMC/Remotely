@@ -15,6 +15,7 @@ import restudio.rebase.minecraft.assets.MinecraftAssetsManager;
 import restudio.rebase.platform.jvm.JvmAsyncBridge;
 import restudio.rebase.restudio.reporting.DesktopTesterReports;
 import restudio.rebase.restudio.reporting.TesterReports;
+import restudio.rebase.ui.screens.editor.completion.CodeCompletionRegistry;
 import restudio.rebase.ui.widgets.DesktopTerminalModelProvider;
 import restudio.rebase.update.UpdateAvailablePopup;
 import restudio.rescreen.platform.Async;
@@ -23,6 +24,7 @@ import restudio.rescreen.platform.desktop.StartupTiming;
 import restudio.rescreen.platform.desktop.DesktopStartup;
 import restudio.rescreen.ReStudioEntry;
 import restudio.rescreen.config.Config;
+import restudio.rescreen.text.EmojiManager;
 import restudio.rescreen.ui.core.Screen;
 import restudio.rescreen.ui.core.ScreenManager;
 import restudio.rescreen.ui.core.DiagnosticReports;
@@ -97,6 +99,11 @@ public class RemotelyEntry extends ReStudioEntry {
     }
 
     @Override
+    public boolean ownsLoggingInitialization() {
+        return true;
+    }
+
+    @Override
     public void prewarmStartup() {
         RemotelyInit.prewarmDesktopStartup();
     }
@@ -146,10 +153,7 @@ public class RemotelyEntry extends ReStudioEntry {
                 StartupTiming.mark("remotely.session.prepare.ready");
                 return active;
             });
-            return Async.allOf(prepared, images).thenCompose(ignored -> {
-                var collaboration = active.client().collaboration();
-                return collaboration == null ? Async.completed(active) : collaboration.observeRecovery().handle((ready, failure) -> active);
-            });
+            return Async.allOf(prepared, images).thenApply(ignored -> active);
         }).thenCompose(active -> task.ui("Applying Desktop Settings", () -> {
             RemotelyInit.installCommon();
             active.install();
@@ -158,6 +162,12 @@ public class RemotelyEntry extends ReStudioEntry {
                 .thenCompose(ignored -> {
                     lane.defer(0, "background-services", RemotelyInit::startCommon);
                     lane.defer(1, "updates", this::requestUpdates);
+                    lane.defer(2, "editor-support", () -> {
+                        EmojiManager.load();
+                        CodeCompletionRegistry.installDefaults();
+                        RemotelySession active = session;
+                        if (active != null && !closing) active.client().ensureRewindEditor();
+                    });
                     return task.ui("Opening Server Manager", this::finishStartup);
                 }).whenComplete((ignored, failure) -> {
                     if (failure != null) discardProfile(task);
@@ -222,7 +232,7 @@ public class RemotelyEntry extends ReStudioEntry {
         RemotelyClient client = session.client();
         closeTitleExtensions();
         DesktopServerHost servers = (DesktopServerHost) client.getHost().serverScreenHost(client);
-        windowTitleExtensions = List.of(new ServerPulseTitleExtension(client, servers, DesktopNetworkAccess.manager(client)));
+        windowTitleExtensions = List.of(new ServerPulseTitleExtension(client, servers, DesktopNetworkAccess.manager(client), startup != null));
 
         client.getHost().ensureTextRenderer();
 

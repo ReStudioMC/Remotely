@@ -1,5 +1,6 @@
 package redxax.oxy.remotely.data.flow;
 
+import com.google.gson.JsonArray;
 import redxax.oxy.remotely.util.BrowserSafeState;
 import redxax.oxy.remotely.util.TaskSchedulers;
 import restudio.rescreen.platform.TaskScheduler;
@@ -9,19 +10,25 @@ import redxax.oxy.remotely.flow.data.FlowJson;
 
 import redxax.oxy.remotely.data.flow.player.PlayerDossier;
 import redxax.oxy.remotely.data.flow.player.PlayerFacetState;
+import redxax.oxy.remotely.data.flow.player.PlayerSceneUpdate;
 import redxax.oxy.remotely.data.flow.world.WorldMapCoordinate;
 import redxax.oxy.remotely.data.flow.world.WorldMapDrawing;
 import redxax.oxy.remotely.data.flow.world.WorldMapSnapshot;
 import restudio.rebase.minecraft.MinecraftPlayerLocation;
 import restudio.rescreen.platform.Async;
+import restudio.rescreen.render.FrameSchedule;
+import restudio.rebase.ui.worldmap.WorldMapBlockEdit;
 import restudio.rebase.ui.worldmap.WorldMapChunkSnapshot;
 import restudio.rebase.ui.worldmap.WorldMapChunkPatch;
 import restudio.rebase.ui.worldmap.WorldMapDataProvider;
+import restudio.rebase.ui.worldmap.WorldMapObject;
 import restudio.rebase.ui.worldmap.WorldMapOverlay;
 import restudio.rebase.ui.worldmap.WorldMapPoint;
 import restudio.rebase.ui.worldmap.WorldMapWorldSnapshot;
 import restudio.rebase.worldmap.WorldMapModels.ChunkCoord;
 import restudio.rebase.worldmap.WorldSurfaceChunk.Layer;
+import restudio.resync.protocol.SurfaceDecoder;
+import restudio.resync.protocol.MapObjects;
 
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
@@ -48,7 +55,6 @@ public final class ReSyncWorldMapDataProvider implements WorldMapDataProvider, A
     private static final int VIEW_MAGIC = 0x52435632;
     private static final int COLUMN_MAGIC = 0x52434432;
     private static final int MAX_BATCH_SIZE = 96;
-    private static final int COLUMN_COUNT = 16 * 16;
     private static final BrowserSafeState.LongValue REQUEST_IDS = new BrowserSafeState.LongValue();
 
     private final FlowManager manager;
@@ -56,6 +62,7 @@ public final class ReSyncWorldMapDataProvider implements WorldMapDataProvider, A
     private final Map<ChunkKey, WorldMapChunkSnapshot> chunkCache = BrowserSafeState.map();
     private final Map<ChunkKey, WorldMapChunkPatch> patches = BrowserSafeState.map();
     private final Map<Consumer<WorldMapChunkPatch>, String> chunkListeners = BrowserSafeState.map();
+    private final Map<Consumer<List<WorldMapBlockEdit>>, String> blockListeners = BrowserSafeState.map();
     private final long viewTicket = REQUEST_IDS.incrementAndGet();
     private final Map<ChunkKey, PendingChunk> pendingChunks = BrowserSafeState.map();
     private final Set<ChunkKey> queuedChunks = new LinkedHashSet<>();
@@ -65,6 +72,14 @@ public final class ReSyncWorldMapDataProvider implements WorldMapDataProvider, A
     private volatile boolean active = true;
     private volatile ReSyncFlowClient mapClient;
     private AutoCloseable mapWatch;
+    private MapSceneFeed.Movement movementWatch;
+    private int movementTicks = 1;
+    private AutoCloseable blockWatch;
+    private boolean playerDemand;
+    private final BrowserSafeState.LongValue movement = new BrowserSafeState.LongValue();
+    private volatile long playerBinding;
+    private Set<UUID> onlinePlayers = Set.of();
+    private AutoCloseable settingsWatch;
     private AutoCloseable channelWatch;
     private AutoCloseable terrainWatch;
     private long terrainGeneration;
@@ -73,7 +88,7 @@ public final class ReSyncWorldMapDataProvider implements WorldMapDataProvider, A
     private String playersWorld = "";
     private List<MinecraftPlayerLocation> playerView = List.of();
     private TaskScheduler.ScheduledTask flushTask;
-    private final Set<ChunkKey> sentChunks = BrowserSafeState.set();
+    private final Map<Long, PendingChunk> sentChunks = BrowserSafeState.map();
     private String viewWorld;
     private int minX;
     private int minZ;
@@ -84,6 +99,7 @@ public final class ReSyncWorldMapDataProvider implements WorldMapDataProvider, A
     private volatile byte[] landscapeWithdrawal;
     private String landscapeWorld;
     private Set<ChunkCoord> landscape = Set.of();
+    private boolean mapObjects;
     private Consumer<ChunkCoord> invalidated;
     private boolean landscapeAnnounced;
     private volatile Async<ReSyncFlowClient.ReadinessState> readinessWait;
@@ -100,7 +116,7 @@ public final class ReSyncWorldMapDataProvider implements WorldMapDataProvider, A
 
     @Override
     public synchronized Async<WorldMapChunkSnapshot> chunk(String worldName, int chunkX, int chunkZ, int priority) {
-        return requestChunk(worldName, chunkX, chunkZ, priority, false);
+        return requestChunk(worldName, chunkX, chunkZ, priority, false, null);
     }
 
     @Override public synchronized boolean supportsLoadedChunks() {
@@ -121,22 +137,33 @@ public final class ReSyncWorldMapDataProvider implements WorldMapDataProvider, A
     }
 
     @Override public synchronized Async<WorldMapChunkSnapshot> loadedChunk(String worldName, int chunkX, int chunkZ) {
-        return requestChunk(worldName, chunkX, chunkZ, 2, true);
+        return requestChunk(worldName, chunkX, chunkZ, 2, true, null);
     }
 
-    private Async<WorldMapChunkSnapshot> requestChunk(String worldName, int chunkX, int chunkZ, int priority, boolean loadedOnly) {
+    @Override public boolean supportsLiveSlices() {
+        return landscapeVersion() >= MapObjects.SLICE_VERSION;
+    }
+
+    @Override public synchronized Async<WorldMapChunkSnapshot> loadedSlice(String worldName, int x, int z, int ceiling) {
+        if (!supportsLiveSlices() || ceiling < -2048 || ceiling > 2047 || !landscape.contains(new ChunkCoord(x, z))) return Async.completed(null);
+        return requestChunk(worldName, x, z, 2, true, ceiling);
+    }
+
+    private Async<WorldMapChunkSnapshot> requestChunk(String worldName, int chunkX, int chunkZ, int priority, boolean loadedOnly, Integer ceiling) {
         if (closed || !active) {
             return Async.failed(new IllegalStateException("World Map Provider Is Inactive"));
         }
         if (manager == null || serverId.isBlank() || worldName == null || worldName.isBlank()) {
             return Async.failed(new IllegalArgumentException("ReSync World Map Configuration Is Incomplete"));
         }
-        if (!loadedOnly || mapClient == null) bindClient();
+        if (mapClient == null || !loadedOnly && mapClient != manager.ensureReSyncFlowClient(serverId)) bindClient();
         String normalizedWorld = worldName.trim();
-        if (viewWorld != null && (!viewWorld.equals(normalizedWorld) || !loadedOnly && (chunkX < minX || chunkX > maxX || chunkZ < minZ || chunkZ > maxZ))) {
+        String scope = loadedOnly ? landscapeWorld : viewWorld;
+        if (scope != null && (!scope.equals(normalizedWorld)
+                || !loadedOnly && (chunkX < minX || chunkX > maxX || chunkZ < minZ || chunkZ > maxZ))) {
             return Async.failed(new IllegalStateException("Chunk Is Outside The Visible Map"));
         }
-        ChunkKey key = new ChunkKey(normalizedWorld, chunkX, chunkZ, loadedOnly);
+        ChunkKey key = new ChunkKey(normalizedWorld, chunkX, chunkZ, loadedOnly, ceiling);
         WorldMapChunkSnapshot cached = loadedOnly ? null : chunkCache.get(key);
         if (cached != null) {
             return Async.completed(cached);
@@ -145,7 +172,8 @@ public final class ReSyncWorldMapDataProvider implements WorldMapDataProvider, A
         if (existing != null) {
             return existing.result;
         }
-        PendingChunk pending = new PendingChunk(key, Math.max(0, Math.min(4, priority)), REQUEST_IDS.incrementAndGet(), Async.pending());
+        boolean objects = loadedOnly && ceiling == null && mapObjects && landscapeVersion() >= MapObjects.VERSION;
+        PendingChunk pending = new PendingChunk(key, Math.max(0, Math.min(4, priority)), REQUEST_IDS.incrementAndGet(), objects, Async.pending());
         PendingChunk previous = pendingChunks.putIfAbsent(key, pending);
         if (previous != null) {
             return previous.result;
@@ -159,7 +187,7 @@ public final class ReSyncWorldMapDataProvider implements WorldMapDataProvider, A
             synchronized (ReSyncWorldMapDataProvider.this) {
                 if (pendingChunks.remove(key, pending)) {
                     queuedChunks.remove(key);
-                    sentChunks.remove(key);
+                    sentChunks.remove(pending.ticket);
                     scheduleFlush();
                     pending.result.fail(new IllegalStateException("World Map Chunk Request Timed Out"));
                 }
@@ -170,7 +198,7 @@ public final class ReSyncWorldMapDataProvider implements WorldMapDataProvider, A
             synchronized (ReSyncWorldMapDataProvider.this) {
                 if (pendingChunks.remove(key, pending)) {
                     queuedChunks.remove(key);
-                    sentChunks.remove(key);
+                    sentChunks.remove(pending.ticket);
                     scheduleFlush();
                 }
             }
@@ -189,15 +217,101 @@ public final class ReSyncWorldMapDataProvider implements WorldMapDataProvider, A
             .thenApply(snapshot -> convertWorldSnapshot(requestedWorld, snapshot));
     }
 
+    @Override public synchronized void movementTicks(int ticks) {
+        movementTicks = Math.clamp(ticks, 1, 1200);
+        if (movementWatch != null) movementWatch.ticks(movementTicks);
+    }
+
+    @Override public long movementRevision() { return movement.get(); }
+
+    private void movementChanged(long ticket) {
+        if (ticket != playerBinding) return;
+        movement.incrementAndGet();
+        FrameSchedule.request();
+    }
+
+    private AutoCloseable watchMovement(ReSyncFlowClient client) {
+        long ticket = ++playerBinding;
+        AutoCloseable listener = manager.addLivePlayerTrackingListener(serverId, (update, generation) -> {
+            String type = update.getType();
+            if ("location".equals(type) || "locations".equals(type) || "presence".equals(type)
+                    || "snapshot".equals(type) || "roster".equals(type)) movementChanged(ticket);
+        }, () -> movementChanged(ticket));
+        try {
+            movementWatch = client.mapScenes().movement(movementTicks);
+            return listener;
+        } catch (RuntimeException | Error failure) {
+            try { listener.close(); } catch (Exception ignored) {}
+            throw failure;
+        }
+    }
+
+    @Override public synchronized AutoCloseable watchBlocks(String worldName, Consumer<List<WorldMapBlockEdit>> listener) {
+        blockListeners.put(listener, worldName);
+        return () -> {
+            synchronized (ReSyncWorldMapDataProvider.this) { blockListeners.remove(listener); }
+        };
+    }
+
+    private synchronized void acceptBlocks(ReSyncFlowClient client, long ticket, long generation, JsonArray rows) {
+        if (closed || !active || mapClient != client || ticket != terrainGeneration || generation != epoch || landscape.isEmpty()) return;
+        List<WorldMapBlockEdit> edits = new ArrayList<>(rows.size());
+        for (var value : rows) {
+            if (!value.isJsonObject()) continue;
+            var row = value.getAsJsonObject();
+            if (!Objects.equals(landscapeWorld, FlowJson.string(row, "world", ""))) continue;
+            int x = FlowJson.integer(row, "x", Integer.MIN_VALUE), z = FlowJson.integer(row, "z", Integer.MIN_VALUE);
+            if (!landscape.contains(new ChunkCoord(x >> 4, z >> 4))) continue;
+            int y = FlowJson.integer(row, "y", Integer.MIN_VALUE), top = FlowJson.integer(row, "top", Integer.MIN_VALUE);
+            int light = FlowJson.integer(row, "light", -1);
+            int surfaceLight = FlowJson.integer(row, "surfaceLight", -1);
+            String state = FlowJson.string(row, "state", ""), surface = FlowJson.string(row, "surface", "");
+            if (y < -2048 || y > 2047 || top < -2048 || top > 2047 || light < 0 || light > 255
+                    || surfaceLight < -1 || surfaceLight > 255
+                    || state.isBlank() || state.length() > 1024 || surface.isBlank() || surface.length() > 1024) continue;
+            edits.add(new WorldMapBlockEdit(x, y, z, state, top, surface, light, surfaceLight));
+        }
+        if (edits.isEmpty()) return;
+        for (var entry : List.copyOf(blockListeners.entrySet())) {
+            if (Objects.equals(entry.getValue(), landscapeWorld)) entry.getKey().accept(edits);
+        }
+    }
+
+    @Override public boolean playersConnected() {
+        return !closed && active && manager != null && manager.isPlayerTrackingConnected(serverId);
+    }
+
+    @Override public synchronized Set<UUID> onlinePlayers() { return onlinePlayers; }
+
+    public synchronized void suspendPlayers() {
+        playerDemand = false;
+        releaseMovement();
+    }
+
+    private void releaseMovement() {
+        playerBinding++;
+        if (movementWatch != null) {
+            movementWatch.close();
+            movementWatch = null;
+        }
+        if (mapWatch != null) {
+            try { mapWatch.close(); } catch (Exception ignored) {}
+            mapWatch = null;
+        }
+    }
+
     @Override
     public synchronized Async<List<MinecraftPlayerLocation>> players(String worldName) {
         if (closed || !active || manager == null || serverId.isBlank()) return Async.completed(List.of());
+        playerDemand = true;
         bindClient();
+        if (!playersConnected()) return Async.completed(List.of());
         long revision = manager.getPlayerTrackingRevision(serverId);
         if (revision != playersRevision || !Objects.equals(worldName, playersWorld)) {
             playersRevision = revision;
             playersWorld = worldName;
-            playerView = playerLocations(worldName, manager.getOnlinePlayersForServer(serverId));
+            List<PlayerDossier> online = manager.getOnlinePlayersForServer(serverId);
+            playerView = playerLocations(worldName, online);
         }
         return Async.completed(playerView);
     }
@@ -210,7 +324,7 @@ public final class ReSyncWorldMapDataProvider implements WorldMapDataProvider, A
             return;
         }
         Async<ReSyncFlowClient.ReadinessState> wait = readinessWait;
-        for (ChunkKey key : pendingChunks.keySet()) if (!sentChunks.contains(key)) queuedChunks.add(key);
+        for (PendingChunk pending : pendingChunks.values()) if (!sentChunks.containsKey(pending.ticket)) queuedChunks.add(pending.key);
         if (wait != null && !wait.isDone()) {
             return;
         }
@@ -247,6 +361,7 @@ public final class ReSyncWorldMapDataProvider implements WorldMapDataProvider, A
         sentChunks.clear();
         chunkCache.clear();
         patches.clear();
+        blockListeners.clear();
         chunkListeners.clear();
     }
 
@@ -280,7 +395,8 @@ public final class ReSyncWorldMapDataProvider implements WorldMapDataProvider, A
             playersRevision = -1;
             playerView = List.of();
         }
-        if (active && mapWatch == null) mapWatch = client.watchMap();
+        if (active && playerDemand && mapWatch == null) mapWatch = watchMovement(client);
+        if (active && settingsWatch == null) settingsWatch = client.watchServerSettings();
         listeners.computeIfAbsent(client, current -> {
             ReSyncFlowClient.PluginChannelListener listener = new ReSyncFlowClient.PluginChannelListener() {
                 @Override
@@ -293,6 +409,7 @@ public final class ReSyncWorldMapDataProvider implements WorldMapDataProvider, A
                     if (current == mapClient) {
                         synchronized (ReSyncWorldMapDataProvider.this) { announceView(active); announceLandscape(); }
                         scheduleFlush();
+                        FrameSchedule.request();
                     }
                 }
 
@@ -308,6 +425,7 @@ public final class ReSyncWorldMapDataProvider implements WorldMapDataProvider, A
                             sentChunks.clear();
                             queuedChunks.addAll(pendingChunks.keySet());
                         }
+                        FrameSchedule.request();
                     });
                 }
             };
@@ -322,6 +440,10 @@ public final class ReSyncWorldMapDataProvider implements WorldMapDataProvider, A
         if (active && channelWatch == null) channelWatch = client.watchPluginChannel(CHUNK_CHANNEL);
         if (active && terrainWatch == null) {
             long token = ++terrainGeneration;
+            blockWatch = client.watchMapBlocks(edits -> {
+                long generation = epoch;
+                ScreenManager.getInstance().execute(() -> acceptBlocks(client, token, generation, edits));
+            });
             terrainWatch = client.subscriptions().acquire(new ReSyncSubscriptions.Key(ReSyncSubscriptions.Resource.MAP_TERRAIN, Long.toString(viewTicket)),
                     () -> ScreenManager.getInstance().execute(() -> {
                         synchronized (ReSyncWorldMapDataProvider.this) {
@@ -344,14 +466,19 @@ public final class ReSyncWorldMapDataProvider implements WorldMapDataProvider, A
 
     private void closeMapWatch() {
         closeTerrainWatch();
-        if (mapWatch != null) {
-            try { mapWatch.close(); } catch (Exception ignored) { }
-            mapWatch = null;
-        }
+        releaseMovement();
         mapClient = null;
     }
 
     private void closeTerrainWatch() {
+        if (blockWatch != null) {
+            try { blockWatch.close(); } catch (Exception ignored) {}
+            blockWatch = null;
+        }
+        if (settingsWatch != null) {
+            try { settingsWatch.close(); } catch (Exception ignored) { }
+            settingsWatch = null;
+        }
         if (terrainWatch != null) {
             try { terrainWatch.close(); } catch (Exception ignored) { }
             terrainWatch = null;
@@ -368,10 +495,7 @@ public final class ReSyncWorldMapDataProvider implements WorldMapDataProvider, A
         active = value;
         if (!value) {
             closeTerrainWatch();
-            if (mapWatch != null) {
-                try { mapWatch.close(); } catch (Exception ignored) { }
-                mapWatch = null;
-            }
+            suspendPlayers();
             for (PendingChunk pending : List.copyOf(pendingChunks.values())) pending.result.cancel();
         } else {
             bindClient();
@@ -392,7 +516,7 @@ public final class ReSyncWorldMapDataProvider implements WorldMapDataProvider, A
         bindClient();
         for (PendingChunk pending : List.copyOf(pendingChunks.values())) {
             ChunkKey key = pending.key;
-            if (!key.world.equals(world) || !key.loadedOnly && (key.chunkX < minX || key.chunkX > maxX || key.chunkZ < minZ || key.chunkZ > maxZ)) pending.result.cancel();
+            if (!key.loadedOnly && (!key.world.equals(world) || key.chunkX < minX || key.chunkX > maxX || key.chunkZ < minZ || key.chunkZ > maxZ)) pending.result.cancel();
         }
     }
 
@@ -405,11 +529,16 @@ public final class ReSyncWorldMapDataProvider implements WorldMapDataProvider, A
         };
     }
 
-    @Override public synchronized void surfaceView(String world, List<ChunkCoord> visible, Consumer<ChunkCoord> invalidated) {
+    @Override public void surfaceView(String world, List<ChunkCoord> visible, Consumer<ChunkCoord> invalidated) {
+        surfaceView(world, visible, invalidated, false);
+    }
+
+    @Override public synchronized void surfaceView(String world, List<ChunkCoord> visible, Consumer<ChunkCoord> invalidated, boolean objects) {
         this.invalidated = visible.isEmpty() ? null : invalidated;
-        if (Objects.equals(world, landscapeWorld) && visible.size() == landscape.size() && landscape.containsAll(visible)) return;
+        if (Objects.equals(world, landscapeWorld) && mapObjects == objects && visible.size() == landscape.size() && landscape.containsAll(visible)) return;
         landscapeWorld = world;
         landscape = Set.copyOf(visible);
+        mapObjects = objects;
         landscapeAnnounced = false;
         bindClient();
     }
@@ -418,7 +547,8 @@ public final class ReSyncWorldMapDataProvider implements WorldMapDataProvider, A
         if (landscapeWorld == null || !active || !available(mapClient) || landscapeVersion() < 2) return;
         byte[] world = landscapeWorld.getBytes(StandardCharsets.UTF_8);
         ByteBuffer data = ByteBuffer.allocate(18 + world.length + (landscape.isEmpty() ? 0 : 8 + landscape.size() * 2));
-        data.putInt(LANDSCAPE_VIEW_MAGIC).putLong(viewTicket).putInt(world.length).put(world).putShort((short) 0);
+        int marker = mapObjects && landscapeVersion() >= MapObjects.VERSION ? MapObjects.VIEW : LANDSCAPE_VIEW_MAGIC;
+        data.putInt(marker).putLong(viewTicket).putInt(world.length).put(world).putShort((short) 0);
         landscapeWithdrawal = landscape.isEmpty() ? null : Arrays.copyOf(data.array(), data.position());
         if (!landscape.isEmpty()) {
             ChunkCoord origin = landscape.iterator().next();
@@ -465,7 +595,7 @@ public final class ReSyncWorldMapDataProvider implements WorldMapDataProvider, A
         flushTask = TaskSchedulers.current().schedule(() -> {
             synchronized (ReSyncWorldMapDataProvider.this) { flushTask = null; }
             flushRequests();
-        }, Duration.ofMillis(landscape.isEmpty() ? 16 : 2));
+        }, Duration.ofMillis(2));
     }
 
     private synchronized void flushRequests() {
@@ -488,20 +618,20 @@ public final class ReSyncWorldMapDataProvider implements WorldMapDataProvider, A
                     entries.remove();
                     continue;
                 }
-                if (!batch.isEmpty() && (key.loadedOnly != batch.getFirst().key.loadedOnly || !key.world.equals(batch.getFirst().key.world))) continue;
+                if (!batch.isEmpty() && (key.loadedOnly != batch.getFirst().key.loadedOnly || pending.objects != batch.getFirst().objects
+                        || !Objects.equals(key.ceiling, batch.getFirst().key.ceiling) || !key.world.equals(batch.getFirst().key.world))) continue;
                 batch.add(pending);
             }
             if (batch.isEmpty()) {
                 return;
             }
             byte[] payload = encodeRequest(batch.getFirst().key.world, batch);
+            for (PendingChunk pending : batch) sentChunks.put(pending.ticket, pending);
             if (!client.sendPluginData(CHUNK_CHANNEL, payload)) {
+                for (PendingChunk pending : batch) sentChunks.remove(pending.ticket);
                 return;
             }
-            for (PendingChunk pending : batch) {
-                queuedChunks.remove(pending.key);
-                sentChunks.add(pending.key);
-            }
+            for (PendingChunk pending : batch) queuedChunks.remove(pending.key);
         }
     }
 
@@ -539,9 +669,11 @@ public final class ReSyncWorldMapDataProvider implements WorldMapDataProvider, A
 
     private byte[] encodeRequest(String worldName, List<PendingChunk> requests) {
         byte[] worldBytes = worldName.getBytes(StandardCharsets.UTF_8);
-        ByteBuffer buffer = ByteBuffer.allocate(Integer.BYTES * 3 + worldBytes.length + requests.size() * (Integer.BYTES * 3 + Long.BYTES));
+        Integer ceiling = requests.getFirst().key.ceiling;
+        ByteBuffer buffer = ByteBuffer.allocate(Integer.BYTES * 3 + (ceiling == null ? 0 : 3) + worldBytes.length + requests.size() * (Integer.BYTES * 3 + Long.BYTES));
         int version = requests.getFirst().key.loadedOnly ? landscapeVersion() : 0;
-        buffer.putInt(!requests.getFirst().key.loadedOnly ? REQUEST_BATCH_MAGIC
+        if (ceiling != null) buffer.putInt(MapObjects.SLICE_REQUEST).putShort(ceiling.shortValue()).put((byte) 0);
+        else buffer.putInt(requests.getFirst().objects ? MapObjects.REQUEST : !requests.getFirst().key.loadedOnly ? REQUEST_BATCH_MAGIC
                 : version >= 3 ? LIGHT_BATCH_MAGIC : version >= 2 ? LAYERS_BATCH_MAGIC : LOADED_BATCH_MAGIC);
         buffer.putInt(worldBytes.length);
         buffer.put(worldBytes);
@@ -597,16 +729,12 @@ public final class ReSyncWorldMapDataProvider implements WorldMapDataProvider, A
                     return;
                 }
                 int x = buffer.getInt(buffer.position()), z = buffer.getInt(buffer.position() + Integer.BYTES);
-                ChunkKey key = new ChunkKey(world, x, z, true);
-                PendingChunk pending = pendingChunks.get(key);
-                if (pending == null || pending.ticket != ticket) {
-                    key = new ChunkKey(world, x, z, false);
-                    pending = pendingChunks.get(key);
-                }
-                if (pending == null || pending.ticket != ticket) {
+                PendingChunk pending = sentChunks.get(ticket);
+                if (pending == null || !pending.key.world.equals(world) || pending.key.chunkX != x || pending.key.chunkZ != z) {
                     buffer.position(buffer.position() + length);
                     continue;
                 }
+                ChunkKey key = pending.key;
                 ByteBuffer chunkBuffer = buffer.slice();
                 chunkBuffer.limit(length);
                 buffer.position(buffer.position() + length);
@@ -614,7 +742,8 @@ public final class ReSyncWorldMapDataProvider implements WorldMapDataProvider, A
                     replies.add(new ChunkReply(key, ticket, null));
                     continue;
                 }
-                WorldMapChunkSnapshot chunk = decodeChunk(chunkBuffer);
+                List<WorldMapObject> objects = pending.objects ? decodeObjects(chunkBuffer, x, z) : List.of();
+                WorldMapChunkSnapshot chunk = decodeChunk(chunkBuffer).withObjects(objects);
                 replies.add(new ChunkReply(key, ticket, chunk));
                 if (chunkBuffer.hasRemaining()) throw new IllegalArgumentException("Unexpected ReSync Chunk Data");
             }
@@ -671,7 +800,7 @@ public final class ReSyncWorldMapDataProvider implements WorldMapDataProvider, A
                 if (closed || !active || source != mapClient || generation != epoch || ticket != viewTicket || !Objects.equals(world, viewWorld)) return;
                 for (WorldMapChunkPatch update : updates) {
                     if (update.chunkX() < minX || update.chunkX() > maxX || update.chunkZ() < minZ || update.chunkZ() > maxZ) continue;
-                    ChunkKey key = new ChunkKey(world, update.chunkX(), update.chunkZ(), false);
+                    ChunkKey key = new ChunkKey(world, update.chunkX(), update.chunkZ(), false, null);
                     WorldMapChunkPatch previous = patches.get(key);
                     if (previous != null && previous.revision() >= update.revision()) continue;
                     patches.put(key, previous == null ? update : previous.merge(update));
@@ -685,168 +814,51 @@ public final class ReSyncWorldMapDataProvider implements WorldMapDataProvider, A
         });
     }
 
-    public static WorldMapChunkSnapshot decodeChunk(ByteBuffer buffer) {
-        if (buffer.remaining() < Integer.BYTES * 2 + Short.BYTES) {
-            throw new IllegalArgumentException("Invalid ReSync Chunk Data");
+    private static final SurfaceDecoder<WorldMapChunkSnapshot, Layer> SURFACE = new SurfaceDecoder<>() {
+        @Override protected Layer layer(String material, int bottom, int top) { return new Layer(material, bottom, top); }
+        @Override protected Layer lit(Layer layer, int light) { return new Layer(layer.blockId(), layer.bottom(), layer.top(), light); }
+        @Override protected WorldMapChunkSnapshot surface(int x, int z, String[] blocks, int[] heights, String[] biomes, String[] floors, int[] floorHeights,
+                                                          Map<Integer, List<Layer>> layers, String[] sceneBlocks, int[] sceneLights) {
+            return new WorldMapChunkSnapshot(x, z, blocks, heights, biomes, floors, floorHeights, null, layers, sceneBlocks, sceneLights);
         }
-        int chunkX = buffer.getInt();
-        int chunkZ = buffer.getInt();
-        int paletteSize = Short.toUnsignedInt(buffer.getShort());
-        if (paletteSize == 0 || paletteSize > 4096) {
-            throw new IllegalArgumentException("Invalid ReSync Chunk Palette");
-        }
-        String[] palette = decodePalette(buffer, paletteSize);
-        if (buffer.remaining() < COLUMN_COUNT * Short.BYTES * 2) {
-            throw new IllegalArgumentException("Invalid ReSync Chunk Columns");
-        }
-        String[] blockIds = new String[COLUMN_COUNT];
-        int[] heights = new int[COLUMN_COUNT];
-        for (int index = 0; index < COLUMN_COUNT; index++) {
-            heights[index] = buffer.getShort();
-            int paletteIndex = Short.toUnsignedInt(buffer.getShort());
-            if (paletteIndex >= palette.length) throw new IllegalArgumentException("Invalid ReSync Chunk Palette Index");
-            blockIds[index] = palette[paletteIndex];
-        }
-        if (!buffer.hasRemaining()) return new WorldMapChunkSnapshot(chunkX, chunkZ, blockIds, heights, null, null, null);
-        int floors = Short.toUnsignedInt(buffer.getShort());
-        if (floors > COLUMN_COUNT || buffer.remaining() < floors * 5) throw new IllegalArgumentException("Invalid ReSync Chunk Floors");
-        String[] floorIds = blockIds.clone();
-        int[] floorHeights = heights.clone();
-        for (int i = 0; i < floors; i++) {
-            int index = Byte.toUnsignedInt(buffer.get());
-            floorHeights[index] = buffer.getShort();
-            int block = Short.toUnsignedInt(buffer.getShort());
-            if (block >= palette.length) throw new IllegalArgumentException("Invalid ReSync Floor Block");
-            floorIds[index] = palette[block];
-        }
-        String[] biomes = null;
-        String[] sceneBlocks = null;
-        int[] sceneLights = null;
-        Map<Integer, List<Layer>> layers = null;
-        if (buffer.hasRemaining()) {
-            int count = Byte.toUnsignedInt(buffer.get());
-            if (count < 1 || count > 16) throw new IllegalArgumentException("Invalid ReSync Biome Palette");
-            String[] names = decodePalette(buffer, count);
-            if (buffer.remaining() < 16) throw new IllegalArgumentException("Invalid ReSync Biome Samples");
-            biomes = new String[COLUMN_COUNT];
-            for (int sample = 0; sample < 16; sample++) {
-                int biome = Byte.toUnsignedInt(buffer.get());
-                if (biome >= names.length) throw new IllegalArgumentException("Invalid ReSync Biome Index");
-                int start = (sample >> 2) * 64 + (sample & 3) * 4;
-                for (int z = start; z < start + 64; z += 16) Arrays.fill(biomes, z, z + 4, names[biome]);
-            }
-            if (buffer.hasRemaining()) {
-                decodeBiomes(buffer, names, biomes);
-                layers = decodeLayers(buffer, palette, heights, floorHeights);
-                if (buffer.hasRemaining()) {
-                    int states = Short.toUnsignedInt(buffer.getShort());
-                    if (states > COLUMN_COUNT) throw new IllegalArgumentException("Invalid Terrain State Count");
-                    if (states > 0) sceneBlocks = new String[COLUMN_COUNT];
-                    for (int i = 0; i < states; i++) {
-                        int column = Byte.toUnsignedInt(buffer.get()), id = varInt(buffer);
-                        if (id >= palette.length || sceneBlocks[column] != null || layers.containsKey(column))
-                            throw new IllegalArgumentException("Invalid Terrain State");
-                        sceneBlocks[column] = palette[id];
-                    }
-                    sceneLights = decodeLights(buffer, layers);
-                }
-                if (!layers.isEmpty()) layers.replaceAll((index, runs) -> List.copyOf(runs));
-            }
-        }
-        return new WorldMapChunkSnapshot(chunkX, chunkZ, blockIds, heights, biomes, floorIds, floorHeights, null, layers, sceneBlocks, sceneLights);
-    }
+    };
 
-    private static void decodeBiomes(ByteBuffer buffer, String[] names, String[] biomes) {
-        int added = Short.toUnsignedInt(buffer.getShort());
-        if (names.length + added > COLUMN_COUNT + 16) throw new IllegalArgumentException("Invalid Terrain Biome Count");
-        if (added > 0) {
-            String[] more = decodePalette(buffer, added);
-            names = Arrays.copyOf(names, names.length + added);
-            System.arraycopy(more, 0, names, names.length - added, added);
-        }
-        int bits = Integer.SIZE - Integer.numberOfLeadingZeros(names.length - 1);
-        if (bits == 0) return;
-        int mask = (1 << bits) - 1;
-        int packed = 0, filled = 0;
-        for (int i = 0; i < biomes.length; i++) {
-            while (filled < bits) {
-                packed |= Byte.toUnsignedInt(buffer.get()) << filled;
-                filled += 8;
+    public static WorldMapChunkSnapshot decodeChunk(ByteBuffer buffer) { return SURFACE.decode(buffer); }
+
+    private static List<WorldMapObject> decodeObjects(ByteBuffer input, int chunkX, int chunkZ) {
+        int footer = input.limit() - Integer.BYTES;
+        int size = input.getInt(footer);
+        int start = footer - size;
+        if (size < 0 || size > MapObjects.MAX_BYTES || start < Integer.BYTES * 2 + Short.BYTES)
+            throw new IllegalArgumentException("Invalid Map Object Length");
+        input.limit(start);
+        if (size == 0) return List.of();
+        byte[] bytes = new byte[size];
+        ByteBuffer objects = input.duplicate();
+        objects.limit(footer);
+        objects.position(start);
+        objects.get(bytes);
+        try {
+            var rows = FlowJson.parse(new String(bytes, StandardCharsets.UTF_8)).getAsJsonArray();
+            if (rows.size() > MapObjects.MAX_ENTITIES) return List.of();
+            var result = new ArrayList<WorldMapObject>(rows.size());
+            for (var entry : rows) {
+                var row = entry.getAsJsonArray();
+                if (row.size() != 8) continue;
+                UUID id = UUID.fromString(row.get(0).getAsString());
+                String type = row.get(1).getAsString();
+                if (!type.equals("minecraft:item_display") && !type.equals("minecraft:item")) continue;
+                double x = row.get(2).getAsDouble(), y = row.get(3).getAsDouble(), z = row.get(4).getAsDouble();
+                float yaw = row.get(5).getAsFloat(), pitch = row.get(6).getAsFloat();
+                if (!(x >= chunkX * 16.0 && x < (chunkX + 1) * 16.0 && z >= chunkZ * 16.0 && z < (chunkZ + 1) * 16.0)
+                        || !Double.isFinite(y) || !Float.isFinite(yaw) || !Float.isFinite(pitch)) continue;
+                var traits = PlayerSceneUpdate.objectTraits(id, row.get(7).getAsJsonArray());
+                if (traits.containsKey("item")) result.add(new WorldMapObject(id, type, x, y, z, yaw, pitch, traits));
             }
-            int id = packed & mask;
-            if (id >= names.length) throw new IllegalArgumentException("Invalid Terrain Biome");
-            biomes[i] = names[id];
-            packed >>>= bits;
-            filled -= bits;
+            return List.copyOf(result);
+        } catch (RuntimeException invalid) {
+            return List.of();
         }
-    }
-
-    private static Map<Integer, List<Layer>> decodeLayers(ByteBuffer buffer, String[] palette, int[] heights, int[] floors) {
-        int count = Short.toUnsignedInt(buffer.getShort());
-        if (count > COLUMN_COUNT) throw new IllegalArgumentException("Invalid Terrain Layers");
-        if (count == 0) return Map.of();
-        Map<Integer, List<Layer>> layers = new LinkedHashMap<>();
-        for (int i = 0; i < count; i++) {
-            int index = Byte.toUnsignedInt(buffer.get());
-            int size = varInt(buffer);
-            if (size <= 0 || size > 4096 || size * 3 > buffer.remaining() || layers.containsKey(index))
-                throw new IllegalArgumentException("Invalid Terrain Layer Count");
-            List<Layer> runs = new ArrayList<>(size);
-            int y = floors[index];
-            for (int j = 0; j < size; j++) {
-                int bottom = y + 1 + varInt(buffer);
-                y = bottom + varInt(buffer);
-                int type = varInt(buffer);
-                if (type >= palette.length || y > heights[index]) throw new IllegalArgumentException("Invalid Terrain Layer");
-                runs.add(new Layer(palette[type], bottom, y));
-            }
-            if (y != heights[index]) throw new IllegalArgumentException("Incomplete Terrain Layers");
-            layers.put(index, runs);
-        }
-        return layers;
-    }
-
-    private static int[] decodeLights(ByteBuffer buffer, Map<Integer, List<Layer>> layers) {
-        int[] floor = new int[COLUMN_COUNT];
-        int remaining = 0, light = 0;
-        for (int index = 0; index < COLUMN_COUNT; index++) {
-            List<Layer> runs = layers.getOrDefault(index, List.of());
-            for (int i = -1; i < runs.size(); i++) {
-                if (remaining == 0) {
-                    light = Byte.toUnsignedInt(buffer.get());
-                    remaining = varInt(buffer);
-                    if (remaining == 0) throw new IllegalArgumentException("Empty Terrain Light Run");
-                }
-                remaining--;
-                if (i < 0) floor[index] = light;
-                else {
-                    Layer run = runs.get(i);
-                    runs.set(i, new Layer(run.blockId(), run.bottom(), run.top(), light));
-                }
-            }
-        }
-        if (remaining != 0) throw new IllegalArgumentException("Oversized Terrain Light Run");
-        return floor;
-    }
-
-    private static int varInt(ByteBuffer buffer) {
-        int value = Byte.toUnsignedInt(buffer.get());
-        if (value < 128) return value;
-        int high = Byte.toUnsignedInt(buffer.get());
-        if (high >= 128) throw new IllegalArgumentException("Invalid Terrain Value");
-        return (value & 127) | high << 7;
-    }
-
-    private static String[] decodePalette(ByteBuffer buffer, int size) {
-        String[] palette = new String[size];
-        for (int index = 0; index < size; index++) {
-            int length = Short.toUnsignedInt(buffer.getShort());
-            if (length <= 0 || length > buffer.remaining()) throw new IllegalArgumentException("Invalid ReSync Chunk Palette Entry");
-            byte[] bytes = new byte[length];
-            buffer.get(bytes);
-            palette[index] = new String(bytes, StandardCharsets.UTF_8);
-        }
-        return palette;
     }
 
     private void completeChunk(ChunkReply reply) {
@@ -863,7 +875,7 @@ public final class ReSyncWorldMapDataProvider implements WorldMapDataProvider, A
         }
         PendingChunk pending = pendingChunks.remove(key);
         queuedChunks.remove(key);
-        sentChunks.remove(key);
+        sentChunks.remove(reply.ticket());
         scheduleFlush();
         if (pending != null) {
             pending.result.complete(chunk);
@@ -888,7 +900,7 @@ public final class ReSyncWorldMapDataProvider implements WorldMapDataProvider, A
         for (PendingChunk pending : failed) {
             if (pendingChunks.remove(pending.key, pending)) {
                 queuedChunks.remove(pending.key);
-                sentChunks.remove(pending.key);
+                sentChunks.remove(pending.ticket);
                 pending.result.fail(failure);
             }
         }
@@ -921,26 +933,27 @@ public final class ReSyncWorldMapDataProvider implements WorldMapDataProvider, A
     }
 
     private List<MinecraftPlayerLocation> playerLocations(String worldName, List<PlayerDossier> dossiers) {
-        if (worldName == null || worldName.isBlank() || dossiers == null || dossiers.isEmpty()) {
-            return List.of();
-        }
+        Set<UUID> ids = new LinkedHashSet<>();
         List<MinecraftPlayerLocation> result = new ArrayList<>();
         for (PlayerDossier dossier : dossiers) {
             if (dossier == null || !dossier.isOnline()) {
                 continue;
             }
+            UUID uuid = parseUuid(dossier.getPlayerId());
+            if (uuid != null) ids.add(uuid);
             Map<String, Object> data = locationData(dossier);
             String dimension = text(data, "world", text(data, "dimension", ""));
             if (!dimension.isBlank() && !dimension.equalsIgnoreCase(worldName)) {
                 continue;
             }
-            if (data.isEmpty()) {
-                continue;
-            }
-            UUID uuid = parseUuid(dossier.getPlayerId());
-            result.add(new MinecraftPlayerLocation(uuid, dossier.getPlayerName(), number(data, "x"), number(data, "y"), number(data, "z"),
-                dimension.isBlank() ? worldName : dimension, true));
+            double x = number(data, "x"), y = number(data, "y"), z = number(data, "z");
+            if (!Double.isFinite(x) || !Double.isFinite(y) || !Double.isFinite(z)) continue;
+            PlayerFacetState location = dossier.getFacets().get("worldLocation");
+            result.add(new MinecraftPlayerLocation(uuid, dossier.getPlayerName(), x, y, z,
+                dimension.isBlank() ? worldName : dimension, true, (float) number(data, "yaw"), (float) number(data, "pitch"),
+                (float) number(data, "bodyYaw"), location == null ? 0 : location.getUpdatedAt()));
         }
+        if (!onlinePlayers.equals(ids)) onlinePlayers = Set.copyOf(ids);
         return List.copyOf(result);
     }
 
@@ -977,9 +990,9 @@ public final class ReSyncWorldMapDataProvider implements WorldMapDataProvider, A
             return number.doubleValue();
         }
         try {
-            return value == null ? 0.0 : Double.parseDouble(FlowJson.text(value));
+            return value == null ? Double.NaN : Double.parseDouble(FlowJson.text(value));
         } catch (NumberFormatException ignored) {
-            return 0.0;
+            return Double.NaN;
         }
     }
 
@@ -994,11 +1007,11 @@ public final class ReSyncWorldMapDataProvider implements WorldMapDataProvider, A
         }
     }
 
-    private record ChunkKey(String world, int chunkX, int chunkZ, boolean loadedOnly) {
+    private record ChunkKey(String world, int chunkX, int chunkZ, boolean loadedOnly, Integer ceiling) {
     }
 
     private record ChunkReply(ChunkKey key, long ticket, WorldMapChunkSnapshot chunk) {}
 
-    private record PendingChunk(ChunkKey key, int priority, long ticket, Async<WorldMapChunkSnapshot> result) {
+    private record PendingChunk(ChunkKey key, int priority, long ticket, boolean objects, Async<WorldMapChunkSnapshot> result) {
     }
 }

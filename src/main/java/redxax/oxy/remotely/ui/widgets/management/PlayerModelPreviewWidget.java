@@ -8,13 +8,16 @@ import redxax.oxy.remotely.data.player.model.UnifiedPlayer;
 import redxax.oxy.remotely.data.flow.ReSyncFlowClient;
 import redxax.oxy.remotely.data.flow.player.PlayerVisualEvent;
 import redxax.restudio.Remodel.minecraft.MinecraftPlayerAnimation;
+import restudio.rebase.minecraft.MinecraftPlayerLocation;
 import restudio.rebase.minecraft.player.PlayerData;
+import restudio.resync.protocol.ReplayBundle;
 import restudio.rebase.minecraft.player.PlayerEffect;
 import restudio.rebase.minecraft.player.PlayerItem;
 import restudio.rebase.ui.widgets.EntityPreviewWidget;
 import restudio.rebase.ui.worldmap.WorldMapSession;
 import restudio.rescreen.game.MinecraftGameAssets;
 import restudio.rescreen.util.Identifier;
+import restudio.rescreen.util.Notification;
 import restudio.rescreen.platform.IDrawContext;
 import restudio.rescreen.platform.input.ReKey;
 import restudio.rescreen.platform.input.ReKeyEvent;
@@ -25,7 +28,6 @@ import restudio.rescreen.platform.input.ReTextInputEvent;
 import restudio.rescreen.render.FrameSchedule;
 import restudio.rescreen.render.PaintFragment;
 import restudio.rescreen.render.TextRenderer;
-import restudio.rescreen.theme.ThemeManager;
 import restudio.rescreen.ui.command.Keybinding;
 import restudio.rescreen.ui.core.Screen;
 import restudio.rescreen.ui.core.ScreenManager;
@@ -38,7 +40,6 @@ import restudio.rescreen.ui.widgets.AnimatedWidget;
 import restudio.rescreen.ui.widgets.IconButton;
 import restudio.resync.protocol.PlayerSceneView;
 
-import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -54,30 +55,20 @@ public final class PlayerModelPreviewWidget extends AnimatedWidget implements Au
     private static final Keybinding SWITCH_PERSPECTIVE = Keybinding.of(ReKey.V);
     private static final float SWITCH_DURATION = 0.4f;
     private static final float SETTLE_DISTANCE = 0.5f;
+    private static final float MODEL_SCALE = 1.45f;
     private final UnifiedPlayer player;
     private final PlayerManagerController controller;
     private final Runnable expansionChanged;
     private volatile ReSyncFlowClient visualClient;
-    private final Object visualDeliveryLock = new Object();
-    private final ArrayDeque<VisualDelivery> visualDeliveries = new ArrayDeque<>();
-    private boolean visualDeliveryQueued;
-    private record VisualDelivery(ReSyncFlowClient source, long ticket, PlayerVisualEvent event) {}
-    private AutoCloseable visualWatch;
+    private PlayerPreviewStream visualWatch;
+    private final PlayerPreviewMotion motion;
     private boolean visualsActive;
-    private long visualSequence;
-    private volatile long visualGeneration;
     private long visualRetryAt;
-    private long visualTick = -1;
-    private long motionEpoch = -1;
-    private final PlayerMotionClock motionClock = new PlayerMotionClock();
     private boolean orbiting;
-    private boolean expanded;
-    private int visualConnectionGeneration = -1;
-    private String useItem = "";
-    private MinecraftPlayerAnimation animation;
-    private long localSwing;
-    private record Swing(long start, int duration, boolean offHand) {}
-    private Swing pendingSwing;
+    private boolean expanded, drawn;
+    private MinecraftPlayerLocation hosted;
+    private long controlUntil;
+    private float modelScale = MODEL_SCALE;
     private PlayerItem swingItem;
     private HeldKind swingKind;
     private int swingSlot = -1;
@@ -91,16 +82,16 @@ public final class PlayerModelPreviewWidget extends AnimatedWidget implements Au
     private boolean containerView;
     private final IconButton switchView;
     private final IconButton expand;
+    private final IconButton worldView, audio;
     private final IconButton perspective;
-    private final IconButton history;
     private final IconButton control;
     private final PlayerImpersonation impersonation;
     private final PlayerControlPreview preview = new PlayerControlPreview(this::refreshPreview);
-    private final PlayerRecordingPanel recordings;
-    private WorldMapSession liveSurface;
+    private PlayerReplay replay;
+    private PlayerReplayControls replayControls;
+    private ReSyncFlowClient replaySource;
+    private int replayGeneration;
     private boolean replaying;
-    private boolean returnToLive;
-    private PlayerReplay.Recording recordingIndicator;
     private String notice;
     private long noticeUntil;
     private final AnimatedWidget inventoryState = new AnimatedButton.Builder().label("Loading Inventory").size(176, 18)
@@ -125,38 +116,35 @@ public final class PlayerModelPreviewWidget extends AnimatedWidget implements Au
     public PlayerModelPreviewWidget(UnifiedPlayer player, PlayerManagerController controller, Runnable expansionChanged) {
         super(0, 0, 188, 250, "");
         this.player = Objects.requireNonNull(player);
-        this.controller = Objects.requireNonNull(controller);
+        this.controller = controller;
         this.expansionChanged = Objects.requireNonNull(expansionChanged);
         inventory = new InventoryWidget(0, 0, 176, 166, player, controller, null, InventoryWidget.Mode.INVENTORY,
                 () -> false, () -> {}, delay -> {});
         inventory.setPlayerPreviewVisible(false);
         inventory.setPlayerPreviewMasked(true);
-        scene = new PlayerPreviewScene(player.getUuid());
-        inventory.setLiveRenderer((context, entity, x, y, width, height) ->
-                scene.draw(context, entity, x, y, width, height, visualClient, motionEpoch));
-        hud = new PlayerHudWidget(controller.getReSyncServerId(), inventory::gameAssets);
+        scene = new PlayerPreviewScene(player.getUuid(), inventory::gameAssets);
+        motion = new PlayerPreviewMotion(scene, this::applyAnimation);
+        inventory.setLiveRenderer((context, entity, x, y, width, height) -> {
+            drawn = (replaying || scene.worldView()) && scene.draw(context, entity, x, y, width, height, visualClient, motion.epoch());
+            return drawn || hosted != null;
+        });
+        hud = new PlayerHudWidget(controller == null ? "" : controller.getReSyncServerId(), inventory::gameAssets);
         chat = new PlayerChatOverlay(inventory::gameAssets);
-        container = new PlayerContainerPreview(inventory::gameAssets, controller.getReSyncServerId());
+        container = new PlayerContainerPreview(inventory::gameAssets, controller == null ? "" : controller.getReSyncServerId());
         impersonation = new PlayerImpersonation(player.getUuid(), scene, container, preview, this::notice, this::swing);
-        recordings = new PlayerRecordingPanel(player.getUuid(), new PlayerReplay.Listener() {
-            @Override public void changed() { recordingChanged(); }
-            @Override public void reset() { resetReplay(); }
-            @Override public void visual(PlayerVisualEvent event) { playVisual(event); }
-            @Override public void preview(PlayerVisualEvent event) { scene.preview(event.scene(), event.receivedNanos(), event.motionEpoch()); }
-            @Override public void data(PlayerData data) { playData(data); }
-            @Override public void error(String message) { recordings.error(message); }
-        }, this::leaveLibrary);
-        history = new IconButton.Builder().imagePath("history.png").size(18, 18).animateElevation(false).entranceAnimation(false)
-                .hint("Recordings").onClick(() -> openRecordings(paintOwner())).build();
-        control = new IconButton.Builder().label("Control").size(62, 18).animateElevation(false).entranceAnimation(false)
-                .hint("Control Player\nWASD To Move  ·  E For Inventory  ·  Esc To Release\nT To Chat  ·  / For Commands\nPlayers With Release Permission Can Press F To End Control")
-                .onClick(() -> impersonation.start(paintOwner(), visualClient, visualConnectionGeneration, swingSlot)).build();
+        control = new IconButton.Builder().size(18, 18).imagePath("brain.png").autoWidthOnTextChange(true).animateElevation(false).entranceAnimation(false)
+                .hint("Control Player")
+                .onClick(this::controlPlayer).build();
         switchView = new IconButton.Builder().imagePath("armor.png").size(18, 18).animateElevation(false).hint("Show Inventory").onClick(this::switchView).build();
         expand = new IconButton.Builder().imagePath("fullscreen.png").size(18, 18).animateElevation(false).entranceAnimation(false)
                 .hint("Expand Preview (Middle Click)").onClick(() -> setExpanded(!expanded)).build();
-        perspective = new IconButton.Builder().label("First Person").size(86, 18).animateElevation(false).entranceAnimation(false)
-                .hint("Switch Perspective (" + SWITCH_PERSPECTIVE.display() + ")").onClick(this::togglePerspective).build();
-        children = List.of(switchView, expand, perspective, history, control, inventory, hud, inventoryState);
+        audio = new IconButton.Builder().size(18, 18).autoWidthOnTextChange(true).animateElevation(false).entranceAnimation(false)
+                .onClick(() -> { scene.sounds(!scene.sounds()); updateLayers(); }).build();
+        worldView = new IconButton.Builder().imagePath("map.png").size(18, 18).autoWidthOnTextChange(true).animateElevation(false).entranceAnimation(false)
+                .hint("Show 3D World").onClick(this::toggleWorldView).build();
+        perspective = new IconButton.Builder().imagePath("person.png").size(18, 18).autoWidthOnTextChange(true).animateElevation(false).entranceAnimation(false)
+                .hint("Switch To First Person (" + SWITCH_PERSPECTIVE.display() + ")").onClick(this::togglePerspective).build();
+        children = List.of(switchView, expand, worldView, audio, perspective, control, inventory, hud, inventoryState);
         animateElevation = false;
         entranceAnimationEnabled = false;
         enableHoverColors = false;
@@ -165,8 +153,135 @@ public final class PlayerModelPreviewWidget extends AnimatedWidget implements Au
         updateView();
     }
 
+    void host(Screen owner, MinecraftPlayerLocation location) {
+        hosted = location;
+        playerOnline = true;
+        attachPaint(owner, null);
+        inventory.attachPaint(owner, this);
+        hud.attachPaint(owner, this);
+        scene.worldView(true);
+        setExpanded(true);
+    }
+
+    PlayerPreviewScene world() { return scene; }
+    ReSyncFlowClient source() { return visualClient; }
+
+    String controlReason() {
+        String reason = impersonation.accessReason(visualClient);
+        if (!reason.isEmpty()) return reason;
+        if (!PlayerPreviewScene.supportsFirstPerson(visualClient)) return "First Person Is Unavailable";
+        if (visualWatch == null || visualWatch.generation() < 0 || !drawn && scene.worldView()) return "Waiting For Player View";
+        return "";
+    }
+
+    boolean controlling() { return controlUntil != 0 || impersonation.engaged(); }
+
+    void controlPlayer() {
+        if (controlling()) {
+            controlUntil = 0;
+            impersonation.stop();
+        } else if (controlReason().isEmpty()) {
+            scene.worldView(true);
+            if (scene.firstPerson() && scene.viewingEyes()) startControl();
+            else {
+                scene.firstPerson(true, visualClient);
+                controlUntil = System.nanoTime() + 3_000_000_000L;
+            }
+        }
+        FrameSchedule.request();
+    }
+
+    private void startControl() {
+        impersonation.start(paintOwner(), visualClient, visualWatch == null ? -1 : visualWatch.generation(), swingSlot);
+    }
+
+    private void advanceControl() {
+        if (controlUntil != 0) {
+            if (System.nanoTime() >= controlUntil || !scene.firstPerson() || !impersonation.accessReason(visualClient).isEmpty()) {
+                controlUntil = 0;
+                notice("Unable To Start Player Control");
+            } else if (scene.viewingEyes()) {
+                controlUntil = 0;
+                startControl();
+            }
+        }
+        impersonation.advance(visualClient, containerOpen ? containerSnapshot : null, inventory);
+    }
+
+    boolean prepareWorld(int width, int height) {
+        if (visualClient == null) return false;
+        var animation = motion.animation();
+        var look = animation == null ? null : animation.look();
+        scene.prepare(visualClient, look == null ? hosted.yaw() : look.yaw(), (float) width / height);
+        return scene.hasWorldFrame();
+    }
+
+    boolean renderWorld(IDrawContext context, int x, int y, int width, int height, int mouseX, int mouseY, float delta) {
+        drawn = false;
+        if (visualClient == null) return false;
+        advanceControl();
+        motion.advance(System.nanoTime());
+        inventory.renderPlayer(context, x, y, width, height, mouseX, mouseY, modelScale, EntityPreviewWidget.Tracking.LIVE);
+        if (drawn) {
+            if (scene.viewingEyes() || controlling()) drawHud(context, x, y, width, height, mouseX, mouseY, delta, 25);
+            drawNotice(context, x, y, width);
+            if (containerOverlay()) container.drawTooltip(context, mouseX, mouseY);
+        }
+        return drawn;
+    }
+
+    void open(ReSyncFlowClient source, ReplayScreen.Target incident) {
+        beginReplay(source);
+        replay.open(incident);
+    }
+
+    void open(ReplayBundle.Reader reader) {
+        beginReplay(null);
+        replay.open(reader);
+    }
+
+    private void beginReplay(ReSyncFlowClient source) {
+        replaySource = source;
+        replayGeneration = source == null ? -1 : source.collaborationGeneration();
+        replayControls = new PlayerReplayControls(() -> replay, this::dismissScreenOverlay);
+        replay = new PlayerReplay(player.getUuid(), source, new PlayerReplay.Listener() {
+            @Override public void changed() { FrameSchedule.request(); }
+            @Override public void reset() { resetReplay(); }
+            @Override public void visual(PlayerVisualEvent event) { playVisual(event); }
+            @Override public void preview(PlayerVisualEvent event) { scene.preview(event.scene(), event.receivedNanos(), event.motionEpoch()); }
+            @Override public void data(PlayerData data) { playData(data); }
+            @Override public void error(String message) {
+                new Notification.Builder().message("Recording Unavailable").description(message).type(Notification.Type.ERROR).build();
+                if (replay != null && replay.current() == null) leaveReplay();
+            }
+        });
+    }
+
+    private void leaveReplay() {
+        if (expanded) setExpanded(false);
+        else {
+            releaseReplay();
+            expansionChanged.run();
+        }
+    }
+
+    void pauseReplay() {
+        if (replay != null) replay.pause(true);
+    }
+
+    private void releaseReplay() {
+        if (replay == null) return;
+        replayControls.reset();
+        replay.close();
+        replay = null;
+        replayControls = null;
+        replaySource = null;
+        replaying = false;
+    }
+
+    public boolean needsSurface() { return !replaying && scene.worldView() && viewProgress < .66f; }
+
     public void setSurface(WorldMapSession session) {
-        liveSurface = session;
         if (!replaying) scene.setSurface(session);
     }
 
@@ -176,61 +291,22 @@ public final class PlayerModelPreviewWidget extends AnimatedWidget implements Au
         FrameSchedule.request();
     }
 
-    public boolean recordingsAvailable() {
-        return !closed && recordings.available(controller.playerRecordingClient());
-    }
-
-    public void openRecordings(Screen owner) {
-        if (closed || impersonation.engaged()) return;
-        returnToLive = expanded;
-        recordings.open(controller.playerRecordingClient(), owner, player.getName(), playerOnline);
-    }
-
-    private void leaveLibrary() {
-        if (!returnToLive || !playerOnline) setExpanded(false);
-        else syncVisuals();
-        updateLayers();
-    }
-
-    private void recordingChanged() {
-        recordings.changed();
-        if (replaying && !recordings.watching()) {
-            replaying = false;
-            clearPreview();
-            scene.setSurface(liveSurface);
-            PlayerManagementSnapshot snapshot = admitted;
-            admitted = null;
-            if (snapshot != null && !closed) update(snapshot);
-            inventory.preview(preview.data());
-        }
-        updateLayers();
-        FrameSchedule.request();
-    }
-
     private void resetReplay() {
         if (!replaying) {
             replaying = true;
-            recordings.playing();
-            recordings.controls().mount(paintOwner(), this::dismissScreenOverlay);
+            replayControls.mount(paintOwner(), this::dismissScreenOverlay);
             inventoryView = false;
             viewProgress = 0;
             setExpanded(true);
             detachVisuals();
         }
         clearPreview();
-        scene.replay(recordings.replay().surface());
+        scene.replay(replay.surface());
     }
 
     private void playVisual(PlayerVisualEvent event) {
         if (!replaying || !player.getUuid().equals(event.playerId())) return;
-        if (event.scene() != null) {
-            if (event.motionEpoch() >= motionEpoch) {
-                motionEpoch = event.motionEpoch();
-                scene.update(event.scene(), motionEpoch, event.receivedNanos(), -1);
-            }
-        } else {
-            applyVisual(event);
-        }
+        applyVisual(event);
     }
 
     private void playData(PlayerData data) {
@@ -244,8 +320,7 @@ public final class PlayerModelPreviewWidget extends AnimatedWidget implements Au
         if (closed || snapshot == null || admitted == snapshot || !player.getUuid().equals(snapshot.player().getUuid())) return;
         PlayerData previous = admitted == null ? null : admitted.playerData();
         admitted = snapshot;
-        playerOnline = snapshot.player().isOnline();
-        recordings.online(playerOnline);
+        playerOnline = hosted != null || snapshot.player().isOnline();
         if (replaying) return;
         inventory.retarget(snapshot.player());
         PlayerData data = snapshot.playerData();
@@ -265,18 +340,18 @@ public final class PlayerModelPreviewWidget extends AnimatedWidget implements Au
         PlayerData data = preview.data();
         inventory.preview(data);
         present(data);
-        inventory.setPlayerAnimation(preview.animation(animation));
+        inventory.setPlayerAnimation(preview.animation(motion.animation()));
         FrameSchedule.request();
     }
 
     private void present(PlayerData data) {
         PlayerItem mainHand = data == null ? null : data.mainHand();
         int selectedSlot = data == null ? -1 : data.selectedSlot();
-        if (selectedSlot != swingSlot) pendingSwing = null;
+        if (selectedSlot != swingSlot) motion.cancelSwing();
         swingSlot = selectedSlot;
         if (swingItem != mainHand) {
             HeldKind kind = heldKind(mainHand);
-            if (!Objects.equals(swingKind, kind)) pendingSwing = null;
+            if (!Objects.equals(swingKind, kind)) motion.cancelSwing();
             swingItem = mainHand;
             swingKind = kind;
         }
@@ -299,21 +374,29 @@ public final class PlayerModelPreviewWidget extends AnimatedWidget implements Au
     }
 
     private void updateLayers() {
-        PlayerReplay.Recording activeRecording = playerOnline && recordings.recording() ? recordings.replay().active() : null;
-        if (recordingIndicator != activeRecording) {
-            recordingIndicator = activeRecording;
-            history.setIcon(Identifier.icon(recordingIndicator != null ? "video.png" : "history.png"));
-            history.setHint(recordingIndicator != null ? recordingIndicator.details() + " · Open Recordings" : "Recordings");
-            history.setAccent(recordingIndicator != null ? ThemeManager.getAccent("danger") : ThemeManager.getDefaultAccent());
-        }
         boolean showInventory = inventoryView || viewProgress > 0;
         if (showInventory) orbiting = false;
         switchView.setVisible(!expanded);
-        expand.setVisible(!replaying && (expanded || !showInventory && visualsActive && scene.ready()));
-        boolean live = !recordings.watching() && !recordings.library() && !impersonation.engaged();
-        perspective.setVisible(expanded && live && scene.supportsFirstPerson());
-        control.setVisible(expanded && live && impersonation.available(visualClient));
-        history.setVisible(live && !showInventory && visualsActive && recordingsAvailable());
+        expand.setVisible(!replaying && (expanded || !showInventory));
+        boolean live = !replaying && !controlling();
+        boolean worldAvailable = PlayerPreviewScene.supportsWorld(visualClient);
+        worldView.setVisible(live && !showInventory);
+        worldView.setActive(worldAvailable || scene.worldView());
+        worldView.setHint(scene.worldView() ? "Show Player Model" : worldAvailable ? "Show 3D World" : worldUnavailable());
+        audio.setVisible(expanded && live && scene.worldView() && visualClient != null && visualClient.supportsSceneLayers());
+        audio.setMessage(scene.sounds() ? "Mute" : "Sound");
+        audio.setHint(scene.sounds() ? "Mute World Sounds" : "Play World Sounds");
+        perspective.setVisible(expanded && live);
+        perspective.setActive(PlayerPreviewScene.supportsFirstPerson(visualClient));
+        perspective.setHint(perspectiveHint());
+        control.setVisible(expanded && live);
+        if (control.isVisible()) {
+            String unavailable = controlReason();
+            control.setActive(unavailable.isEmpty());
+            control.setHint(unavailable.isEmpty()
+                    ? "Control Player\nWASD To Move  ·  E For Inventory  ·  Esc To Release\nT To Chat  ·  / For Commands"
+                    : unavailable);
+        }
         hud.setTooltipsEnabled(!inventoryView && viewProgress == 0);
         inventory.setVisible(showInventory && hasInventory && !containerView);
         inventoryState.setVisible(showInventory && !hasInventory && !containerView);
@@ -344,9 +427,15 @@ public final class PlayerModelPreviewWidget extends AnimatedWidget implements Au
     @Override public void tick() {
         super.tick();
         syncVisuals();
-        if (expanded || recordings.library() || visualsActive && recordings.recording()) recordings.advance(controller.playerRecordingClient());
-        if (expanded) impersonation.advance(visualClient, containerOpen ? containerSnapshot : null, inventory);
-        advanceSwing();
+        if (replay != null) {
+            if (replaySource != null && (replayGeneration != replaySource.collaborationGeneration() || !replay.authorized())) leaveReplay();
+            else if (replaying) {
+                replay.advance();
+                if (replay != null && !replay.paused() && !replay.loading()) FrameSchedule.animate();
+            }
+        }
+        if (expanded) advanceControl();
+        motion.advance(replaying ? replay.nanos() : System.nanoTime());
         float target = inventoryView ? 1 : 0;
         float speed = (float) (1d - Math.exp(-responseSpeed * Math.max(0f, deltaTime)));
         viewProgress = animationsEnabled ? viewProgress + (target - viewProgress) * speed : target;
@@ -363,8 +452,7 @@ public final class PlayerModelPreviewWidget extends AnimatedWidget implements Au
 
     public void setVisualsActive(boolean active, boolean selected) {
         visualsActive = active;
-        if (!selected) recordings.hide();
-        if (!active && (!selected || !replaying && !recordings.library())) dismissScreenOverlay();
+        if (!selected) dismissScreenOverlay();
         syncVisuals();
     }
 
@@ -380,120 +468,37 @@ public final class PlayerModelPreviewWidget extends AnimatedWidget implements Au
     @Override public void setVisible(boolean visible) {
         super.setVisible(visible);
         if (!visible) {
-            recordings.hide();
+            dismissScreenOverlay();
             releaseVisuals();
         }
     }
 
     private void syncVisuals() {
-        if (replaying) return;
+        if (replaying || controller == null) return;
         ReSyncFlowClient next = !closed && visible && visualsActive && playerOnline ? controller.playerVisualClient() : null;
+        if (hosted != null && !PlayerPreviewScene.supportsWorld(next)) next = null;
         if (next == visualClient) return;
         releaseVisuals();
         if (next == null || System.currentTimeMillis() < visualRetryAt) return;
         visualClient = next;
-        long ticket = visualGeneration;
         try {
-            visualWatch = next.watchPlayerVisuals(player.getUuid(), event -> enqueueVisual(next, ticket, event));
+            visualWatch = new PlayerPreviewStream(next, controller, scene, player.getUuid(), () -> {
+                if (hosted == null || visualWatch != null && visualWatch.generation() >= 0) clearPreview();
+            }, this::applyVisual);
         } catch (RuntimeException failure) {
             releaseVisuals();
             visualRetryAt = System.currentTimeMillis() + 2000;
         }
     }
 
-    private void enqueueVisual(ReSyncFlowClient source, long ticket, PlayerVisualEvent event) {
-        synchronized (visualDeliveryLock) {
-            if (visualGeneration != ticket || visualClient != source) return;
-            VisualDelivery tail = visualDeliveries.peekLast();
-            if (event.replaceable() && tail != null && tail.event().replaceable()
-                    && tail.ticket() == ticket && tail.event().connectionGeneration() == event.connectionGeneration()
-                    && tail.event().motionEpoch() == event.motionEpoch()) visualDeliveries.removeLast();
-            if (visualDeliveries.size() >= 256) {
-                source.rejectPlayerStreamDelivery(event.connectionGeneration());
-                throw new IllegalStateException("Player Preview Delivery Is Full");
-            }
-            visualDeliveries.addLast(new VisualDelivery(source, ticket, event));
-            if (visualDeliveryQueued) return;
-            visualDeliveryQueued = true;
-        }
-        scheduleVisualDrain();
-    }
-
-    private void scheduleVisualDrain() {
-        try {
-            ScreenManager.getInstance().execute(this::drainVisuals);
-        } catch (RuntimeException | Error failure) {
-            VisualDelivery rejected;
-            synchronized (visualDeliveryLock) {
-                rejected = visualDeliveries.peekFirst();
-                visualDeliveries.clear();
-                visualDeliveryQueued = false;
-            }
-            if (rejected != null) rejected.source().rejectPlayerStreamDelivery(rejected.event().connectionGeneration());
-            throw failure;
-        }
-    }
-
-    private void drainVisuals() {
-        long started = System.nanoTime();
-        for (int count = 0; count < 32; count++) {
-            VisualDelivery delivery;
-            synchronized (visualDeliveryLock) {
-                delivery = visualDeliveries.pollFirst();
-                if (delivery == null) {
-                    visualDeliveryQueued = false;
-                    return;
-                }
-            }
-            PlayerVisualEvent event = delivery.event();
-            ReSyncFlowClient source = delivery.source();
-            if (!closed && visible && visualsActive && visualGeneration == delivery.ticket() && visualClient == source
-                    && controller.playerVisualClient() == source && player.getUuid().equals(event.playerId())
-                    && (event.connectionGeneration() < 0 || source.isPlayerStreamCurrent(event.connectionGeneration()))) {
-                try {
-                    if (event.connectionGeneration() >= 0 && event.connectionGeneration() != visualConnectionGeneration) {
-                        resetVisualState();
-                        visualConnectionGeneration = event.connectionGeneration();
-                    }
-                    if (event.scene() != null) {
-                        if (event.motionEpoch() >= motionEpoch) scene.update(event.scene(), event.motionEpoch(), displayTime(event), event.connectionGeneration());
-                    } else if (event.sequence() > visualSequence) {
-                        visualSequence = event.sequence();
-                        applyVisual(event);
-                    }
-                } catch (RuntimeException | Error failure) {
-                    source.rejectPlayerStreamDelivery(event.connectionGeneration());
-                }
-            }
-            if (System.nanoTime() - started >= 4_000_000L) break;
-        }
-        synchronized (visualDeliveryLock) {
-            if (visualDeliveries.isEmpty()) {
-                visualDeliveryQueued = false;
-                return;
-            }
-        }
-        scheduleVisualDrain();
-    }
-
-    private long displayTime(PlayerVisualEvent event) {
-        return replaying ? event.receivedNanos() : motionClock.sample(event.serverTick(), event.receivedNanos(), event.scene() != null, impersonation.active());
+    private void applyAnimation(MinecraftPlayerAnimation animation) {
+        if (animation == null) {
+            inventory.setPlayerAnimation(null);
+            inventory.resetItemMoves();
+        } else inventory.setPlayerAnimation(preview.animation(animation));
     }
 
     private void applyVisual(PlayerVisualEvent event) {
-        if (event.pose() != null && event.serverTick() >= 0 && event.serverTick() < visualTick) return;
-        long at = event.pose() != null || event.look() != null || event.swing() ? displayTime(event) : 0;
-        if (event.pose() != null) {
-            visualTick = Math.max(visualTick, event.serverTick());
-            if (motionEpoch >= 0 && event.motionEpoch() >= 0 && motionEpoch != event.motionEpoch()) {
-                animation = null;
-                pendingSwing = null;
-                inventory.setPlayerAnimation(null);
-                inventory.resetItemMoves();
-            }
-            if (event.motionEpoch() >= 0) motionEpoch = event.motionEpoch();
-            scene.pose(motionEpoch, event.sprinting(), event.flying(), event.onGround(), at);
-        }
         if (event.container() != null) {
             if (!containerOpen && event.container().partial()) return;
             PlayerContainerSnapshot next = event.container().apply(containerSnapshot);
@@ -526,56 +531,12 @@ public final class PlayerModelPreviewWidget extends AnimatedWidget implements Au
             chat.acceptCommand(event.message());
             return;
         }
-        if ("breakStop".equals(event.action())) {
-            pendingSwing = null;
-            scene.stopBreaking();
-            return;
-        }
-        long started = animation == null ? 0 : animation.startedNanos();
-        int duration = animation == null ? 6 : animation.durationTicks();
-        boolean offHand = animation != null && animation.offHand();
-        MinecraftPlayerAnimation.Pose pose = event.pose() != null ? event.pose() : animation == null ? null : animation.pose();
-        MinecraftPlayerAnimation.Look look = event.look() != null ? event.look() : animation == null ? null : animation.look();
-        if (event.look() != null) look = new MinecraftPlayerAnimation.Look(look.receivedNanos(), look.yaw(), look.pitch(), look.bodyYaw(), at);
-        MinecraftPlayerAnimation.Pose previous = animation == null ? null : animation.pose();
-        if (event.pose() != null) {
-            boolean changedUse = previous != null && (previous.usingItem() != pose.usingItem() || previous.useOffHand() != pose.useOffHand()
-                    || !previous.useAction().equals(pose.useAction()) || !useItem.equals(event.useItem()) || pose.useTicks() < previous.useTicks());
-            if (pose.sleeping() || pose.dead() || changedUse || animation != null && animation.leftHanded() != event.leftHanded()) {
-                started = 0;
-                pendingSwing = null;
-            }
-            useItem = event.useItem();
-        }
-        if (event.swing() && (pose == null || !pose.dead() && !pose.sleeping())) {
-            boolean breaking = "breakSwing".equals(event.action());
-            if (localSwing != 0 && impersonation.active() && !event.offHand() && event.receivedNanos() >= localSwing
-                    && event.receivedNanos() - localSwing < 1_000_000_000L) {
-                localSwing = 0;
-                duration = event.durationTicks();
-            } else if (started == 0 || (replaying ? animation.progressAt(at) : animation.progress()) >= 1) {
-                started = at;
-                duration = event.durationTicks();
-                offHand = event.offHand();
-                pendingSwing = null;
-            } else if (animation.progressAt(at) >= .5f && pendingSwing == null) {
-                long next = breaking ? Math.max(at, started + duration * 50_000_000L) : at;
-                pendingSwing = new Swing(next, event.durationTicks(), event.offHand());
-            }
-        }
-        animation = new MinecraftPlayerAnimation(started, duration, offHand, event.leftHanded(), pose, look);
-        inventory.setPlayerAnimation(preview.animation(animation));
+        motion.accept(event, replaying, impersonation.active());
+        if (hosted != null) FrameSchedule.request();
     }
 
     private void swing() {
-        if (animation == null) return;
-        var pose = animation.pose();
-        if (pose != null && (pose.dead() || pose.sleeping() || pose.usingNow() || pose.spectator())) return;
-        localSwing = System.nanoTime();
-        if (animation.startedNanos() != 0 && animation.progressAt(localSwing) < .5f) return;
-        pendingSwing = null;
-        animation = new MinecraftPlayerAnimation(localSwing, animation.durationTicks(), false, animation.leftHanded(), pose, animation.look());
-        inventory.setPlayerAnimation(preview.animation(animation));
+        motion.swing();
         FrameSchedule.request();
     }
 
@@ -592,52 +553,24 @@ public final class PlayerModelPreviewWidget extends AnimatedWidget implements Au
 
     private record HeldKind(String id, Map<String, Object> tag, Map<String, Object> visual) {}
 
-    private void advanceSwing() {
-        if (animation == null || pendingSwing == null) return;
-        long now = replaying ? recordings.replay().nanos() : System.nanoTime();
-        if (now < pendingSwing.start()) return;
-        Swing pending = pendingSwing;
-        pendingSwing = null;
-        if (now - pending.start() >= pending.duration() * 50_000_000L) return;
-        animation = new MinecraftPlayerAnimation(pending.start(), pending.duration(), pending.offHand(), animation.leftHanded(), animation.pose(), animation.look());
-        inventory.setPlayerAnimation(preview.animation(animation));
-    }
-
     private void releaseVisuals() {
         detachVisuals();
-        resetVisualState();
+        clearPreview();
     }
 
     private void detachVisuals() {
         impersonation.stop();
-        synchronized (visualDeliveryLock) {
-            visualGeneration++;
-            visualClient = null;
-            visualDeliveries.clear();
-        }
-        if (visualWatch != null) {
-            try { visualWatch.close(); } catch (Exception ignored) {}
-        }
+        visualClient = null;
+        if (visualWatch != null) visualWatch.close();
         visualWatch = null;
-        visualConnectionGeneration = -1;
-    }
-
-    private void resetVisualState() {
-        if (!recordings.library()) dismissScreenOverlay();
-        clearPreview();
     }
 
     private void clearPreview() {
+        controlUntil = 0;
         impersonation.stop();
         scene.stop();
-        visualSequence = 0;
-        visualTick = motionEpoch = -1;
-        motionClock.reset();
+        motion.clear();
         orbiting = false;
-        useItem = "";
-        animation = null;
-        localSwing = 0;
-        pendingSwing = null;
         swingItem = null;
         swingKind = null;
         swingSlot = -1;
@@ -654,6 +587,7 @@ public final class PlayerModelPreviewWidget extends AnimatedWidget implements Au
             inventory.setPlayerAnimation(null);
             inventory.resetItemMoves();
         }
+        if (hosted != null && !closed) motion.face(hosted.yaw(), hosted.pitch(), hosted.bodyYaw());
     }
 
     @Override protected void drawContent(IDrawContext context, int mouseX, int mouseY) {
@@ -687,7 +621,7 @@ public final class PlayerModelPreviewWidget extends AnimatedWidget implements Au
             if (outgoing < 1) {
                 float slide = (modelHeight(getWidth()) + 4f) * outgoing;
                 inventory.renderPlayer(context, getX(), getY() + 3 + slide, getWidth(), modelHeight(getWidth()) - 6,
-                        mouseX, mouseY + slide, 1.45f, playerOnline && visualClient != null && animation != null && animation.look() != null
+                        mouseX, mouseY + slide, modelScale, playerOnline && visualClient != null && motion.animation() != null && motion.animation().look() != null
                                 ? EntityPreviewWidget.Tracking.LIVE : mouseTracking(context, mouseX, mouseY));
                 int chatHeight = Math.max(0, getHeight() - hud.preferredHeight() - 34);
                 int chatSlide = Math.round(slide);
@@ -705,7 +639,9 @@ public final class PlayerModelPreviewWidget extends AnimatedWidget implements Au
                 hud.setRenderPositionAdjustment(0, frameHeight - getHeight() + (hud.preferredHeight() + 4f) * hudPhase);
                 hud.render(context, mouseX, mouseY, 0f);
             }
-            renderEffects(context, mouseX, mouseY, outgoing, getX(), getY(), getWidth() - (expand.isVisible() ? 40 : 20) - (history.isVisible() ? 20 : 0));
+            worldView.setMessage(getWidth() >= 136 ? scene.worldView() ? "Model" : "World View" : "");
+            int controls = 20 + (expand.isVisible() ? 20 : 0) + (worldView.isVisible() ? worldView.getWidth() + 2 : 0);
+            renderEffects(context, mouseX, mouseY, outgoing, getX(), getY(), getWidth() - controls);
         } finally {
             context.popScissorState();
         }
@@ -715,12 +651,8 @@ public final class PlayerModelPreviewWidget extends AnimatedWidget implements Au
             expand.setPosition(getX() + getWidth() - 41, getY() + 3);
             expand.render(context, mouseX, mouseY, 0f);
         }
-        if (history.isVisible()) drawHistory(context, mouseX, mouseY, getX() + getWidth() - (expand.isVisible() ? 61 : 41), getY() + 3);
-    }
-
-    private void drawHistory(IDrawContext context, int mouseX, int mouseY, int x, int y) {
-        history.setPosition(x, y);
-        history.render(context, mouseX, mouseY, 0f);
+        if (worldView.isVisible()) placeButton(worldView, getX() + getWidth() - (expand.isVisible() ? 42 : 22),
+                getY() + 3, context, mouseX, mouseY, 0f);
     }
 
     private void updateEffects(PlayerData data) {
@@ -736,7 +668,7 @@ public final class PlayerModelPreviewWidget extends AnimatedWidget implements Au
                 effect.setCursorHoverReactive(false);
                 return effect;
             });
-            List<Widget> next = new ArrayList<>(List.of(switchView, expand, perspective, history, control, inventory, hud, inventoryState));
+            List<Widget> next = new ArrayList<>(List.of(switchView, expand, worldView, audio, perspective, control, inventory, hud, inventoryState));
             next.addAll(ids.stream().map(effects::get).toList());
             children = List.copyOf(next);
             effectRevision = Long.MIN_VALUE;
@@ -811,15 +743,17 @@ public final class PlayerModelPreviewWidget extends AnimatedWidget implements Au
     }
 
     private void setExpanded(boolean value) {
-        if (expanded == value || value && (closed || inventoryView || viewProgress != 0 || !scene.ready() && !recordings.watching())) return;
+        if (expanded == value || value && (closed || inventoryView || viewProgress != 0)) return;
         expanded = value;
         hud.setExpanded(value);
         orbiting = false;
-        if (!value) {
+        if (value) {
+            if (!replaying && PlayerPreviewScene.supportsWorld(visualClient)) scene.worldView(true);
+        } else {
+            controlUntil = 0;
             impersonation.stop();
-            if (!recordings.library()) recordings.hide();
-            scene.firstPerson(false);
-            updatePerspective();
+            releaseReplay();
+            scene.firstPerson(false, visualClient);
         }
         expand.setIcon(value ? "close.png" : "fullscreen.png");
         expand.setHint(value ? "Close Preview (Esc)" : "Expand Preview (Middle Click)");
@@ -830,18 +764,37 @@ public final class PlayerModelPreviewWidget extends AnimatedWidget implements Au
     }
 
     private void togglePerspective() {
-        if (!expanded || !scene.supportsFirstPerson()) return;
+        if (!expanded || !PlayerPreviewScene.supportsFirstPerson(visualClient)) return;
         orbiting = false;
-        scene.firstPerson(!scene.firstPerson());
-        updatePerspective();
+        scene.worldView(true);
+        scene.firstPerson(!scene.firstPerson(), visualClient);
+        updateLayers();
+        invalidatePaint();
         FrameSchedule.request();
     }
 
-    private void updatePerspective() {
-        perspective.setMessage(scene.firstPerson() ? "Third Person" : "First Person");
-        String hint = "Switch Perspective (" + SWITCH_PERSPECTIVE.display() + ")";
-        if (scene.firstPerson()) hint += "\nField Of View " + scene.fieldOfView() + "°\nScroll To Zoom\nRight Click To Reset";
-        perspective.setHint(hint);
+    private void toggleWorldView() {
+        if (!scene.worldView() && !PlayerPreviewScene.supportsWorld(visualClient)) return;
+        orbiting = false;
+        scene.worldView(!scene.worldView());
+        updateLayers();
+        invalidatePaint();
+        FrameSchedule.request();
+    }
+
+    private String worldUnavailable() {
+        if (!playerOnline) return "World View Requires An Online Player";
+        if (visualClient == null) return "Connect To ReSync To Show The 3D World";
+        if (visualClient.getPlayerControlCapabilities() == null) return "Checking ReSync World View Access";
+        return "This ReSync Server Does Not Support World View";
+    }
+
+    private String perspectiveHint() {
+        if (!PlayerPreviewScene.supportsFirstPerson(visualClient)) {
+            return PlayerPreviewScene.supportsWorld(visualClient) ? "This ReSync Server Does Not Support First Person" : worldUnavailable();
+        }
+        return "Switch To " + (scene.firstPerson() ? "Third Person" : "First Person") + " (" + SWITCH_PERSPECTIVE.display() + ")"
+                + (scene.firstPerson() ? "\nField Of View " + scene.fieldOfView() + "°\nScroll To Zoom\nRight Click To Reset" : "");
     }
 
     @Override public boolean hasScreenOverlay() { return expanded; }
@@ -853,8 +806,8 @@ public final class PlayerModelPreviewWidget extends AnimatedWidget implements Au
     @Override public void renderScreenOverlay(IDrawContext context, int mouseX, int mouseY, float delta) {
         Screen screen = paintOwner();
         if (!expanded || screen == null || screen.width < 1 || screen.height < 1) return;
-        int width = Math.min(screen.width, (int) (screen.height * PlayerSceneView.MAX_ASPECT));
-        int height = Math.min(screen.height, (int) (width / PlayerSceneView.MIN_ASPECT));
+        int width = replaying ? Math.min(screen.width, (int) (screen.height * PlayerSceneView.MAX_ASPECT)) : screen.width;
+        int height = replaying ? Math.min(screen.height, (int) (width / PlayerSceneView.MIN_ASPECT)) : screen.height;
         int x = (screen.width - width) / 2, y = (screen.height - height) / 2;
         int right = x + width;
         context.pushScissorState();
@@ -863,48 +816,31 @@ public final class PlayerModelPreviewWidget extends AnimatedWidget implements Au
             PaintFragment.drawNative(context, BEGIN_LAYER);
             context.fill(0, 0, screen.width, screen.height, 0xFF000000);
             context.enableScissor(x, y, right, y + height);
-            Long previous = replaying ? MinecraftPlayerAnimation.playback(recordings.replay().nanos()) : null;
+            Long previous = replaying ? MinecraftPlayerAnimation.playback(replay.nanos()) : null;
             try {
-                inventory.renderPlayer(context, x, y, width, height, mouseX, mouseY, 1.45f, EntityPreviewWidget.Tracking.LIVE);
+                inventory.renderPlayer(context, x, y, width, height, mouseX, mouseY, replaying ? MODEL_SCALE : modelScale, EntityPreviewWidget.Tracking.LIVE);
             } finally {
                 if (replaying) MinecraftPlayerAnimation.playback(previous);
             }
-            boolean menu = containerOverlay();
-            int hudY = hud.placeExpanded(x, y, width, height, animation != null && animation.leftHanded());
-            int top = replaying ? recordings.controls().height(width) + 2 : 25;
-            chat.draw(context, x + 5, y + top, Math.clamp(width - 10, 1, 320), Math.max(0, hudY - y - top - 5), 1, impersonation.chat.active());
-            hud.setTooltipsEnabled(!menu);
-            hud.render(context, mouseX, mouseY, delta);
-            if (menu) {
-                context.fillGradient(x, y, right, y + height, 0xC0101010, 0xD0101010);
-                container.draw(context, x, y, width, height, mouseX, mouseY, hud.expandedScale());
-            } else if (scene.viewingEyes()) hud.crosshair(context, x, y, width, height);
-            if (impersonation.engaged()) {
-                impersonation.chat.draw(context, x, y, width, height);
-                String label = impersonation.active() ? "Controlling  ·  Esc To Release" : "Requesting Control";
-                context.fill(x + 3, y + 3, x + TextRenderer.tr.getWidth(label) + 15, y + 21, 0xD0201414);
-                context.drawText(label, x + 9, y + 8, 0xFFFFAC98, true);
-            } else if (!replaying) {
+            int top = replaying ? replayControls.height(width) + 2 : 25;
+            boolean menu = drawHud(context, x, y, width, height, mouseX, mouseY, delta, top);
+            if (!impersonation.engaged() && !replaying) {
                 expand.setPosition(right - 21, y + 3);
                 expand.render(context, mouseX, mouseY, delta);
             }
-            int controls = impersonation.engaged() || replaying ? 0 : 20;
-            if (perspective.isVisible()) {
-                controls += perspective.getWidth() + 2;
-                perspective.setPosition(right - controls - 1, y + 3);
-                perspective.render(context, mouseX, mouseY, delta);
+            int buttonRight = right - (impersonation.engaged() || replaying ? 1 : 22);
+            if (!replaying && !impersonation.engaged()) {
+                boolean labels = width >= (audio.isVisible() ? 324 : 252);
+                worldView.setMessage(labels ? scene.worldView() ? "Model" : "World View" : "");
+                perspective.setMessage(labels ? scene.firstPerson() ? "Third Person" : "First Person" : "");
+                control.setMessage(width >= (audio.isVisible() ? 208 : 136) ? "Control" : "");
+                buttonRight = placeButton(worldView, buttonRight, y + 3, context, mouseX, mouseY, delta);
+                buttonRight = placeButton(perspective, buttonRight, y + 3, context, mouseX, mouseY, delta);
+                buttonRight = placeButton(audio, buttonRight, y + 3, context, mouseX, mouseY, delta);
+                buttonRight = placeButton(control, buttonRight, y + 3, context, mouseX, mouseY, delta);
             }
-            if (history.isVisible()) {
-                controls += 20;
-                drawHistory(context, mouseX, mouseY, right - controls - 1, y + 3);
-            }
-            if (control.isVisible()) {
-                controls += control.getWidth() + 2;
-                control.setPosition(right - controls - 1, y + 3);
-                control.render(context, mouseX, mouseY, delta);
-            }
-            renderEffects(context, mouseX, mouseY, 0, x, replaying ? y + top : y, width - controls);
-            if (replaying) recordings.controls().draw(context, x, y, width, mouseX, mouseY);
+            renderEffects(context, mouseX, mouseY, 0, x, replaying ? y + top : y, Math.max(0, buttonRight - x));
+            if (replaying) replayControls.draw(context, x, y, width, mouseX, mouseY);
             drawNotice(context, x, y, width);
             context.disableScissor();
             if (menu) container.drawTooltip(context, mouseX, mouseY);
@@ -912,6 +848,34 @@ public final class PlayerModelPreviewWidget extends AnimatedWidget implements Au
         } finally {
             context.popScissorState();
         }
+    }
+
+    private boolean drawHud(IDrawContext context, int x, int y, int width, int height, int mouseX, int mouseY, float delta, int top) {
+        int right = x + width;
+        boolean menu = containerOverlay();
+        int hudY = hud.placeExpanded(x, y, width, height, motion.animation() != null && motion.animation().leftHanded());
+        chat.draw(context, x + 5, y + top, Math.clamp(width - 10, 1, 320), Math.max(0, hudY - y - top - 5), 1, impersonation.chat.active());
+        hud.setTooltipsEnabled(!menu);
+        hud.render(context, mouseX, mouseY, delta);
+        if (menu) {
+            context.fillGradient(x, y, right, y + height, 0xC0101010, 0xD0101010);
+            container.draw(context, x, y, width, height, mouseX, mouseY, hud.expandedScale());
+        } else if (scene.viewingEyes()) hud.crosshair(context, x, y, width, height);
+        if (controlling()) {
+            impersonation.chat.draw(context, x, y, width, height);
+            String label = impersonation.active() ? "Controlling  ·  Esc To Release" : "Requesting Control";
+            context.fill(x + 3, y + 3, x + TextRenderer.tr.getWidth(label) + 15, y + 21, 0xD0201414);
+            context.drawText(label, x + 9, y + 8, 0xFFFFAC98, true);
+        }
+        return menu;
+    }
+
+    private static int placeButton(IconButton button, int right, int y, IDrawContext context, int mouseX, int mouseY, float delta) {
+        if (!button.isVisible()) return right;
+        int left = right - button.getWidth();
+        button.setPosition(left, y);
+        button.render(context, mouseX, mouseY, delta);
+        return left - 2;
     }
 
     private void drawNotice(IDrawContext context, int x, int y, int width) {
@@ -925,18 +889,18 @@ public final class PlayerModelPreviewWidget extends AnimatedWidget implements Au
 
     @Override public boolean screenOverlayMouseClicked(ReMouseEvent event) {
         if (!expanded) return false;
-        if (recordings.library()) return event.finish(true);
         if (impersonation.engaged()) impersonation.mouse(event, true);
         else if (event.button() == ReMouseButton.MIDDLE) dismissScreenOverlay();
-        else if (!dispatchMouseClicked(expand, event) && !(replaying && recordings.controls().click(event)) && !dispatchMouseClicked(history, event)
-                && !dispatchMouseClicked(control, event) && !dispatchMouseClicked(perspective, event) && !containerOverlay()) cameraClick(event);
+        else if (!dispatchMouseClicked(expand, event) && !(replaying && replayControls.click(event))
+                && !dispatchMouseClicked(worldView, event) && !dispatchMouseClicked(audio, event) && !dispatchMouseClicked(control, event)
+                && !dispatchMouseClicked(perspective, event) && !containerOverlay()) cameraClick(event);
         return event.finish(true);
     }
 
     @Override public boolean screenOverlayMouseDragged(ReMouseEvent event) {
         if (!expanded) return false;
         if (impersonation.engaged()) impersonation.drag(event);
-        else if (replaying) recordings.controls().drag(event);
+        else if (replaying) replayControls.drag(event);
         else if (orbiting) mouseDragged(event);
         return event.finish(true);
     }
@@ -944,7 +908,7 @@ public final class PlayerModelPreviewWidget extends AnimatedWidget implements Au
     @Override public boolean screenOverlayMouseReleased(ReMouseEvent event) {
         if (!expanded) return false;
         if (impersonation.engaged()) impersonation.mouse(event, false);
-        else if (replaying) recordings.controls().release(event);
+        else if (replaying) replayControls.release(event);
         if (event.button() == ReMouseButton.LEFT || event.action() == ReMouseEvent.Action.CANCELLED) orbiting = false;
         return event.finish(true);
     }
@@ -952,51 +916,63 @@ public final class PlayerModelPreviewWidget extends AnimatedWidget implements Au
     @Override public boolean screenOverlayMouseScrolled(ReScrollEvent event) {
         if (!expanded) return false;
         if (impersonation.engaged()) impersonation.scroll(event);
-        else if (!recordings.library() && !(replaying && recordings.controls().scroll(event)) && !containerOverlay()) zoom(event);
+        else if (!(replaying && replayControls.scroll(event)) && !containerOverlay()) zoom(event);
         return event.finish(true);
     }
 
     private boolean cameraClick(ReMouseEvent event) {
-        if (event.button() == ReMouseButton.LEFT && !scene.firstPerson()) orbiting = true;
+        if (event.button() == ReMouseButton.LEFT && scene.worldView() && !scene.firstPerson()) orbiting = true;
         else if (event.button() == ReMouseButton.RIGHT) {
             scene.resetCamera();
-            if (scene.firstPerson()) updatePerspective();
+            modelScale = MODEL_SCALE;
+            updateLayers();
+            invalidatePaint();
             FrameSchedule.request();
         } else return false;
         return true;
     }
 
     @Override public boolean capturesMiddleDrag(ReMouseEvent event) {
-        return expanded || visible && visualsActive && expand.isVisible() && isMouseOver(event.x(), event.y());
+        return expanded || visible && expand.isVisible() && isMouseOver(event.x(), event.y());
     }
 
     @Override public boolean mouseClicked(ReMouseEvent event) {
         if (!visible || closed) return false;
-        if (recordings.library()) return event.finish(true);
         if (event.button() == ReMouseButton.MIDDLE && capturesMiddleDrag(event)) {
             setExpanded(true);
             return event.finish(true);
         }
-        if (dispatchMouseClicked(switchView, event) || dispatchMouseClicked(expand, event) || dispatchMouseClicked(history, event)) return event.finish(true);
+        if (dispatchMouseClicked(switchView, event) || dispatchMouseClicked(expand, event)
+                || dispatchMouseClicked(worldView, event)) return event.finish(true);
         if (previewAt(event.x(), event.y()) && cameraClick(event)) return event.finish(true);
         return event.finish(inventoryInteractive() && dispatchMouseClicked(inventory, event));
     }
 
     private boolean previewAt(double x, double y) {
-        if (closed || !visible || !visualsActive || inventoryView || viewProgress != 0 || !scene.ready() || !isMouseOver(x, y)
-                || y < getY() + 3 || y >= getY() + modelHeight(getWidth()) - 3 || switchView.isMouseOver(x, y) || expand.isMouseOver(x, y) || hud.isMouseOver(x, y)) return false;
+        if (closed || !visible || inventoryView || viewProgress != 0 || !isMouseOver(x, y)
+                || y < getY() + 3 || y >= getY() + modelHeight(getWidth()) - 3 || switchView.isMouseOver(x, y)
+                || expand.isMouseOver(x, y) || worldView.isVisible() && worldView.isMouseOver(x, y) || hud.isMouseOver(x, y)) return false;
         for (IconButton effect : effects.values()) if (effect.isVisible() && effect.isMouseOver(x, y)) return false;
         return true;
     }
 
     @Override public boolean mouseScrolled(ReScrollEvent event) {
-        return !recordings.library() && previewAt(event.x(), event.y()) && zoom(event);
+        return !event.isDirect() && previewAt(event.x(), event.y()) && zoom(event);
     }
 
     private boolean zoom(ReScrollEvent event) {
-        if (!event.isPinch() && (event.isTouch() || event.verticalAmount() == 0)) return false;
-        scene.zoom(event.isPinch() ? 1 / event.scaleFactor() : Math.exp(-event.verticalAmount() * (event.isDirect() ? .005 : .12)));
-        if (scene.firstPerson()) updatePerspective();
+        double factor = PlayerPreviewScene.zoomFactor(event);
+        if (!Double.isFinite(factor) || factor <= 0) return false;
+        boolean world = scene.worldView() || replaying;
+        boolean changed = world && scene.zoom(factor);
+        if (!world || !replaying && !scene.hasWorldFrame()) {
+            float next = Math.clamp((float) (modelScale / factor), .65f, 3f);
+            changed |= next != modelScale;
+            modelScale = next;
+        }
+        if (!changed) return false;
+        if (scene.firstPerson()) updateLayers();
+        invalidatePaint();
         FrameSchedule.request();
         return event.finish(true);
     }
@@ -1019,6 +995,7 @@ public final class PlayerModelPreviewWidget extends AnimatedWidget implements Au
     @Override public boolean mouseDragged(ReMouseEvent event) {
         if (orbiting && event.button() == ReMouseButton.LEFT) {
             scene.orbit((float) event.deltaX() * .75f, (float) event.deltaY() * .5f);
+            invalidatePaint();
             return event.finish(true);
         }
         return event.finish(dispatchMouseDragged(switchView, event) || inventoryInteractive() && dispatchMouseDragged(inventory, event));
@@ -1030,10 +1007,9 @@ public final class PlayerModelPreviewWidget extends AnimatedWidget implements Au
 
     @Override public boolean keyPressed(ReKeyEvent event) {
         if (expanded) {
-            if (recordings.library()) return event.finish(true);
             if (impersonation.engaged()) impersonation.key(event);
             else if (event.key() == ReKey.F5) return false;
-            else if (replaying && recordings.controls().key(event)) return event.finish(true);
+            else if (replaying && replayControls.key(event)) return event.finish(true);
             else if (event.key() == ReKey.ESCAPE) dismissScreenOverlay();
             else if (SWITCH_PERSPECTIVE.matches(event) && !event.repeat()) togglePerspective();
             return event.finish(true);
@@ -1057,8 +1033,9 @@ public final class PlayerModelPreviewWidget extends AnimatedWidget implements Au
 
     private void renderPlayerHints(IDrawContext context) {
         if (expand.isVisible()) expand.renderHintOverlay(context);
+        if (worldView.isVisible()) worldView.renderHintOverlay(context);
+        if (audio.isVisible()) audio.renderHintOverlay(context);
         if (perspective.isVisible()) perspective.renderHintOverlay(context);
-        if (history.isVisible()) history.renderHintOverlay(context);
         if (control.isVisible()) control.renderHintOverlay(context);
         hud.renderHintOverlay(context);
         for (String id : effectIds) effects.get(id).renderHintOverlay(context);
@@ -1070,8 +1047,10 @@ public final class PlayerModelPreviewWidget extends AnimatedWidget implements Au
         if (closed) return;
         closed = true;
         admitted = null;
-        recordings.close();
+        releaseReplay();
         releaseVisuals();
+        scene.close();
         inventory.cleanup();
+        if (hosted != null) attachPaint(null, null);
     }
 }

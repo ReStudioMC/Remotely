@@ -8,13 +8,11 @@ import restudio.rebase.agent.PreparedInvocation;
 import restudio.rebase.ui.widgets.editor.CodeEditorWidget;
 import restudio.rebase.ui.widgets.editor.plugins.impl.DiffPlugin;
 import restudio.rescreen.platform.Async;
-import restudio.rescreen.render.TextRenderer;
 import restudio.rescreen.theme.ThemeManager;
 import restudio.rescreen.ui.core.ScreenManager;
-import restudio.rescreen.ui.widgets.AnimatedButton;
+import restudio.rescreen.ui.widgets.IconButton;
 import restudio.rescreen.ui.widgets.MountableButtonWidget;
 import restudio.rescreen.ui.widgets.PopupWidget.PopupRow;
-import restudio.rescreen.ui.widgets.RowWidget;
 import restudio.rescreen.util.Notification;
 
 import java.util.ArrayList;
@@ -28,8 +26,8 @@ final class AgentApprovalRow {
     private final BiFunction<String, Boolean, Async<Void>> decide;
     private final Consumer<AgentForm> present;
     private final MountableButtonWidget heading;
-    private final AnimatedButton primary;
-    private final AnimatedButton deny;
+    private final IconButton primary;
+    private final IconButton deny;
     private final List<PopupRow> rows;
     private final String title;
     private AgentApproval approval;
@@ -44,23 +42,16 @@ final class AgentApprovalRow {
         String target = prepared.target() == null ? "Application" : prepared.target().name().isBlank() ? prepared.target().id() : prepared.target().name();
         title = prepared.capability().title() + " · " + target;
         heading = new MountableButtonWidget.Builder(title).description(prepared.approvalReason()).onClick(this::review).build();
-        heading.setHint(prepared.capability().summary());
         boolean needsReview = !prepared.invocation().arguments().isEmpty() || prepared.capability().effect() != AgentCapability.Effect.READ;
-        primary = action(needsReview ? "Review Action" : "Approve Once", needsReview ? this::review : () -> answer(true));
+        primary = needsReview ? AgentPane.icon("info.png", "Review Action", this::review)
+                : AgentPane.icon("checkmark.png", "Approve Once", () -> answer(true));
         primary.setAccent(ThemeManager.getAccent("nice"));
-        deny = action("Deny", () -> answer(false));
-        RowWidget actions = new RowWidget.Builder().padding(4).size(240, 18).animateLayout(false).entranceAnimation(false).build();
-        actions.addWidget(primary);
-        actions.addWidget(deny);
-        actions.setFixedWidth(primary, () -> TextRenderer.cachedWidth(primary.getMessage()) + 12);
-        actions.setFixedWidth(deny, () -> TextRenderer.cachedWidth(deny.getMessage()) + 12);
-        if (!needsReview) {
-            AnimatedButton details = action("Details", this::review);
-            actions.addWidget(details);
-            actions.setFixedWidth(details, () -> TextRenderer.cachedWidth(details.getMessage()) + 12);
-        }
-        rows = List.of(new PopupRow.Builder("", heading).id("approval:" + approval.id()).build(),
-                new PopupRow.Builder("", actions).id("approval-actions:" + approval.id()).build());
+        deny = AgentPane.icon("close.png", "Deny", () -> answer(false));
+        deny.setAccent(ThemeManager.getAccent("danger"));
+        if (!needsReview) heading.addMountedWidget(AgentPane.icon("info.png", "Review Action", this::review));
+        heading.addMountedWidget(primary);
+        heading.addMountedWidget(deny);
+        rows = List.of(new PopupRow.Builder("", heading).id("approval:" + approval.id()).build());
     }
 
     List<PopupRow> rows() { return rows; }
@@ -135,11 +126,6 @@ final class AgentApprovalRow {
         if (review != null) review.hide();
         primary.setActive(false);
         deny.setActive(false);
-    }
-
-    private static AnimatedButton action(String label, Runnable action) {
-        return new AnimatedButton.Builder().label(label).onClick(action).size(TextRenderer.cachedWidth(label) + 12, 18)
-                .animateElevation(false).animateLayout(false).entranceAnimation(false).build();
     }
 
     private static String title(String value) {

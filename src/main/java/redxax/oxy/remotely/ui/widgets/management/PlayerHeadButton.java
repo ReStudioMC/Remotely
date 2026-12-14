@@ -10,18 +10,28 @@ import restudio.rescreen.util.Identifier;
 
 import java.util.List;
 import java.util.UUID;
+import java.util.function.Supplier;
 
 public class PlayerHeadButton extends MountableButtonWidget {
     private static final Identifier DEFAULT_FACE = Identifier.icon("steve.png");
-    private final PlayerHead head = new PlayerHead();
+    private final PlayerHead head;
+    private final Supplier<Identifier> face;
     private boolean hasPlayer;
     private boolean inViewport;
 
     public PlayerHeadButton(String name, List<AnimatedWidget> mounted, Runnable action) {
+        this(name, mounted, action, null);
+    }
+
+    PlayerHeadButton(String name, List<AnimatedWidget> mounted, Runnable action, Supplier<Identifier> face) {
         super(name, "", "", mounted, action);
+        this.face = face;
+        head = face == null ? new PlayerHead() : null;
+        if (face != null) setIcon(DEFAULT_FACE);
     }
 
     public void setHead(String name, UUID id) {
+        if (head == null) return;
         boolean next = id != null || name != null && !name.isBlank();
         if (head.update(name, id) || next != hasPlayer) setIcon(next ? DEFAULT_FACE : null);
         hasPlayer = next;
@@ -37,7 +47,8 @@ public class PlayerHeadButton extends MountableButtonWidget {
             ClipRect clip = context.visibleBounds();
             if (clip == null || clip.intersects(getVisualLeft(), getVisualTop(), getVisualRight(), getVisualBottom())) {
                 inViewport = true;
-                if (hasPlayer) setIcon(head.image());
+                if (face != null) setIcon(face.get());
+                else if (hasPlayer) setIcon(head.image());
             } else if (inViewport) onViewportExit();
         }
         super.preparePaint(context, mouseX, mouseY, delta);
@@ -46,8 +57,8 @@ public class PlayerHeadButton extends MountableButtonWidget {
     @Override
     public void onViewportExit() {
         inViewport = false;
-        head.release();
-        if (hasPlayer) setIcon(DEFAULT_FACE);
+        if (head != null) head.release();
+        if (hasPlayer || face != null) setIcon(DEFAULT_FACE);
     }
 
     @Override
@@ -58,7 +69,7 @@ public class PlayerHeadButton extends MountableButtonWidget {
 
     @Override
     public void cleanup() {
-        head.release();
+        if (head != null) head.release();
         super.cleanup();
     }
 }

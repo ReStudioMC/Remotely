@@ -7,6 +7,7 @@ import redxax.restudio.Remodel.minecraft.MinecraftScene.Node;
 import restudio.rebase.ui.worldmap.WorldMapPalette;
 import restudio.rebase.ui.worldmap.WorldMapRenderer;
 import restudio.rebase.ui.worldmap.WorldMapSession;
+import restudio.rebase.ui.worldmap.WorldMapTerrainMesh;
 import restudio.rebase.worldmap.WorldMapModels.ChunkCoord;
 import restudio.rebase.worldmap.WorldSurfaceChunk;
 import restudio.rebase.worldmap.WorldSurfaceChunk.Column;
@@ -246,7 +247,7 @@ final class PlayerBiomeBlend {
         final int[] heights = new int[256];
     }
 
-    static final class Tile {
+    static final class Tile implements WorldMapTerrainMesh.Colors {
         private final ChunkCoord pos;
         private Mixer mixer;
         private final WorldSurfaceChunk[] sources;
@@ -340,14 +341,14 @@ final class PlayerBiomeBlend {
             return id == null ? null : WorldMapPalette.sceneBiome(id);
         }
 
-        Column column(int x, int z) {
+        @Override public Column column(int x, int z) {
             int slot = 4 + (z >> 4) * 3 + (x >> 4);
             boundaries |= 1 << slot;
             WorldSurfaceChunk source = sources[slot];
             return source == null ? null : source.column(index(x, z));
         }
 
-        Biome at(int i, String fallback) {
+        @Override public Biome at(int i, String fallback) {
             if (field == null && uniform == null) prepare();
             if (uniform != null) return uniform;
             if (colors[i] == null) {

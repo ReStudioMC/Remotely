@@ -7,7 +7,7 @@ import redxax.oxy.remotely.data.managed.PlayerAction;
 import redxax.oxy.remotely.data.player.model.UnifiedPlayer;
 import redxax.oxy.remotely.discord.DiscordRpcBridge;
 import redxax.oxy.remotely.packcontent.ServerPackContent;
-import redxax.oxy.remotely.ui.server.PlayerManagementScreen;
+import redxax.oxy.remotely.ui.server.WorldHistoryNavigation;
 import redxax.oxy.remotely.ui.server.ServerScreenHost;
 import redxax.oxy.remotely.ui.server.ServerUiCapabilityProvider;
 import redxax.oxy.remotely.ui.widgets.management.PlayerEntryWidget;
@@ -276,8 +276,7 @@ public class PlayersContainer extends SelectableContainer implements WidgetClean
             return;
         }
         if (gathering == null) {
-            gathering = new PlayerGatheringWidget(owner, player ->
-                    ScreenManager.getInstance().setScreen(new PlayerManagementScreen(player, owner, host)));
+            gathering = new PlayerGatheringWidget(owner, player -> WorldHistoryNavigation.openPlayer(host, owner, player));
             addWidget(gathering);
         }
         gathering.setPlayers(players);

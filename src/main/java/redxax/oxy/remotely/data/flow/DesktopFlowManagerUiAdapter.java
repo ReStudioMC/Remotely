@@ -7,7 +7,7 @@ import redxax.oxy.remotely.flow.ui.DesktopGraphServerAction;
 import redxax.oxy.remotely.flow.ui.FlowEditorScreen;
 import redxax.oxy.remotely.flow.data.ReSyncResourceDragPayload;
 import redxax.oxy.remotely.host.ApplicationHost;
-import redxax.oxy.remotely.ui.server.PlayerManagementScreen;
+import redxax.oxy.remotely.ui.server.WorldHistoryNavigation;
 import restudio.rebase.Rebase;
 import restudio.rebase.capability.CapabilityPrincipal;
 import restudio.rebase.capability.WorldMapCapabilities;
@@ -18,7 +18,6 @@ import restudio.rebase.restudio.ReStudio;
 import restudio.rebase.restudio.api.models.ServerModels.ClientServerView;
 import restudio.rebase.ui.worldmap.CapabilityTerrain;
 import restudio.rebase.ui.worldmap.WorldMapDataProvider;
-import restudio.rebase.ui.worldmap.WorldMapScreen;
 import restudio.rebase.ui.worldmap.WorldMapSource;
 import restudio.rebase.worldmap.HostedWorldMapSource;
 import restudio.rescreen.config.Config;
@@ -124,9 +123,8 @@ public final class DesktopFlowManagerUiAdapter implements FlowManagerUiAdapter {
         Object target = instance != null ? instance : server != null ? server : id;
         String hostedId = hosted ? id : "";
         Screen parentScreen = parent instanceof Screen screen ? screen : host.getCurrentScreen();
-        WorldMapScreen map = PlayerManagementScreen.worldMap(parentScreen, target, worldName, manager, id,
+        WorldHistoryNavigation.openMap(parentScreen, target, worldName, manager, id,
                 (selected, world, live) -> worldMapSource(selected, world, live, hostedId));
-        host.setScreen(map);
         return true;
     }
 
@@ -139,6 +137,14 @@ public final class DesktopFlowManagerUiAdapter implements FlowManagerUiAdapter {
             hostedId = ReSyncServerIdentity.from("", view).serverId();
         }
         return worldMapSource(server, worldName, live, hostedId);
+    }
+
+    @Override public Object worldMapAuthority(Object server) {
+        boolean hosted = server instanceof Instance instance && !DesktopReSyncLocalInstances.hostedId(instance).isBlank()
+                || server instanceof ClientServerView view && DesktopReSyncLocalInstances.hostedType(view.backendType)
+                || server instanceof String;
+        ReStudio studio = hosted ? ReStudio.getInstance() : null;
+        return studio == null ? null : studio.apiSession();
     }
 
     private WorldMapSource worldMapSource(Object target, String worldName, WorldMapDataProvider live, String hostedId) {

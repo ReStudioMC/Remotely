@@ -36,6 +36,7 @@ import restudio.rescreen.util.Identifier;
 import restudio.rescreen.util.Notification;
 
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -61,6 +62,7 @@ public final class AgentComposer extends AnimatedWidget implements EditableTarge
     private static final Pattern MENTION = Pattern.compile("@\\{[^{}\\r\\n|]+\\|[^{}\\r\\n]+\\}");
     private final TextAreaWidget editor;
     private final Chips chips = new Chips();
+    private AgentGallery gallery;
     private final Body body = new Body();
     private final List<Widget> paintChildren = List.of(body);
     private AgentPrompt payload = AgentPrompt.EMPTY;
@@ -160,6 +162,7 @@ public final class AgentComposer extends AnimatedWidget implements EditableTarge
 
     public AgentPrompt prompt() { return payload; }
     public boolean busy() { return reading; }
+    void gallery(AgentGallery gallery) { this.gallery = gallery; }
     public void attachmentsChanged(Consumer<AgentPrompt> listener) { attachmentsChanged = Objects.requireNonNull(listener); }
     public void contextIdentity(Object identity) {
         if (Objects.equals(contextIdentity, identity)) return;
@@ -755,7 +758,10 @@ public final class AgentComposer extends AnimatedWidget implements EditableTarge
     }
     private void anchor() {
         if (anchored) super.setY(bottom - getHeight());
-        setRenderAdjustment(0, 0, 0, getHeight() - animatedHeight);
+        float offset = anchored && Config.animationsEnabled ? getHeight() - animatedHeight : 0f;
+        setRenderPositionAdjustment(0f, offset);
+        if (footer != null) footer.setRenderPositionAdjustment(0f, -offset);
+        if (status != null) status.setRenderPositionAdjustment(0f, -offset);
     }
 
     @Override public void setPosition(int x, int y) {
@@ -1010,8 +1016,14 @@ public final class AgentComposer extends AnimatedWidget implements EditableTarge
             for (AgentPrompt.Attachment file : payload.attachments()) {
                 Object key = file;
                 boolean fresh = !buttons.containsKey(key);
-                IconButton chip = reuse(key, file.name(), Identifier.icon(file.image() ? "image.png" : "file.png"), () -> removeAttachment(file));
-                chip.setHint(file.name() + " · " + ((file.size() + 1023) / 1024) + " KiB\n" + file.mimeType() + "\nClick To Remove");
+                boolean preview = file.image() && gallery != null;
+                IconButton chip = reuse(key, file.name(), Identifier.icon(file.image() ? "image.png" : "file.png"), preview
+                        ? () -> gallery.open(file.name(), file.mimeType(), () -> Async.supplyAsync(() -> Base64.getDecoder().decode(file.data())),
+                                () -> !cleaned && active && buttons.containsKey(file))
+                        : () -> removeAttachment(file));
+                if (preview) chip.setOnRightClick(event -> removeAttachment(file));
+                chip.setHint(file.name() + " · " + ((file.size() + 1023) / 1024) + " KiB\n" + file.mimeType()
+                        + (preview ? "\nClick To Preview · Right Click To Remove" : "\nClick To Remove"));
                 if (fresh) thumbnail(file, chip);
                 next.put(key, chip);
             }
@@ -1211,7 +1223,9 @@ public final class AgentComposer extends AnimatedWidget implements EditableTarge
             scroll.setExtent(rows.size() * (ROW_HEIGHT + ROW_GAP) - (rows.isEmpty() ? 0 : ROW_GAP) + 8, getHeight());
             int index = 0;
             for (Completion row : rows.values()) {
-                row.setPosition(getX() + 1, getY() + 4 + index * (ROW_HEIGHT + ROW_GAP) - Math.round(scroll.offset()));
+                float y = getY() + 4 + index * (ROW_HEIGHT + ROW_GAP) - scroll.offset();
+                row.setPosition(getX() + 1, Math.round(y));
+                row.setRenderPositionAdjustment(0f, y - Math.round(y));
                 row.setWidth(Math.max(1, getWidth() - 2));
                 row.setActive(accepting && active);
                 row.selected = index++ == chosen;

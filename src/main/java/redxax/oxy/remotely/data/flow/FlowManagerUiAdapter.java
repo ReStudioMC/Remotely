@@ -36,6 +36,10 @@ public interface FlowManagerUiAdapter {
         return new WorldMapSource(server, live);
     }
 
+    default Object worldMapAuthority(Object server) {
+        return null;
+    }
+
     default void onWorldAuditSnapshot(ApplicationHost host, String serverId, Object data) {
     }
 

@@ -20,15 +20,9 @@ final class AgentPackRow {
                 .onSelectionChanged(mode -> {
                     if (!updating && mode != null) changed.accept(mode);
                 })
-                .size(70, 18)
                 .build();
         choice.entranceAnimationEnabled = false;
-        choice.setOverlayOnly(true);
-        widget = new MountableButtonWidget.Builder(title).build();
-        widget.entranceAnimationEnabled = false;
-        widget.setEnableHoverColors(false);
-        widget.setCursorHoverReactive(false);
-        widget.addMountedWidget(choice);
+        widget = AgentPane.field(title, "", choice);
         updating = false;
     }
 

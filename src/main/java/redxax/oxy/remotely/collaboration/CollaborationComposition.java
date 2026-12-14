@@ -31,7 +31,8 @@ import restudio.rebase.restudio.community.ReStudioCommunityProviders;
 import restudio.rebase.restudio.community.ReStudioCommunityProvider;
 import restudio.rebase.restudio.community.ReStudioCommunityProvider.AccountSnapshot;
 import redxax.oxy.remotely.ui.server.ServerDetailsScreen;
-import redxax.oxy.remotely.ui.server.PlayerManagementScreen;
+import redxax.oxy.remotely.ui.server.WorldHistoryNavigation;
+import redxax.oxy.remotely.data.flow.FlowManager;
 import redxax.oxy.remotely.ui.server.ServerScreenHost;
 import redxax.oxy.remotely.ui.server.ServerDetailsTarget;
 import redxax.oxy.remotely.ui.server.RemoteServerConfigurationTarget;
@@ -44,6 +45,7 @@ import restudio.rebase.restudio.api.models.ServerModels.ClientServerView;
 import restudio.rebase.ui.screens.explorer.FileExplorerScreen;
 import restudio.rebase.ui.worldmap.CapabilityTerrain;
 import restudio.rebase.ui.worldmap.WorldMapSource;
+import restudio.rebase.ui.worldmap.WorldMapScreen;
 import restudio.rebase.worldmap.DimensionDescriptor;
 import restudio.rescreen.platform.Clock;
 import restudio.rescreen.platform.KeyValueStore;
@@ -171,10 +173,10 @@ public final class CollaborationComposition implements AutoCloseable {
         this(client, transport, clock, scheduler, accountAuthority, accountSubject, recoveryFactory, deviceDownloads, true);
     }
 
-    private CollaborationComposition(ServerCollaborationClient client, WebSocketTransport transport, Clock clock,
-                                     TaskScheduler scheduler, Supplier<String> accountAuthority, Supplier<String> accountSubject,
-                                     Supplier<Async<CollaborationRecovery>> recoveryFactory, CollaborationFileSystem.DeviceDownloads deviceDownloads,
-                                     boolean opening) {
+    public CollaborationComposition(ServerCollaborationClient client, WebSocketTransport transport, Clock clock,
+                                    TaskScheduler scheduler, Supplier<String> accountAuthority, Supplier<String> accountSubject,
+                                    Supplier<Async<CollaborationRecovery>> recoveryFactory, CollaborationFileSystem.DeviceDownloads deviceDownloads,
+                                    boolean opening) {
         guests = new CollaborationGuests(this::appearanceChanged, deviceDownloads);
         this.accountAuthority = Objects.requireNonNull(accountAuthority);
         this.accountSubject = Objects.requireNonNull(accountSubject);
@@ -208,6 +210,10 @@ public final class CollaborationComposition implements AutoCloseable {
             else result.fail(failure);
         });
         return result;
+    }
+
+    public synchronized void ensureStarted() {
+        if (!closed && !ready && recoveryAttempt == null) retryRecovery();
     }
 
     public synchronized Async<Void> retryRecovery() {
@@ -1121,7 +1127,7 @@ public final class CollaborationComposition implements AutoCloseable {
                 return;
             }
             if (choices.size() == 1) {
-                showWorldMap(client, parent, target, worlds, choices.getFirst().dimension());
+                showWorldMap(client, parent, target, worlds, choices.getFirst(), () -> currentWorldMap(parent, selected, target));
                 return;
             }
             PopupWidget popup = new PopupWidget.Builder("Worlds").build();
@@ -1132,7 +1138,9 @@ public final class CollaborationComposition implements AutoCloseable {
                 builder.addRow("", new MountableButtonWidget.Builder(choice.name()).description(dimension.dimensionKey()).iconPath("map.png")
                         .onClick(() -> {
                             popup.hide();
-                            if (currentWorldMap(parent, selected, target)) showWorldMap(client, parent, target, worlds, dimension);
+                            if (currentWorldMap(parent, selected, target)) {
+                                showWorldMap(client, parent, target, worlds, choice, () -> currentWorldMap(parent, selected, target));
+                            }
                         }).build());
             }
             builder.build();
@@ -1148,17 +1156,60 @@ public final class CollaborationComposition implements AutoCloseable {
         return selected.getAsBoolean() && target.active() && (parent == null || ScreenManager.getInstance().isScreenActive(parent));
     }
 
-    private static void showWorldMap(RemotelyClient client, Screen parent, CollaborationGuestTarget target, CollaborationGuestTarget.Worlds worlds,
-                              DimensionDescriptor dimension) {
-        client.getHost().setScreen(PlayerManagementScreen.worldMap(parent, target.view(), dimension.dimensionKey(), client.getFlowManager(), target.reSyncServerId(),
-                (server, name, live) -> new WorldMapSource(server, live, () -> 0, new CapabilityTerrain(worlds.transport(), dimension.dimensionId()))));
+    public static Async<WorldMapScreen> openWorldMap(Screen parent, RemotelyClient client, CollaborationGuestTarget target, String world,
+                                                     BooleanSupplier current) {
+        return target.worlds().thenCompose(worlds -> {
+            if (!current.getAsBoolean() || !target.active()) return Async.failed(new IllegalStateException("World Map Access Has Ended"));
+            List<WorldChoice> choices = worlds.catalog().worlds().stream().flatMap(entry -> entry.dimensions().stream()
+                    .map(dimension -> new WorldChoice(entry.name(), dimension))).toList();
+            WorldChoice choice = choices.stream().filter(value -> world.equals(value.world())).findFirst().orElse(null);
+            if (choice == null) {
+                List<WorldChoice> matches = choices.stream().filter(value -> world.equals(value.dimension().dimensionKey())).toList();
+                if (matches.size() == 1) choice = matches.getFirst();
+            }
+            if (choice == null) return Async.failed(new IllegalStateException("World Map Dimension Is Unavailable"));
+            return showWorldMap(client, parent, target, worlds, choice, current);
+        });
     }
 
-    private record WorldChoice(String name, DimensionDescriptor dimension) {}
+    private static Async<WorldMapScreen> showWorldMap(RemotelyClient client, Screen parent, CollaborationGuestTarget target,
+                                                        CollaborationGuestTarget.Worlds worlds, WorldChoice choice, BooleanSupplier current) {
+        Async<WorldMapScreen> result = Async.pending();
+        FlowManager manager = client.getFlowManager();
+        var connection = manager != null && target.capabilities().action("resync.open").available()
+                ? CollaborationReSyncTransport.ensure(target, manager, client.getComposition().scheduler()) : Async.completed(null);
+        connection.whenComplete((ignored, failure) -> client.getHost().execute(() -> {
+            if (result.isCancelled()) return;
+            if (!current.getAsBoolean() || !target.active()) {
+                result.fail(new IllegalStateException("World Map Access Has Ended"));
+                return;
+            }
+            try {
+                String dimensionId = choice.dimension().dimensionId();
+                result.complete(WorldHistoryNavigation.openMap(parent, target.view(), choice.world(), manager, target.reSyncServerId(), dimensionId,
+                        (server, name, live) -> new WorldMapSource(server, live, () -> 0, new CapabilityTerrain(worlds.transport(), dimensionId))));
+            } catch (RuntimeException unavailable) {
+                result.fail(unavailable);
+            }
+        }));
+        return result;
+    }
+
+    private record WorldChoice(String name, DimensionDescriptor dimension) {
+        String world() {
+            return switch (dimension.dimensionKey()) {
+                case "minecraft:overworld" -> name;
+                case "minecraft:the_nether" -> name.endsWith("_nether") ? name : name + "_nether";
+                case "minecraft:the_end" -> name.endsWith("_the_end") ? name : name + "_the_end";
+                default -> dimension.dimensionKey();
+            };
+        }
+    }
 
     public synchronized void openPluginPairing(Screen owner, Runnable paired) {
         if (closed || attachedClient == null || owner == null) return;
         if (!ready) {
+            if (recoveryAttempt == null) retryRecovery();
             showRecoveryFailure();
             return;
         }
@@ -1364,7 +1415,11 @@ public final class CollaborationComposition implements AutoCloseable {
     }
 
     public void open(Screen parent, Server server, RemotelyClient client) {
-        if (!ready) { showRecoveryFailure(); return; }
+        if (!ready) {
+            ensureStarted();
+            showRecoveryFailure();
+            return;
+        }
         Object owner;
         synchronized (this) { owner = reactor(server) ? reactorTarget(server) : ownedTarget(server); }
         if (owner != null) {

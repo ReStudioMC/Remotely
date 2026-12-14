@@ -5,10 +5,15 @@ import restudio.rebase.agent.runtime.AgentSocketSecurity;
 import restudio.rebase.agent.catalog.AgentDirectory;
 import restudio.rebase.agent.catalog.AgentDirectory.Candidate;
 import restudio.rebase.agent.catalog.AgentDirectory.CandidateKey;
+import restudio.rebase.agent.catalog.AgentDirectory.Distribution;
+import restudio.rebase.agent.catalog.AgentDirectory.DistributionKind;
 import restudio.rebase.agent.catalog.AgentDirectory.HostAvailability;
+import restudio.rebase.agent.catalog.AgentDirectory.InstallReview;
 import restudio.rebase.agent.catalog.AgentDirectory.SourceSnapshot;
 import restudio.rebase.agent.catalog.AgentDirectory.Status;
 import restudio.rebase.agent.catalog.AgentLaunch;
+import restudio.rebase.agent.catalog.registry.AcpRegistry;
+import restudio.rebase.platform.jvm.JvmAsyncBridge;
 import restudio.rebase.process.ContainedProcess;
 import restudio.rescreen.platform.Async;
 
@@ -21,10 +26,13 @@ import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 import java.util.function.BooleanSupplier;
 
@@ -75,39 +83,57 @@ public final class DesktopAgentDiscovery implements AgentDirectory.Provider {
         return DesktopAgentFiles.platform().contains("unsupported") ? HostAvailability.unavailable("Installed Agent Discovery Supports Windows, macOS And Linux On x64 Or ARM64") : HostAvailability.ready();
     }
 
-    @Override public Async<SourceSnapshot> refresh() {
-        Async<SourceSnapshot> result = Async.pending();
+    @Override public Async<SourceSnapshot> refresh() { return refreshDependent(null); }
+
+    @Override public Async<SourceSnapshot> refreshDependent(SourceSnapshot current) {
+        CompletableFuture<SourceSnapshot> result = new CompletableFuture<>();
+        result.orTimeout(30, TimeUnit.SECONDS);
         try {
             executor.execute(() -> {
-                if (result.isCancelled()) return;
-                try { result.complete(scan(result::isCancelled)); }
-                catch (Throwable failure) { result.fail(failure); }
+                if (result.isDone()) return;
+                try { result.complete(scan(current, result::isDone)); }
+                catch (Throwable failure) { result.completeExceptionally(failure); }
             });
-        } catch (RuntimeException failure) { result.fail(failure); }
-        return result;
+        } catch (RuntimeException failure) { result.completeExceptionally(failure); }
+        return JvmAsyncBridge.fromFuture(result);
     }
 
-    private SourceSnapshot scan(BooleanSupplier cancelled) throws IOException {
+    private SourceSnapshot scan(SourceSnapshot current, BooleanSupplier cancelled) throws IOException {
         if (!availability().available()) throw new IOException(availability().reason());
-        List<Path> directories = DesktopAgentFiles.searchDirectories();
+        List<Path> directories = DesktopAgentFiles.searchDirectories().stream().filter(Files::isDirectory).toList();
         Path node = DesktopAgentFiles.nativeRuntime(directories, "node");
+        List<Path> packages = node == null ? List.of() : packageRoots(directories);
+        Map<String, Candidate> candidates = new LinkedHashMap<>();
+        if (current == null) {
+            discoverKnown(directories, packages, node, candidates, cancelled);
+            for (Path storage : managedRoots) discoverManaged(storage, candidates, cancelled);
+        } else {
+            for (Candidate candidate : current.candidates()) {
+                if (!candidate.facts().containsKey("Registry Revision")) candidates.put(candidate.key().id(), candidate);
+            }
+        }
+        discoverRegistry(directories, packages, node, candidates, cancelled);
+        String revision = DesktopAgentFiles.digest(directories + "\n" + DesktopAgentFiles.platform() + "\n" + candidates.values());
+        return new SourceSnapshot(ID, revision, List.copyOf(candidates.values()));
+    }
+
+    private void discoverKnown(List<Path> directories, List<Path> packages, Path node, Map<String, Candidate> candidates,
+                               BooleanSupplier cancelled) throws IOException {
         Path npm = DesktopAgentFiles.npmScript(directories);
         Path uv = DesktopAgentFiles.nativeRuntime(directories, "uv");
         Path uvx = DesktopAgentFiles.nativeRuntime(directories, "uvx");
-        Map<String, Candidate> candidates = new LinkedHashMap<>();
-        Map<Path, String> stamps = new LinkedHashMap<>();
         for (Known known : KNOWN) {
             if (cancelled.getAsBoolean()) throw new IOException("Agent Discovery Was Cancelled");
             Path cli = DesktopAgentFiles.find(directories, known.cli());
             Path adapter = known.adapter().isEmpty() ? null : DesktopAgentFiles.find(directories, known.adapter());
-            InstalledPackage installedPackage = known.npm().isEmpty() ? null : packageIdentity(directories, known.npm(), node);
+            InstalledPackage installedPackage = known.npm().isEmpty() ? null : packageIdentity(packages, known.npm(), null, node);
             List<String> command = installedPackage == null ? List.of() : installedPackage.command();
             if (command.isEmpty() && adapter != null) command = executable(adapter, node);
             boolean explicitAdapter = !known.adapter().isEmpty();
             if (cli == null && adapter == null && command.isEmpty()) continue;
             Map<String, String> facts = new LinkedHashMap<>();
             facts.put("Authentication", "Unknown. Connect To Negotiate Agent Authentication");
-            facts.put("Integrity", "Launcher Identity Only. Unmanaged Package Contents Are Not Inventoried");
+            facts.put("Integrity", "Unmanaged Agent. Launcher Checked On Connect");
             facts.put("Source", known.link());
             facts.put("Platform", DesktopAgentFiles.platform());
             facts.put("Node", node == null ? "Not Found" : node.toString());
@@ -115,22 +141,18 @@ public final class DesktopAgentDiscovery implements AgentDirectory.Provider {
             facts.put("uv", uv == null ? "Not Found" : uv.toString());
             facts.put("uvx", uvx == null ? "Not Found" : uvx.toString());
             if (cli != null) facts.put("CLI", cli.toString());
-            if (cli != null) facts.put("CLI Stamp", stamp(cli, stamps));
             if (adapter != null) facts.put("ACP Adapter", adapter.toString());
             if (installedPackage != null) {
                 facts.put("Package", known.npm());
                 facts.put("Package Version", installedPackage.version());
             }
-            if (!command.isEmpty()) {
-                facts.put("Command Stamp", commandStamp(command, stamps));
-                if (command.size() > 1) facts.put("Installed Package", command.get(1));
-            }
+            if (command.size() > 1) facts.put("Installed Package", command.get(1));
             Status status = explicitAdapter ? Status.ADAPTER_REQUIRED : Status.CLI_FOUND;
             String detail = explicitAdapter ? "CLI Found. Install Or Select An ACP Adapter" : "CLI Found. Its Version And ACP Support Have Not Been Checked";
             AgentLaunch launch = AgentLaunch.empty();
             if (explicitAdapter && !command.isEmpty()) {
                 launch = launch(command, Map.of());
-                facts.put("Command Stamp", commandStamp(command, stamps));
+                facts.put("Command Stamp", commandIdentity(command));
                 if (ContainedProcess.support().available()) {
                     status = Status.AVAILABLE;
                     detail = "ACP Adapter Found. Authentication And Protocol Compatibility Are Checked On Connect";
@@ -147,7 +169,7 @@ public final class DesktopAgentDiscovery implements AgentDirectory.Provider {
                     List<String> argv = new ArrayList<>(installedPackage.command());
                     argv.addAll(contract.arguments());
                     launch = launch(argv, Map.of());
-                    facts.put("Command Stamp", commandStamp(argv, stamps));
+                    facts.put("Command Stamp", commandIdentity(argv));
                     facts.put("ACP Launch Source", known.id().equals("opencode") ? "https://opencode.ai/docs/acp/" : "https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json");
                     status = ContainedProcess.support().available() ? Status.AVAILABLE : Status.UNAVAILABLE;
                     detail = ContainedProcess.support().available() ? "Installed Package Has A Reviewed ACP Launch. Authentication And Protocol Support Are Negotiated On Connect" : ContainedProcess.support().detail();
@@ -161,19 +183,17 @@ public final class DesktopAgentDiscovery implements AgentDirectory.Provider {
             Candidate candidate = new Candidate(new CandidateKey(ID, identity), known.id(), known.title(), status, detail, launch, List.of(), facts);
             candidates.put(identity, candidate);
         }
-        discoverRegistry(directories, node, candidates, stamps);
-        for (Path storage : managedRoots) discoverManaged(storage, candidates, stamps, cancelled);
-        String revision = DesktopAgentFiles.digest(directories + "\n" + DesktopAgentFiles.platform() + "\n" + candidates.values());
-        return new SourceSnapshot(ID, revision, List.copyOf(candidates.values()));
     }
 
-    private void discoverRegistry(List<Path> directories, Path node, Map<String, Candidate> result, Map<Path, String> stamps) throws IOException {
+    private void discoverRegistry(List<Path> directories, List<Path> packages, Path node, Map<String, Candidate> result,
+                                  BooleanSupplier cancelled) throws IOException {
         AgentDirectory.Snapshot snapshot = directory.get();
         if (snapshot == null) return;
         int count = 0;
         for (Candidate candidate : snapshot.candidates().values().stream().sorted((left, right) -> left.key().toString().compareTo(right.key().toString())).toList()) {
             if (candidate.key().providerId().equals(ID)) continue;
             for (AgentDirectory.Distribution distribution : candidate.distributions()) {
+                if (cancelled.getAsBoolean()) throw new IOException("Agent Discovery Was Cancelled");
                 if (++count > 256) return;
                 if (distribution.kind() == AgentDirectory.DistributionKind.NPX && node != null) {
                     String spec = distribution.executable();
@@ -182,15 +202,15 @@ public final class DesktopAgentDiscovery implements AgentDirectory.Provider {
                     String packageName = spec.substring(0, separator);
                     String version = spec.substring(separator + 1);
                     if (!packageName.matches("(?:@[a-z0-9_.-]+/)?[a-z0-9_.-]+")) continue;
-                    List<String> command = installedPackage(directories, packageName, version, node);
-                    if (command.isEmpty()) continue;
-                    List<String> argv = new ArrayList<>(command);
+                    InstalledPackage installed = packageIdentity(packages, packageName, version, node);
+                    if (installed == null) continue;
+                    List<String> argv = new ArrayList<>(installed.command());
                     argv.addAll(distribution.arguments());
                     AgentLaunch launch = launch(argv, distribution.environment());
                     String identity = DesktopAgentFiles.digest(candidate.agentId() + "\n" + argv + "\n" + distribution.environment());
-                    Map<String, String> facts = Map.of("Authentication", "Unknown. Connect To Negotiate Agent Authentication", "Command Stamp", commandStamp(argv, stamps),
+                    Map<String, String> facts = Map.of("Authentication", "Unknown. Connect To Negotiate Agent Authentication", "Command Stamp", commandIdentity(argv),
                             "Installed Package", packageName + "@" + version, "Source", "https://agentclientprotocol.com/registry",
-                            "Registry Revision", snapshot.sources().get(candidate.key().providerId()).revision(), "Integrity", "Launcher Identity Only. Unmanaged Package Contents Are Not Inventoried");
+                            "Registry Revision", snapshot.sources().get(candidate.key().providerId()).revision(), "Integrity", "Unmanaged Agent. Launcher Checked On Connect");
                     result.put(identity, new Candidate(new CandidateKey(ID, identity), candidate.agentId(), candidate.title(),
                             ContainedProcess.support().available() ? Status.AVAILABLE : Status.UNAVAILABLE,
                             ContainedProcess.support().available() ? "Installed Package Matches The Registry Version. Authentication And ACP Negotiation Run On Connect" : ContainedProcess.support().detail(),
@@ -209,8 +229,7 @@ public final class DesktopAgentDiscovery implements AgentDirectory.Provider {
                 facts.put("CLI", found.toString());
                 facts.put("Authentication", "Unknown. Connect To Negotiate Agent Authentication");
                 facts.put("Source", "https://agentclientprotocol.com/registry");
-                facts.put("File Stamp", stamp(found, stamps));
-                facts.put("Integrity", "Executable File Identity Only. Package Contents Are Unmanaged");
+                facts.put("Integrity", "Unmanaged Agent. Launcher Checked On Connect");
                 facts.put("Registry Revision", snapshot.sources().get(candidate.key().providerId()).revision());
                 result.putIfAbsent(id, new Candidate(new CandidateKey(ID, id), candidate.agentId(), candidate.title(), Status.CLI_FOUND,
                         "Installed Command Found. Its Version Has Not Been Verified Against The Registry Distribution", AgentLaunch.empty(), List.of(), facts));
@@ -218,7 +237,7 @@ public final class DesktopAgentDiscovery implements AgentDirectory.Provider {
         }
     }
 
-    private void discoverManaged(Path storage, Map<String, Candidate> result, Map<Path, String> stamps, BooleanSupplier cancelled) throws IOException {
+    private void discoverManaged(Path storage, Map<String, Candidate> result, BooleanSupplier cancelled) throws IOException {
         Path installations = storage.resolve("installed");
         if (!Files.exists(installations, LinkOption.NOFOLLOW_LINKS)) return;
         if (Files.isSymbolicLink(storage) || Files.isSymbolicLink(installations)) throw new IOException("Managed Agent Directory Contains A Symbolic Link");
@@ -236,46 +255,82 @@ public final class DesktopAgentDiscovery implements AgentDirectory.Provider {
             if (!entry.getFileName().toString().matches("[0-9a-f]{64}") || !Files.isDirectory(entry, LinkOption.NOFOLLOW_LINKS)) continue;
             Path receipt = entry.resolve("agent.json");
             if (!Files.isRegularFile(receipt, LinkOption.NOFOLLOW_LINKS)) continue;
-            String id = "managed-" + DesktopAgentFiles.digest(storage.toString()).substring(0, 12) + "-" + entry.getFileName();
+            String id = managedId(entry);
             try {
-                DesktopAgentFiles.privateDirectory(storage);
                 JsonObject value = DesktopAgentFiles.json(receipt);
-                if (!entry.getFileName().toString().equals(value.get("reviewId").getAsString())) throw new IOException("Managed Agent Receipt Belongs To Another Installation");
-                List<String> command = DesktopAgentFiles.strings(value.get("argv"));
-                String expected = value.get("commandStamp").getAsString();
-                String actual = commandStamp(command, stamps);
-                String payload = value.has("payloadHash") ? value.get("payloadHash").getAsString() : "";
-                DesktopAgentFiles.verifyInventory(entry, value, payload, () -> cancelled.getAsBoolean() || Thread.currentThread().isInterrupted());
-                if (!DesktopAgentFiles.digest(value.toString()).equals(DesktopAgentFiles.digest(DesktopAgentFiles.json(receipt).toString()))) throw new IOException("Managed Agent Receipt Changed During Discovery");
-                boolean intact = expected.equals(actual);
-                Map<String, String> environment = DesktopAgentFiles.environment(value.getAsJsonObject("environment"));
-                AgentLaunch launch = launch(command, environment);
-                boolean reinstall = DesktopAgentArchive.needsClaudeReinstall(entry, value);
-                Status status = intact && !reinstall && ContainedProcess.support().available() ? Status.AVAILABLE : Status.UNAVAILABLE;
-                String detail = !intact ? "Managed Agent Files Changed. Review And Install The Distribution Again"
-                        : reinstall ? DesktopAgentArchive.CLAUDE_REINSTALL
-                        : !ContainedProcess.support().available() ? ContainedProcess.support().detail() : "Agent Installed. Authentication Is Checked On Connect";
-                Map<String, String> facts = new LinkedHashMap<>();
-                facts.put("Authentication", "Unknown. Connect To Negotiate Agent Authentication");
-                facts.put("Command Stamp", expected);
-                facts.put("Payload Hash", payload);
-                facts.put("Receipt Stamp", DesktopAgentFiles.digest(value.toString()));
-                facts.put("Installation", entry.toString());
-                for (Map.Entry<String, String> field : Map.of("Version", "registryVersion", "Distribution ID", "distributionId", "Distribution Kind", "distributionKind",
-                        "Distribution Executable", "distributionExecutable", "Archive SHA-256", "archiveSha256", "Install Source", "sourceProvider", "Install Entry", "sourceCandidate").entrySet()) {
-                    if (value.has(field.getValue()) && !value.get(field.getValue()).getAsString().isBlank()) facts.put(field.getKey(), value.get(field.getValue()).getAsString());
-                }
-                facts.put("Source Revision", value.get("sourceRevision").getAsString());
-                facts.put("Source", "https://agentclientprotocol.com/registry");
-                facts.put("Integrity", "Managed Payload, Package Metadata And Selected Runtime Links Verified");
-                if (value.has("managedEnvironment") && value.getAsJsonObject("managedEnvironment").size() != 0) facts.put("Managed Runtime Environment", value.get("managedEnvironment").toString());
-                result.put(id, new Candidate(new CandidateKey(ID, id), value.get("agentId").getAsString(), value.get("title").getAsString(), status, detail, launch, List.of(), facts));
+                result.put(id, managed(entry, value));
             } catch (IOException | RuntimeException failure) {
                 result.put(id, new Candidate(new CandidateKey(ID, id), "unavailable-" + entry.getFileName(), "Managed Agent", Status.UNAVAILABLE,
                         "This Installation Or Its Receipt Changed. Review Its Original Distribution Before Connecting", AgentLaunch.empty(), List.of(),
                         Map.of("Installation", entry.toString(), "Authentication", "Unknown")));
             }
         }
+    }
+
+    private static String managedId(Path entry) {
+        return "managed-" + DesktopAgentFiles.digest(entry.getParent().getParent().toString()).substring(0, 12) + "-" + entry.getFileName();
+    }
+
+    static Candidate managed(Path entry, JsonObject value) throws IOException {
+        if (value.get("schema").getAsInt() != 2 || !entry.getFileName().toString().equals(value.get("reviewId").getAsString())) {
+            throw new IOException("Managed Agent Receipt Belongs To Another Installation");
+        }
+        String id = managedId(entry);
+        List<String> command = DesktopAgentFiles.strings(value.get("argv"));
+        String expected = value.get("commandStamp").getAsString();
+        String payload = value.get("payloadHash").getAsString();
+        if (!expected.matches("[0-9a-f]{64}") || !payload.matches("[0-9a-f]{64}")) throw new IOException("Managed Agent Receipt Is Invalid");
+        boolean available = DesktopAgentFiles.launcherAvailable(command);
+        Map<String, String> environment = DesktopAgentFiles.environment(value.getAsJsonObject("environment"));
+        AgentLaunch launch = launch(command, environment);
+        boolean reinstall = DesktopAgentArchive.needsClaudeReinstall(entry, value);
+        Status status = available && !reinstall && ContainedProcess.support().available() ? Status.AVAILABLE : Status.UNAVAILABLE;
+        String detail = !available ? "Agent Launcher Is Missing. Reinstall The Agent"
+                : reinstall ? DesktopAgentArchive.CLAUDE_REINSTALL
+                : !ContainedProcess.support().available() ? ContainedProcess.support().detail() : "Agent Installed. Authentication Is Checked On Connect";
+        Map<String, String> facts = new LinkedHashMap<>();
+        facts.put("Authentication", "Unknown. Connect To Negotiate Agent Authentication");
+        facts.put("Command Stamp", expected);
+        facts.put("Payload Hash", payload);
+        facts.put("Receipt Stamp", DesktopAgentFiles.digest(value.toString()));
+        facts.put("Installation", entry.toString());
+        for (Map.Entry<String, String> field : Map.of("Version", "registryVersion", "Distribution ID", "distributionId", "Distribution Kind", "distributionKind",
+                "Distribution Executable", "distributionExecutable", "Archive SHA-256", "archiveSha256", "Install Source", "sourceProvider", "Install Entry", "sourceCandidate").entrySet()) {
+            if (value.has(field.getValue()) && !value.get(field.getValue()).getAsString().isBlank()) facts.put(field.getKey(), value.get(field.getValue()).getAsString());
+        }
+        facts.put("Source Revision", value.get("sourceRevision").getAsString());
+        if (available && "npx".equals(facts.get("Distribution ID")) && !value.has("sourceProvider")) {
+            identifyNpm(entry, value.get("agentId").getAsString(), command, environment, facts);
+        }
+        facts.put("Source", "https://agentclientprotocol.com/registry");
+        facts.put("Integrity", "Files Verified During Installation And Updates");
+        if (value.has("managedEnvironment") && value.getAsJsonObject("managedEnvironment").size() != 0) facts.put("Managed Runtime Environment", value.get("managedEnvironment").toString());
+        return new Candidate(new CandidateKey(ID, id), value.get("agentId").getAsString(), value.get("title").getAsString(), status, detail, launch, List.of(), facts);
+    }
+
+    private static void identifyNpm(Path entry, String agent, List<String> command, Map<String, String> environment, Map<String, String> facts) {
+        if (command.size() < 2) return;
+        try {
+            Path modules = entry.resolve("node_modules");
+            Path script = Path.of(command.get(1)).normalize();
+            if (!script.startsWith(modules)) return;
+            Path relative = modules.relativize(script);
+            int depth = relative.getName(0).toString().startsWith("@") ? 2 : 1;
+            if (relative.getNameCount() <= depth) return;
+            String name = relative.subpath(0, depth).toString().replace('\\', '/');
+            Path root = DesktopAgentFiles.confined(modules, name);
+            DesktopAgentFiles.PackageEntry installed = DesktopAgentFiles.packageEntry(root, name, null);
+            if (!installed.executable().equals(script)) return;
+            Distribution distribution = new Distribution("npx", DistributionKind.NPX, "any", name + "@" + installed.version(),
+                    command.subList(2, command.size()), "", "", environment);
+            InstallReview review = new InstallReview(new CandidateKey(AcpRegistry.ID, agent), facts.get("Source Revision"), distribution);
+            if (!entry.getFileName().toString().equals(DesktopAgentSetup.installationId(review))) return;
+            facts.put("Version", installed.version());
+            facts.put("Distribution Kind", distribution.kind().name());
+            facts.put("Distribution Executable", distribution.executable());
+            facts.put("Install Source", review.candidate().providerId());
+            facts.put("Install Entry", review.candidate().id());
+        } catch (IOException | RuntimeException ignored) { }
     }
 
     private static AgentLaunch launch(List<String> argv, Map<String, String> environment) {
@@ -295,47 +350,27 @@ public final class DesktopAgentDiscovery implements AgentDirectory.Provider {
         return List.of(path.toString());
     }
 
-    private static List<String> installedPackage(List<Path> directories, String name, String version, Path node) {
-        if (node == null) return List.of();
+    private static List<Path> packageRoots(List<Path> directories) {
+        LinkedHashSet<Path> roots = new LinkedHashSet<>();
         for (Path directory : directories) {
-            for (Path root : List.of(directory.resolve("node_modules"), directory.resolve("../lib/node_modules").normalize())) {
-                try { return executable(DesktopAgentFiles.packageBin(root.resolve(name), name, version), node); }
-                catch (IOException | RuntimeException ignored) { }
-            }
+            roots.add(directory.resolve("node_modules"));
+            roots.add(directory.resolve("../lib/node_modules").normalize());
         }
-        return List.of();
+        return roots.stream().filter(Files::isDirectory).toList();
     }
 
-    private static InstalledPackage packageIdentity(List<Path> directories, String name, Path node) {
-        if (node == null) return null;
-        for (Path directory : directories) {
-            for (Path root : List.of(directory.resolve("node_modules"), directory.resolve("../lib/node_modules").normalize())) {
-                try {
-                    DesktopAgentFiles.PackageEntry entry = DesktopAgentFiles.packageEntry(root.resolve(name), name, null);
-                    List<String> command = executable(entry.executable(), node);
-                    if (!command.isEmpty()) return new InstalledPackage(command, entry.version());
-                } catch (IOException | RuntimeException ignored) { }
-            }
+    private static InstalledPackage packageIdentity(List<Path> packages, String name, String version, Path node) {
+        for (Path root : packages) {
+            try {
+                DesktopAgentFiles.PackageEntry entry = DesktopAgentFiles.packageEntry(root.resolve(name), name, version);
+                List<String> command = executable(entry.executable(), node);
+                if (!command.isEmpty()) return new InstalledPackage(command, entry.version());
+            } catch (IOException | RuntimeException ignored) { }
         }
         return null;
     }
 
-    private static String stamp(Path path, Map<Path, String> stamps) throws IOException {
-        String result = stamps.get(path);
-        if (result == null) {
-            result = DesktopAgentFiles.stamp(path);
-            stamps.put(path, result);
-        }
-        return result;
-    }
-
-    private static String commandStamp(List<String> argv, Map<Path, String> stamps) throws IOException {
-        List<String> values = new ArrayList<>(argv);
-        values.add(stamp(Path.of(argv.getFirst()), stamps));
-        if (argv.size() > 1) {
-            Path path = Path.of(argv.get(1));
-            if (path.isAbsolute() && Files.isRegularFile(path)) values.add(stamp(path, stamps));
-        }
-        return DesktopAgentFiles.digest(DesktopAgentFiles.sequence(values));
+    private static String commandIdentity(List<String> argv) {
+        return DesktopAgentFiles.digest(DesktopAgentFiles.sequence(argv));
     }
 }

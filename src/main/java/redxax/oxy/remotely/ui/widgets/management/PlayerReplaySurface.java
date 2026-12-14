@@ -9,6 +9,7 @@ import restudio.rebase.worldmap.WorldSurfaceChunk;
 import restudio.rescreen.platform.Async;
 import restudio.rescreen.platform.IDrawContext;
 import restudio.resync.protocol.PlayerRecording;
+import restudio.resync.protocol.PlayerSceneView;
 
 import java.nio.ByteBuffer;
 import java.util.List;
@@ -35,6 +36,24 @@ final class PlayerReplaySurface implements WorldMapRenderer, WorldMapAssets {
             return chunk != null && chunk.chunkX() == x && chunk.chunkZ() == z ? chunk : null;
         }
 
+        State checkpoint(double x, double z) {
+            int cx = (int) Math.floor(x) >> 4, cz = (int) Math.floor(z) >> 4;
+            int radius = PlayerSceneView.LANDSCAPE_RANGE / 16;
+            WorldSurfaceChunk[][] next = rows;
+            for (int i = 0; i < SIZE; i++) {
+                WorldSurfaceChunk[] row = rows[i];
+                if (row == null) continue;
+                for (int j = 0; j < SIZE; j++) {
+                    WorldSurfaceChunk chunk = row[j];
+                    if (chunk == null || Math.abs(chunk.chunkX() - cx) <= radius && Math.abs(chunk.chunkZ() - cz) <= radius) continue;
+                    if (next == rows) next = rows.clone();
+                    if (next[i] == row) next[i] = row.clone();
+                    next[i][j] = null;
+                }
+            }
+            return next == rows ? this : new State(world, next);
+        }
+
         State apply(String recording, String dimension, List<PlayerRecording.Frame> changes) {
             WorldSurfaceChunk[][] original = dimension.equals(world) ? rows : EMPTY.rows;
             WorldSurfaceChunk[][] next = original;
@@ -43,11 +62,14 @@ final class PlayerReplaySurface implements WorldMapRenderer, WorldMapAssets {
                 ByteBuffer bytes = frame.terrain();
                 if (source.isBlank() || bytes == null) throw new IllegalArgumentException("Invalid Recorded Terrain");
                 if (!dimension.equals(source)) continue;
-                var snapshot = ReSyncWorldMapDataProvider.decodeChunk(bytes);
+                bytes = bytes.duplicate();
+                boolean hidden = bytes.remaining() == 10 && bytes.getShort(bytes.position() + 8) == 0;
+                int x = bytes.getInt(bytes.position()), z = bytes.getInt(bytes.position() + 4);
+                var snapshot = hidden ? null : ReSyncWorldMapDataProvider.decodeChunk(bytes);
+                if (hidden) bytes.position(bytes.limit());
                 if (bytes.hasRemaining()) throw new IllegalArgumentException("Invalid Recorded Chunk Size");
-                int x = snapshot.chunkX(), z = snapshot.chunkZ();
                 WorldSurfaceChunk current = get(next, x, z);
-                WorldSurfaceChunk chunk = snapshot.surface(recording, dimension, frame.tick(), null, current);
+                WorldSurfaceChunk chunk = hidden ? null : snapshot.surface(recording, dimension, frame.tick(), null, current);
                 if (current == chunk) continue;
                 if (next == original) next = original.clone();
                 int row = z & (SIZE - 1);
@@ -59,7 +81,10 @@ final class PlayerReplaySurface implements WorldMapRenderer, WorldMapAssets {
     }
 
     static State baseline(String recording, int index, String encoded) {
-        List<PlayerRecording.Frame> frames = PlayerRecording.decode(encoded);
+        return baseline(recording, index, PlayerRecording.decode(encoded));
+    }
+
+    static State baseline(String recording, int index, List<PlayerRecording.Frame> frames) {
         if (frames.isEmpty()) return State.EMPTY;
         if (frames.size() > 441) throw new IllegalArgumentException("Invalid Terrain Checkpoint");
         String world = FlowJson.string(frames.getFirst().event(), "world", "");

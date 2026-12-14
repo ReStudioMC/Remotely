@@ -22,13 +22,15 @@ import restudio.rebase.ui.widgets.TerminalWidget;
 import restudio.rescreen.platform.Async;
 import restudio.rescreen.render.TextRenderer;
 import restudio.rescreen.ui.core.ScreenManager;
+import restudio.rescreen.ui.rescreen.PanelContent;
+import restudio.rescreen.ui.rescreen.PanelSection;
 import restudio.rescreen.ui.rescreen.ReScreen;
 import restudio.rescreen.ui.widgets.AnimatedButton;
 import restudio.rescreen.ui.widgets.AnimatedWidget;
 import restudio.rescreen.ui.widgets.DropDownWidget;
+import restudio.rescreen.ui.widgets.IconButton;
 import restudio.rescreen.ui.widgets.MountableButtonWidget;
 import restudio.rescreen.ui.widgets.PopupWidget.PopupRow;
-import restudio.rescreen.ui.widgets.RowWidget;
 import restudio.rescreen.ui.widgets.ToggleWidget;
 import restudio.rescreen.util.Notification;
 
@@ -57,7 +59,6 @@ final class AgentConnectionPanel {
     private TerminalWidget terminal;
     private final AgentForm connection = new AgentForm.Builder("Agent Authentication And Session").build();
     private final AgentForm permissions = new AgentForm.Builder("Agent Permission Requests").build();
-    private final AgentForm integrations = new AgentForm.Builder("Connected Integrations").build();
     private final AgentModelPicker modelPicker;
     private List<AgentControls.Command> commands = List.of();
     private AgentThread session;
@@ -76,18 +77,20 @@ final class AgentConnectionPanel {
     private final Map<String, AgentDirectory.Preference> restored = new LinkedHashMap<>();
     private boolean syncingAccess;
     private final DropDownWidget<AgentProfile.Access> accessMode = new DropDownWidget.Builder<>(List.of(AgentProfile.Access.FULL_ACCESS, AgentProfile.Access.ASK))
-            .displayFunction(value -> value == AgentProfile.Access.FULL_ACCESS ? "Full Access" : "Ask").selectedItem(AgentProfile.Access.FULL_ACCESS)
-            .onSelectionChanged(value -> { if (!syncingAccess && value != null) changeAccess(value); }).size(120, 18).entranceAnimation(false).build();
-    private final PopupRow accessRow = new PopupRow.Builder("Agent Access", accessMode).id("access-mode").build();
+            .displayFunction(value -> value == AgentProfile.Access.FULL_ACCESS ? "Automatic" : "Ask").selectedItem(AgentProfile.Access.FULL_ACCESS)
+            .onSelectionChanged(value -> { if (!syncingAccess && value != null) changeAccess(value); }).entranceAnimation(false).build();
+    private final PanelSection access = new PanelSection("Permissions", true);
+    private final PanelSection chat = new PanelSection("Conversation", true);
+    private final PopupRow accessRow = row("permissions", access);
+    private final PopupRow chatRow = row("conversation", chat);
+    private final PanelContent.Entry tools = field("Regen Tools", "Server Actions", accessMode);
     private boolean syncingSendMode;
     private boolean savingSendMode;
     private final DropDownWidget<AgentThread.SendMode> sendMode = new DropDownWidget.Builder<>(List.of(AgentThread.SendMode.STEER, AgentThread.SendMode.QUEUE))
             .displayFunction(mode -> mode == AgentThread.SendMode.STEER ? "Steer" : "Queue").selectedItem(AgentThread.SendMode.STEER)
-            .onSelectionChanged(mode -> { if (!syncingSendMode && mode != null) setDefaultSendMode(mode); }).size(110, 18).entranceAnimation(false).build();
-    private final MountableButtonWidget sendModeCard = new MountableButtonWidget.Builder("Default Send Mode")
-            .description("Enter Uses This Mode. Ctrl+Enter Uses The Other Mode. Shift+Enter Adds A Line").addWidget(sendMode).build();
-    private final PopupRow sendModeRow = row("send-mode", sendModeCard);
-    private final PopupRow instructionsRow;
+            .onSelectionChanged(mode -> { if (!syncingSendMode && mode != null) setDefaultSendMode(mode); }).entranceAnimation(false).build();
+    private final PanelContent.Entry enter = field("Enter Key", "Ctrl+Enter Reverses It", sendMode);
+    private final PanelContent.Entry instructionsEntry;
     private Config fastConfig;
     private String fastOn = "";
     private String fastOff = "";
@@ -101,16 +104,18 @@ final class AgentConnectionPanel {
         this.refresh = refresh;
         this.compose = compose;
         this.modelPicker = modelPicker;
-        instructionsRow = row("instructions", action("Instructions", instructions));
+        instructionsEntry = field("Instructions", "Saved With This Agent", AgentPane.icon("edit.png", "Edit Instructions", instructions));
         loginPanel.setRows(List.of());
-        sendModeCard.entranceAnimationEnabled = false;
-        sendModeCard.setEnableHoverColors(false);
-        sendModeCard.setCursorHoverReactive(false);
-        sendMode.setOverlayOnly(true);
+        accessMode.setHint("Automatic Runs Enabled Tools. Tools Set To Ask Still Require Approval");
+        sendMode.setHint("Enter Uses This Mode. Ctrl+Enter Uses The Other Mode. Shift+Enter Adds A Line");
+    }
+
+    private static PanelContent.Entry field(String name, String detail, AnimatedWidget control) {
+        return new PanelContent.Entry(AgentPane.field(name, detail, control));
     }
 
     Map<String, List<AgentForm>> sections() {
-        return Map.of("Approvals", List.of(permissions), "Connection", List.of(connection, loginPanel), "Integrations", List.of(integrations));
+        return Map.of("Approvals", List.of(permissions), "Connection", List.of(connection, loginPanel));
     }
 
     List<PopupRow> approvalRows() {
@@ -242,7 +247,7 @@ final class AgentConnectionPanel {
             AgentProfile.Access access = profile == null ? AgentProfile.Access.FULL_ACCESS : profile.access();
             if (accessMode.getSelectedItem() != access) accessMode.setSelectedItem(access);
             accessMode.setActive(profile != null);
-            accessMode.setHint("Full Access Runs Allowed Actions Automatically. Features Set To Ask Still Require Approval");
+            instructionsEntry.widget().setActive(profile != null);
         } finally { syncingAccess = false; }
         AgentControls.View controls = owner == null ? AgentControls.View.unavailable("Connect A Saved Agent Profile") : owner.controls();
         AgentContext captured = null;
@@ -275,34 +280,14 @@ final class AgentConnectionPanel {
         AgentControls.View advertised = controls;
         bindFastMode(controls);
         List<PopupRow> rows = new ArrayList<>();
-        rows.add(sendModeRow);
-        rows.add(accessRow);
-        rows.add(instructionsRow);
-        String status = !failure.isEmpty() ? failure : controls.connected() ? "Connected" : controls.authentication() == AgentControls.Authentication.IN_PROGRESS ? "Signing In"
-                : controls.authentication() == AgentControls.Authentication.REQUIRED ? "Sign In To Continue" : snapshot == null ? "Choose An Agent" : switch (snapshot.state()) {
-                    case NEW -> "Not Connected";
-                    case CONNECTING -> "Connecting";
-                    case DISCONNECTED, CLOSED -> "Disconnected";
-                    case FAILED -> "Connection Failed";
-                    case READY -> "Access Unavailable";
-                };
-        String identity = controls.identity().title().isBlank() ? "Connection" : controls.identity().title();
-        String hint = controls.detail();
-        if (snapshot != null && snapshot.state() == AgentThread.State.FAILED) {
-            identity = "Connection Failed";
-            hint = AgentRedaction.text(snapshot.detail());
-            status = hint.isBlank() ? "Try Connecting Again" : hint;
-        }
-        rows.add(message("identity", identity, status));
-        messages.get("identity").widget.setHint(hint);
+        if (!failure.isBlank()) rows.add(message("availability", "Agent Unavailable", failure));
         boolean signingIn = !controls.connected() && controls.authentication() == AgentControls.Authentication.REQUIRED;
         if (!signingIn) actions.entrySet().stream().filter(entry -> entry.getKey().startsWith("auth:")).forEach(entry -> entry.getValue().button.setActive(false));
         for (AgentControls.AuthMethod method : signingIn ? controls.authMethods() : List.<AgentControls.AuthMethod>of()) {
             ActionRow item = actions.computeIfAbsent("auth:" + method.id(), ActionRow::new);
-            item.bind(method.name(), method.description(), "Sign In", binding,
+            item.bind(method.name(), method.description(), binding,
                     () -> reviewAuthentication(binding.owner(), binding.context(), binding.generation(), binding.revision(), method),
                     owner != null && captured != null && method.available());
-            item.button.setHint(method.description().isBlank() ? "Sign In Through The Agent" : method.description());
             rows.add(item.row);
         }
         if (signingIn && controls.authMethods().isEmpty()) rows.add(message("auth-empty", "Sign In", "The Agent Has Not Offered A Sign-In Method"));
@@ -313,7 +298,7 @@ final class AgentConnectionPanel {
                 reasoning.currentValue(), (reasoning.available() || preparing && saved(reasoning)) && captured != null);
         modelPicker.bind(new AgentModelPicker.Options(models.options(), models.current(), (models.available() || preparing) && captured != null),
                 value -> run(binding.owner(), binding.context(), binding.generation(), binding.revision(),
-                        () -> choose(binding, preference(advertised, "model", "model", "select", "Model", models.options(), value.id()),
+                        () -> choose(binding, preference(advertised, "model", "model", "select", "Model", List.of(value), value.id()),
                                 () -> binding.owner().setModel(binding.revision(), value.id()))),
                 thinking, reasoning == null ? null : value -> run(binding.owner(), binding.context(), binding.generation(), binding.revision(),
                         () -> choose(binding, saved(reasoning) ? preference(advertised, "config:" + reasoning.id(), reasoning.category(), reasoning.type(), reasoning.name(), reasoning.options(), value.id()) : null,
@@ -322,19 +307,33 @@ final class AgentConnectionPanel {
         Config modeConfig = controls.configs().stream().filter(config -> same(config, "mode", modes))
                 .max(Comparator.comparing(Config::available)).orElse(null);
         boolean configuredMode = modeConfig != null && (modeConfig.available() || !modes.available());
-        if (!configuredMode && !modes.options().isEmpty()) rows.add(selection("mode", "Mode", modes, binding, false));
+        List<PanelContent.Entry> permissionFields = new ArrayList<>();
+        List<PanelContent.Entry> conversation = new ArrayList<>();
+        permissionFields.add(tools);
+        conversation.add(enter);
+        conversation.add(instructionsEntry);
+        String agent = controls.identity().title().isBlank() ? "Agent" : controls.identity().title();
+        if (!configuredMode && !modes.options().isEmpty()) permissionFields.add(mode(agent, modes, binding));
         for (Config config : controls.configs()) {
             if (config == reasoning || same(config, "model", models) || same(config, "mode", modes) && (!configuredMode || config != modeConfig)) continue;
-            SelectionRow item = selections.computeIfAbsent("config:" + config.id(), SelectionRow::new);
-            String detail = config == fastConfig && config.description().isBlank() ? "Uses More Of Your Provider Allowance" : config.description();
-            item.bind(config.name(), detail, config.options(), config.currentValue(), config.currentBoolean(),
+            SelectionRow item = selections.computeIfAbsent("config:" + config.id(), ignored -> new SelectionRow());
+            boolean mode = config.category().equals("mode");
+            String detail = mode ? "Files And Commands" : config == fastConfig ? "Uses More Credits"
+                    : config.category().equals("collaboration_mode") ? "How The Agent Works" : config.description();
+            String label = mode ? agent + " Mode" : config == fastConfig ? "Fast Mode"
+                    : config.category().equals("collaboration_mode") ? "Collaboration" : config.name();
+            item.bind(label, detail, config.options(), config.currentValue(), config.currentBoolean(),
                     config.type().equals("boolean"), (config.available() || preparing && saved(config)) && captured != null, binding,
                     value -> choose(binding, saved(config) ? preference(advertised, "config:" + config.id(), config.category(), config.type(), config.name(), config.options(), value.id()) : null,
                             () -> binding.owner().setConfig(binding.revision(), config.id(), value.id())),
                     value -> choose(binding, saved(config) ? preference(advertised, "config:" + config.id(), config.category(), config.type(), config.name(), config.options(), Boolean.toString(value)) : null,
                             () -> binding.owner().setBooleanConfig(binding.revision(), config.id(), value)));
-            rows.add(item.row());
+            (mode ? permissionFields : conversation).add(item.entry());
         }
+        access.setEntries(permissionFields);
+        chat.setEntries(conversation);
+        rows.add(accessRow);
+        rows.add(chatRow);
         commands = List.copyOf(controls.commands());
         connection.setRows(rows);
         List<PopupRow> decisions = new ArrayList<>();
@@ -351,7 +350,6 @@ final class AgentConnectionPanel {
         });
         if (decisions.isEmpty()) decisions.add(message("permission-empty", "No Pending Approvals", "Requests Appear Here When The Agent Needs Your Decision"));
         permissions.setRows(decisions);
-        renderIntegrations(owner, controls);
         refresh.run();
     }
 
@@ -369,8 +367,7 @@ final class AgentConnectionPanel {
             if ((!type.equals("boolean") && !type.equals("select")) || !AgentLaunchSettings.safeMetadata(controls.identity().name(), controls.identity().version(), id, category, name)
                     || !safeOptions(options) || type.equals("boolean") && !value.equals("true") && !value.equals("false")
                     || type.equals("select") && options.stream().noneMatch(option -> option.id().equals(value))) return null;
-            String schema = new GsonBuilder().create().toJson(List.of(controls.identity().name(), controls.identity().version(), id, category, type, name,
-                    options.stream().map(option -> List.of(option.id(), option.name(), option.group())).toList()));
+            String schema = AgentLaunchSettings.preferenceSchema(controls.identity(), id, category, type, name, options, value);
             return new AgentDirectory.Preference(id, schema, value);
         } catch (RuntimeException unavailable) { return null; }
     }
@@ -462,10 +459,11 @@ final class AgentConnectionPanel {
         terminal = AgentLoginTerminal.create(next, () -> current(owner, captured, expected) && owner.login() == next);
         terminal.entranceAnimationEnabled = false;
         terminal.setAnimateLayout(false);
-        loginPanel.setRows(List.of(row("policy", card("Interactive Agent Login", "Type Directly In This Terminal. Input And Output Are Not Added To Conversation History")),
-                row("terminal", terminal), row("cancel", action("Cancel Login", () -> {
-                    if (current(owner, captured, expected) && owner.login() == next) next.close();
-                }))));
+        IconButton cancel = AgentPane.icon("close.png", "Cancel Login", () -> {
+            if (current(owner, captured, expected) && owner.login() == next) next.close();
+        });
+        loginPanel.setRows(List.of(row("policy", AgentPane.field("Interactive Agent Login",
+                "Type Directly In This Terminal. Input And Output Are Not Added To Conversation History", cancel)), row("terminal", terminal)));
         refresh.run();
     }
 
@@ -494,31 +492,33 @@ final class AgentConnectionPanel {
     private final class ActionRow {
         private Binding binding;
         private Runnable action;
-        private final AnimatedButton button = action("", () -> {
+        private final IconButton button = AgentPane.icon("start.png", "Sign In", () -> {
             Binding captured = binding;
             Runnable operation = action;
             if (captured != null && operation != null && current(captured.owner(), captured.context(), captured.generation())
                     && captured.owner().controls().revision() == captured.revision()) operation.run();
         });
+        private final MountableButtonWidget method = AgentPane.field("", "", button);
         private final PopupRow row;
-        private ActionRow(String id) { row = row(id, button); }
-        private void bind(String title, String detail, String label, Binding next, Runnable operation, boolean enabled) {
+        private ActionRow(String id) { row = row(id, method); }
+        private void bind(String title, String detail, Binding next, Runnable operation, boolean enabled) {
             binding = next;
             action = operation;
-            row.setLabel(title.equals(label) ? "" : title);
-            button.setText(label);
-            button.setWidth(TextRenderer.cachedWidth(label) + 10);
-            button.setHint(detail);
+            method.setName(title);
+            method.setMessage(title);
+            method.setDescription(detail);
+            button.setHint("Sign In With " + title + (detail.isBlank() ? "" : "\n" + detail));
             button.setActive(enabled);
         }
     }
 
-    private PopupRow selection(String id, String title, Selector value, Binding binding, boolean model) {
-        SelectionRow item = selections.computeIfAbsent(id, SelectionRow::new);
-        item.bind(title, value.detail(), value.options(), value.current(), false, false, (value.available() || binding.owner() != null && binding.owner().snapshot().state() == AgentThread.State.CONNECTING) && binding.context() != null, binding,
-                selected -> choose(binding, preference(binding.owner().controls(), id, id, "select", title, value.options(), selected.id()),
-                        () -> model ? binding.owner().setModel(binding.revision(), selected.id()) : binding.owner().setMode(binding.revision(), selected.id())), ignored -> Async.completed(null));
-        return item.row();
+    private PanelContent.Entry mode(String agent, Selector value, Binding binding) {
+        SelectionRow item = selections.computeIfAbsent("mode", ignored -> new SelectionRow());
+        item.bind(agent + " Mode", "Session Preset", value.options(), value.current(), false, false,
+                (value.available() || binding.owner() != null && binding.owner().snapshot().state() == AgentThread.State.CONNECTING) && binding.context() != null, binding,
+                selected -> choose(binding, preference(binding.owner().controls(), "mode", "mode", "select", "Mode", value.options(), selected.id()),
+                        () -> binding.owner().setMode(binding.revision(), selected.id())), ignored -> Async.completed(null));
+        return item.entry();
     }
 
     private static boolean reasoning(Config config) {
@@ -542,23 +542,15 @@ final class AgentConnectionPanel {
                     Binding captured = binding;
                     if (syncing || captured == null || value == null || value.id().equals(selected) || !options.contains(value)) return;
                     run(captured.owner(), captured.context(), captured.generation(), captured.revision(), () -> choose.apply(value));
-                }).size(140, 18).build();
+                }).build();
         private final ToggleWidget toggle = new ToggleWidget.Builder().onChange(value -> {
             Binding captured = binding;
             if (!syncing && captured != null) run(captured.owner(), captured.context(), captured.generation(), captured.revision(), () -> change.apply(value));
-        }).size(36, 18).build();
-        private final PopupRow row;
-        private final PopupRow booleanRow;
+        }).build();
+        private final PanelContent.Entry dropdownEntry = field("", "", dropdown);
+        private final PanelContent.Entry toggleEntry = field("", "", toggle);
         private boolean bool;
-        private SelectionRow(String id) {
-            dropdown.entranceAnimationEnabled = false;
-            toggle.entranceAnimationEnabled = false;
-            dropdown.setAnimateLayout(false);
-            toggle.setAnimateLayout(false);
-            row = AgentConnectionPanel.row(id, dropdown);
-            booleanRow = AgentConnectionPanel.row(id + ":boolean", toggle);
-        }
-        private PopupRow row() { return bool ? booleanRow : row; }
+        private PanelContent.Entry entry() { return bool ? toggleEntry : dropdownEntry; }
         private void bind(String title, String detail, List<Choice> values, String current, boolean checked, boolean bool, boolean available,
                           Binding next, Function<Choice, Async<Void>> choose, Function<Boolean, Async<Void>> change) {
             binding = next;
@@ -577,10 +569,12 @@ final class AgentConnectionPanel {
                 toggle.setActive(bool && available);
                 dropdown.setVisible(!bool);
                 dropdown.setActive(!bool && available && !values.isEmpty());
-                dropdown.setHint(detail);
+                dropdown.setHint(selection == null || selection.description().isBlank() ? detail : selection.description());
                 toggle.setHint(detail);
-                row.setLabel(title);
-                booleanRow.setLabel(title);
+                MountableButtonWidget field = (MountableButtonWidget) entry().widget();
+                field.setName(title);
+                field.setMessage(title);
+                field.setDescription(detail);
             } finally { syncing = false; }
         }
     }
@@ -592,15 +586,14 @@ final class AgentConnectionPanel {
         private AgentForm form;
         private boolean submitting;
         private final MountableButtonWidget heading = card("", "");
-        private final AnimatedButton details = action("Review Action", this::open);
-        private final AnimatedButton cancel = action("Cancel", () -> answer(null));
+        private final IconButton details = AgentPane.icon("info.png", "Review Action", this::open);
+        private final IconButton cancel = AgentPane.icon("close.png", "Cancel Permission Request", () -> answer(null));
         private final List<PopupRow> rows;
 
         private PermissionRow(String id) {
-            RowWidget actions = new RowWidget.Builder().padding(4).size(240, 18).addWidget(details, cancel).animateLayout(false).entranceAnimation(false).build();
-            actions.setFixedWidth(details, () -> TextRenderer.cachedWidth(details.getMessage()) + 12);
-            actions.setFixedWidth(cancel, () -> TextRenderer.cachedWidth(cancel.getMessage()) + 12);
-            rows = List.of(row("request:" + id, heading), row("request-actions:" + id, actions));
+            heading.addMountedWidget(details);
+            heading.addMountedWidget(cancel);
+            rows = List.of(row("request:" + id, heading));
         }
 
         private void bind(Permission next, Binding bound, boolean connected) {
@@ -680,18 +673,6 @@ final class AgentConnectionPanel {
         }
     }
 
-    private void renderIntegrations(AgentThread owner, AgentControls.View controls) {
-        List<PopupRow> rows = new ArrayList<>();
-        rows.add(message("integrations-builtin", "ReStudio Tools", "Tools Use Your Existing Session Permissions"));
-        if (owner != null) {
-            rows.add(message("integrations-profile", owner.snapshot().profile().title(), "Profile Changes Apply To A New Conversation"));
-            owner.snapshot().profile().integrations().forEach(integration -> rows.add(message("integration:" + integration.id(), integration.title(),
-                    integration.transport() + " · " + integration.endpoint() + " · " + (!integration.enabled() ? "Disabled" : !controls.connected() ? "Disconnected" : "Connected Through The Agent"))));
-        }
-        if (owner == null || owner.snapshot().profile().integrations().isEmpty()) rows.add(message("integrations-none", "No External Integrations", "Add Integrations In Agent Settings"));
-        integrations.setRows(rows);
-    }
-
     private boolean current(AgentThread owner, AgentContext captured, long expected) {
         try {
             AgentClient service = services.get();
@@ -716,7 +697,10 @@ final class AgentConnectionPanel {
                 revision = -1;
                 if (failure == null) result.complete(null);
                 else {
-                    Notification.error("Agent Control Failed", "The Agent Did Not Accept This Request. Refresh Its Current Controls", failure);
+                    if (!(failure instanceof Async.Cancellation)) {
+                        String detail = Objects.requireNonNullElse(failure.getMessage(), "The Agent Did Not Accept This Request");
+                        Notification.error("Agent Control Failed", AgentRedaction.text(detail), failure);
+                    }
                     result.fail(failure);
                 }
             }));

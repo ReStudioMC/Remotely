@@ -59,7 +59,6 @@ final class PlayerOverviewSection implements AutoCloseable {
         map = new PlayerMapPreview(screen);
         nearby = new PopupWidget.Builder("Nearby Players").pos(0, 0).setAntiOutOfBound(false).setResizable(false)
                 .setExpandWithDropdowns(true).enableCollapseOnClose(true).setMinSize(1, 1).padding(4).topPadding(0).rowGap(0).build();
-        nearby.addTitleAction("Open Map", map::open, PopupWidget.TitleActionRole.SECONDARY);
         map.setHeight(MIN_MAP_HEIGHT);
         nearby.setRows(List.of(new PopupWidget.PopupRow.Builder("", map).minHeight(MIN_MAP_HEIGHT).build()));
         nearby.fitContentHeight();
@@ -187,7 +186,13 @@ final class PlayerOverviewSection implements AutoCloseable {
         if (!closed && screen.player.getUuid().equals(value.player().getUuid())) map.update(value);
     }
 
-    void active(boolean value) { map.active(value && !nearby.isCollapsed, screen.previewActive() && screen.player.isOnline()); }
+    void active(boolean value) {
+        int top = container.getContentTop();
+        boolean visible = value && !nearby.isCollapsed && nearby.getY() + nearby.getHeight() > top && nearby.getY() < top + container.getContentHeight();
+        map.active(visible, screen.previewNeedsSurface());
+    }
+
+    boolean dismissContainer() { return map.dismissContainer(); }
     void suspend() { map.suspend(); }
 
     WorldMapSession surface(UUID id) { return map.surface(id); }

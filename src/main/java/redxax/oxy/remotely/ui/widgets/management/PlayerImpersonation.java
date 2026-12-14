@@ -60,14 +60,38 @@ final class PlayerImpersonation implements ScreenManager.InputCapture {
     boolean engaged() { return client != null; }
     boolean active() { return lease != null; }
     boolean available(ReSyncFlowClient source) {
-        return source != null && scene.firstPerson() && scene.viewingEyes() && scene.viewId() != null
-                && FlowJson.integer(source.getPlayerControlCapabilities(), "playerImpersonationVersion", 0) == PlayerControl.VERSION
-                && source.getPlayerControlOperationAvailability("impersonate") == ReSyncFlowClient.PlayerControlAvailability.AVAILABLE;
+        return unavailableReason(source).isEmpty();
+    }
+
+    String accessReason(ReSyncFlowClient source) {
+        if (source == null) return "Connect To ReSync To Control This Player";
+        var access = source.getPlayerControlOperationAvailability("impersonate");
+        if (access == ReSyncFlowClient.PlayerControlAvailability.WAITING) return "Checking Player Control Access";
+        if (access != ReSyncFlowClient.PlayerControlAvailability.AVAILABLE
+                || FlowJson.integer(source.getPlayerControlCapabilities(), "playerImpersonationVersion", 0) != PlayerControl.VERSION) {
+            return "Player Control Is Unavailable For This Server Or Session";
+        }
+        return "";
+    }
+
+    String unavailableReason(ReSyncFlowClient source) {
+        String denied = accessReason(source);
+        if (!denied.isEmpty()) return denied;
+        if (!scene.firstPerson()) return "Switch To First Person To Control This Player";
+        if (!scene.viewingEyes() || scene.viewId() == null) return "Waiting For First-Person View";
+        return "";
     }
 
     void start(Screen owner, ReSyncFlowClient source, int connection, int selected) {
-        if (engaged() || !available(source) || !source.isPlayerStreamCurrent(connection)) return;
-        if (!ScreenManager.getInstance().captureInput(owner, this)) return;
+        if (engaged() || !available(source)) return;
+        if (!source.isPlayerStreamCurrent(connection)) {
+            message.accept("Waiting For The Live Player Feed");
+            return;
+        }
+        if (!ScreenManager.getInstance().captureInput(owner, this)) {
+            message.accept("Focus The Player Preview To Start Control");
+            return;
+        }
         long request = ++ticket;
         client = source;
         generation = connection;

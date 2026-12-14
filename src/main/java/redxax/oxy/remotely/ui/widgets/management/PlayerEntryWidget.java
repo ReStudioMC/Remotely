@@ -4,7 +4,7 @@ import redxax.oxy.remotely.data.integrations.luckperms.ReSyncLuckPermsClient;
 import restudio.resync.permissions.LuckPermsManagementContract.PageRequest;
 import redxax.oxy.remotely.data.managed.PlayerAction;
 import redxax.oxy.remotely.data.player.model.UnifiedPlayer;
-import redxax.oxy.remotely.ui.server.PlayerManagementScreen;
+import redxax.oxy.remotely.ui.server.WorldHistoryNavigation;
 import redxax.oxy.remotely.ui.widgets.management.PlayerManagerController.Actions;
 import redxax.oxy.remotely.ui.widgets.management.PlayerManagerController.ActionValue;
 import restudio.rescreen.platform.IDrawContext;
@@ -172,7 +172,7 @@ public class PlayerEntryWidget extends PlayerHeadButton {
     }
 
     private void openPlayerData() {
-        ScreenManager.getInstance().setScreen(new PlayerManagementScreen(player, controller, ScreenManager.getInstance().getCurrentScreen()));
+        WorldHistoryNavigation.openPlayer(ScreenManager.getInstance().diagnosticReportScreen(), controller, player);
     }
 
     @Override

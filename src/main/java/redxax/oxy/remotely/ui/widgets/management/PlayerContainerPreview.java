@@ -42,6 +42,7 @@ public final class PlayerContainerPreview {
     private static final Pattern ARGUMENT = Pattern.compile("%(?:(\\d+)\\$)?s|%%");
     private final Supplier<MinecraftGameAssets> assetSource;
     private final String serverId;
+    private final boolean topOnly;
     private final PlayerItemMoves moves = new PlayerItemMoves(false);
     private final Map<PlayerItem, ItemView> items = new IdentityHashMap<>();
     private PlayerContainerSnapshot snapshot;
@@ -75,8 +76,13 @@ public final class PlayerContainerPreview {
     }
 
     public PlayerContainerPreview(Supplier<MinecraftGameAssets> assetSource, String serverId) {
+        this(assetSource, serverId, false);
+    }
+
+    public PlayerContainerPreview(Supplier<MinecraftGameAssets> assetSource, String serverId, boolean topOnly) {
         this.assetSource = assetSource;
         this.serverId = serverId == null ? "" : serverId;
+        this.topOnly = topOnly;
     }
 
     public void update(PlayerContainerSnapshot value, boolean animate) {
@@ -149,7 +155,11 @@ public final class PlayerContainerPreview {
     }
 
     public int contentWidth() { return layout == null ? 176 : layout.width(); }
-    public int contentHeight() { return layout == null ? 166 : layout.height(); }
+    public int contentHeight() {
+        if (layout == null) return 166;
+        if (!topOnly) return layout.height();
+        return layout.inventoryY() - (layout.menu().startsWith("generic_9x") ? 12 : 6);
+    }
     public int preferredHeight(int width) { return Math.max(1, Math.round(contentHeight() * Math.min(1f, Math.max(1, width) / (float) contentWidth()))); }
 
     public void draw(IDrawContext context, int x, int y, int width, int height) {
@@ -168,9 +178,10 @@ public final class PlayerContainerPreview {
         clearHover();
         if (snapshot == null || layout == null || context == null || width <= 0 || height <= 0) return;
         syncAssets();
-        scale = Math.min(guiScale, Math.min(width / (float) layout.width(), height / (float) layout.height()));
+        int contentHeight = contentHeight();
+        scale = Math.min(guiScale, Math.min(width / (float) layout.width(), height / (float) contentHeight));
         left = x + (width - layout.width() * scale) / 2f;
-        top = y + (height - layout.height() * scale) / 2f;
+        top = y + (height - contentHeight * scale) / 2f;
         float localX = (mouseX - left) / scale;
         float localY = (mouseY - top) / scale;
         context.pushScissorState();
@@ -208,7 +219,7 @@ public final class PlayerContainerPreview {
     }
 
     private PlayerItemMoves.Point slotAt(float x, float y) {
-        if (!(x >= 0 && x < layout.width() && y >= 0 && y < layout.height())) return null;
+        if (!(x >= 0 && x < layout.width() && y >= 0 && y < contentHeight())) return null;
         for (int slot = controlled != null || snapshot.cursor() == null ? 0 : -1; slot < snapshot.slotCount(); slot++) {
             PlayerItemMoves.Point point = layout.positions().get(slot);
             if (point != null && x >= point.x() && x < point.x() + 18 && y >= point.y() && y < point.y() + 18) return point;
@@ -238,7 +249,13 @@ public final class PlayerContainerPreview {
     }
 
     private void background(IDrawContext context) {
-        if (layout.menu().startsWith("generic_9x")) {
+        boolean chest = layout.menu().startsWith("generic_9x");
+        if (topOnly) {
+            int panelHeight = contentHeight() - 2;
+            int bottom = chest ? 220 : layout.height() - 2;
+            region(context, layout.texture(), 0, 0, layout.width(), panelHeight, 0, 0, 256, 256);
+            region(context, layout.texture(), 0, panelHeight, layout.width(), 2, 0, bottom, 256, 256);
+        } else if (chest) {
             int top = snapshot.topSize() / 9 * 18 + 17;
             region(context, layout.texture(), 0, 0, 176, top, 0, 0, 256, 256);
             region(context, layout.texture(), 0, top, 176, 96, 0, 126, 256, 256);
@@ -491,7 +508,7 @@ public final class PlayerContainerPreview {
             }
             default -> { }
         }
-        if (!key.equals("lectern")) {
+        if (!topOnly && !key.equals("lectern")) {
             int first = key.equals("crafter_3x3") ? 9 : value.topSize();
             grid(points, first, 9, 3, inventoryX, inventoryY);
             grid(points, first + 27, 9, 1, inventoryX, inventoryY + 58);

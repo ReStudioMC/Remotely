@@ -34,6 +34,7 @@ public class NodeRegistryCache {
     private CacheState state = new CacheState();
     private final Map<String, String> quarantinedServers = new HashMap<>();
     private boolean quarantineStateUnreadable;
+    private boolean loaded;
 
     private NodeRegistryCache() {
         this(ReSyncStorage.legacy("remotely.node-registry"), ReSyncStorage.legacy("remotely.node-registry-quarantine"));
@@ -51,6 +52,11 @@ public class NodeRegistryCache {
     NodeRegistryCache(ReSyncStorage cacheStorage, ReSyncStorage quarantineStorage) {
         this.cacheStorage = cacheStorage != null ? cacheStorage : ReSyncStorage.memory("remotely.node-registry");
         this.quarantineStorage = quarantineStorage != null ? quarantineStorage : ReSyncStorage.memory("remotely.node-registry-quarantine");
+    }
+
+    private void ensureLoaded() {
+        if (loaded) return;
+        loaded = true;
         load();
     }
 
@@ -62,6 +68,7 @@ public class NodeRegistryCache {
     }
 
     public synchronized NodeRegistrySnapshot getSnapshot(String serverId) {
+        ensureLoaded();
         if (serverId == null) {
             return null;
         }
@@ -120,6 +127,7 @@ public class NodeRegistryCache {
     }
 
     public synchronized CacheCheckpoint capture(String serverId) {
+        ensureLoaded();
         if (serverId == null) {
             return new CacheCheckpoint(null, "");
         }
@@ -132,6 +140,7 @@ public class NodeRegistryCache {
     }
 
     public synchronized boolean isQuarantined(String serverId) {
+        ensureLoaded();
         return serverId != null && serverQuarantined(serverId);
     }
 
@@ -141,6 +150,7 @@ public class NodeRegistryCache {
     }
 
     public synchronized boolean restore(String serverId, CacheCheckpoint checkpoint) {
+        ensureLoaded();
         if (serverId == null || serverQuarantined(serverId)) {
             return false;
         }
@@ -170,6 +180,7 @@ public class NodeRegistryCache {
     }
 
     public synchronized boolean invalidateServer(String serverId, String reason) {
+        ensureLoaded();
         if (serverId == null) {
             return false;
         }
@@ -188,6 +199,7 @@ public class NodeRegistryCache {
     }
 
     public synchronized Map<String, String> getPluginChecksums(String serverId) {
+        ensureLoaded();
         Map<String, String> checksums = new HashMap<>();
         if (serverId == null || serverQuarantined(serverId)) {
             return checksums;
@@ -206,6 +218,7 @@ public class NodeRegistryCache {
     }
 
     public synchronized boolean applySnapshot(String serverId, NodeRegistrySnapshot snapshot) {
+        ensureLoaded();
         if (serverId == null || snapshot == null) {
             return false;
         }
@@ -368,6 +381,7 @@ public class NodeRegistryCache {
     }
 
     public synchronized boolean clearServer(String serverId) {
+        ensureLoaded();
         if (serverId == null) {
             return false;
         }
@@ -386,6 +400,7 @@ public class NodeRegistryCache {
     }
 
     public synchronized CacheDiagnostic getDiagnostic(String serverId) {
+        ensureLoaded();
         String quarantineReason = serverId != null ? quarantinedServers.get(serverId) : null;
         if (quarantineReason == null && serverId != null && quarantineStateUnreadable) {
             quarantineReason = "Node registry cache quarantine state could not be read";

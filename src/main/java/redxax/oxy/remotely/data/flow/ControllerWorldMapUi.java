@@ -1,7 +1,7 @@
 package redxax.oxy.remotely.data.flow;
 
 import redxax.oxy.remotely.host.ApplicationHost;
-import redxax.oxy.remotely.ui.server.PlayerManagementScreen;
+import redxax.oxy.remotely.ui.server.WorldHistoryNavigation;
 import restudio.rebase.ui.worldmap.CapabilityTerrain;
 import restudio.rebase.ui.worldmap.WorldMapDataProvider;
 import restudio.rebase.ui.worldmap.WorldMapSource;
@@ -23,7 +23,7 @@ public final class ControllerWorldMapUi {
             return;
         }
         Object target = server == null ? manager.findInstanceByServerId(serverId, null) : server;
-        host.setScreen(PlayerManagementScreen.worldMap(parent, target == null ? serverId : target, worldName, manager, serverId,
-                (selected, world, live) -> source(selected, world, live, terrain)));
+        WorldHistoryNavigation.openMap(parent, target == null ? serverId : target, worldName, manager, serverId,
+                (selected, world, live) -> source(selected, world, live, terrain));
     }
 }

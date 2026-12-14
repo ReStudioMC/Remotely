@@ -1,75 +1,92 @@
 package redxax.oxy.remotely.ui.server;
 
 import redxax.oxy.remotely.RemotelyClient;
+import redxax.oxy.remotely.collaboration.CollaborationComposition;
 import redxax.oxy.remotely.data.flow.FlowManager;
+import redxax.oxy.remotely.data.flow.FlowManagerUiAdapter;
+import redxax.oxy.remotely.data.flow.ReSyncFlowClient;
 import redxax.oxy.remotely.data.flow.ReSyncWorldMapDataProvider;
 import redxax.oxy.remotely.data.flow.player.PlayerDossier;
 import redxax.oxy.remotely.data.flow.player.PlayerFacetState;
-import redxax.oxy.remotely.data.flow.ReSyncFlowClient;
 import redxax.oxy.remotely.data.player.management.PlayerManagementSnapshot;
-import redxax.oxy.remotely.data.player.model.PlayerHead;
+import redxax.oxy.remotely.host.ApplicationHostRegistry;
+import redxax.oxy.remotely.ui.widgets.management.LiveMapScene;
+import redxax.oxy.remotely.ui.widgets.management.MapPlayerModel;
 import redxax.restudio.Remodel.minecraft.MinecraftRenderPlatform;
 import restudio.rebase.minecraft.MinecraftPlayerLocation;
 import restudio.rebase.minecraft.player.PlayerLocation;
+import restudio.rebase.ui.worldmap.WorldMapFeatures;
+import restudio.rebase.ui.worldmap.WorldMapPlayerProvider;
 import restudio.rebase.ui.worldmap.WorldMapProvider;
-import restudio.rebase.ui.worldmap.WorldMapMarker;
-import restudio.rebase.ui.worldmap.WorldMapScreen;
-import restudio.rebase.ui.worldmap.WorldMapSource;
-import redxax.oxy.remotely.data.flow.FlowManagerUiAdapter;
-import redxax.oxy.remotely.host.ApplicationHostRegistry;
 import restudio.rebase.ui.worldmap.WorldMapSession;
+import restudio.rebase.ui.worldmap.WorldMapSource;
+import restudio.rebase.ui.worldmap.WorldMapViewport;
+import restudio.rescreen.platform.Async;
 import restudio.rescreen.platform.IDrawContext;
 import restudio.rescreen.platform.input.ReMouseButton;
 import restudio.rescreen.platform.input.ReMouseEvent;
 import restudio.rescreen.platform.input.ReScrollEvent;
 import restudio.rescreen.render.FrameSchedule;
+import restudio.rescreen.theme.ThemeManager;
 import restudio.rescreen.ui.core.ScreenManager;
 import restudio.rescreen.ui.core.WidgetCleanup;
+import restudio.rescreen.ui.core.WidgetComposite;
 import restudio.rescreen.ui.widgets.AnimatedWidget;
-import restudio.rescreen.util.Identifier;
+import restudio.rescreen.ui.widgets.IconButton;
+import restudio.rescreen.util.Notification;
 import restudio.resync.protocol.PlayerSceneView;
 
-import java.util.HashMap;
-import java.util.HashSet;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Set;
 import java.util.UUID;
+import java.util.function.BooleanSupplier;
 import java.util.function.Predicate;
 
 import static restudio.rescreen.config.Config.deltaTime;
-import static restudio.rescreen.config.Config.animationsEnabled;
 
-final class PlayerMapPreview extends AnimatedWidget implements WidgetCleanup {
+final class PlayerMapPreview extends AnimatedWidget implements WidgetCleanup, WidgetComposite {
     private final PlayerManagementScreen screen;
-    private WorldMapSession session;
-    private ReSyncWorldMapDataProvider live;
+    private final WorldMapFeatures features = new WorldMapFeatures();
+    private final IconButton frame = new IconButton.Builder().size(1, 30).active(false).build();
+    private final IconButton terrain = new IconButton.Builder().label("3D").imagePath("block.png").size(18, 18)
+            .autoWidthOnTextChange(true).onClick(this::toggleTerrain).build();
+    private final IconButton layers = new IconButton.Builder().imagePath("settings.png").size(18, 18).hint("Layers").onClick(this::showLayers).build();
+    private final IconButton expand = new IconButton.Builder().imagePath("map.png").size(18, 18).hint("Open Map").onClick(this::open).build();
+    private final IconButton playerView = new IconButton.Builder().imagePath("video.png").size(18, 18).hint("Player View").onClick(this::playerView).build();
+    private final MapCamera camera;
+    private final List<IconButton> toolbar;
+    private WorldMapViewport viewport;
+    private WorldMapSession map, landscape;
+    private ReSyncWorldMapDataProvider live, landscapeLive;
     private FlowManager liveManager;
     private String liveServerId;
+    private Object server;
+    private MapRoster roster;
+    private MapContainerInspection containers;
     private PlayerLocation position;
     private UUID player;
     private String world = "";
     private String dimension = "";
     private boolean connected;
-    private boolean reading;
     private boolean activeMap;
     private boolean activeSurface;
     private boolean closed;
-    private long generation;
-    private long refreshAt;
-    private double centerX;
-    private double centerZ;
-    private float zoomScale = 1;
-    private float targetZoom = 1;
-    private List<MinecraftPlayerLocation> players = List.of();
-    private final Map<UUID, WorldMapMarker> markers = new HashMap<>();
-    private final Map<UUID, PlayerHead> faces = new HashMap<>();
-    private final Set<UUID> visibleFaces = new HashSet<>();
+    private float terrainZoom = 12f, flatScale = 1f;
+    private int flatWidth;
+    private long labelX, labelZ;
+    private String coordinates;
 
     PlayerMapPreview(PlayerManagementScreen screen) {
         super(0, 0, 400, 1, "");
         this.screen = screen;
+        camera = new MapCamera(() -> viewport, true);
+        var buttons = new ArrayList<>(List.of(frame, terrain, layers, playerView));
+        buttons.addAll(camera.buttons);
+        buttons.add(expand);
+        toolbar = List.copyOf(buttons);
+        features.terrain3d = true;
         animateElevation = false;
         entranceAnimationEnabled = false;
         enableHoverColors = false;
@@ -79,32 +96,42 @@ final class PlayerMapPreview extends AnimatedWidget implements WidgetCleanup {
     void update(PlayerManagementSnapshot snapshot) {
         if (closed) return;
         UUID target = screen.player.getUuid();
-        if (!target.equals(player)) {
+        boolean changed = !target.equals(player);
+        if (changed) {
+            camera.stop();
+            dismissContainer();
             player = target;
-            position = players.stream().filter(location -> target.equals(location.uuid()) && Objects.equals(world, location.dimension()))
-                    .map(location -> new PlayerLocation(location.x(), location.y(), location.z(), 0, 0, world)).findFirst().orElse(null);
+            position = mappedPosition(target, null);
         }
         PlayerLocation next = snapshot == null || snapshot.playerData() == null ? null : snapshot.playerData().location();
-        if (next == null) return;
-        String nextDimension = next.dimension() == null ? "" : next.dimension();
+        if (next == null && !changed) return;
+        if (next == null && position == null && viewport != null) viewport.suspend();
         FlowManager flows = manager();
         String serverId = screen.controller.getReSyncServerId();
         ReSyncFlowClient flow = existingClient(flows, serverId);
-        PlayerDossier dossier = snapshot.dossier();
-        String nextWorld = liveWorld(nextDimension, matchesLocation(next, dossier) ? dossier : null, name -> flow != null && flow.hasWorld(name));
-        String dimensionKey = dimensionKey(nextDimension);
-        if (nextWorld.isBlank()) nextWorld = dimensionKey.equals(dimension) ? world : nextDimension;
-        if (nextWorld.isBlank()) return;
-        if (!nextWorld.equals(world)) {
-            release();
-            world = nextWorld;
-            centerX = next.x();
-            centerZ = next.z();
+        if (next != null) {
+            String nextDimension = next.dimension() == null ? "" : next.dimension();
+            PlayerDossier dossier = snapshot.dossier();
+            String nextWorld = liveWorld(nextDimension, matchesLocation(next, dossier) ? dossier : null, name -> flow != null && flow.hasWorld(name));
+            String key = dimensionKey(nextDimension);
+            if (nextWorld.isBlank()) nextWorld = key.equals(dimension) && !world.isBlank() ? world : nextDimension;
+            if (nextWorld.isBlank()) nextWorld = "world";
+            if (!nextWorld.equals(world)) {
+                release();
+                world = nextWorld;
+            }
+            dimension = key;
+            position = next;
         }
-        dimension = dimensionKey;
-        position = next;
-        target(player, next.x(), next.z());
         syncSession(flows, serverId, flow);
+    }
+
+    private PlayerLocation mappedPosition(UUID id, PlayerLocation fallback) {
+        if (viewport == null) return fallback;
+        for (MinecraftPlayerLocation location : viewport.players()) {
+            if (id.equals(location.uuid())) return new PlayerLocation(location.x(), location.y(), location.z(), location.yaw(), location.pitch(), world);
+        }
+        return fallback;
     }
 
     static String liveWorld(String dimension, PlayerDossier dossier, Predicate<String> known) {
@@ -136,207 +163,287 @@ final class PlayerMapPreview extends AnimatedWidget implements WidgetCleanup {
     }
 
     WorldMapSession surface(UUID id) {
-        return activeSurface && liveManager != null && id.equals(player) && liveManager == manager()
-                && Objects.equals(liveServerId, screen.controller.getReSyncServerId()) ? session : null;
+        return activeSurface && position != null && id.equals(player) && liveManager == manager() && server == screen.controller.getInstance()
+                && Objects.equals(liveServerId, screen.controller.getReSyncServerId()) ? landscape : null;
     }
 
     void suspend() {
         active(false, false);
-        if (session != null && MinecraftRenderPlatform.terrainRange() < PlayerSceneView.LANDSCAPE_RANGE) release();
+        if (MinecraftRenderPlatform.terrainRange() < PlayerSceneView.LANDSCAPE_RANGE) release();
     }
 
     void active(boolean value, boolean surface) {
-        if (closed) return;
-        if (activeMap == value && activeSurface == surface) {
-            if (surface && !value) syncSession();
-            return;
+        if (closed || !value && !surface && !activeMap && !activeSurface) return;
+        boolean resume = value && !activeMap;
+        if (activeMap && !value) {
+            dismissContainer();
+            if (viewport != null) viewport.suspend();
         }
-        if (session != null) {
-            if (activeMap && !value) session.renderer().suspendView();
-            if (activeSurface && !surface) session.renderer().requestSurface(world, List.of());
-        }
+        if (activeSurface && !surface && landscape != null) landscape.renderer().requestSurface(world, List.of());
         activeMap = value;
         activeSurface = surface;
-        syncSession();
-        if (value && session != null) session.renderer().retryPendingTiles();
-        if (!value) onViewportExit();
-    }
-
-    private void syncSession() {
         FlowManager flows = manager();
         String serverId = screen.controller.getReSyncServerId();
         syncSession(flows, serverId, existingClient(flows, serverId));
+        if (resume) {
+            if (map != null) map.renderer().retryPendingTiles();
+            FrameSchedule.request();
+        }
     }
 
     private void syncSession(FlowManager flows, String serverId, ReSyncFlowClient flow) {
-        boolean active = activeMap || activeSurface;
-        boolean assigned = flows != null && serverId != null && !serverId.isBlank();
-        if (active && position != null && session != null && assigned && (liveManager != flows || !serverId.equals(liveServerId))) {
-            release();
-            target(player, position.x(), position.z());
+        Object target = screen.controller.getInstance();
+        if (liveManager != flows || !Objects.equals(liveServerId, serverId) || server != target) {
+            if (viewport != null || landscape != null) release();
+            liveManager = flows;
+            liveServerId = serverId;
+            server = target;
         }
-        boolean online = ReSyncWorldMapDataProvider.available(flow);
+        boolean online = ReSyncWorldMapDataProvider.available(flow) || flow != null && flow.isPlayerTrackingConnected();
         boolean reconnected = online && !connected;
         connected = online;
-        if (session == null && active && position != null) {
+        boolean assigned = flows != null && serverId != null && !serverId.isBlank();
+        if (activeMap && position != null && viewport == null) {
             if (assigned) {
-                live = new ReSyncWorldMapDataProvider(flows, serverId);
-                live.setActive(connected);
-                liveManager = flows;
-                liveServerId = serverId;
+                live = provider();
+                containers = new MapContainerInspection(screen, flows, serverId);
             }
-            WorldMapSource source = runtime(flows).worldMapSource(screen.controller.getInstance(), world, live);
-            session = WorldMapProvider.current().open(source, world, null, null);
-            session.renderer().setVisibleOnly(true);
+            map = openSession(live);
+            viewport = new WorldMapViewport(map, world, features);
+            viewport.playerFactory(location -> new MapPlayerModel(location, () -> screen.controller));
+            viewport.locations(this::locations, this::suspendPlayers);
+            viewport.overlay(new LiveMapScene(() -> WorldHistoryNavigation.playerAccess(server) ? screen.controller : null, () -> player, screen::minecraftRenderScope));
+            restoreZoom();
         }
-        if (live != null) live.setActive(active && connected);
-        if (reconnected && active && session != null) session.renderer().retryPendingTiles();
+        if (activeSurface && position != null && assigned && landscape == null) {
+            landscapeLive = provider();
+            landscape = openSession(landscapeLive);
+        }
+        if (live != null) live.setActive(activeMap && connected && position != null);
+        if (landscapeLive != null) landscapeLive.setActive(activeSurface && connected && position != null);
+        if (!activeMap || viewport == null || position == null) return;
+        if (reconnected) map.renderer().retryPendingTiles();
+        viewport.follow(location(position));
+        if (containers != null) containers.update(flow);
     }
 
-    @Override public void tick() {
-        super.tick();
-        if (!activeMap || closed || position == null) return;
-        long now = System.currentTimeMillis();
-        if (session == null || now >= refreshAt) syncSession();
-        if (session == null) return;
-        zoomScale = animationsEnabled ? zoomScale + (targetZoom - zoomScale) * (float) (1 - Math.exp(-10 * Math.max(0, deltaTime))) : targetZoom;
-        if (Math.abs(targetZoom - zoomScale) < 0.001f) zoomScale = targetZoom;
-        else FrameSchedule.animate();
-        if (reading) return;
-        if (now < refreshAt) {
-            FrameSchedule.deadline(refreshAt);
-            return;
+    private ReSyncWorldMapDataProvider provider() {
+        var provider = new ReSyncWorldMapDataProvider(liveManager, liveServerId);
+        provider.setActive(connected);
+        return provider;
+    }
+
+    private WorldMapSession openSession(ReSyncWorldMapDataProvider provider) {
+        WorldMapSource source = runtime(liveManager).worldMapSource(server, world, provider);
+        WorldMapSession session = WorldMapProvider.current().open(source, world, null, null);
+        session.renderer().setVisibleOnly(true);
+        return session;
+    }
+
+    private Async<List<MinecraftPlayerLocation>> locations(WorldMapPlayerProvider source) {
+        if (!WorldHistoryNavigation.playerAccess(server)) {
+            suspendPlayers();
+            return Async.completed(List.of());
         }
-        refreshAt = now + (connected ? 250 : 2000);
-        reading = true;
-        long ticket = generation;
-        session.players().locations().whenComplete((locations, failure) -> ScreenManager.getInstance().execute(() -> {
-            if (closed || ticket != generation) return;
-            reading = false;
-            if (failure == null && locations != players) {
-                players = locations == null ? List.of() : List.copyOf(locations);
-                Set<UUID> retained = new HashSet<>();
-                retained.add(player);
-                for (MinecraftPlayerLocation nearby : players) {
-                    if (!matches(nearby)) continue;
-                    retained.add(nearby.uuid());
-                    target(nearby.uuid(), nearby.x(), nearby.z());
-                }
-                markers.keySet().retainAll(retained);
+        if (source.suppliesSaved() || server == null) return source.locations();
+        if (roster == null) roster = new MapRoster(screen.controller, true);
+        return roster.locations(source);
+    }
+
+    private void suspendPlayers() {
+        if (roster != null) roster.close();
+        roster = null;
+        if (live != null) live.suspendPlayers();
+    }
+
+    private MinecraftPlayerLocation location(PlayerLocation at) {
+        return new MinecraftPlayerLocation(player, screen.player.getName(), at.x(), at.y(), at.z(), world, screen.player.isOnline(), at.yaw(), at.pitch());
+    }
+
+    private void playerView() {
+        if (position == null || viewport == null || !screen.player.isOnline()) return;
+        dismissContainer();
+        camera.open(location(position), screen.controller, screen);
+    }
+
+    @Override public List<IconButton> getChildWidgets() { return toolbar; }
+
+    @Override protected void prepareContent(int mouseX, int mouseY) {
+        boolean available = position != null && screen.player.isOnline() && connected && WorldHistoryNavigation.playerAccess(server);
+        if (!available) camera.stop();
+        boolean viewing = camera.active();
+        camera.update();
+        terrain.setVisible(!viewing);
+        layers.setVisible(!viewing);
+        playerView.setVisible(!viewing && available);
+        for (var button : camera.buttons) button.setVisible(viewing);
+        terrain.setAccent(features.terrain3d ? ThemeManager.getAccent("calm") : ThemeManager.getDefaultAccent());
+        terrain.setHint(terrainHint());
+        expand.setActive(position != null && !world.isBlank());
+        expand.setHint(viewing ? "Open Player View In World Map" : "Open Map");
+        int inset = Math.min(10, Math.max(0, (getWidth() - terrain.getWidth() - 10) / 2));
+        int right = getX() + getWidth() - inset - 5;
+        int x = right, left = right, y = getY() + 16;
+        for (int i = toolbar.size() - 1; i > 0; i--) {
+            IconButton button = toolbar.get(i);
+            if (!button.isVisible()) continue;
+            if (x != right && x - button.getWidth() < getX() + inset + 5) {
+                x = right;
+                y += 23;
             }
-        }));
+            x -= button.getWidth();
+            button.setPosition(x, y);
+            left = Math.min(left, x);
+            x -= 5;
+        }
+        frame.setPosition(left - 5, getY() + 10);
+        frame.setWidth(right - left + 10);
+        frame.setHeight(y - frame.getY() + 24);
     }
 
-    private void target(UUID id, double x, double z) {
-        WorldMapMarker marker = markers.get(id);
-        if (marker == null) markers.put(id, new WorldMapMarker(x, z, world));
-        else marker.target(x, z, world);
+    @Override public void renderHintOverlay(IDrawContext context) {
+        if (activeMap && !closed) for (IconButton button : toolbar) button.renderHintOverlay(context);
     }
 
-    private float zoom() { return Math.max(1, Math.max(getWidth(), getHeight())) / 96f * zoomScale; }
+    private void showLayers() {
+        MapLayers.show(layers, features, true);
+    }
+
+    private void toggleTerrain() {
+        if (viewport != null) {
+            rememberZoom();
+            viewport.cancelClick();
+        }
+        features.terrain3d = !features.terrain3d;
+        if (viewport != null) restoreZoom();
+        FrameSchedule.request();
+    }
+
+    private String terrainHint() {
+        if (!features.terrain3d) return "View 3D Terrain";
+        if (viewport == null) return "Waiting For Player Position";
+        if (!viewport.displayed() && !viewport.hint().isBlank()) return viewport.hint();
+        return "Switch To Flat Map";
+    }
+
+    private void rememberZoom() {
+        if (features.terrain3d) terrainZoom = viewport.targetZoom();
+        else flatScale = viewport.targetZoom() * 96f / flatWidth;
+    }
+
+    private void restoreZoom() {
+        flatWidth = Math.max(1, Math.max(getWidth(), getHeight()));
+        viewport.zoom(features.terrain3d ? terrainZoom : flatWidth / 96f * flatScale);
+    }
+
+    boolean dismissContainer() {
+        return containers != null && containers.dismiss();
+    }
 
     @Override public boolean mouseScrolled(ReScrollEvent event) {
-        if (closed || !activeMap || session == null || !isMouseOver(event.x(), event.y())) return false;
+        if (closed || !activeMap || !isMouseOver(event.x(), event.y())) return false;
+        if (frame.isMouseOver(event.x(), event.y())) return event.finish(true);
+        if (viewport == null || position == null) return false;
+        if (camera.active()) return viewport.camera().mouseScrolled(event);
         double factor = event.isPinch() ? event.scaleFactor() : Math.pow(1.15, Math.clamp(event.verticalAmount(), -12, 12));
         if (!Double.isFinite(factor) || factor <= 0) return false;
-        targetZoom = (float) Math.clamp(targetZoom * factor, 0.6, 8);
+        viewport.cancelClick();
+        viewport.zoomTo((float) (viewport.targetZoom() * factor));
         return event.finish(true);
     }
 
+    @Override protected boolean livePaint() { return true; }
+
     @Override protected void drawContent(IDrawContext context, int mouseX, int mouseY) {
-        if (session == null || position == null) {
-            if (getHeight() >= 24) context.drawText("Waiting For Player Position", getX() + 8, getY() + 8, 0xFFAAAAAA, false);
-            return;
-        }
-        if (activeMap) {
-            boolean moving = false;
-            for (WorldMapMarker marker : markers.values()) moving |= marker.advance(deltaTime);
-            if (moving) FrameSchedule.animate();
-            WorldMapMarker selected = markers.get(player);
-            if (selected != null) {
-                centerX = selected.x();
-                centerZ = selected.z();
-            }
-        }
-        float zoom = zoom();
-        float panX = getWidth() / 2f - (float) centerX;
-        float panY = getHeight() / 2f - (float) centerZ;
+        if (!activeMap || closed) return;
         context.pushScissorState();
-        context.enableScissor(getX(), getY(), getX() + getWidth(), getY() + getHeight());
-        context.getMatrices().push();
-        context.getMatrices().translate(getX() + getWidth() / 2f, getY() + getHeight() / 2f, 0);
-        context.getMatrices().scale(zoom, zoom, 1);
-        context.getMatrices().translate(-getWidth() / 2f + panX, -getHeight() / 2f + panY, 0);
-        session.renderer().render(context, panX, panY, zoom, getWidth(), getHeight());
-        context.getMatrices().pop();
-        visibleFaces.clear();
-        for (MinecraftPlayerLocation nearby : players) {
-            if (!matches(nearby)) continue;
-            marker(context, nearby.uuid(), nearby.name());
+        try {
+            context.enableScissor(getX(), getY(), getX() + getWidth(), getY() + getHeight());
+            if (viewport == null || position == null) {
+                context.drawText("Waiting For Player Position", getX() + 8, getY() + getHeight() - 16, 0xFFAAAAAA, false);
+            } else drawMap(context, mouseX, mouseY);
+            for (IconButton button : toolbar) button.render(context, mouseX, mouseY, deltaTime);
+        } finally {
+            context.popScissorState();
         }
-        marker(context, player, screen.player.getName());
-        faces.entrySet().removeIf(entry -> {
-            if (visibleFaces.contains(entry.getKey())) return false;
-            entry.getValue().close();
-            return true;
-        });
-        if (getHeight() >= 24) context.drawText(world + " · X " + Math.round(position.x()) + " · Z " + Math.round(position.z()), getX() + 6, getY() + getHeight() - 14, 0xFFFFFFFF, true);
-        context.popScissorState();
     }
 
-    private boolean matches(MinecraftPlayerLocation location) {
-        return location.uuid() != null && !location.uuid().equals(player) && Objects.equals(location.dimension(), world);
-    }
-
-    private void marker(IDrawContext context, UUID id, String name) {
-        WorldMapMarker marker = markers.get(id);
-        if (marker == null) return;
-        float left = getX() + getWidth() / 2f + (float) (marker.x() - centerX) * zoom() - 6;
-        float top = getY() + getHeight() / 2f + (float) (marker.z() - centerZ) * zoom() - 6;
-        if (left + 13 < getX() || left > getX() + getWidth() || top + 13 < getY() || top > getY() + getHeight()) return;
-        context.getMatrices().push();
-        context.getMatrices().translate(left, top, 0);
-        context.fill(-1, -1, 13, 13, 0xAA000000);
-        Identifier icon = Identifier.icon("steve.png");
-        if (activeMap) {
-            visibleFaces.add(id);
-            PlayerHead head = faces.computeIfAbsent(id, ignored -> new PlayerHead());
-            head.update(name, id);
-            icon = head.image();
+    private void drawMap(IDrawContext context, int mouseX, int mouseY) {
+        if (!features.terrain3d && flatWidth != Math.max(getWidth(), getHeight())) {
+            rememberZoom();
+            restoreZoom();
         }
-        context.drawPixelArt(icon, 0, 0, 12, 12);
-        context.getMatrices().pop();
+        viewport.render(context, getX(), getY(), getWidth(), getHeight(), mouseX, mouseY, deltaTime);
+        if (camera.active()) return;
+        if (getHeight() >= 24) {
+            long x = Math.round(viewport.centerX()), z = Math.round(viewport.centerZ());
+            if (coordinates == null || x != labelX || z != labelZ) {
+                labelX = x;
+                labelZ = z;
+                coordinates = world + " · X " + x + " · Z " + z;
+            }
+            context.drawText(coordinates, getX() + 6, getY() + getHeight() - 14, 0xFFFFFFFF, true);
+        }
     }
 
     @Override public boolean mouseClicked(ReMouseEvent event) {
-        if (closed || !activeMap || !isMouseOver(event.x(), event.y()) || event.button() != ReMouseButton.LEFT) return false;
-        for (MinecraftPlayerLocation nearby : players) {
-            if (!matches(nearby)) continue;
-            WorldMapMarker marker = markers.get(nearby.uuid());
-            if (marker == null) continue;
-            double x = getX() + getWidth() / 2d + (marker.x() - centerX) * zoom();
-            double y = getY() + getHeight() / 2d + (marker.z() - centerZ) * zoom();
-            if (Math.abs(x - event.x()) <= 8 && Math.abs(y - event.y()) <= 8) {
-                screen.selectNearbyPlayer(nearby.uuid());
-                return event.finish(true);
+        if (closed || !activeMap || !isMouseOver(event.x(), event.y())) return false;
+        if (frame.isMouseOver(event.x(), event.y())) {
+            if (viewport != null) viewport.cancelClick();
+            for (IconButton button : toolbar) if (dispatchMouseClicked(button, event)) return true;
+            return event.finish(true);
+        }
+        if (viewport == null || position == null) return false;
+        if (camera.active()) return viewport.camera().mouseClicked(event);
+        if (event.button() != ReMouseButton.LEFT) return false;
+        MinecraftPlayerLocation selected = viewport.playerAt(event.x(), event.y());
+        if (selected != null && selected.uuid() != null) {
+            viewport.cancelClick();
+            if (!selected.uuid().equals(player)) screen.selectNearbyPlayer(selected);
+        } else if (viewport.inspectClick(event.x(), event.y(), event.timestampNanos())) {
+            var block = viewport.blockAt(event.x(), event.y());
+            if (block != null && MapContainerInspection.supported(block.state())) {
+                if (!block.exact()) MapContainerInspection.notice("Zoom In To Select A Single Block");
+                else if (containers == null) MapContainerInspection.notice("Connect To ReSync To View Live Container Contents");
+                else containers.inspect(world, block.x(), block.y(), block.z());
             }
         }
         return event.finish(true);
     }
 
-    void open() {
+    @Override public boolean mouseDragged(ReMouseEvent event) {
+        return camera.active() && viewport.camera().mouseDragged(event);
+    }
+
+    @Override public boolean mouseReleased(ReMouseEvent event) {
+        return camera.active() && viewport.camera().mouseReleased(event) || super.mouseReleased(event);
+    }
+
+    private void open() {
         if (closed || position == null || world.isBlank()) return;
         FlowManager manager = manager();
-        var runtime = runtime(manager);
-        WorldMapScreen map = PlayerManagementScreen.worldMap(screen, screen.controller.getInstance(), world, manager,
-                screen.controller.getReSyncServerId(), runtime::worldMapSource, location -> {
-                    if (ScreenManager.getInstance().getCurrentScreen() instanceof WorldMapScreen current) current.close();
-                    screen.selectPlayer(location.uuid());
-                });
-        double x = position.x();
-        double z = position.z();
-        ScreenManager.getInstance().setScreen(map);
-        map.centerOn(x, z);
+        Object server = screen.controller.getInstance();
+        String serverId = screen.controller.getReSyncServerId();
+        PlayerLocation at = mappedPosition(screen.player.getUuid(), position);
+        RemotelyClient client = RemotelyClient.INSTANCE;
+        var collaboration = client == null ? null : client.collaboration();
+        var guest = collaboration == null ? null : collaboration.guest(server);
+        if (guest != null && guest.worldMapAvailable()) {
+            UUID selected = screen.player.getUuid();
+            var host = client.getHost();
+            ScreenManager screens = ScreenManager.getInstance();
+            BooleanSupplier current = () -> !closed && screen.player.getUuid().equals(selected)
+                    && screens.isScreenActive(screen) && collaboration.guest(server) == guest;
+            CollaborationComposition.openWorldMap(screen, client, guest, world, current).whenComplete((map, failure) -> host.execute(() -> {
+                if (failure == null && screens.isScreenActive(map)) map.centerOn(at.x(), at.z());
+                else if (failure != null && current.getAsBoolean()) Notification.error("World Map Unavailable", failure);
+            }));
+        } else {
+            var target = camera.active() ? location(at) : null;
+            var opened = WorldHistoryNavigation.openMap(screen, server, world, manager, serverId);
+            opened.centerOn(at.x(), at.z());
+            if (target != null && opened instanceof ServerMap full) full.watchPlayer(target, screen.controller);
+        }
     }
 
     private static FlowManagerUiAdapter runtime(FlowManager manager) {
@@ -347,26 +454,32 @@ final class PlayerMapPreview extends AnimatedWidget implements WidgetCleanup {
         return RemotelyClient.INSTANCE == null ? null : RemotelyClient.INSTANCE.getFlowManager();
     }
 
-    @Override public void onViewportExit() {
-        faces.values().forEach(PlayerHead::close);
-        faces.clear();
-        visibleFaces.clear();
-    }
-
     private void release() {
-        onViewportExit();
-        generation++;
-        reading = false;
-        players = List.of();
-        markers.clear();
-        refreshAt = 0;
-        if (session != null) session.renderer().close();
-        session = null;
+        dismissContainer();
+        containers = null;
+        if (viewport != null) {
+            rememberZoom();
+            viewport.close();
+        }
+        viewport = null;
+        coordinates = null;
+        map = null;
         if (live != null) live.close();
         live = null;
+        if (landscape != null) landscape.renderer().close();
+        landscape = null;
+        if (landscapeLive != null) landscapeLive.close();
+        landscapeLive = null;
+        connected = false;
         liveManager = null;
         liveServerId = null;
+        server = null;
     }
 
-    @Override public void cleanup() { closed = true; release(); }
+    @Override public void cleanup() {
+        if (closed) return;
+        closed = true;
+        release();
+        for (IconButton button : toolbar) button.cleanup();
+    }
 }

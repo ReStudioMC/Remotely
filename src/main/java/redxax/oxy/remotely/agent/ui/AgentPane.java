@@ -6,7 +6,8 @@ import restudio.rescreen.ui.core.WidgetComposite;
 import restudio.rescreen.ui.widgets.AnimatedButton;
 import restudio.rescreen.ui.widgets.AnimatedWidget;
 import restudio.rescreen.ui.widgets.PopupWidget.PopupRow;
-import restudio.rescreen.ui.settings.SettingsForm;
+import restudio.rescreen.ui.settings.SettingWidgetFactory;
+import restudio.rescreen.ui.widgets.IconButton;
 import restudio.rescreen.ui.widgets.MountableButtonWidget;
 import restudio.rescreen.ui.widgets.DropDownWidget;
 import restudio.rescreen.ui.widgets.SquareButtonWidget;
@@ -36,6 +37,28 @@ final class AgentPane {
     private String title = "";
 
     AgentPane(IntSupplier width) { this.width = width; }
+
+    static IconButton icon(String path, String hint, Runnable action) {
+        return new IconButton.Builder().imagePath(path).iconSize(16).hint(hint).onClick(action).size(18, 18)
+                .animateLayout(false).animateElevation(false).roundedCorners(false).entranceAnimation(false).collaboration(false).build();
+    }
+
+    static MountableButtonWidget field(String name, String detail, AnimatedWidget control) {
+        if (control instanceof DropDownWidget<?> dropdown) dropdown.setOverlayOnly(true);
+        MountableButtonWidget row = new MountableButtonWidget(name, "", detail, List.of(control), null) {
+            @Override
+            protected void layoutMountedWidgets() {
+                if (!(control instanceof IconButton || control instanceof SquareButtonWidget)) {
+                    widthPaint(control, SettingWidgetFactory.controlWidth(this, control, 0));
+                }
+            }
+        };
+        row.entranceAnimationEnabled = false;
+        row.setAnimateLayout(false);
+        row.setEnableHoverColors(false);
+        row.setCursorHoverReactive(false);
+        return row;
+    }
 
     List<AnimatedWidget> widgets() { return shown; }
     long revision() { return revision; }
@@ -125,32 +148,26 @@ final class AgentPane {
             values.forEach(this::admit);
             boolean named = !row.getLabel().isBlank();
             if (values.size() == 1 && values.getFirst() instanceof AnimatedWidget animated && !named
-                    && !(animated instanceof AnimatedButton || animated instanceof ToggleWidget || animated instanceof SquareButtonWidget)) {
+                    && !(animated instanceof AnimatedButton || animated instanceof IconButton || animated instanceof ToggleWidget || animated instanceof SquareButtonWidget)) {
                 next.add(animated);
                 continue;
             }
             Fields previous = fields.get(row);
             if (previous == null || !previous.widgets().equals(values) || previous.named() != named) {
-                AnimatedWidget control;
-                if (values.size() == 1 && values.getFirst() instanceof AnimatedWidget animated) control = animated;
-                else {
-                    RowWidget group = new RowWidget.Builder().padding(4).size(200, 18).animateLayout(false).entranceAnimation(false).build();
-                    for (Widget widget : values) group.addWidget(widget);
-                    control = group;
-                }
                 AnimatedWidget wrapper;
-                if (named) wrapper = SettingsForm.field(row.getLabel(), row.getDescription(), control);
-                else {
-                    RowWidget group = new RowWidget.Builder().padding(4).addWidget(control).size(200, 18).animateLayout(false).entranceAnimation(false).build();
-                    group.setFixedWidth(control, () -> Math.min(Math.max(1, width.getAsInt()),
-                            control instanceof AnimatedButton button ? TextRenderer.cachedWidth(button.getMessage()) + 12 : 160));
-                    wrapper = group;
-                }
-                wrapper.entranceAnimationEnabled = false;
-                wrapper.setAnimateLayout(false);
-                if (wrapper instanceof MountableButtonWidget setting) {
-                    setting.setEnableHoverColors(false);
-                    setting.setCursorHoverReactive(false);
+                if (named && values.size() == 1 && values.getFirst() instanceof AnimatedWidget control) {
+                    wrapper = field(row.getLabel(), row.getDescription(), control);
+                } else {
+                    RowWidget group = new RowWidget.Builder().padding(4).size(SettingWidgetFactory.UNIFORM_CONTROL_WIDTH, 18)
+                            .animateLayout(false).entranceAnimation(false).build();
+                    for (Widget widget : values) {
+                        group.addWidget(widget);
+                        if (widget instanceof IconButton) group.setFixedWidth(widget, () -> 18);
+                        else if (widget instanceof AnimatedButton button) {
+                            group.setFixedWidth(button, () -> Math.min(width.getAsInt(), TextRenderer.cachedWidth(button.getMessage()) + 12));
+                        }
+                    }
+                    wrapper = named ? field(row.getLabel(), row.getDescription(), group) : group;
                 }
                 previous = new Fields(values, wrapper, named);
                 fields.put(row, previous);
@@ -158,7 +175,7 @@ final class AgentPane {
             if (previous.row() instanceof MountableButtonWidget setting) {
                 setting.setName(row.getLabel());
                 String description = row.getDescription();
-                if (description.isBlank() && values.getFirst() instanceof AnimatedWidget control) description = control.getHint();
+                if (description.isBlank() && values.getFirst() instanceof AnimatedWidget control && !(control instanceof IconButton)) description = control.getHint();
                 setting.setDescription(description);
             }
             next.add(previous.row());

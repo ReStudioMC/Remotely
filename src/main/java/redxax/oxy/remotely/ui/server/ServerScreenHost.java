@@ -1250,6 +1250,10 @@ public interface ServerScreenHost {
         return ActionAvailability.disabled("Network Configuration Is Unavailable For This Server");
     }
 
+    default boolean networkMemberSupportsReSync(Object server) {
+        return true;
+    }
+
     default NetworkJobView latestNetworkJob(NetworkView network) {
         return null;
     }

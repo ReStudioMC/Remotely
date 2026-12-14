@@ -61,13 +61,15 @@ public class RemotelyClient {
     private final List<Object> multiTerminalTabs = BrowserSafeState.list();
     private int activeMultiTerminalTabIndex = 0;
     private TerminalSessionManager sessionManager;
-    private FlowManager flowManager;
+    private volatile FlowManager flowManager;
+    private final Object flowLock = new Object();
     private NodeRegistry nodeRegistry;
     private NetworkManager<?, ?> networkManager;
     private RemotelyServerApi apiClient;
     private final Map<String, ClientServerView> restudioServerViews = BrowserSafeState.map();
     private StorageBreakdownIndex storageBreakdownIndex;
-    private RewindEditor rewindEditor;
+    private volatile RewindEditor rewindEditor;
+    private final Object rewindLock = new Object();
     private ServerImportCoordinator serverImports;
     private volatile CollaborationComposition collaboration;
     private volatile boolean initialized;
@@ -163,11 +165,6 @@ public class RemotelyClient {
                     ReLog.logger(LogTypes.NETWORK).source(LogSource.application("Remotely")).component(RemotelyClient.class).with("reason", networkManager.getJobLoadError()).error("Could not load network jobs");
                 }
             }
-            composition.markStartup("remotely.client.nodes.begin");
-            NodeRegistry nodes = composition.capabilities().has(RemotelyComposition.Capability.NODE_REGISTRY)
-                    ? composition.createNodeRegistry() : null;
-            nodeRegistry = nodes;
-            composition.markStartup("remotely.client.nodes.ready");
             if (composition.capabilities().has(RemotelyComposition.Capability.LOCAL_STORAGE)) {
                 composition.markStartup("remotely.client.snippets.begin");
                 loadSnippets();
@@ -181,15 +178,12 @@ public class RemotelyClient {
                 apiClient = composition.createApiClient();
             }
             composition.markStartup("remotely.client.api.ready");
-            composition.markStartup("remotely.client.flow.begin");
-            flowManager = composition.createFlowManager(this, apiClient);
-            composition.markStartup("remotely.client.flow.ready");
             composition.markStartup("remotely.client.platform.begin");
             composition.preparePlatform(this);
             composition.markStartup("remotely.client.platform.ready");
             synchronized (this) {
                 ensureRunning();
-                prepared = new Prepared(config, platform, appearance, nodes);
+                prepared = new Prepared(config, platform, appearance, null);
                 startupState = StartupState.PREPARED;
             }
         } catch (RuntimeException | Error failure) {
@@ -229,7 +223,6 @@ public class RemotelyClient {
             FontRegistry.MONO_FONT = host.getFontIdentifier("remotely", "mono");
             if (flowManager != null) flowManager.install();
             else if (ready.nodes() != null) ready.nodes().install();
-            rewindEditor = new RewindEditor(this);
             Screen rootScreen = composition.createRootScreen(this);
             if (composition.capabilities().has(RemotelyComposition.Capability.PRIMARY_SCREEN)) {
                 ScreenManager screens = ScreenManager.getInstance();
@@ -457,10 +450,11 @@ public class RemotelyClient {
         Async<Void> drain;
         try {
             closeStage = "Collaboration Settlement";
+            FlowManager activeFlow = flowManager;
             drain = (current == null ? Async.<Void>completed(null) : current.drainedClose())
                 .thenCompose(ignored -> {
                     closeStage = "ReSync Settlement";
-                    return flowManager == null ? Async.completed(null) : flowManager.drainedShutdown();
+                    return activeFlow == null ? Async.completed(null) : activeFlow.drainedShutdown();
                 }).thenCompose(ignored -> {
                     closeStage = "Service Settlement";
                     return services;
@@ -557,7 +551,10 @@ public class RemotelyClient {
         failure = closeResource(failure, "Desktop Integrations", () -> {
             if (composition.capabilities().has(RemotelyComposition.Capability.DESKTOP_INTEGRATIONS)) host.shutdownDesktopIntegrations();
         });
-        failure = closeResource(failure, "ReSync", () -> { if (flowManager != null) flowManager.shutdown(); });
+        failure = closeResource(failure, "ReSync", () -> {
+            FlowManager activeFlow = flowManager;
+            if (activeFlow != null) activeFlow.shutdown();
+        });
         failure = closeResource(failure, "Nodes", () -> { if (nodeRegistry != null) nodeRegistry.uninstall(); });
         failure = closeResource(failure, "Networks", () -> { if (networkManager != null) networkManager.close(); });
         failure = closeResource(failure, "Terminal Sessions", () -> {
@@ -695,8 +692,33 @@ public class RemotelyClient {
         return sessionManager;
     }
 
+    public void ensureRewindEditor() {
+        if (rewindEditor != null || stopping || resourcesClosed) return;
+        synchronized (rewindLock) {
+            if (rewindEditor != null || stopping || resourcesClosed) return;
+            rewindEditor = new RewindEditor(this);
+        }
+    }
+
     public FlowManager getFlowManager() {
-        return flowManager;
+        FlowManager current = flowManager;
+        if (current != null) return current;
+        synchronized (flowLock) {
+            if (flowManager != null) return flowManager;
+            if (stopping || resourcesClosed) return null;
+            RemotelyServerApi api = apiClient;
+            if (api == null) {
+                api = composition.apiClient();
+                if (api == null && composition.capabilities().has(RemotelyComposition.Capability.REFLECTIVE_API_LOOKUP)) {
+                    api = composition.createApiClient();
+                }
+                apiClient = api;
+            }
+            FlowManager created = composition.createFlowManager(this, api);
+            if (created != null && installed) created.install();
+            flowManager = created;
+            return created;
+        }
     }
 
     public RemotelyServerApi getApiClient() {
@@ -737,14 +759,15 @@ public class RemotelyClient {
     }
 
     public void openLiveReSyncStudio(ReSyncLiveServerSession session) {
-        if (flowManager == null) {
+        FlowManager activeFlow = getFlowManager();
+        if (activeFlow == null) {
             new Notification.Builder().message("ReSync Studio Not Available").type(Notification.Type.WARN).build();
             return;
         }
         if (supportsDesktopIntegrations()) {
             host.setStudioActivity(null, session != null ? session.displayName() : "", "Live Studio");
         }
-        flowManager.openLiveReSyncStudio(session);
+        activeFlow.openLiveReSyncStudio(session);
     }
 
 }

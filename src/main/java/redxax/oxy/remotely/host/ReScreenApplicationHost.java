@@ -1,9 +1,15 @@
 package redxax.oxy.remotely.host;
 
+import com.sun.jna.platform.win32.Kernel32;
+import com.sun.jna.platform.win32.WinBase;
+import com.sun.jna.platform.win32.WinNT;
 import restudio.rebase.Rebase;
+import restudio.rescreen.platform.Async;
+import restudio.rescreen.platform.GalleryMediaProvider;
 
 import redxax.oxy.remotely.config.RemotelyConfigManager;
 import redxax.oxy.remotely.RemotelyClient;
+import redxax.oxy.remotely.StartupLane;
 import redxax.oxy.remotely.discord.DiscordRpcBridge;
 import redxax.oxy.remotely.data.flow.DesktopFlowManagerUiAdapter;
 import redxax.oxy.remotely.data.flow.FlowManager;
@@ -24,6 +30,7 @@ import restudio.rebase.instance.Instance;
 import restudio.rebase.restudio.api.models.ServerModels;
 import restudio.rebase.restudio.marketplace.MarketplaceProviders;
 import restudio.rebase.terminal.ExecutorServiceManager;
+import restudio.rebase.ui.screens.editor.completion.CodeCompletionRegistry;
 import restudio.rebase.ui.screens.explorer.FileExplorerScreen;
 import restudio.rebase.ui.screens.marketplace.MarketplaceDetailsScreen;
 import restudio.rebase.ui.widgets.TerminalWidget;
@@ -37,15 +44,21 @@ import restudio.rescreen.util.Notification;
 import restudio.rescreen.util.FileUtils;
 import restudio.rescreen.util.Identifier;
 
+import java.awt.Desktop;
+import java.io.File;
+import java.io.IOException;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.Path;
 import java.util.function.Consumer;
 
-public class ReScreenApplicationHost implements ApplicationHost {
+public class ReScreenApplicationHost implements ApplicationHost, LocalFiles {
     private final ScreenManager sm = ScreenManager.getInstance();
     private volatile MinecraftGameAssets gameAssets;
     private volatile RemotelyClient serverScreenClient;
     private volatile DesktopServerHost serverScreenHost;
+    private volatile StartupLane startupLane;
     private final DesktopReSyncProvisioningAdapter provisioningAdapter = new DesktopReSyncProvisioningAdapter();
 
     @Override
@@ -105,6 +118,8 @@ public class ReScreenApplicationHost implements ApplicationHost {
     @Override
     public void openTerminal(Object parent, Object instance, RemotelyClient client) {
         if (client == null) return;
+        CodeCompletionRegistry.installDefaults();
+        client.ensureRewindEditor();
         if (!Config.desktopMode && ServerDetailsScreen.reuse(parent, client, instance instanceof Instance ? instance : null, false)) return;
         if (instance instanceof Instance value) {
             setScreen(new ServerDetailsScreen(parent, client, value));
@@ -113,12 +128,75 @@ public class ReScreenApplicationHost implements ApplicationHost {
         }
     }
 
+    private static Path localPath(String value) throws IOException {
+        Path path = Path.of(value).normalize();
+        if (!path.isAbsolute() || value.replace('\\', '/').startsWith("//")) throw new IOException("Choose A Local Path");
+        Path current = path.getRoot();
+        boolean windows = File.separatorChar == '\\';
+        if (windows && Kernel32.INSTANCE.GetDriveType(current.toString()) == WinBase.DRIVE_REMOTE) throw new IOException("Network Drives Are Unavailable");
+        for (Path part : path) {
+            current = current.resolve(part);
+            var attributes = Files.readAttributes(current, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+            if (attributes.isSymbolicLink() || windows && (Kernel32.INSTANCE.GetFileAttributes(current.toString()) & WinNT.FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+                throw new IOException("Choose The Original File Instead Of A Link");
+            }
+            if (!attributes.isDirectory() && !attributes.isRegularFile()) throw new IOException("Choose A Local File Or Folder");
+        }
+        return path;
+    }
+
+    @Override
+    public Async<byte[]> readImage(String value) {
+        return Async.supplyAsync(() -> {
+            try {
+                Path path = localPath(value);
+                if (!Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) throw new IOException("Choose An Image File");
+                try (var input = Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS)) {
+                    byte[] data = input.readNBytes(GalleryMediaProvider.MAX_MEDIA_BYTES + 1);
+                    if (data.length > GalleryMediaProvider.MAX_MEDIA_BYTES) throw new IOException("Image Is Too Large");
+                    return data;
+                }
+            } catch (IOException failure) {
+                throw new IllegalStateException("Local Image Unavailable", failure);
+            }
+        });
+    }
+
+    @Override
+    public Async<Boolean> isDirectory(String value) {
+        return Async.supplyAsync(() -> {
+            try { return Files.isDirectory(localPath(value), LinkOption.NOFOLLOW_LINKS); }
+            catch (IOException failure) { throw new IllegalStateException("Local File Unavailable", failure); }
+        });
+    }
+
+    @Override
+    public Async<Void> reveal(String value) {
+        return Async.supplyAsync(() -> {
+            try {
+                Path path = localPath(value);
+                if (Desktop.isDesktopSupported() && Desktop.getDesktop().isSupported(Desktop.Action.BROWSE_FILE_DIR)) {
+                    Desktop.getDesktop().browseFileDirectory(path.toFile());
+                } else if (File.separatorChar == '\\' && path.getParent() != null) {
+                    new ProcessBuilder("explorer.exe", "/select,", path.toString()).start();
+                } else if (!sm.hostActions().openExplorer((path.getParent() == null ? path : path.getParent()).toString())) {
+                    throw new IOException("Could Not Open The Containing Folder");
+                }
+                return null;
+            } catch (IOException failure) {
+                throw new IllegalStateException("Explorer Unavailable", failure);
+            }
+        });
+    }
+
     @Override
     public void openFileExplorer(Object parent, Object path, RemotelyClient client) {
         if (!(path instanceof Path localPath) || client == null) {
             openRemoteFiles(parent, path);
             return;
         }
+        CodeCompletionRegistry.installDefaults();
+        client.ensureRewindEditor();
         serverScreenHost(client);
         Screen screenParent = parent instanceof Screen value ? value : null;
         Object dataDirectory = Config.applicationDir instanceof Path applicationDirectory
@@ -153,6 +231,8 @@ public class ReScreenApplicationHost implements ApplicationHost {
             openRemoteFiles(parent, instance);
             return;
         }
+        CodeCompletionRegistry.installDefaults();
+        client.ensureRewindEditor();
         serverScreenHost(client);
         Screen screenParent = parent instanceof Screen current ? current : null;
         Path path = Path.of(value.getPath());
@@ -223,9 +303,14 @@ public class ReScreenApplicationHost implements ApplicationHost {
     }
 
     public void prepare(RemotelyClient client) {
+        prepare(client, null);
+    }
+
+    public void prepare(RemotelyClient client, StartupLane lane) {
+        if (lane != null) startupLane = lane;
         if (client == null || serverScreenClient == client && serverScreenHost != null) return;
         if (serverScreenHost != null) throw new IllegalStateException("Server Host Already Has A Client");
-        DesktopServerHost prepared = new DesktopServerHost(client);
+        DesktopServerHost prepared = new DesktopServerHost(client, lane);
         serverScreenHost = prepared;
         serverScreenClient = client;
     }
@@ -233,7 +318,7 @@ public class ReScreenApplicationHost implements ApplicationHost {
     @Override
     public ServerScreenHost serverScreenHost(RemotelyClient client) {
         if (client == null) return ServerScreenHost.of(this);
-        prepare(client);
+        prepare(client, startupLane);
         DesktopServerHost prepared = serverScreenHost;
         prepared.install();
         return prepared;

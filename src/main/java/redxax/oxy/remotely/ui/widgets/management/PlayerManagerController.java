@@ -1318,6 +1318,21 @@ public class PlayerManagerController {
         return playerManagementService;
     }
 
+    ProfilePrewarm watchEquipment(UnifiedPlayer player, Consumer<Map<String, MinecraftRenderItem>> gear) {
+        ensureServiceInitialized();
+        ProfilePrewarm watch = new ProfilePrewarm(player.snapshot(), gear);
+        watch.sync();
+        return watch;
+    }
+
+    ProfilePrewarm watchPreview(UnifiedPlayer player, Consumer<PlayerManagementSnapshot> listener) {
+        ensureServiceInitialized();
+        ProfilePrewarm watch = new ProfilePrewarm(player.snapshot(), null);
+        watch.preview = listener;
+        watch.sync();
+        return watch;
+    }
+
     public ProfilePrewarm prewarmPlayerProfile(UnifiedPlayer player, Consumer<Map<String, MinecraftRenderItem>> gear) {
         ensureServiceInitialized();
         if (profilePrewarm != null) profilePrewarm.retire();
@@ -1338,6 +1353,7 @@ public class PlayerManagerController {
         private final Object preparing = new Object();
         private UnifiedPlayer player;
         private Consumer<Map<String, MinecraftRenderItem>> gear;
+        private Consumer<PlayerManagementSnapshot> preview;
         private PlayerManagementService owner;
         private volatile PlayerManagementService.Subscription subscription;
         private AutoCloseable watch;
@@ -1352,6 +1368,8 @@ public class PlayerManagerController {
             this.player = player;
             this.gear = gear;
         }
+
+        void sync() { bind(serviceReady ? playerManagementService : null); }
 
         private void bind(PlayerManagementService next) {
             bind(next, player);
@@ -1371,7 +1389,7 @@ public class PlayerManagerController {
             player = target;
             if (next == null) return;
             if (target.isOnline()) {
-                try { watch = watchPlayer(target.getUuid(), false); } catch (RuntimeException ignored) { }
+                try { watch = watchPlayer(target.getUuid(), preview != null); } catch (RuntimeException ignored) { }
             }
             boolean requestDossier = watch == null;
             long ticket = binding;
@@ -1390,7 +1408,12 @@ public class PlayerManagerController {
         }
 
         private void accept(PlayerManagementService source, long ticket, PlayerManagementSnapshot snapshot) {
-            if (retired || binding != ticket || gear == null || source != playerManagementService) return;
+            if (retired || binding != ticket || source != playerManagementService) return;
+            if (preview != null) {
+                preview.accept(snapshot);
+                return;
+            }
+            if (gear == null) return;
             PlayerData data = snapshot.equipmentData();
             PlayerData previous = projected;
             if (previous == data || previous != null && data != null && previous.inventory() == data.inventory() && previous.armor() == data.armor()
@@ -1439,6 +1462,7 @@ public class PlayerManagerController {
             if (retired) return;
             retired = true;
             gear = null;
+            preview = null;
             if (expiry != null) expiry.cancel();
             if (profilePrewarm == this) profilePrewarm = null;
             release();
@@ -1639,7 +1663,13 @@ public class PlayerManagerController {
         return watch;
     }
 
-    ReSyncFlowClient playerRecordingClient() { return reSyncWatchClient; }
+    ReSyncFlowClient playerRecordingClient() {
+        RemotelyClient client = RemotelyClient.INSTANCE;
+        FlowManager manager = client == null ? null : client.getFlowManager();
+        if (manager == null) return null;
+        String server = getReSyncServerId();
+        return server == null || server.isBlank() ? null : manager.existingFlowClient(server);
+    }
 
     ReSyncFlowClient playerVisualClient() {
         FlowManager manager = RemotelyClient.INSTANCE == null ? null : RemotelyClient.INSTANCE.getFlowManager();

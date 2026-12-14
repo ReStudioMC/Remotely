@@ -12,6 +12,7 @@ import restudio.rebase.agent.catalog.AgentDirectory.HostAvailability;
 import restudio.rebase.agent.catalog.AgentDirectory.InstallReview;
 import restudio.rebase.agent.catalog.AgentDirectory.InstallProgress;
 import restudio.rebase.agent.catalog.AgentDirectory.Operation;
+import restudio.rebase.agent.catalog.AgentIntegration;
 import restudio.rebase.agent.catalog.AgentLaunch;
 import restudio.rebase.process.ContainedProcess;
 import restudio.rescreen.platform.Async;
@@ -51,7 +52,6 @@ public final class DesktopAgentSetup implements AgentDirectory.HostOperations {
     private static final Pattern PYPI = Pattern.compile("^([A-Za-z0-9][A-Za-z0-9_.-]*)(?:==|@)([0-9]+(?:\\.[0-9]+)*(?:(?:a|b|rc)[0-9]+)?(?:\\.post[0-9]+)?(?:\\.dev[0-9]+)?)$");
     private final Executor executor;
     private final Path managedRoot;
-    private final List<Path> managedRoots;
     private final Supplier<AgentDirectory.Snapshot> directory;
     private final Consumer<String> invalidateSource;
     private final AtomicBoolean installing = new AtomicBoolean();
@@ -65,9 +65,7 @@ public final class DesktopAgentSetup implements AgentDirectory.HostOperations {
 
     public DesktopAgentSetup(Executor executor, Path managedRoot, Supplier<AgentDirectory.Snapshot> directory, Consumer<String> invalidateSource) {
         this.executor = Objects.requireNonNull(executor, "executor");
-        Path legacyRoot = Objects.requireNonNull(managedRoot, "managedRoot").toAbsolutePath().normalize();
-        this.managedRoot = AgentSocketSecurity.storageRoot(legacyRoot);
-        managedRoots = this.managedRoot.equals(legacyRoot) ? List.of(this.managedRoot) : List.of(this.managedRoot, legacyRoot);
+        this.managedRoot = AgentSocketSecurity.storageRoot(Objects.requireNonNull(managedRoot, "managedRoot").toAbsolutePath().normalize());
         this.directory = Objects.requireNonNull(directory, "directory");
         this.invalidateSource = Objects.requireNonNull(invalidateSource, "invalidateSource");
     }
@@ -76,6 +74,52 @@ public final class DesktopAgentSetup implements AgentDirectory.HostOperations {
         if (DesktopAgentFiles.platform().contains("unsupported")) return HostAvailability.unavailable("Local Agent Setup Supports Windows, macOS And Linux On x64 Or ARM64");
         if (operation != Operation.DISCOVER && !ContainedProcess.support().available()) return HostAvailability.unavailable(ContainedProcess.support().detail());
         return HostAvailability.ready();
+    }
+
+    private static final Pattern SERVER = Pattern.compile("^\\[\\s*mcp_servers\\s*\\.\\s*(?:([a-zA-Z0-9_-]+)|\"([^\"]+)\"|'([^']+)')\\s*]\\s*(?:#.*)?$");
+    private static final Pattern DISABLED = Pattern.compile("^enabled\\s*=\\s*false\\s*(?:#.*)?$");
+
+    @Override public Async<List<String>> inheritedServers(AgentProfile profile) {
+        if (!profile.agentId().equals("codex-acp")) return Async.completed(List.of());
+        Async<List<String>> result = Async.pending();
+        try {
+            executor.execute(() -> {
+                if (result.isCancelled()) return;
+                try {
+                    String home = System.getenv("CODEX_HOME");
+                    Path config = home == null || home.isBlank() ? Path.of(System.getProperty("user.home"), ".codex") : Path.of(home);
+                    result.complete(codexServers(config.resolve("config.toml")));
+                } catch (IOException | RuntimeException error) {
+                    result.fail(new IllegalStateException("Could Not Read Codex MCP Server Names"));
+                }
+            });
+        } catch (RuntimeException failure) { result.fail(failure); }
+        return result;
+    }
+
+    static List<String> codexServers(Path file) throws IOException {
+        int limit = 1024 * 1024;
+        byte[] raw;
+        try (var input = Files.newInputStream(file)) {
+            raw = input.readNBytes(limit + 1);
+        } catch (NoSuchFileException missing) { return List.of(); }
+        if (raw.length > limit) throw new IOException("Codex Configuration Is Too Large");
+        Set<String> names = new HashSet<>();
+        String current = null;
+        for (String line : new String(raw, StandardCharsets.UTF_8).split("\\R")) {
+            String text = line.strip();
+            if (text.startsWith("[")) {
+                Matcher match = SERVER.matcher(text);
+                current = null;
+                if (!match.matches()) continue;
+                String name = match.group(1) != null ? match.group(1) : match.group(2) != null ? match.group(2) : match.group(3);
+                if (AgentIntegration.validServerName(name) && !name.equalsIgnoreCase("ReStudio") && !name.startsWith("integration:")) {
+                    current = name;
+                    names.add(name);
+                }
+            } else if (current != null && DISABLED.matcher(text).matches()) names.remove(current);
+        }
+        return names.stream().sorted().toList();
     }
 
     public HostAvailability prerequisite(Distribution distribution) {
@@ -113,13 +157,11 @@ public final class DesktopAgentSetup implements AgentDirectory.HostOperations {
         return result;
     }
 
-    @Override public Async<Void> install(InstallReview review, BooleanSupplier current) { return install(review, current, ignored -> { }); }
-
-    @Override public Async<Void> install(InstallReview review, BooleanSupplier current, Consumer<InstallProgress> progress) {
+    @Override public Async<Candidate> installCandidate(InstallReview review, BooleanSupplier current, Consumer<InstallProgress> progress) {
         Objects.requireNonNull(review, "review");
         Objects.requireNonNull(progress, "progress");
         Objects.requireNonNull(current, "current");
-        Async<Void> result = Async.pending();
+        Async<Candidate> result = Async.pending();
         if (!current.getAsBoolean()) return Async.failed(new IllegalStateException("Agent Installation Is No Longer Current"));
         if (!installing.compareAndSet(false, true)) return Async.failed(new IllegalStateException("An Agent Installation Is Already Running"));
         try {
@@ -127,8 +169,7 @@ public final class DesktopAgentSetup implements AgentDirectory.HostOperations {
                 try {
                     BooleanSupplier cancelled = () -> result.isCancelled() || !current.getAsBoolean();
                     checkCancelled(cancelled);
-                    installReviewed(review, cancelled, progress);
-                    result.complete(null);
+                    result.complete(installReviewed(review, cancelled, progress));
                 } catch (Throwable failure) { result.fail(failure); invalidate(failure); }
                 finally { installing.set(false); }
             });
@@ -157,13 +198,9 @@ public final class DesktopAgentSetup implements AgentDirectory.HostOperations {
                 try {
                     if (!availability(Operation.CONNECT).available()) throw new AgentCommandFailure(AgentCommandFailure.Reason.UNAVAILABLE);
                     if (!selected.configured() || !Files.isDirectory(Path.of(selected.directory()))) throw new AgentCommandFailure(AgentCommandFailure.Reason.DIRECTORY);
+                    if (!DesktopAgentFiles.launcherAvailable(selected.argv())) throw new AgentCommandFailure(AgentCommandFailure.Reason.EXECUTABLE);
                     if ("configured".equals(agentId) || "custom".equals(agentId) || AgentProfile.MANUAL_AGENT_ID.equals(agentId)) {
-                        Path executable = Path.of(selected.executable());
-                        if (!executable.isAbsolute() || !Files.isRegularFile(executable) || !Files.isExecutable(executable)
-                                || selected.executable().toLowerCase().matches(".*\\.(?:cmd|bat|ps1)$")) throw new AgentCommandFailure(AgentCommandFailure.Reason.EXECUTABLE);
-                        String stamp = DesktopAgentFiles.commandStamp(selected.argv());
-                        verifyManagedCommand(selected, directory.get(), List.of(), result::isCancelled);
-                        if (!stamp.equals(DesktopAgentFiles.commandStamp(selected.argv()))) throw new AgentCommandFailure(AgentCommandFailure.Reason.FILES);
+                        if (selected.executable().toLowerCase().matches(".*\\.(?:cmd|bat|ps1)$")) throw new AgentCommandFailure(AgentCommandFailure.Reason.EXECUTABLE);
                         result.complete(selected);
                         return;
                     }
@@ -173,30 +210,32 @@ public final class DesktopAgentSetup implements AgentDirectory.HostOperations {
                                     && value.launch().environment().equals(selected.environment()))
                             .toList();
                     if (matches.isEmpty()) throw new AgentCommandFailure(AgentCommandFailure.Reason.MISSING);
-                    String actual = DesktopAgentFiles.commandStamp(selected.argv());
-                    if (matches.stream().anyMatch(value -> value.status() != AgentDirectory.Status.AVAILABLE || !actual.equals(value.facts().get("Command Stamp")))) {
-                        if (matches.stream().anyMatch(value -> value.facts().containsKey("Installation"))) throw new ManagedChanged("The Managed Agent Command Changed Or Is Unavailable. Refresh And Review It Again", null);
+                    if (matches.stream().anyMatch(value -> value.status() != AgentDirectory.Status.AVAILABLE)) {
                         throw new AgentCommandFailure(AgentCommandFailure.Reason.CHANGED);
                     }
-                    verifyManagedCommand(selected, current, matches, result::isCancelled);
-                    if (!actual.equals(DesktopAgentFiles.commandStamp(selected.argv()))) throw new AgentCommandFailure(AgentCommandFailure.Reason.FILES);
                     if (current != directory.get()) {
                         AgentDirectory.Snapshot latest = directory.get();
                         if (latest == null || matches.stream().anyMatch(value -> !value.equals(latest.candidates().get(value.key())))) throw new AgentCommandFailure(AgentCommandFailure.Reason.SOURCE);
                     }
                     result.complete(selected);
                 } catch (Throwable failure) {
-                    AgentCommandFailure rejected = failure instanceof AgentCommandFailure known ? known
-                            : new AgentCommandFailure(failure instanceof ManagedChanged ? AgentCommandFailure.Reason.MANAGED : AgentCommandFailure.Reason.UNREADABLE, failure);
-                    result.fail(rejected);
-                    invalidate(failure);
+                    result.fail(failure instanceof AgentCommandFailure known ? known : new AgentCommandFailure(AgentCommandFailure.Reason.UNREADABLE, failure));
                 }
             });
         } catch (RuntimeException failure) { result.fail(failure); }
         return result;
     }
 
-    private void installReviewed(InstallReview review, BooleanSupplier cancelled, Consumer<InstallProgress> progress) throws Exception {
+    static String installationId(InstallReview review) {
+        List<String> identityParts = new ArrayList<>(List.of("managed-payload-2", review.candidate().providerId(), review.candidate().id(), review.sourceRevision(), review.distribution().id(),
+                review.distribution().kind().name(), review.distribution().platform(), review.distribution().executable(), review.distribution().archiveUrl(), review.distribution().sha256()));
+        if (DesktopAgentArchive.bundledClaude(review.distribution())) identityParts.add("bundled-claude-executable");
+        identityParts.add(DesktopAgentFiles.sequence(review.distribution().arguments()));
+        review.distribution().environment().entrySet().stream().sorted(Map.Entry.comparingByKey()).forEach(value -> { identityParts.add(value.getKey()); identityParts.add(value.getValue()); });
+        return DesktopAgentFiles.digest(DesktopAgentFiles.sequence(identityParts));
+    }
+
+    private Candidate installReviewed(InstallReview review, BooleanSupplier cancelled, Consumer<InstallProgress> progress) throws Exception {
         checkCancelled(cancelled);
         progress.accept(InstallProgress.stage("Preparing Agent"));
         Candidate selected = selected(review);
@@ -211,12 +250,7 @@ public final class DesktopAgentSetup implements AgentDirectory.HostOperations {
         DesktopAgentFiles.privateDirectory(installed);
         checkCancelled(cancelled);
         DesktopAgentFiles.privateDirectory(stages);
-        List<String> identityParts = new ArrayList<>(List.of("managed-payload-2", review.candidate().providerId(), review.candidate().id(), review.sourceRevision(), review.distribution().id(),
-                review.distribution().kind().name(), review.distribution().platform(), review.distribution().executable(), review.distribution().archiveUrl(), review.distribution().sha256()));
-        if (DesktopAgentArchive.bundledClaude(review.distribution())) identityParts.add("bundled-claude-executable");
-        identityParts.add(DesktopAgentFiles.sequence(review.distribution().arguments()));
-        review.distribution().environment().entrySet().stream().sorted(Map.Entry.comparingByKey()).forEach(value -> { identityParts.add(value.getKey()); identityParts.add(value.getValue()); });
-        String identity = DesktopAgentFiles.digest(DesktopAgentFiles.sequence(identityParts));
+        String identity = installationId(review);
         Path destination = installed.resolve(identity);
         Path lock = managedRoot.resolve("install.lock");
         checkCancelled(cancelled);
@@ -227,16 +261,11 @@ public final class DesktopAgentSetup implements AgentDirectory.HostOperations {
         boolean unsettled = false;
         try {
             if (Files.exists(destination, LinkOption.NOFOLLOW_LINKS)) {
-                JsonObject receipt = DesktopAgentFiles.json(destination.resolve("agent.json"));
-                List<String> argv = DesktopAgentFiles.strings(receipt.get("argv"));
-                if (!identity.equals(receipt.get("reviewId").getAsString()) || !DesktopAgentFiles.commandStamp(argv).equals(receipt.get("commandStamp").getAsString())) {
-                    throw new IOException("A Previous Installation Changed. Preserve It And Review A Fresh Distribution");
-                }
                 progress.accept(InstallProgress.stage("Verifying Existing Installation"));
-                verifyManaged(destination, null, DesktopAgentFiles.digest(receipt.toString()), receipt.get("payloadHash").getAsString(), cancelled);
+                Candidate existing = verifyExisting(destination, cancelled);
                 selected(review);
                 checkCancelled(cancelled);
-                return;
+                return existing;
             }
             checkCancelled(cancelled);
             stage = stages.resolve("install-" + UUID.randomUUID());
@@ -312,6 +341,9 @@ public final class DesktopAgentSetup implements AgentDirectory.HostOperations {
             if (distribution.kind() == AgentDirectory.DistributionKind.UVX) generated.addProperty("PYTHONDONTWRITEBYTECODE", "1");
             receipt.add("managedEnvironment", generated);
             DesktopAgentFiles.verifyInventory(destination, receipt, inventory.digest(), cancelled);
+            if (!DesktopAgentFiles.commandStamp(prepared.argv()).equals(receipt.get("commandStamp").getAsString())) throw new IOException("Managed Agent Launcher Changed");
+            Candidate installedCandidate = DesktopAgentDiscovery.managed(destination, receipt);
+            if (installedCandidate.status() != AgentDirectory.Status.AVAILABLE) throw new IOException(installedCandidate.detail());
             Path pending = destination.resolve("agent.pending");
             selected(review);
             byte[] receiptBytes = receipt.toString().getBytes(StandardCharsets.UTF_8);
@@ -328,6 +360,7 @@ public final class DesktopAgentSetup implements AgentDirectory.HostOperations {
             progress.accept(InstallProgress.stage("Saving Installation"));
             Files.move(pending, destination.resolve("agent.json"), StandardCopyOption.ATOMIC_MOVE);
             published = false;
+            return installedCandidate;
         } catch (UnsettledInstall failure) {
             unsettled = true;
             throw failure;
@@ -491,104 +524,26 @@ public final class DesktopAgentSetup implements AgentDirectory.HostOperations {
         return candidate;
     }
 
-    private Set<Path> managedInstallations(AgentLaunch launch) throws IOException {
-        Set<Path> installations = new HashSet<>();
-        for (Path storage : managedRoots) {
-            Path base = storage.resolve("installed");
-            Path resolvedBase = Files.isDirectory(base) ? base.toRealPath() : base;
-            for (String value : launch.argv()) {
-                if (value.isEmpty() || value.startsWith("-")) continue;
-                Path path;
-                try { path = Path.of(value); }
-                catch (RuntimeException failure) { continue; }
-                if (!path.isAbsolute()) path = Path.of(launch.directory()).resolve(path);
-                addManagedInstallation(path.normalize(), base, storage, installations);
-                addManagedInstallation(path.normalize(), resolvedBase, storage, installations);
-                if (Files.exists(path)) {
-                    Path resolved = path.toRealPath();
-                    addManagedInstallation(resolved, base, storage, installations);
-                    addManagedInstallation(resolved, resolvedBase, storage, installations);
-                }
-            }
-        }
-        return Set.copyOf(installations);
-    }
-
-    private void addManagedInstallation(Path path, Path base, Path storage, Set<Path> installations) throws IOException {
-        if (!path.startsWith(base)) return;
-        Path relative = base.relativize(path);
-        if (relative.getNameCount() < 2 || !relative.getName(0).toString().matches("[0-9a-f]{64}")) {
-            throw new ManagedChanged("Managed Agent Path Has No Exact Installation Identity", null);
-        }
-        installations.add(storage.resolve("installed").resolve(relative.getName(0)));
-    }
-
-    private void verifyManagedCommand(AgentLaunch launch, AgentDirectory.Snapshot snapshot, List<Candidate> matches, BooleanSupplier cancelled) throws IOException {
-        checkCancelled(cancelled);
-        Set<Path> paths = managedInstallations(launch);
-        Set<Path> installations = new HashSet<>(paths);
-        for (Candidate candidate : matches) {
-            String installation = candidate.facts().get("Installation");
-            if (installation != null) installations.add(Path.of(installation));
-        }
-        List<Candidate> evidence = new ArrayList<>();
-        for (Path installation : installations) {
-            String receipt = null;
-            String payload = null;
-            if (snapshot != null) {
-                for (Candidate candidate : snapshot.candidates().values()) {
-                    if (!installation.toString().equals(candidate.facts().get("Installation"))) continue;
-                    evidence.add(candidate);
-                    String expectedReceipt = candidate.facts().get("Receipt Stamp");
-                    String expectedPayload = candidate.facts().get("Payload Hash");
-                    if (receipt != null && expectedReceipt != null && !receipt.equals(expectedReceipt)
-                            || payload != null && expectedPayload != null && !payload.equals(expectedPayload)) {
-                        throw new ManagedChanged("Managed Agent Discovery Facts Disagree. Refresh And Review It Again", null);
-                    }
-                    if (expectedReceipt != null) receipt = expectedReceipt;
-                    if (expectedPayload != null) payload = expectedPayload;
-                }
-            }
-            verifyManaged(installation, launch, receipt, payload, cancelled);
-        }
-        if (!paths.equals(managedInstallations(launch))) throw new ManagedChanged("Managed Agent Command Target Changed During Connection", null);
-        if (!evidence.isEmpty() && snapshot != directory.get()) {
-            AgentDirectory.Snapshot latest = directory.get();
-            if (latest == null || evidence.stream().anyMatch(value -> !value.equals(latest.candidates().get(value.key())))) {
-                throw new IOException("The Managed Agent Changed During Connection");
-            }
-        }
-        checkCancelled(cancelled);
-    }
-
-    private void verifyManaged(Path root, AgentLaunch selected, String expectedReceipt, String expectedPayload, BooleanSupplier cancelled) throws IOException {
+    private Candidate verifyExisting(Path root, BooleanSupplier cancelled) throws IOException {
         try {
-            if (!root.isAbsolute() || !root.normalize().equals(root) || managedRoots.stream().noneMatch(storage -> storage.resolve("installed").equals(root.getParent()))
-                    || !root.getFileName().toString().matches("[0-9a-f]{64}")) throw new IOException("Managed Agent Installation Identity Is Invalid");
             checkCancelled(cancelled);
-            DesktopAgentFiles.privateDirectory(root.getParent().getParent());
-            JsonObject receipt = DesktopAgentFiles.json(root.resolve("agent.json"));
-            String committedReceipt = DesktopAgentFiles.digest(receipt.toString());
-            if (expectedReceipt != null && !expectedReceipt.equals(committedReceipt)) throw new IOException("Managed Agent Receipt Changed Since Discovery");
-            if (!root.getFileName().toString().equals(receipt.get("reviewId").getAsString())) throw new IOException("Managed Agent Receipt Belongs To Another Installation");
-            List<String> argv = DesktopAgentFiles.strings(receipt.get("argv"));
-            if (!DesktopAgentFiles.commandStamp(argv).equals(receipt.get("commandStamp").getAsString())) throw new IOException("Managed Agent Launcher Changed");
-            if (selected != null && receipt.has("managedEnvironment")) {
-                Map<String, String> generated = DesktopAgentFiles.environment(receipt.getAsJsonObject("managedEnvironment"));
-                if (generated.entrySet().stream().anyMatch(value -> !value.getValue().equals(selected.environment().get(value.getKey())))) {
-                    throw new IOException("Managed Agent Runtime Environment Changed. Review Its Required Values");
-                }
-            }
-            String payload = expectedPayload == null ? receipt.get("payloadHash").getAsString() : expectedPayload;
-            DesktopAgentFiles.verifyInventory(root, receipt, payload, cancelled);
-            if (DesktopAgentArchive.needsClaudeReinstall(root, receipt)) throw new IOException(DesktopAgentArchive.CLAUDE_REINSTALL);
-            if (!committedReceipt.equals(DesktopAgentFiles.digest(DesktopAgentFiles.json(root.resolve("agent.json")).toString()))) {
-                throw new IOException("Managed Agent Receipt Changed During Verification");
+            if (!Files.isDirectory(root, LinkOption.NOFOLLOW_LINKS)) throw new IOException("Managed Agent Installation Directory Is Missing");
+            Path manifest = root.resolve("agent.json");
+            JsonObject receipt = DesktopAgentFiles.json(manifest);
+            Candidate installed = DesktopAgentDiscovery.managed(root, receipt);
+            if (installed.status() != AgentDirectory.Status.AVAILABLE) throw new IOException(installed.detail());
+            String expected = receipt.get("commandStamp").getAsString();
+            if (!DesktopAgentFiles.commandStamp(installed.launch().argv()).equals(expected)) throw new IOException("Managed Agent Launcher Changed");
+            DesktopAgentFiles.verifyInventory(root, receipt, receipt.get("payloadHash").getAsString(), cancelled);
+            if (!installed.facts().get("Receipt Stamp").equals(DesktopAgentFiles.digest(DesktopAgentFiles.json(manifest).toString()))
+                    || !DesktopAgentFiles.commandStamp(installed.launch().argv()).equals(expected)) {
+                throw new IOException("Managed Agent Changed During Verification");
             }
             checkCancelled(cancelled);
+            return installed;
         } catch (IOException | RuntimeException failure) {
             if (cancelled.getAsBoolean()) throw new IOException("Managed Agent Verification Was Cancelled", failure);
-            throw new ManagedChanged("Managed Agent Receipt Or Payload Changed. Refresh And Review It Again", failure);
+            throw new ManagedChanged("Managed Agent Receipt Or Payload Changed. Review And Reinstall The Agent", failure);
         }
     }
 

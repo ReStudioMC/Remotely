@@ -19,6 +19,7 @@ import restudio.rescreen.ui.widgets.MountableButtonWidget;
 import restudio.rescreen.ui.widgets.PopupWidget;
 import restudio.rescreen.ui.widgets.TextInputWidget;
 import restudio.rescreen.ui.widgets.ToggleWidget;
+import restudio.rescreen.util.Identifier;
 import restudio.rescreen.util.Notification;
 
 import java.time.Duration;
@@ -33,6 +34,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 public final class PlayerActionMenu {
+    private static final Identifier LOADING = Identifier.animatedIcon("loadingBlue");
     private static final long CONFIRM_MILLIS = 5000;
     private static final Pattern VARIABLES = Pattern.compile("\\$([a-zA-Z0-9_]+)");
 
@@ -102,7 +104,7 @@ public final class PlayerActionMenu {
                 if (previous != null && previous.type() == type && previous.available() == available && previous.enabled() == enabled
                         && previous.confirming() == confirming && previous.busy() == busy && previous.offline() == offline) continue;
                 displayed[index] = new Appearance(type, available, enabled, confirming, busy, offline);
-                button.setIcon(busy ? "loading.png" : icon(type));
+                button.setIcon(busy ? LOADING : Identifier.icon(icon(type)));
                 button.setMessage(confirming ? label(type) + "?" : "");
                 button.setAccent(confirming ? ThemeManager.getAccent("danger") : accent(type));
                 button.setHint(busy ? "Applying " + label(type) : confirming ? "Click Again To Confirm"

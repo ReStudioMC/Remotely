@@ -243,6 +243,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
     private record SharedCard(String id, String name, String version, String software, String loader, String icon) { }
     private final Consumer<Snapshot> collaborationListener = this::collaborationChanged;
     private boolean collaborationListening;
+    private boolean collaborationReadyRegistered;
     private boolean networkFetchInFlight;
     private long contextMenuRequestGeneration;
     private long restudioFetchGeneration;
@@ -391,15 +392,13 @@ public class ServerManagerScreen extends DesktopShellScreen {
         return serverHost().serverManagerMode() == ServerScreenHost.ServerManagerMode.REACTOR_ONLY;
     }
 
+
     @Override
     public void init() {
         super.init();
         reactiveRefreshEnabled = true;
         serverLoadsSuspended = false;
-        if (!collaborationListening && remotelyClient.collaborationRuntime() != null) {
-            collaborationListening = true;
-            remotelyClient.collaborationRuntime().addListener(collaborationListener);
-        }
+        attachCollaborationListener();
         startSources().attach(this);
         if (!authStateListenerRegistered) {
             serverHost().addAuthStateListener(authStateListener);
@@ -1072,25 +1071,39 @@ public class ServerManagerScreen extends DesktopShellScreen {
             }
             if (failure == null && hosts != null) {
                 for (ServerScreenHost.HostView host : hosts) {
-                    TabsManager.Tab hostTab = createRemoteHostTab(host);
-                    loadServersForTab(hostTab);
-                    Object refresh = beginHostRefresh(hostTab);
-                    serverHost().refreshRemoteInstance(host).whenComplete((ignored, refreshFailure) ->
-                            ScreenManager.getInstance().execute(() -> {
-                                endHostRefresh(hostTab, refresh);
-                                if (isCurrentCallback(generation) && tabs().getTabs().contains(hostTab)) {
-                                    loadServersForTab(hostTab);
-                                }
-                            }));
+                    createRemoteHostTab(host);
                 }
             }
             maybeAddReStudioTab();
             addCollaborationTab();
             restoreHostTab();
-            for (TabsManager.Tab tab : tabs().getTabs()) {
-                if ("RESTUDIO_MARKER".equals(tab.getData()) || "RECOLLAB_MARKER".equals(tab.getData())) loadServersForTab(tab);
+            TabsManager.Tab activeTab = tabs().getActiveTab();
+            if (activeTab != null && activeTab != local) {
+                loadServersForTab(activeTab);
             }
         }));
+    }
+
+    private void attachCollaborationListener() {
+        if (collaborationListening) return;
+        CollaborationComposition collaboration = remotelyClient.collaboration();
+        if (collaboration == null) return;
+        if (collaboration.runtime() != null) {
+            collaborationListening = true;
+            collaboration.runtime().addListener(collaborationListener);
+            return;
+        }
+        if (!collaborationReadyRegistered) {
+            collaborationReadyRegistered = true;
+            collaboration.onReady(() -> ScreenManager.getInstance().execute(() -> {
+                if (!reactiveRefreshEnabled || collaborationListening) return;
+                if (remotelyClient.collaborationRuntime() != null) {
+                    collaborationListening = true;
+                    remotelyClient.collaborationRuntime().addListener(collaborationListener);
+                    collaborationChanged(null);
+                }
+            }));
+        }
     }
 
     private TabsManager.Tab addHostTab(String name, Container container, Object data) {
@@ -2536,11 +2549,16 @@ public class ServerManagerScreen extends DesktopShellScreen {
             handleRemoteHostTabSelected(tab, host, selectionToken);
         } else if ("RESTUDIO_MARKER".equals(data)) {
             fetchReStudioServers();
+        } else if ("RECOLLAB_MARKER".equals(data)) {
+            CollaborationComposition collaboration = remotelyClient.collaboration();
+            if (collaboration != null) collaboration.ensureStarted();
         } else if (data == null && !restoringHostTab) {
             serverHost().localTabSelected();
         }
 
-        ensureCurrentRestudioInventory();
+        if ("RESTUDIO_MARKER".equals(data) || reactorOnlyServerManager()) {
+            ensureCurrentRestudioInventory();
+        }
         if (tabStamp(tab).equals(loadedTabs.get(tab))) restoreCurrentTab(tab);
         loadServersForTab(tab);
         scheduleStatusPolling();
@@ -3040,7 +3058,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
             loadServersForAllTabs();
             return;
         }
-        boolean reSyncEnabled = serverHost().networkReSyncEnabled(network);
+        boolean reSyncEnabled = serverHost().networkReSyncEnabled(network) && serverHost().networkMemberSupportsReSync(instance);
         if (!reSyncEnabled) {
             runAutomaticNetworkAttach(network, instance, false);
             return;
@@ -3304,11 +3322,13 @@ public class ServerManagerScreen extends DesktopShellScreen {
         if (candidates.isEmpty() || networkOperationInFlight) {
             return;
         }
-        if (serverHost().networkReSyncEnabled(network)) {
-                PopupWidget[] popup = new PopupWidget[1];
+        long reSyncCandidates = serverHost().networkReSyncEnabled(network) ? candidates.stream().filter(serverHost()::networkMemberSupportsReSync).count() : 0;
+        if (reSyncCandidates > 0) {
+            PopupWidget[] popup = new PopupWidget[1];
             PopupWidget.Builder builder = new PopupWidget.Builder("Install ReSync").width(400);
             builder.addRow(new PopupWidget.PopupRow.Builder("Enable Live Server Features").id("resync")
-                    .description("Install The Latest ReSync On " + candidates.size() + " Servers For Player Controls, Shared Features, Events, And Live Status.").build());
+                    .description("Install The Latest ReSync On " + reSyncCandidates + (reSyncCandidates == 1 ? " Server" : " Servers")
+                            + " For Player Controls, Shared Features, Events, And Live Status.").build());
             builder.addTitleAction("Continue Without ReSync", () -> {
                 popup[0].hide();
                 runNetworkGroupAttach(network, candidates, false);
@@ -3338,7 +3358,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
         joinedMembers.stream().map(ServerManagerScreen::serverId).forEach(pendingNetworkMembershipInstances::add);
         Notification notification = new Notification.Builder().message(installReSync ? "Installing ReSync" : "Adding Group").description(joinedMembers.size() + " Servers").type(Notification.Type.INFO).loading(true).autoSlideOut(false).build();
         Async<Void> operations = NetworkGroupAttachmentTransaction.execute(joinedMembers,
-                instance -> serverHost().networkServerAction(network.id(), serverId(instance), "attach", installReSync)
+                instance -> serverHost().networkServerAction(network.id(), serverId(instance), "attach", installReSync && serverHost().networkMemberSupportsReSync(instance))
                         .thenApply(ignored -> true),
                 instance -> serverHost().networkServerAction(network.id(), serverId(instance), "detach", false));
         long generation = callbackGeneration;

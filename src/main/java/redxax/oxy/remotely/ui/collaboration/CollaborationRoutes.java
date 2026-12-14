@@ -13,7 +13,7 @@ import redxax.oxy.remotely.data.flow.ReSyncFlowClient;
 import redxax.oxy.remotely.flow.ui.FlowEditorScreen;
 import redxax.oxy.remotely.ui.server.ServerConfigurationScreen;
 import redxax.oxy.remotely.data.player.model.UnifiedPlayer;
-import redxax.oxy.remotely.ui.server.PlayerManagementScreen;
+import redxax.oxy.remotely.ui.server.WorldHistoryNavigation;
 import redxax.oxy.remotely.ui.server.ServerDetailsScreen;
 import redxax.oxy.remotely.ui.server.ServerRewindScreen;
 import redxax.oxy.remotely.ui.widgets.management.PlayerManagerController;
@@ -93,6 +93,7 @@ public final class CollaborationRoutes {
             if (guest != null && (id.equals("resources") || id.equals("resource")) && !guest.capabilities().action("content.inventory").available()) return unavailable();
             if ("settings".equals(id) && host().configurationAccess(target) == ServerSettingsFeature.Access.NONE) return unavailable();
             if (guest != null && "player".equals(id) && !guest.capabilities().action("players.list").available()) return unavailable();
+            if (id.equals("player") || id.equals("map")) return factory.open(parent, target, state, admitted);
             for (Screen screen : open) {
                 ScreenRoute route = screen.screenRoute();
                 if (route != null && (route.target() == target || (id.equals("resources") || id.equals("resource")) && sameTarget(route.target(), target))
@@ -250,12 +251,7 @@ public final class CollaborationRoutes {
         PlayerManagerController controller = PlayerManagerController.getOrCreate(target);
         if (!current.getAsBoolean()) return unavailable();
         UnifiedPlayer player = controller.getOnlinePlayers().stream().filter(value -> id.equals(value.getUuid())).findFirst().orElseGet(() -> new UnifiedPlayer(id, ""));
-        controller.requestPlayerDossier(id);
-        PlayerManagementScreen screen = new PlayerManagementScreen(player, controller, parent);
-        screen.screenRoute(new ScreenRoute(target, "player", id.toString()));
-        if (!screen.navigateRoute(state)) return unavailable();
-        client.getHost().setScreen(screen);
-        return Async.completed(null);
+        return WorldHistoryNavigation.openPlayer(parent, controller, player, state) ? Async.completed(null) : unavailable();
     }
 
     private Async<Void> reSync(Object target) {
@@ -265,10 +261,16 @@ public final class CollaborationRoutes {
 
     private Async<Void> map(Screen parent, Object target, String state, BooleanSupplier current) {
         if (state.isBlank() || state.length() > 192 || state.indexOf('/') >= 0 || state.indexOf('\\') >= 0 || state.equals("..")) return unavailable();
-        return reSync(target).thenCompose(ignored -> {
+        CollaborationGuestTarget guest = composition.guest(target);
+        if (guest != null && guest.worldMapAvailable()) {
+            return CollaborationComposition.openWorldMap(parent, client, guest, state, current).thenApply(ignored -> null);
+        }
+        Async<Void> ready = guest == null ? Async.completed(null)
+                : CollaborationReSyncTransport.ensure(guest, client.getFlowManager(), client.getComposition().scheduler());
+        return ready.thenCompose(ignored -> {
             if (!current.getAsBoolean()) return unavailable();
             String server = PlayerManagerController.getOrCreate(target).getReSyncServerId();
-            client.getHost().setScreen(PlayerManagementScreen.worldMap(parent, target, state, client.getFlowManager(), server));
+            WorldHistoryNavigation.openMap(parent, target, state, client.getFlowManager(), server);
             return Async.completed(null);
         });
     }

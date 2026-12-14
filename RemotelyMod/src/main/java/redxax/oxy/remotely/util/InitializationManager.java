@@ -179,6 +179,7 @@ public final class InitializationManager {
             RemotelySession session = startup.session();
             return session == null ? services : session.drainedClose(services);
         }).thenCompose(ignored -> background(() -> {
+            if (startup.host() != null) startup.host().closeAudio();
             RemotelyInit.closeCommon();
             State state = startup.state() == State.FAILED ? State.FAILED : State.CLOSED;
             startup = new Startup(state, null, null);

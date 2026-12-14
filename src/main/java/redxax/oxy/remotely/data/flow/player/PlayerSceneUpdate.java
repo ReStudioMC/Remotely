@@ -23,7 +23,19 @@ import static restudio.resync.protocol.PlayerSceneView.SCALE;
 
 public record PlayerSceneUpdate(String viewId, String world, long tick, long cloudTime, float skyTime, int moonPhase, boolean advancing, double x, double y, double z,
                                 float clearance, float eyeHeight, int eyeFluid, boolean enclosed, Target target, List<Block> blocks, List<Actor> actors,
-                                List<Damage> damage, List<Particle> particles) {
+                                List<Damage> damage, List<Particle> particles, List<Sound> sounds) {
+    public record Layers(boolean mapView, boolean entities, boolean particles, boolean sounds, int entityTicks) {
+        public Layers(boolean mapView, boolean entities, boolean particles, boolean sounds) {
+            this(mapView, entities, particles, sounds, 2);
+        }
+
+        public Layers { entityTicks = Math.clamp(entityTicks, 1, 1200); }
+
+        public static final Layers PREVIEW = new Layers(false, true, true, false);
+        public static final Layers AUDIBLE = new Layers(false, true, true, true);
+    }
+
+    public record Sound(String event, double x, double y, double z, float volume, float pitch) {}
     public boolean firstPerson() { return eyeHeight > 0; }
 
     public record Target(double x, double y, double z, float width, float height, float depth) {}
@@ -37,6 +49,10 @@ public record PlayerSceneUpdate(String viewId, String world, long tick, long clo
         }
     }
     public record Actor(UUID id, String type, String name, double x, double y, double z, float yaw, float headYaw, float pitch, boolean baby, Map<String, Object> tag) {}
+
+    public static Map<String, Object> objectTraits(UUID id, JsonArray encoded) {
+        return Stream.traits(id, null, encoded);
+    }
 
     public static final class Stream {
         private record Cell(int x, int y, int z) {}
@@ -161,7 +177,7 @@ public record PlayerSceneUpdate(String viewId, String world, long tick, long clo
             List<Damage> damage = damage(json);
             List<Actor> actors = reset || json.has("a") || json.has("r") ? actors(json) : null;
             PlayerSceneUpdate update = new PlayerSceneUpdate(viewId, world, tick, tick + gameOffset, skyTime, moonPhase, advancing, units(x), units(y), units(z),
-                    clearance, eyeHeight, eyeFluid, enclosed, target, blocks, actors, damage, particles(json));
+                    clearance, eyeHeight, eyeFluid, enclosed, target, blocks, actors, damage, particles(json), sounds(json));
             return new PlayerVisualEvent(playerId, 0, 0, "scene", false, false, false, 0, null, "", "", null, null,
                     tick, received, epoch, "", generation, update, false, false, true);
         }
@@ -176,6 +192,23 @@ public record PlayerSceneUpdate(String viewId, String world, long tick, long clo
                 Actor actor = slots[index];
                 if (actor != null) result.add(new Damage(actor.id(), (lethal & 1 << index) != 0));
                 changed &= changed - 1;
+            }
+            return List.copyOf(result);
+        }
+
+        private List<Sound> sounds(JsonObject json) {
+            if (!json.has("sounds")) return List.of();
+            JsonArray rows = json.getAsJsonArray("sounds");
+            if (rows.size() > 32) throw new IllegalArgumentException("Too Many Scene Sounds");
+            List<Sound> result = new ArrayList<>(rows.size());
+            for (JsonElement entry : rows) {
+                JsonArray row = entry.getAsJsonArray();
+                if (row.size() != 6) throw new IllegalArgumentException("Invalid Scene Sound");
+                String event = row.get(0).getAsString();
+                float volume = row.get(4).getAsFloat(), pitch = row.get(5).getAsFloat();
+                if (event.isBlank() || event.length() > 256 || !(volume >= 0 && volume <= 16) || !(pitch >= .5f && pitch <= 2))
+                    throw new IllegalArgumentException("Invalid Scene Sound");
+                result.add(new Sound(event, units(x + offset(row, 1)), units(y + offset(row, 2)), units(z + offset(row, 3)), volume, pitch));
             }
             return List.copyOf(result);
         }
@@ -244,7 +277,7 @@ public record PlayerSceneUpdate(String viewId, String world, long tick, long clo
                 if (type.isBlank() || type.length() > 256 || name.length() > 64) throw new IllegalArgumentException("Invalid Scene Actor");
                 int rotation = row.get(4).getAsInt();
                 Map<String, Object> tag = spawn ? Map.of() : old.tag();
-                if (row.size() == 6 || row.size() == 10) tag = traits(id, row.get(row.size() - 1).getAsJsonArray());
+                if (row.size() == 6 || row.size() == 10) tag = traits(id, type, row.get(row.size() - 1).getAsJsonArray());
                 slots[index] = new Actor(id, type, name, units(x + row.get(1).getAsInt()), units(y + row.get(2).getAsInt()),
                         units(z + row.get(3).getAsInt()), (rotation & 255) * (360f / 256), (byte) (rotation >>> 8) * (360f / 256),
                         (byte) (rotation >>> 16) * (360f / 256), spawn ? row.get(8).getAsBoolean() : old.baby(), tag);
@@ -254,7 +287,7 @@ public record PlayerSceneUpdate(String viewId, String world, long tick, long clo
             return List.copyOf(actors);
         }
 
-        private static Map<String, Object> traits(UUID id, JsonArray row) {
+        private static Map<String, Object> traits(UUID id, String type, JsonArray row) {
             if (row.size() > 32) throw new IllegalArgumentException("Too Many Scene Traits");
             Map<String, Object> tag = new LinkedHashMap<>();
             for (int i = 0; i < row.size(); i++) {
@@ -289,8 +322,9 @@ public record PlayerSceneUpdate(String viewId, String world, long tick, long clo
                 tag.put(trait.tag(), value);
             }
             Object visual = tag.remove("visual");
-            if (tag.containsKey("age")) {
+            if (tag.get("age") instanceof Number age) {
                 tag.put("seed", id.hashCode());
+                if ("minecraft:tnt".equals(type)) tag.put("fuse", PlayerSceneView.DEFAULT_TNT_FUSE - age.intValue());
                 if (tag.get("item") instanceof String material) {
                     int count = tag.remove("count") instanceof Number number ? Math.clamp(number.intValue(), 1, 999) : 1;
                     if (visual instanceof JsonObject data) {

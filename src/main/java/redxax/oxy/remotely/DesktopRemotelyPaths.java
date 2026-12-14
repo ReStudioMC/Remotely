@@ -24,6 +24,7 @@ public final class DesktopRemotelyPaths {
     private static final String LEGACY_MIGRATION_MARKER = ".storage-migration-v2-complete";
     private static final Set<String> EXCLUDED_MIGRATION_ROOTS = Set.of(".meta", "instances", "quick-servers", "java-runtimes");
     private static CompletableFuture<Void> migration;
+    private static CompletableFuture<Void> controllerPrivacy;
 
     private DesktopRemotelyPaths() {
     }
@@ -55,18 +56,52 @@ public final class DesktopRemotelyPaths {
     public static Path initializeApplicationDir() {
         Path appDir = appDir();
         ControllerLocalInstall.prepareApplication(appDir, Product.REMOTELY);
+        organizeApplicationDir(appDir);
+        initializeInstanceStorage();
+        return appDir;
+    }
+
+    static Path prepareDesktopApplicationDir() {
+        Path appDir = appDir();
+        prepareControllerApplicationAsync(appDir);
+        organizeApplicationDir(appDir);
+        CompletableFuture.runAsync(DesktopRemotelyPaths::initializeInstanceStorage, Thread::startVirtualThread);
+        return appDir;
+    }
+
+    static synchronized CompletableFuture<Void> prepareControllerApplicationAsync(Path appDir) {
+        if (controllerPrivacy == null || controllerPrivacy.isCompletedExceptionally()) {
+            controllerPrivacy = CompletableFuture.runAsync(
+                    () -> ControllerLocalInstall.prepareApplication(appDir, Product.REMOTELY),
+                    Thread::startVirtualThread);
+        }
+        return controllerPrivacy.copy();
+    }
+
+    static void awaitControllerApplicationPrepared() {
+        CompletableFuture<Void> pending;
+        synchronized (DesktopRemotelyPaths.class) {
+            pending = controllerPrivacy;
+        }
+        if (pending != null) pending.join();
+        else ControllerLocalInstall.prepareApplication(appDir(), Product.REMOTELY);
+    }
+
+    private static void organizeApplicationDir(Path appDir) {
         try {
             Files.createDirectories(appDir);
             ApplicationStorageMigrator.organize(appDir);
         } catch (IOException exception) {
             ReLog.logger(LogTypes.FILESYSTEM).source(LogSource.application("Remotely")).component(DesktopRemotelyPaths.class).error("Could not organize Remotely application storage", exception);
         }
+    }
+
+    private static void initializeInstanceStorage() {
         try {
             InstanceStorageLayout.initialize(UserDataPaths.instanceStorageDir(RemotelyPaths.applicationId()), RemotelyPaths.applicationId());
         } catch (IOException exception) {
             ReLog.logger(LogTypes.FILESYSTEM).source(LogSource.application("Remotely")).component(DesktopRemotelyPaths.class).error("Could not create Remotely storage", exception);
         }
-        return appDir;
     }
 
     public static synchronized Async<Void> migrateLegacyAppDataAsync() {

@@ -25,6 +25,9 @@ import restudio.rebase.agent.AgentControllerProtocol.Attachment;
 import restudio.rebase.agent.AgentControllerProtocol.Command;
 import restudio.rebase.agent.AgentControllerProtocol.Environment;
 import restudio.rebase.agent.AgentControllerProtocol.Facts;
+import restudio.rebase.agent.AgentControllerProtocol.HistoryRead;
+import restudio.rebase.agent.AgentControllerProtocol.ImageRead;
+import restudio.rebase.agent.AgentControllerProtocol.ImagePart;
 import restudio.rebase.agent.AgentControllerProtocol.Owner;
 import restudio.rebase.agent.AgentControllerProtocol.Poll;
 import restudio.rebase.agent.ControllerAgentClient;
@@ -33,6 +36,7 @@ import restudio.rebase.agent.controller.ControllerAgentTransport;
 import restudio.rebase.agent.InProcessAgentClient;
 import restudio.rebase.agent.AgentProfile;
 import restudio.rebase.agent.AgentCommandFailure;
+import restudio.rebase.agent.AgentThread;
 import restudio.rebase.agent.AgentThreadStore;
 import restudio.rebase.agent.catalog.AgentDirectory;
 import restudio.rebase.agent.catalog.AgentDirectory.HostAvailability;
@@ -325,7 +329,7 @@ public final class DesktopAgentRuntime {
                 ReLog.logger(LogTypes.APPLICATION).component(DesktopAgentRuntime.class).warn("Agent Profile Load Failed", failure);
             }
         });
-        directory.refresh(DesktopAgentDiscovery.ID);
+        directory.discover(DesktopAgentDiscovery.ID);
     }
 
     static Async<AgentDirectory.Snapshot> recoverProfiles(AgentDirectory directory, Async<Void> attached) {
@@ -354,6 +358,7 @@ public final class DesktopAgentRuntime {
             private final AtomicBoolean failed = new AtomicBoolean();
 
             @Override public Async<Attachment> attach(Attach request) {
+                if (request.renewal() != null) return transport.attach(request);
                 return transport.attach(request).whenComplete((value, failure) -> {
                     if (failure != null) {
                         if (failed.compareAndSet(false, true)) {
@@ -365,15 +370,19 @@ public final class DesktopAgentRuntime {
                     connection.thenAccept(remote -> {
                         Async<Void> attached = remote.historyReady();
                         recoverProfiles(ports.directory(), attached);
-                        if (environment.containsKey("PATH")) {
-                            attached.thenCompose(ignored -> projection.client().local(profile.scope(), projection.clientId()))
-                                    .thenCompose(local -> remote.publishEnvironment(new Environment(account, profileId, local.profile().revision(), environment)));
+                        if (environment.containsKey("PATH") && !value.environmentCommitted()) {
+                            attached.thenCompose(ignored -> value.profileRevision() == null
+                                            ? projection.client().local(profile.scope(), projection.clientId()).thenApply(local -> local.profile().revision())
+                                            : Async.completed(value.profileRevision()))
+                                    .thenCompose(revision -> remote.publishEnvironment(new Environment(account, profileId, revision, environment)));
                         }
                     });
                 });
             }
 
             @Override public Async<Facts> facts(Poll request) { return transport.facts(request); }
+            @Override public Async<ImagePart> image(ImageRead request) { return transport.image(request); }
+            @Override public Async<AgentThread.HistoryPage> history(HistoryRead request) { return transport.history(request); }
 
             @Override public <T> Async<T> command(String id, Command request, Class<T> response) { return transport.command(id, request, response); }
         };
@@ -406,7 +415,7 @@ public final class DesktopAgentRuntime {
         AgentDirectory.Snapshot captured = directory.snapshot();
         if (captured.sources().containsKey(DesktopAgentDiscovery.ID) && !captured.refreshing().contains(DesktopAgentDiscovery.ID)) return Async.completed(null);
         Async<Void> admitted = Async.pending();
-        directory.refresh(DesktopAgentDiscovery.ID).whenComplete((ready, failure) -> {
+        directory.discover(DesktopAgentDiscovery.ID).whenComplete((ready, failure) -> {
             if (failure != null) admitted.fail(new AgentCommandFailure(AgentCommandFailure.Reason.DISCOVERY, failure));
             else admitted.complete(null);
         });

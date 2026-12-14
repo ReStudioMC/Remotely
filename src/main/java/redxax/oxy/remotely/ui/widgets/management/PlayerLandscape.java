@@ -1,18 +1,14 @@
 package redxax.oxy.remotely.ui.widgets.management;
 
-import redxax.restudio.Remodel.minecraft.MinecraftFluid;
 import redxax.restudio.Remodel.minecraft.MinecraftRenderPlatform;
 import redxax.restudio.Remodel.minecraft.MinecraftScene;
-import redxax.restudio.Remodel.minecraft.MinecraftScene.Biome;
 import redxax.restudio.Remodel.minecraft.MinecraftScene.Camera;
-import redxax.restudio.Remodel.minecraft.MinecraftScene.Node;
 import redxax.restudio.Remodel.minecraft.MinecraftScene.Tile;
 import restudio.rebase.ui.worldmap.WorldMapRenderer;
 import restudio.rebase.ui.worldmap.WorldMapSession;
+import restudio.rebase.ui.worldmap.WorldMapTerrainMesh;
 import restudio.rebase.worldmap.WorldMapModels.ChunkCoord;
 import restudio.rebase.worldmap.WorldSurfaceChunk;
-import restudio.rebase.worldmap.WorldSurfaceChunk.Column;
-import restudio.rebase.worldmap.WorldSurfaceChunk.Layer;
 import restudio.rescreen.platform.Async;
 import restudio.resync.protocol.PlayerSceneView;
 
@@ -182,11 +178,12 @@ final class PlayerLandscape {
                         patch.revision = revision;
                         patch.tintRevision = tintRevision;
                     } else {
-                        Builder builder = new Builder(source, colors.snapshot(), patch == null ? null : patch.base, biome, ox, oy, oz);
-                        Job job = new Job(builder, colors, Async.supplyAsync(builder::build));
+                        var snapshot = colors.snapshot();
+                        var mesh = new WorldMapTerrainMesh(source, snapshot, patch == null ? null : patch.base, biome, ox, oy, oz);
+                        var job = new Job(source, mesh, colors, snapshot, Async.supplyAsync(mesh::build));
                         built++;
                         if (job.result.isDone()) {
-                            colors.accept(builder.colors);
+                            colors.accept(snapshot);
                             patch = publish(pos, job);
                         } else {
                             building.put(pos, job);
@@ -259,7 +256,7 @@ final class PlayerLandscape {
         return true;
     }
 
-    private record Job(Builder builder, PlayerBiomeBlend.Tile colors, Async<Tile> result) {}
+    private record Job(WorldSurfaceChunk source, WorldMapTerrainMesh mesh, PlayerBiomeBlend.Tile colors, PlayerBiomeBlend.Tile snapshot, Async<Tile> result) {}
 
     private void finish() {
         if (building.isEmpty()) return;
@@ -268,23 +265,23 @@ final class PlayerLandscape {
             var entry = jobs.next();
             Job job = entry.getValue();
             ChunkCoord pos = entry.getKey();
-            if (job.builder.source != blend.source(pos)) {
+            if (job.source != blend.source(pos)) {
                 job.result.cancel();
                 jobs.remove();
                 continue;
             }
             if (!job.result.isDone()) continue;
             jobs.remove();
-            Builder builder = job.builder;
-            if (builder.fallback != null && !builder.fallback.equals(biome)) continue;
-            if (!job.colors.accept(builder.colors) || job.colors != blend.chunk(pos.chunkX(), pos.chunkZ())) continue;
+            String fallback = job.mesh.fallback();
+            if (fallback != null && !fallback.equals(biome)) continue;
+            if (!job.colors.accept(job.snapshot) || job.colors != blend.chunk(pos.chunkX(), pos.chunkZ())) continue;
             publish(pos, job);
         }
     }
 
     private Patch publish(ChunkCoord pos, Job job) {
         if (job.result.failure() != null) throw new IllegalStateException("Could not prepare player terrain", job.result.failure());
-        Patch patch = new Patch(job.builder, job.colors, job.result.value());
+        Patch patch = new Patch(job.source, job.mesh.fallback(), job.colors, job.result.value());
         patches.put(pos, patch);
         return patch;
     }
@@ -297,196 +294,12 @@ final class PlayerLandscape {
         long revision = PlayerLandscape.this.revision;
         long tintRevision = PlayerLandscape.this.tintRevision;
 
-        Patch(Builder builder, PlayerBiomeBlend.Tile colors, Tile tile) {
-            source = builder.source;
+        Patch(WorldSurfaceChunk source, String fallback, PlayerBiomeBlend.Tile colors, Tile tile) {
+            this.source = source;
+            this.fallback = fallback;
             this.colors = colors;
             base = tile;
-            fallback = builder.fallback;
         }
     }
 
-    private static final class Builder {
-        List<Node> buffer;
-        final WorldSurfaceChunk source;
-        final PlayerBiomeBlend.Tile colors;
-        final Tile previous;
-        final int x, z, ox, oy, oz;
-        final String biome;
-        int bottom = Integer.MAX_VALUE, top = Integer.MIN_VALUE, cursor;
-        int i, dx, dz;
-        Biome tint;
-        String fallback;
-        boolean hasFluid;
-
-        Builder(WorldSurfaceChunk source, PlayerBiomeBlend.Tile colors, Tile previous, String biome, int ox, int oy, int oz) {
-            this.ox = ox;
-            this.oy = oy;
-            this.oz = oz;
-            this.biome = biome;
-            this.source = source;
-            this.colors = colors;
-            this.previous = previous;
-            x = source.chunkX() << 4;
-            z = source.chunkZ() << 4;
-        }
-
-        Tile build() {
-            buffer = new ArrayList<>(512);
-            for (i = 0; i < 256; i++) {
-                Column column = source.column(i);
-                if (column.sceneBlock() == null) continue;
-                if (empty(column.sceneBlock()) && column.layers().isEmpty() && column.floorHeight() >= column.height()) continue;
-                if (column.biomeId() == null) fallback = biome;
-                tint = colors.at(i, column.biomeId() == null ? biome : column.biomeId());
-                dx = i & 15;
-                dz = i >> 4;
-                if (column.layers().isEmpty()) surface(column);
-                else {
-                    add(column, column.floorId(), column.floorHeight(), column.sceneLight(), true);
-                    for (Layer layer : column.layers()) {
-                        String state = layer.blockId();
-                        if (layer.top() - layer.bottom() >= 3 && MinecraftFluid.id(state) != null && sealed(layer)) {
-                            add(column, state, layer.bottom(), layer.light(), false);
-                            add(column, state, layer.top(), layer.light(), false);
-                            continue;
-                        }
-                        boolean pair = tall(state) && !state.contains("half=");
-                        for (int y = layer.bottom(); y <= layer.top(); y++) {
-                            add(column, pair ? half(state, y == layer.top()) : state, y, layer.light(), false);
-                        }
-                    }
-                }
-            }
-            Tile tile = previous != null && buffer.equals(previous.samples()) ? previous
-                    : new Tile(x - ox, z - oz, bottom, top, buffer, hasFluid);
-            buffer = null;
-            return tile;
-        }
-
-        private boolean sealed(Layer layer) {
-            int low = layer.bottom() + 1, high = layer.top() - 1;
-            String fluid = MinecraftFluid.id(layer.blockId());
-            return !exposed(colors.column(dx, dz - 1), low, high, fluid) && !exposed(colors.column(dx, dz + 1), low, high, fluid)
-                    && !exposed(colors.column(dx - 1, dz), low, high, fluid) && !exposed(colors.column(dx + 1, dz), low, high, fluid);
-        }
-
-        private void surface(Column column) {
-            String state = column.sceneBlock();
-            int y = column.height(), light = column.sceneLight();
-            boolean pair = tall(state) && !state.contains("half=lower");
-            boolean grass = grass(state);
-            boolean bed = column.floorHeight() < y && !empty(column.floorId());
-            if (bed) {
-                int depth = y - column.floorHeight();
-                int floorLight = light;
-                if (light >= 0 && MinecraftFluid.medium(state) != null)
-                    floorLight = Math.max(0, (light >> 4) - depth) << 4 | (light & 15);
-                add(column, column.floorId(), column.floorHeight(), floorLight, true);
-            } else if (grass) {
-                add(column, "minecraft:grass_block", y - (pair ? 2 : 1), light, true);
-            }
-            if (pair && (!bed || column.floorHeight() < y - 1)) add(column, half(state, false), y - 1, light, false);
-            add(column, pair ? half(state, true) : state, y, light, column.detailed() && !bed && !pair && !grass);
-        }
-
-        private void add(Column column, String state, int y, int light, boolean floor) {
-            if (empty(state)) return;
-            String fluid = MinecraftFluid.medium(state);
-            boolean supported = floor && column.detailed();
-            int faces = supported ? 62 : 63;
-            if (fluid != null) {
-                faces = 0;
-                if (!supported && exposed(column, y - 1, fluid)) faces |= 1;
-                if (exposed(column, y + 1, fluid)) faces |= 2;
-                if (exposed(colors.column(dx, dz - 1), y, fluid)) faces |= 4;
-                if (exposed(colors.column(dx, dz + 1), y, fluid)) faces |= 8;
-                if (exposed(colors.column(dx - 1, dz), y, fluid)) faces |= 16;
-                if (exposed(colors.column(dx + 1, dz), y, fluid)) faces |= 32;
-                if (faces == 0 && MinecraftFluid.id(state) != null) return;
-                hasFluid = true;
-            }
-            bottom = Math.min(bottom, y - oy);
-            top = Math.max(top, y + 1 - oy);
-            Node node = retained(state, y, faces, light);
-            if (node == null) node = MinecraftScene.terrainBlock(state, tint, faces, x + dx, y, z + dz, ox, oy, oz, light);
-            buffer.add(node);
-        }
-
-        private Node retained(String state, int y, int faces, int light) {
-            if (previous == null) return null;
-            List<Node> nodes = previous.samples();
-            while (cursor < nodes.size()) {
-                Node node = nodes.get(cursor);
-                int index = ((int) node.z() - previous.z()) * 16 + (int) node.x() - previous.x();
-                if (index > i || index == i && node.y() > y - oy) break;
-                cursor++;
-                if (index != i || node.y() != y - oy) continue;
-                MinecraftScene.Block block = (MinecraftScene.Block) node.content();
-                if (block.faces() == faces && block.light() == light && block.state().equals(state) && block.biome().equals(tint)) return node;
-                break;
-            }
-            return null;
-        }
-    }
-
-    private static boolean exposed(Column column, int y, String fluid) {
-        return exposed(column, y, y, fluid);
-    }
-
-    private static boolean exposed(Column column, int low, int high, String fluid) {
-        if (column == null) return true;
-        if (high > column.height() || column.sceneBlock() == null) return true;
-        if (high == column.height()) {
-            if (open(column.sceneBlock(), fluid)) return true;
-            if (low == high) return false;
-            high--;
-        }
-        if (high < column.floorHeight()) return false;
-        if (low <= column.floorHeight()) {
-            if (open(column.floorId(), fluid)) return true;
-            low = column.floorHeight() + 1;
-            if (low > high) return false;
-        }
-        if (column.layers().isEmpty()) return !fluid.equals(MinecraftFluid.medium(column.sceneBlock()));
-        for (Layer layer : column.layers()) {
-            if (layer.top() < low) continue;
-            if (layer.bottom() > low || open(layer.blockId(), fluid)) return true;
-            if (layer.top() >= high) return false;
-            low = layer.top() + 1;
-        }
-        return true;
-    }
-
-    private static boolean open(String state, String fluid) {
-        if (empty(state)) return true;
-        String other = MinecraftFluid.medium(state);
-        if (other != null) return !other.equals(fluid);
-        return grass(state) || state.endsWith("_leaves") || state.contains("_leaves[") || state.endsWith("glass")
-                || state.endsWith("_pane") || state.contains("_pane[") || state.contains("_slab[") || state.contains("_stairs[")
-                || state.contains("_trapdoor[") || state.contains("_fence[") || state.contains("_wall[") || state.contains("_door[")
-                || state.startsWith("minecraft:ice") || state.startsWith("minecraft:iron_bars") || state.startsWith("minecraft:vine[");
-    }
-
-    private static boolean empty(String state) {
-        return state == null || state.equals("minecraft:air") || state.equals("minecraft:void_air") || state.equals("minecraft:cave_air")
-                || state.equals("minecraft:structure_void") || state.equals("minecraft:barrier") || state.equals("minecraft:light")
-                || state.startsWith("minecraft:light[") || state.startsWith("minecraft:barrier[");
-    }
-
-    private static boolean grass(String state) {
-        return state.equals("minecraft:short_grass") || state.equals("minecraft:grass") || state.equals("minecraft:fern")
-                || state.startsWith("minecraft:tall_grass") || state.startsWith("minecraft:large_fern");
-    }
-
-    private static boolean tall(String state) {
-        return state.startsWith("minecraft:tall_grass") || state.startsWith("minecraft:large_fern") || state.startsWith("minecraft:sunflower")
-                || state.startsWith("minecraft:lilac") || state.startsWith("minecraft:peony") || state.startsWith("minecraft:rose_bush")
-                || state.startsWith("minecraft:pitcher_plant") || state.startsWith("minecraft:tall_seagrass");
-    }
-
-    private static String half(String state, boolean upper) {
-        if (state.contains("half=")) return upper ? state.replace("half=lower", "half=upper") : state.replace("half=upper", "half=lower");
-        String part = upper ? "half=upper]" : "half=lower]";
-        return state.endsWith("]") ? state.substring(0, state.length() - 1) + "," + part : state + "[" + part;
-    }
 }

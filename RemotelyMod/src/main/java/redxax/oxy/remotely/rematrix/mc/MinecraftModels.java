@@ -401,10 +401,12 @@ public final class MinecraftModels {
         Iterator<Map.Entry<MinecraftRenderScope, Owner>> iterator = owners.entrySet().iterator();
         while (iterator.hasNext()) {
             var entry = iterator.next();
+            Owner owner = entry.getValue();
             if (entry.getKey() != null && !entry.getKey().active()) {
-                Owner owner = entry.getValue();
                 iterator.remove();
                 failure = release(failure, owner::close);
+            } else {
+                failure = release(failure, () -> owner.renderer.entities().pruneTerrain());
             }
         }
         throwFailure(failure);
