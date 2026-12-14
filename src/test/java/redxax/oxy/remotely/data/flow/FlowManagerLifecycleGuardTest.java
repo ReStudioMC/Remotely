@@ -7,6 +7,7 @@ import redxax.oxy.remotely.data.flow.ReSyncFlowClient.CoreGraphResourceSubscript
 
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.nio.file.Path;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -39,6 +40,34 @@ class FlowManagerLifecycleGuardTest {
     void shutdownFromActiveUiEffectFailsBeforeLifecycleMutation() {
         assertThrows(IllegalStateException.class, () -> FlowManager.requireExternalShutdown(1));
         assertDoesNotThrow(() -> FlowManager.requireExternalShutdown(0));
+    }
+
+    @Test
+    void shutdownLeavesUnchangedCreationRecoveryDataInReadOnlyStorage() throws Exception {
+        ReSyncStorage storage = new ReSyncStorage() {
+            @Override
+            public String read(String key) {
+                return "{\"schemaVersion\":4,\"generation\":7,\"entries\":[]}";
+            }
+
+            @Override
+            public void write(String key, String value) {
+                throw new IllegalStateException("Read-only creation journal");
+            }
+
+            @Override
+            public void remove(String key) {
+                throw new IllegalStateException("Read-only creation journal");
+            }
+        };
+        FlowManager unloaded = new FlowManager(null, null, null, storage);
+        assertDoesNotThrow(unloaded::shutdown);
+
+        FlowManager loaded = new FlowManager(null, null, null, storage);
+        Method load = FlowManager.class.getDeclaredMethod("loadCreationJournalFromDisk");
+        load.setAccessible(true);
+        load.invoke(loaded);
+        assertDoesNotThrow(loaded::shutdown);
     }
 
     @Test

@@ -841,7 +841,8 @@ public class FlowManager {
     private final Object creationTransactionLock = new Object();
     private final BrowserSafeState.LongValue creationSequence = new BrowserSafeState.LongValue();
     private final ReSyncStorage creationJournalStorage;
-    private volatile boolean creationJournalEvidenceRetained;
+    private List<CreationJournalEntry> persistedCreationJournalEntries = List.of();
+    private boolean creationJournalNeedsCompaction;
     private volatile boolean creationJournalLoaded;
     private final BrowserSafeState.IntegerValue creationJournalLoadAttempts = new BrowserSafeState.IntegerValue();
     private final BrowserSafeState.LongValue creationJournalRetryNotBeforeMillis = new BrowserSafeState.LongValue();
@@ -1632,11 +1633,12 @@ public class FlowManager {
             DesignerSaveNotifications.detachResumable(metadataTicket);
             DesignerSaveNotifications.detachResumable(commandGraphTicket);
         }
-        boolean persisted = persistCreationJournalNow();
-        if (persisted) {
+        try {
+            persistCreationJournalNow(false);
             return null;
+        } catch (RuntimeException failure) {
+            return new IllegalStateException("The resource creation journal could not be durably persisted during shutdown.", failure);
         }
-        return new IllegalStateException("The resource creation journal could not be durably persisted during shutdown.");
     }
 
     @FunctionalInterface
@@ -4413,7 +4415,10 @@ public class FlowManager {
         CreationJournalCandidate canonical = readCreationJournalCandidate(serialized);
         CreationJournalCandidate evidence = null;
         if (canonical == null && evidence == null && !canonicalExists && !evidenceExists) {
-            creationJournalLoaded = true;
+            synchronized (creationTransactionLock) {
+                if (closed) return;
+                creationJournalLoaded = true;
+            }
             refreshCorePreparations(null, false);
             creationJournalLoadAttempts.set(0);
             creationJournalRetryNotBeforeMillis.set(0L);
@@ -4462,7 +4467,9 @@ public class FlowManager {
                     throw new IllegalStateException("Resource creation journal contains duplicate identity");
                 }
             }
+            List<CreationJournalEntry> restoredEntries = restored.values().stream().map(this::journalEntry).toList();
             synchronized (creationTransactionLock) {
+                if (closed) return;
                 if (!creationTransactions.isEmpty()) {
                     throw new IllegalStateException("Resource creation journal was loaded twice");
                 }
@@ -4470,10 +4477,12 @@ public class FlowManager {
                     creationTransactions.put(key, transaction);
                     creationSequence.accumulateAndGet(transaction.sequence, Math::max);
                 });
+                creationJournalGeneration.accumulateAndGet(journal.generation(), Math::max);
+                persistedCreationJournalEntries = restoredEntries;
+                creationJournalNeedsCompaction = terminalRows || evidenceExists;
+                creationJournalLoaded = true;
             }
-            creationJournalLoaded = true;
             refreshCorePreparations(null, false);
-            creationJournalGeneration.accumulateAndGet(Math.max(0L, journal.generation()), Math::max);
             creationJournalLoadAttempts.set(0);
             creationJournalRetryNotBeforeMillis.set(0L);
             if (terminalRows) {
@@ -4490,7 +4499,6 @@ public class FlowManager {
                 "entryCount", entries.size(), "restoredCount", restored.size(), "terminalRows", terminalRows,
                 "evidencePresent", evidenceExists, "outcome", "loaded");
         } catch (RuntimeException exception) {
-            creationJournalLoaded = false;
             refreshCorePreparations(null, true);
             ReSyncFlowClient.traceLifecycle(null, "create_journal_load_failed", "serverId", "unresolved",
                 "resourceKey", "creation-journal", "operation", "journal", "requestId", null,
@@ -5145,7 +5153,8 @@ public class FlowManager {
             long startedAt = ReSyncFlowClient.TEMP_LIFECYCLE_DEBUG ? System.nanoTime() : 0L;
             boolean saved;
             try {
-                saved = persistCreationJournalNow();
+                persistCreationJournalNow(false);
+                saved = true;
             } catch (RuntimeException | Error exception) {
                 saved = false;
             }
@@ -5205,21 +5214,23 @@ public class FlowManager {
         }
     }
 
-    private boolean persistCreationJournalNow() {
+    private void persistCreationJournalNow(boolean compact) {
         synchronized (creationJournalPersistenceLock) {
-            List<CreationJournalEntry> entries;
             List<CreationTransaction> transactionSnapshot;
             synchronized (creationTransactionLock) {
+                if (!creationJournalLoaded) return;
                 if (creationTransactions.size() > MAX_PENDING_CREATION_TRANSACTIONS) {
-                    return false;
+                    throw new IllegalStateException("The resource creation journal exceeds its storage limits.");
                 }
                 transactionSnapshot = creationTransactions.values().stream()
                     .filter(transaction -> !transaction.requestJournal)
                     .sorted((left, right) -> Long.compare(left.sequence, right.sequence)).toList();
             }
-            entries = transactionSnapshot.stream().map(this::journalEntry).toList();
+            List<CreationJournalEntry> entries = transactionSnapshot.stream().map(this::journalEntry).toList();
+            boolean changed = !entries.equals(persistedCreationJournalEntries);
+            if (!changed && !(compact && creationJournalNeedsCompaction)) return;
             if (!creationJournalEntriesWithinLimits(entries)) {
-                return false;
+                throw new IllegalStateException("The resource creation journal exceeds its storage limits.");
             }
             try {
                 long generation = creationJournalGeneration.updateAndGet(value ->
@@ -5227,17 +5238,18 @@ public class FlowManager {
                 byte[] bytes = serializeCreationJournalWithinLimit(
                     new CreationJournal(CREATION_JOURNAL_SCHEMA_VERSION, generation, entries));
                 if (bytes == null) {
-                    return false;
+                    throw new IllegalStateException("The resource creation journal could not be serialized within its storage limits.");
                 }
                 creationJournalStorage.write("journal", new String(bytes, StandardCharsets.UTF_8));
-                creationJournalEvidenceRetained = false;
-                return true;
+                persistedCreationJournalEntries = entries;
+                creationJournalNeedsCompaction = false;
             } catch (RuntimeException exception) {
+                if (changed) persistedCreationJournalEntries = null;
                 ReSyncFlowClient.traceLifecycle(null, "create_journal_persist_failed", "serverId", "unresolved",
                     "resourceKey", "creation-journal", "operation", "journal", "requestId", null,
                     "mutationId", null, "generation", creationJournalGeneration.get(), "authorityEpoch", 0L,
                     "revision", 0L, "reason", TaskIdentities.failureName(exception));
-                return false;
+                throw exception;
             }
         }
     }
@@ -7703,7 +7715,8 @@ public class FlowManager {
         Runnable cleanup = () -> {
             boolean saved;
             try {
-                saved = persistCreationJournalNow();
+                persistCreationJournalNow(true);
+                saved = true;
             } catch (RuntimeException | Error exception) {
                 saved = false;
             }

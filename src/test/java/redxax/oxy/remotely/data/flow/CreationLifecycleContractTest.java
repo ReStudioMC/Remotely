@@ -154,8 +154,8 @@ final class CreationLifecycleContractTest {
 
         assertTrue(restore.contains("!locator.equals(locatorOf(resource))"));
         assertFalse(restore.contains("!entry.locator().equals(locatorOf(resource))"));
-        assertTrue(shutdown.contains("boolean persisted = persistCreationJournalNow();"));
-        assertFalse(shutdown.contains("execute(this::persistCreationJournalNow)"));
+        assertTrue(shutdown.contains("persistCreationJournalNow(false);"));
+        assertFalse(shutdown.contains("creationJournalScheduler.execute("));
     }
 
     @Test
