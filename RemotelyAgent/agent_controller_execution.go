@@ -15,8 +15,8 @@ import (
 	"unicode"
 )
 
-const executionFrameLimit = 256 << 10
-const executionReplayLimit = 32 << 10
+const executionFrameLimit = 512 << 10
+const executionReplayLimit = 256 << 10
 const executionSpoolLimit = 256 << 10
 const executionProcessLimit = 32
 const executionIdle = 30 * time.Second
@@ -91,6 +91,8 @@ type executionReply struct {
 	Cursor           uint64            `json:"cursor,omitempty"`
 	Gap              bool              `json:"gap,omitempty"`
 	Data             []byte            `json:"data,omitempty"`
+	MaxReplayBytes   int               `json:"maxReplayBytes,omitempty"`
+	KeepAlive        bool              `json:"keepAlive,omitempty"`
 	Revision         uint64            `json:"revision"`
 }
 
@@ -176,8 +178,9 @@ func newExecutionHost(prove func(int) (*executionOwner, error), start func(execu
 
 func (host *executionHost) handle(pid int, request executionRequest) (reply executionReply) {
 	if request.Action == "grant" {
-		grant, floors, err := host.admit(pid)
-		reply := executionReply{Host: host.id, Grant: grant, Bootstrap: host.bootstrap, GenerationFloors: floors, Revision: host.revision.Load()}
+		grant, floors, processes, err := host.admit(pid)
+		reply := executionReply{Host: host.id, Grant: grant, Bootstrap: host.bootstrap, Processes: processes, GenerationFloors: floors,
+			MaxReplayBytes: executionReplayLimit, KeepAlive: true, Revision: host.revision.Load()}
 		if err != nil {
 			return reply.failed(err)
 		}
@@ -396,6 +399,9 @@ func (host *executionHost) requireGrant(pid int, request executionRequest) error
 		return errors.New("Execution Grant Owner Is Not Live")
 	}
 	if host.owner.scoped != nil {
+		if request.Action == "status" || request.Action == "read" || request.Action == "list" {
+			return host.owner.scoped.currentRead(pid)
+		}
 		return host.owner.scoped.current(pid)
 	}
 	return nil
@@ -544,14 +550,27 @@ func (host *executionHost) recordRejection(request executionRequest, reason stri
 	host.rejectedOrder = append(host.rejectedOrder, request.OperationID)
 }
 
-func (host *executionHost) admit(pid int) (string, map[string]uint64, error) {
+func (host *executionHost) snapshotProcesses() []executionStatus {
+	if len(host.process) == 0 {
+		return nil
+	}
+	statuses := make([]executionStatus, 0, len(host.process))
+	for _, process := range host.process {
+		process.mu.Lock()
+		statuses = append(statuses, process.status)
+		process.mu.Unlock()
+	}
+	return statuses
+}
+
+func (host *executionHost) admit(pid int) (string, map[string]uint64, []executionStatus, error) {
 	if !host.grantMu.TryLock() {
-		return "", nil, errors.New("Execution Grant Verification Is Pending")
+		return "", nil, nil, errors.New("Execution Grant Verification Is Pending")
 	}
 	defer host.grantMu.Unlock()
 	claimed, err := host.prove(pid)
 	if err != nil {
-		return "", nil, err
+		return "", nil, nil, err
 	}
 	defer func() {
 		if claimed != nil {
@@ -561,44 +580,39 @@ func (host *executionHost) admit(pid int) (string, map[string]uint64, error) {
 	host.mu.Lock()
 	defer host.mu.Unlock()
 	if host.closing || host.parking {
-		return "", nil, executionHostClosing
+		return "", nil, nil, executionHostClosing
 	}
 	if err := claimed.watch.current(); err != nil {
-		return "", nil, err
-	}
-	if claimed.scoped != nil {
-		if err := claimed.scoped.current(pid); err != nil {
-			return "", nil, err
-		}
+		return "", nil, nil, err
 	}
 	if host.service != "" && host.service != claimed.service {
-		return "", nil, errors.New("Execution Service Identity Changed")
+		return "", nil, nil, errors.New("Execution Service Identity Changed")
 	}
 	if host.owner != nil {
 		if host.owner.epoch == claimed.epoch && sameControllerProcess(host.owner.watch.identity(), claimed.watch.identity()) {
 			if host.owner.scoped != nil {
 				if err := host.owner.scoped.current(pid); err != nil {
-					return "", nil, err
+					return "", nil, nil, err
 				}
 			}
 			if host.bootstrap != "" && len(host.process) == 0 {
 				host.emptySince = time.Now()
 			}
-			return host.grant, host.generationFloors(), nil
+			return host.grant, host.generationFloors(), host.snapshotProcesses(), nil
 		}
 		ended, err := host.owner.watch.terminal()
 		if err != nil || !ended || host.owner.epoch == claimed.epoch {
-			return "", nil, errors.New("Original Execution Grant Is Still Owned")
+			return "", nil, nil, errors.New("Original Execution Grant Is Still Owned")
 		}
 		if host.owner.scoped != nil || claimed.scoped != nil {
 			if err := requireScopedExecutionSuccessor(host.owner.scoped, claimed.scoped); err != nil {
-				return "", nil, err
+				return "", nil, nil, err
 			}
 		}
 	}
 	id, err := controllerUUID()
 	if err != nil {
-		return "", nil, err
+		return "", nil, nil, err
 	}
 	if host.owner != nil {
 		host.owner.close()
@@ -609,7 +623,7 @@ func (host *executionHost) admit(pid int) (string, map[string]uint64, error) {
 	}
 	host.changed()
 	claimed = nil
-	return id, host.generationFloors(), nil
+	return id, host.generationFloors(), host.snapshotProcesses(), nil
 }
 
 func (host *executionHost) hasProcesses() bool {

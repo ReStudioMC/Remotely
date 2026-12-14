@@ -102,7 +102,7 @@ func TestScopedExecutionAuthorityRecognizesPackagedJavaOwner(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	originalGrant, _, err := host.admit(pid)
+	originalGrant, _, _, err := host.admit(pid)
 	if err != nil || originalGrant == "" {
 		t.Fatalf("packaged owner admission failed: %v", err)
 	}
@@ -114,7 +114,7 @@ func TestScopedExecutionAuthorityRecognizesPackagedJavaOwner(t *testing.T) {
 	if err := owner.scoped.current(pid); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := host.admit(os.Getpid()); err == nil {
+	if _, _, _, err := host.admit(os.Getpid()); err == nil {
 		t.Fatal("unrelated native peer admitted")
 	}
 	t.Logf("verified %s PID %d kernel start %s v4 artifact %s ACTIVE epoch %s", authority.scope, pid, owner.watch.identity().Start,
@@ -128,7 +128,7 @@ func TestScopedExecutionAuthorityRecognizesPackagedJavaOwner(t *testing.T) {
 		if ended, err := owner.watch.terminal(); err != nil || !ended || owner.scoped.current(pid) == nil {
 			t.Fatal("original owner was not retired and revoked")
 		}
-		nextGrant, _, err := host.admit(nextPID)
+		nextGrant, _, _, err := host.admit(nextPID)
 		if err != nil || nextGrant == "" || nextGrant == originalGrant {
 			t.Fatalf("packaged successor admission failed: %v", err)
 		}

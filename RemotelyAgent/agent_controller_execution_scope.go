@@ -25,6 +25,7 @@ type scopedExecutionAuthority struct {
 	brokerHash                                              string
 	adopted                                                 bool
 	metadata                                                map[string]string
+	verifiedHashes                                          map[string]string
 	selection                                               *scopedExecutionSelection
 	requests                                                *os.File
 	closeRequests                                           func()
@@ -67,6 +68,7 @@ type scopedExecutionGrant struct {
 	lockStamp  string
 	lockKey    string
 	lockBirth  time.Time
+	verifiedAt time.Time
 }
 
 func runScopedExecutionHost(scope string) error {
@@ -129,7 +131,7 @@ func openDesktopAuthority(account *controllerAccountIdentity, scope string, forE
 		return nil, errors.New("Scoped Execution Product Or Channel Is Unavailable")
 	}
 	authority := &scopedExecutionAuthority{account: account.ID, scope: scope, locator: account.LocatorDirectory,
-		discovery: "controller.properties", metadata: make(map[string]string)}
+		discovery: "controller.properties", metadata: make(map[string]string), verifiedHashes: make(map[string]string)}
 	enrollment := filepath.Join(authority.locator, "layout.json")
 	raw, stamp, err := scopedExecutionEnrollment(account, enrollment)
 	if err != nil {
@@ -332,8 +334,17 @@ func (authority *scopedExecutionAuthority) selected() (*scopedExecutionSelection
 		if err != nil {
 			return nil, err
 		}
-		if err := verifyControllerFile(file.path, file.hash, file.size); err != nil {
-			return nil, err
+		cacheKey := file.path + "\x00" + *file.identity + "\x00" + strconv.FormatInt(file.size, 10)
+		if authority.verifiedHashes == nil || authority.verifiedHashes[cacheKey] != file.hash {
+			if err := verifyControllerFile(file.path, file.hash, file.size); err != nil {
+				return nil, err
+			}
+			if authority.verifiedHashes != nil {
+				if len(authority.verifiedHashes) >= 32 {
+					clear(authority.verifiedHashes)
+				}
+				authority.verifiedHashes[cacheKey] = file.hash
+			}
 		}
 	}
 	if err := selection.filesCurrent(); err != nil {
@@ -472,9 +483,6 @@ func (authority *scopedExecutionAuthority) observeOwner(pid int, authenticate fu
 	}
 	owner.scoped = grant
 	grant.selection, grant.active, grant.retirement, grant.discovery, grant.start = selected, *active, retirement, discovery.SHA256, discovery.ProcessStart
-	if err := grant.current(pid); err != nil {
-		return nil, err
-	}
 	if err := authenticate(endpoint); err != nil {
 		return nil, err
 	}
@@ -609,7 +617,18 @@ func (grant *scopedExecutionGrant) current(pid int) error {
 	if err := grant.selection.filesCurrent(); err != nil {
 		return err
 	}
-	return grant.lockCurrent(pid)
+	if err := grant.lockCurrent(pid); err != nil {
+		return err
+	}
+	grant.verifiedAt = time.Now()
+	return nil
+}
+
+func (grant *scopedExecutionGrant) currentRead(pid int) error {
+	if grant.pid == pid && !grant.verifiedAt.IsZero() && time.Since(grant.verifiedAt) < 250*time.Millisecond {
+		return nil
+	}
+	return grant.current(pid)
 }
 
 func requireScopedExecutionSuccessor(previous, next *scopedExecutionGrant) error {
