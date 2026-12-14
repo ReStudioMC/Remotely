@@ -397,7 +397,7 @@ public class NetworkLifecycleJobManager extends NetworkJobHistory<NetworkLifecyc
             }
             Async<Void> ports = stopped(observed.state())
                     ? NetworkPortChecks.requireAvailable(network, Map.of(instance.getInstanceId(), instance), false) : Async.completed(null);
-            return ports.thenCompose(unused -> member != null && member.isManaged() && !member.isProxy() ? acceptEula(instance) : Async.completed(null))
+            return ports.thenCompose(unused -> member != null && member.isManaged() && !member.isProxy() && instance.getLimboSoftware() == null ? acceptEula(instance) : Async.completed(null))
                     .thenCompose(unused -> startProcess(instance));
         });
     }

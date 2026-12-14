@@ -69,15 +69,15 @@ public final class NetworkDetachPlanner {
             removeRuntimeRoute(mutations, proxy, member.routeName());
             NetworkDesiredStatePlanner.planRoutingGroups(remaining.routingGroups(), proxy, mutations);
         }
-        if (member.resyncEnabled()) {
+        if (NetworkDesiredStatePlanner.enrollsInRuntime(member, servers)) {
             List<String> nodes = new ArrayList<>();
             nodes.add(NetworkRuntimeIdentity.operatorNodeId(network.networkId()));
-            network.members().stream().filter(candidate -> !candidate.isProxy() && candidate.isManaged() && candidate.resyncEnabled() && !candidate.nodeId().equals(member.nodeId())).map(NetworkMember::nodeId).forEach(nodes::add);
+            network.members().stream().filter(candidate -> !candidate.nodeId().equals(member.nodeId()) && NetworkDesiredStatePlanner.enrollsInRuntime(candidate, servers)).map(NetworkMember::nodeId).forEach(nodes::add);
             set(mutations, proxy, "plugins/resyncvelocity/network.properties", ConfigurationFormat.PROPERTIES, "nodes", "", String.join(",", nodes), false, true, "Remove ReSync Network Node");
             removeRuntimeNode(mutations, proxy, member.nodeId());
         }
-        if (member.isManaged()) {
-            planRestoreBackend(mutations, member, restorePoint, restoreValues, issues);
+        if (member.isManaged() && backend.forwardingAdapter() != NetworkBackendForwardingAdapter.OTHER_LIMBO) {
+            planRestoreBackend(mutations, backend, member, restorePoint, restoreValues, issues);
         }
         return new NetworkReconciliationPlan("", network.networkId(), network.revision(), 0, mutations, issues, NetworkPlanStrategy.DETACH);
     }
@@ -125,9 +125,13 @@ public final class NetworkDetachPlanner {
                 removeRuntimeRoute(mutations, proxy, member.routeName());
             }
             if (member.isManaged()) {
-                planIndependentBackend(mutations, backend, member.nodeId(), issues, true);
+                if (backend.forwardingAdapter().isLimbo()) {
+                    NetworkLimboConfiguration.disable(backend, mutations);
+                } else {
+                    planIndependentBackend(mutations, backend, member.nodeId(), issues, true);
+                }
             }
-            if (proxy != null && member.resyncEnabled()) {
+            if (proxy != null && NetworkDesiredStatePlanner.enrollsInRuntime(member, servers)) {
                 removeRuntimeNode(mutations, proxy, member.nodeId());
             }
         }
@@ -150,7 +154,7 @@ public final class NetworkDetachPlanner {
         return new NetworkReconciliationPlan("", network.networkId(), network.revision(), 0, mutations, issues, NetworkPlanStrategy.DETACH);
     }
 
-    private void planRestoreBackend(List<NetworkConfigMutation> mutations, NetworkMember member, NetworkMemberRestorePoint restorePoint,
+    private void planRestoreBackend(List<NetworkConfigMutation> mutations, NetworkServerDescriptor backend, NetworkMember member, NetworkMemberRestorePoint restorePoint,
                                     NetworkRestoreValueResolver restoreValues, List<NetworkValidationIssue> issues) {
         if (restorePoint == null || restoreValues == null) {
             issues.add(warning("detach.restore-point.missing", member.nodeId(), "Original Server Configuration Is Unavailable; The Server Kept Its Current Settings"));
@@ -160,8 +164,9 @@ public final class NetworkDetachPlanner {
             issues.add(error("detach.restore-point.invalid", member.nodeId(), "Original server configuration belongs to another network member"));
             return;
         }
-        boolean managedSettings = restorePoint.entries().stream().anyMatch(entry -> entry.path().equals("plugins/.resync-network.properties"));
-        if (!managedSettings) {
+        boolean migrateSettings = !backend.forwardingAdapter().isLimbo()
+                && restorePoint.entries().stream().noneMatch(entry -> entry.path().equals("plugins/.resync-network.properties"));
+        if (migrateSettings) {
             set(mutations, member.instanceId(), "plugins/.resync-network.properties", ConfigurationFormat.PROPERTIES,
                     "network.config-version", "1", false, "Set ReSync Settings Version");
             set(mutations, member.instanceId(), "plugins/.resync-network.properties", ConfigurationFormat.PROPERTIES,
@@ -175,7 +180,7 @@ public final class NetworkDetachPlanner {
             } else {
                 remove(mutations, member.instanceId(), entry.path(), entry.format(), entry.key(), entry.sensitive(), true, "Remove Network-Owned " + entry.key());
             }
-            if (!managedSettings && entry.path().equals("plugins/ReSync/resync.properties") && entry.key().startsWith("network.")) {
+            if (migrateSettings && entry.path().equals("plugins/ReSync/resync.properties") && entry.key().startsWith("network.")) {
                 if (entry.present()) {
                     set(mutations, member.instanceId(), "plugins/.resync-network.properties", entry.format(), entry.key(),
                             restoreValues.resolve(entry), entry.sensitive(), "Restore " + entry.key());

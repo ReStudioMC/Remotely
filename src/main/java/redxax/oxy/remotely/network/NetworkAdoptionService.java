@@ -3,10 +3,15 @@ package redxax.oxy.remotely.network;
 import redxax.oxy.remotely.libs.snakeyaml.LoaderOptions;
 import redxax.oxy.remotely.libs.snakeyaml.Yaml;
 import redxax.oxy.remotely.libs.snakeyaml.constructor.SafeConstructor;
+import redxax.oxy.remotely.network.config.DesktopStructuredDocumentParser;
+import redxax.oxy.remotely.network.config.NetworkConfigurationAdapters;
 import restudio.rebase.api.unified.InstanceApi;
 import restudio.rebase.backend.ServerBackend;
 import restudio.rebase.instance.Instance;
+import restudio.rebase.instance.LimboSoftware;
 import restudio.rebase.instance.loaders.ModLoader;
+import restudio.rebase.platform.jvm.JvmAsyncBridge;
+import restudio.rescreen.platform.Async;
 
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
@@ -20,20 +25,23 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
-import restudio.rescreen.platform.Async;
-import restudio.rebase.platform.jvm.JvmAsyncBridge;
+import java.util.concurrent.TimeUnit;
 
 public class NetworkAdoptionService {
+    private final NetworkConfigurationAdapters adapters = new NetworkConfigurationAdapters(new DesktopStructuredDocumentParser());
+
     public Async<NetworkAdoptionReport> scan(Instance proxy, Collection<Instance> instances, Collection<NetworkDefinition> networks) {
         if (proxy == null) {
             return Async.failed(new IllegalArgumentException("Proxy is required"));
         }
-        if (!isVelocity(proxy)) {
+        if (!NetworkDiscoveryService.isVelocity(proxy)) {
             return Async.failed(new IllegalArgumentException("Import Network Requires Velocity"));
         }
         Path config = resolve(proxy, Path.of("velocity.toml"));
-        return readConfiguration(proxy, config, "Velocity Config").thenApply(content -> parse(proxy, content, instances, networks));
+        return readConfiguration(proxy, config, "Velocity Config").thenCompose(content ->
+                limboPorts(proxy, instances, networks).thenApply(ports -> parse(proxy, content, instances, networks, ports)));
     }
 
     public Async<NetworkAdoptionReport> scanLegacyMigration(Instance proxy, Collection<Instance> instances, Collection<NetworkDefinition> networks) {
@@ -44,7 +52,8 @@ public class NetworkAdoptionService {
             return Async.failed(new IllegalArgumentException("Velocity Migration Requires Waterfall Or BungeeCord"));
         }
         Path config = resolve(proxy, Path.of("config.yml"));
-        return readConfiguration(proxy, config, "Proxy Config").thenApply(content -> parseLegacy(proxy, content, instances, networks));
+        return readConfiguration(proxy, config, "Proxy Config").thenCompose(content ->
+                limboPorts(proxy, instances, networks).thenApply(ports -> parseLegacy(proxy, content, instances, networks, ports)));
     }
 
     private Async<String> readConfiguration(Instance proxy, Path path, String name) {
@@ -96,7 +105,7 @@ public class NetworkAdoptionService {
         if (assigned) {
             throw new IllegalArgumentException("Server is already assigned to another Velocity route");
         }
-        List<NetworkAdoptionRoute> routes = report.routes().stream().map(candidate -> candidate.routeName().equals(route.routeName()) ? new NetworkAdoptionRoute(candidate.routeName(), candidate.address(), candidate.port(), instance.getInstanceId(), "Assigned " + instance.getName()) : candidate).toList();
+        List<NetworkAdoptionRoute> routes = report.routes().stream().map(candidate -> candidate.routeName().equals(route.routeName()) ? new NetworkAdoptionRoute(candidate.routeName(), candidate.address(), candidate.port(), instance.getInstanceId(), finding("Assigned", instance)) : candidate).toList();
         List<NetworkValidationIssue> issues = report.issues().stream().filter(issue -> !issue.subject().equals(route.routeName()) || !issue.code().startsWith("adoption.route.")).toList();
         return new NetworkAdoptionReport(report.proxyInstanceId(), report.bindAddress(), report.entryPort(), report.proxyOnlineMode(), report.forwardingMode(), report.secretFile(), routes, report.fallbackRoutes(), report.forcedHosts(), issues);
     }
@@ -114,6 +123,10 @@ public class NetworkAdoptionService {
     }
 
     NetworkAdoptionReport parse(Instance proxy, String content, Collection<Instance> instances, Collection<NetworkDefinition> networks) {
+        return parse(proxy, content, instances, networks, Map.of());
+    }
+
+    private NetworkAdoptionReport parse(Instance proxy, String content, Collection<Instance> instances, Collection<NetworkDefinition> networks, Map<Instance, Integer> ports) {
         ParsedVelocity source = parseVelocity(content);
         List<NetworkValidationIssue> issues = new ArrayList<>();
         boolean stockConfig = isStockVelocityConfig(source);
@@ -139,9 +152,9 @@ public class NetworkAdoptionService {
         List<NetworkAdoptionRoute> routes = new ArrayList<>();
         Set<String> matchedInstances = new LinkedHashSet<>();
         for (Map.Entry<String, Address> route : parsed.routes().entrySet()) {
-            List<Instance> matches = match(route.getValue(), proxy, instances, managedInstances);
+            List<Instance> matches = match(route.getValue(), proxy, instances, managedInstances, ports);
             if (matches.size() == 1 && matchedInstances.add(matches.getFirst().getInstanceId())) {
-                routes.add(new NetworkAdoptionRoute(route.getKey(), route.getValue().host(), route.getValue().port(), matches.getFirst().getInstanceId(), "Matched " + matches.getFirst().getName()));
+                routes.add(new NetworkAdoptionRoute(route.getKey(), route.getValue().host(), route.getValue().port(), matches.getFirst().getInstanceId(), finding("Matched", matches.getFirst())));
             } else if (matches.size() > 1) {
                 routes.add(new NetworkAdoptionRoute(route.getKey(), route.getValue().host(), route.getValue().port(), "", "Multiple Remotely servers match this route"));
                 issues.add(error("adoption.route.ambiguous", route.getKey(), "Multiple Remotely servers match " + route.getValue().render()));
@@ -163,6 +176,10 @@ public class NetworkAdoptionService {
     }
 
     NetworkAdoptionReport parseLegacy(Instance proxy, String content, Collection<Instance> instances, Collection<NetworkDefinition> networks) {
+        return parseLegacy(proxy, content, instances, networks, Map.of());
+    }
+
+    private NetworkAdoptionReport parseLegacy(Instance proxy, String content, Collection<Instance> instances, Collection<NetworkDefinition> networks, Map<Instance, Integer> ports) {
         LoaderOptions options = new LoaderOptions();
         options.setMaxAliasesForCollections(50);
         options.setNestingDepthLimit(50);
@@ -209,9 +226,9 @@ public class NetworkAdoptionService {
         List<NetworkAdoptionRoute> routes = new ArrayList<>();
         Set<String> matchedInstances = new LinkedHashSet<>();
         for (Map.Entry<String, Address> route : parsedRoutes.entrySet()) {
-            List<Instance> matches = match(route.getValue(), proxy, instances, managedInstances);
+            List<Instance> matches = match(route.getValue(), proxy, instances, managedInstances, ports);
             if (matches.size() == 1 && matchedInstances.add(matches.getFirst().getInstanceId())) {
-                routes.add(new NetworkAdoptionRoute(route.getKey(), route.getValue().host(), route.getValue().port(), matches.getFirst().getInstanceId(), "Matched " + matches.getFirst().getName()));
+                routes.add(new NetworkAdoptionRoute(route.getKey(), route.getValue().host(), route.getValue().port(), matches.getFirst().getInstanceId(), finding("Matched", matches.getFirst())));
             } else if (matches.size() > 1) {
                 routes.add(new NetworkAdoptionRoute(route.getKey(), route.getValue().host(), route.getValue().port(), "", "Multiple Remotely servers match this route"));
                 issues.add(error("adoption.route.ambiguous", route.getKey(), "Multiple Remotely servers match " + route.getValue().render()));
@@ -298,20 +315,48 @@ public class NetworkAdoptionService {
         return loopback(lobby.host()) && lobby.port() == 30066 && loopback(factions.host()) && factions.port() == 30067 && loopback(minigames.host()) && minigames.port() == 30068;
     }
 
-    private List<Instance> match(Address route, Instance proxy, Collection<Instance> instances, Set<String> managedInstances) {
+    private Async<Map<Instance, Integer>> limboPorts(Instance proxy, Collection<Instance> instances, Collection<NetworkDefinition> networks) {
+        if (instances == null) return Async.completed(Map.of());
+        Set<String> managed = new LinkedHashSet<>();
+        if (networks != null) networks.forEach(network -> network.members().forEach(member -> managed.add(member.instanceId())));
+        Map<Instance, Integer> ports = new ConcurrentHashMap<>();
+        List<Async<Void>> reads = new ArrayList<>();
+        for (Instance instance : instances) {
+            if (instance == null || instance == proxy || managed.contains(instance.getInstanceId())) continue;
+            LimboSoftware software = instance.getLimboSoftware();
+            if (software == null || software == LimboSoftware.OTHER) continue;
+            NetworkBackendForwardingAdapter adapter = DesktopNetworkPlanInput.limboAdapter(software);
+            String file = NetworkLimboConfiguration.path(adapter);
+            if (file.isBlank() || !atomicConfiguration(instance)) continue;
+            String stamp = instance.backendStamp();
+            reads.add(Async.supply(() -> InstanceApi.of(instance).files().read(resolve(instance, Path.of(file))))
+                    .thenCompose(read -> JvmAsyncBridge.fromFuture(read.copy().orTimeout(10, TimeUnit.SECONDS)))
+                    .thenApply(content -> stamp.equals(instance.backendStamp()) && software == instance.getLimboSoftware()
+                            ? NetworkLimboConfiguration.port(adapter, adapters, content) : 0)
+                    .exceptionally(failure -> 0).thenAccept(port -> ports.put(instance, port)));
+        }
+        return Async.allOf(reads.toArray(Async[]::new)).thenApply(ignored -> ports);
+    }
+
+    private List<Instance> match(Address route, Instance proxy, Collection<Instance> instances, Set<String> managedInstances, Map<Instance, Integer> ports) {
         if (instances == null) {
             return List.of();
         }
         String proxyScope = NetworkHostScope.resolve(proxy);
         return instances.stream().filter(instance -> instance != null && !instance.getInstanceId().equals(proxy.getInstanceId())
             && !instance.isProxyServer() && !managedInstances.contains(instance.getInstanceId()) && atomicConfiguration(instance))
-            .filter(instance -> observedPort(instance) == route.port()).filter(instance -> {
+            .filter(instance -> (ports.containsKey(instance) ? ports.get(instance) : observedPort(instance)) == route.port()).filter(instance -> {
             if (loopback(route.host())) {
                 return NetworkHostScope.resolve(instance).equals(proxyScope);
             }
             String host = instance.getBackendConfig() == null ? "" : instance.getBackendConfig().credentials.getOrDefault("host", "");
             return route.host().equalsIgnoreCase(host);
         }).toList();
+    }
+
+    private String finding(String action, Instance instance) {
+        String label = action + " " + instance.getName();
+        return instance.getLimboSoftware() == LimboSoftware.OTHER ? label + " • Verify Port And Forwarding Manually" : label;
     }
 
     private boolean atomicConfiguration(Instance instance) {
@@ -348,7 +393,8 @@ public class NetworkAdoptionService {
 
     private int parsePort(String value) {
         try {
-            return Math.clamp(Integer.parseInt(value.trim()), 0, 65535);
+            int port = Integer.parseInt(value.trim());
+            return port >= 1 && port <= 65535 ? port : 0;
         } catch (NumberFormatException exception) {
             return 0;
         }
@@ -454,12 +500,9 @@ public class NetworkAdoptionService {
         return value == null ? "" : value.trim().toLowerCase(Locale.ROOT).replace(' ', '-');
     }
 
-    private boolean isVelocity(Instance instance) {
-        return instance.getModLoader() == ModLoader.VELOCITY || instance.getServerSoftwareCompatibility().stream().anyMatch(value -> value.equalsIgnoreCase("velocity"));
-    }
-
     private boolean isLegacyProxy(Instance instance) {
-        return instance.getModLoader() == ModLoader.WATERFALL || instance.getModLoader() == ModLoader.BUNGEECORD || instance.getServerSoftwareCompatibility().stream().anyMatch(value -> value.equalsIgnoreCase("waterfall") || value.equalsIgnoreCase("bungeecord"));
+        return instance.isProxyServer() && (instance.getModLoader() == ModLoader.WATERFALL || instance.getModLoader() == ModLoader.BUNGEECORD
+                || instance.getServerSoftwareCompatibility().stream().anyMatch(value -> value.equalsIgnoreCase("waterfall") || value.equalsIgnoreCase("bungeecord")));
     }
 
     private Map<String, Object> objectMap(Object value) {

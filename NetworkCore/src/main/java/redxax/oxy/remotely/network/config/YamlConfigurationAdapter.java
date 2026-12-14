@@ -12,9 +12,15 @@ import java.util.Objects;
 
 public class YamlConfigurationAdapter implements NetworkConfigurationAdapter {
     private final StructuredDocumentParser structuredParser;
+    private final boolean literalScalars;
 
     public YamlConfigurationAdapter(StructuredDocumentParser structuredParser) {
+        this(structuredParser, false);
+    }
+
+    YamlConfigurationAdapter(StructuredDocumentParser structuredParser, boolean literalScalars) {
         this.structuredParser = Objects.requireNonNull(structuredParser, "structuredParser");
+        this.literalScalars = literalScalars;
     }
 
     @Override
@@ -54,7 +60,7 @@ public class YamlConfigurationAdapter implements NetworkConfigurationAdapter {
                 String mappingValue = mappingValue(lines.get(lineIndex), indent);
                 if (depth == segments.length - 1) {
                     String scalar = scalarWithoutComment(mappingValue);
-                    if (!scalar.isBlank()) return decodeScalar(scalar);
+                    if (!scalar.isBlank()) return literalScalars ? scalar : decodeScalar(scalar);
                     return blockValue(lines, child(lineIndex, end, indent));
                 }
                 if (!scalarWithoutComment(mappingValue).isBlank()) return "";
@@ -587,7 +593,7 @@ public class YamlConfigurationAdapter implements NetworkConfigurationAdapter {
     private List<String> renderMapping(String key, int indent, String value, String suffix) {
         String resolved = value == null ? "" : value.strip();
         if (!resolved.contains("\n")) {
-            return List.of(" ".repeat(indent) + key + ": " + formatScalar(resolved) + suffix);
+            return List.of(" ".repeat(indent) + key + ": " + (literalScalars ? resolved : formatScalar(resolved)) + suffix);
         }
         List<String> result = new ArrayList<>();
         result.add(" ".repeat(indent) + key + ":" + suffix);

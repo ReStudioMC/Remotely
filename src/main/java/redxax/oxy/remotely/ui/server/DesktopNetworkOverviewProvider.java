@@ -158,13 +158,14 @@ public class DesktopNetworkOverviewProvider implements NetworkOverviewProvider {
             }
             ServerScreenHost host = client.getHost().serverScreenHost(client);
             requireAttachment(network, instance, host);
+            boolean installReSync = request.installReSync() && host.networkMemberSupportsReSync(instance);
             String address = defaultAddress(network, instance);
             int port = observedPort(instance, 25566);
             return requireStopped(network, snapshot, instance, host).thenCompose(ignored -> Async.supplyAsync(() -> {
                 requireAdmission(current);
                 requireRevision(network);
                 requireAttachment(network, instance, host);
-                if (request.installReSync()) {
+                if (installReSync) {
                     Instance proxy = findInstance(snapshot, network.proxyInstanceId());
                     List<Instance> targets = !network.runtime().enabled() && proxy != null && !NetworkReSyncSetup.isInstalled(proxy)
                             ? List.of(proxy, instance) : List.of(instance);
@@ -176,7 +177,7 @@ public class DesktopNetworkOverviewProvider implements NetworkOverviewProvider {
                 requireAdmission(current);
                 requireRevision(network);
                 return manager.prepareAttach(network, instance, instance.getName(), NetworkMemberRole.CUSTOM, request.joinRule(), address,
-                        port, 0, request.installReSync(), instances(), List.of());
+                        port, 0, installReSync, instances(), List.of());
             }).thenCompose(prepared -> {
                 requireAdmission(current);
                 return manager.runPreparedAttach(prepared, instances(), "Network Overview");
@@ -304,9 +305,14 @@ public class DesktopNetworkOverviewProvider implements NetworkOverviewProvider {
         return Async.supplyAsync(() -> requireNetwork(networkId)).thenCompose(network -> {
             List<Instance> snapshot = instances();
             requireConfiguration(network, snapshot);
-            List<Instance> targets = List.copyOf(members(network, snapshot).values());
-            List<String> backendIds = network.members().stream().filter(member -> member.isManaged() && !member.isProxy())
-                    .map(NetworkMember::instanceId).toList();
+            Map<String, Instance> managed = members(network, snapshot);
+            List<Instance> backends = reSyncBackends(network, managed);
+            if (backends.isEmpty()) return NetworkOverviewProvider.unavailable("Add A Managed Server That Supports ReSync");
+            Instance proxy = managed.get(network.proxyInstanceId());
+            if (proxy == null) return NetworkOverviewProvider.unavailable("Network Proxy Is Unavailable");
+            List<Instance> targets = new ArrayList<>(backends);
+            targets.addFirst(proxy);
+            List<String> backendIds = backends.stream().map(Instance::getInstanceId).toList();
             return Async.supplyAsync(() -> {
                         requireRevision(network);
                         return NetworkReSyncSetup.installLatest(targets);
@@ -633,10 +639,13 @@ public class DesktopNetworkOverviewProvider implements NetworkOverviewProvider {
         ConfigurationIssues checks = catalog.isBlank() ? configurationIssues(network, instances) : new ConfigurationIssues(catalog, catalog);
         String issue = checks.changes();
         Map<String, NetworkCapability> capabilities = new LinkedHashMap<>();
-        for (String operation : List.of("save", "membership", "externalMembership", "secretRotation", "reconcile", "jobRecovery", "resync", "dissolve")) {
+        for (String operation : List.of("save", "membership", "externalMembership", "secretRotation", "reconcile", "jobRecovery", "dissolve")) {
             capabilities.put(operation, issue.isBlank() ? NetworkCapability.supported(operation, "desktop")
                     : NetworkCapability.unavailable(operation, issue, "desktop"));
         }
+        String reSyncIssue = issue.isBlank() && reSyncBackends(network, instances).isEmpty() ? "Add A Managed Server That Supports ReSync" : issue;
+        capabilities.put("resync", reSyncIssue.isBlank() ? NetworkCapability.supported("resync", "desktop")
+                : NetworkCapability.unavailable("resync", reSyncIssue, "desktop"));
         for (String operation : List.of("preflight", "lifecycle", "memberLifecycle", "lifecycleRecovery", "runtimeControl", "command", "broadcast")) {
             capabilities.put(operation, catalog.isBlank() ? NetworkCapability.supported(operation, "desktop")
                     : NetworkCapability.unavailable(operation, catalog, "desktop"));
@@ -644,6 +653,12 @@ public class DesktopNetworkOverviewProvider implements NetworkOverviewProvider {
         capabilities.put("enrollmentRenewal", checks.enrollment().isBlank() ? enrollmentCapability()
                 : NetworkCapability.unavailable("enrollmentRenewal", checks.enrollment(), "desktop"));
         return Map.copyOf(capabilities);
+    }
+
+    private List<Instance> reSyncBackends(NetworkDefinition network, Map<String, Instance> instances) {
+        ServerScreenHost host = serverHost();
+        return network.members().stream().filter(member -> member.isManaged() && !member.isProxy())
+                .map(member -> instances.get(member.instanceId())).filter(Objects::nonNull).filter(host::networkMemberSupportsReSync).toList();
     }
 
     private record ConfigurationIssues(String changes, String enrollment) {}
@@ -770,7 +785,8 @@ public class DesktopNetworkOverviewProvider implements NetworkOverviewProvider {
         Identifier icon = iconManager.getQuickIconId(instance);
         return new ServerView(instance.getInstanceId(), instance.getName(), member != null && member.isProxy(), member == null || member.isManaged(),
                 NetworkHostScope.resolve(instance), member == null ? defaultAddress(network, instance) : member.address(),
-                member == null ? observedPort(instance, 25566) : member.port(), state == null ? "" : state.name(), icon);
+                member == null ? observedPort(instance, 25566) : member.port(), state == null ? "" : state.name(), icon,
+                instance.getInstanceId(), serverHost().networkMemberSupportsReSync(instance));
     }
 
     private String defaultAddress(NetworkDefinition network, Instance instance) {

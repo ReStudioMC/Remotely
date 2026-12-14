@@ -175,7 +175,13 @@ public class NetworkMigrationScreen extends ReScreen {
         }
         String name = nameInput == null ? initialName : nameInput.getText();
         Set<String> fallback = new LinkedHashSet<>(report.fallbackRoutes());
-        List<NetworkCreationMember> backends = report.routes().stream().map(route -> new NetworkCreationMember(route.instanceId(), route.routeName(), fallback.stream().findFirst().orElse("").equals(route.routeName()) ? NetworkMemberRole.LOBBY : NetworkMemberRole.GAMEPLAY, migrationAddress(route), route.port(), 0, route.management() != NetworkMemberManagement.EXTERNAL, route.management())).toList();
+        String lobby = fallback.stream().findFirst().orElse("");
+        List<NetworkCreationMember> backends = report.routes().stream().map(route -> {
+            Instance backend = instance(route.instanceId());
+            boolean reSync = route.management() == NetworkMemberManagement.MANAGED && backend != null && backend.getLimboSoftware() == null;
+            NetworkMemberRole role = lobby.equals(route.routeName()) ? NetworkMemberRole.LOBBY : NetworkMemberRole.GAMEPLAY;
+            return new NetworkCreationMember(route.instanceId(), route.routeName(), role, migrationAddress(route), route.port(), 0, reSync, route.management());
+        }).toList();
         NetworkCreationRequest request = new NetworkCreationRequest(name, targetProxy.getInstanceId(), report.entryPort(), backends, firewallVerified, report.fallbackRoutes(), report.forcedHosts());
         preparing = true;
         Notification notification = new Notification.Builder().message("Preparing Migration").description(name).type(Notification.Type.INFO).loading(true).autoSlideOut(false).build();
@@ -191,7 +197,10 @@ public class NetworkMigrationScreen extends ReScreen {
     }
 
     private List<Instance> velocityTargets() {
-        return instances.stream().filter(instance -> instance.getModLoader() == ModLoader.VELOCITY || instance.getServerSoftwareCompatibility().stream().anyMatch(value -> value.equalsIgnoreCase("velocity"))).filter(instance -> DesktopNetworkAccess.capability(remotelyClient).getNetworkForInstance(instance.getInstanceId()).isEmpty()).toList();
+        return instances.stream().filter(instance -> instance.isProxyServer() && instance.getLimboSoftware() == null)
+                .filter(instance -> instance.getModLoader() == ModLoader.VELOCITY
+                        || instance.getServerSoftwareCompatibility().stream().anyMatch("velocity"::equalsIgnoreCase))
+                .filter(instance -> DesktopNetworkAccess.capability(remotelyClient).getNetworkForInstance(instance.getInstanceId()).isEmpty()).toList();
     }
 
     private boolean crossHost() {

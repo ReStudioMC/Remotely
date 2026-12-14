@@ -79,6 +79,44 @@ class NetworkAdoptionServiceTest {
     }
 
     @Test
+    void importsLimboUsingItsOwnBindAndKeepsItsNativeSettings() throws Exception {
+        Instance proxy = instance("Proxy", ModLoader.VELOCITY, 25565);
+        Instance limbo = instance("Waiting", ModLoader.VANILLA, 25565);
+        proxy.setPath(Files.createDirectory(temporaryDirectory.resolve("proxy")).toString());
+        Path root = Files.createDirectory(temporaryDirectory.resolve("waiting"));
+        limbo.setPath(root.toString());
+        limbo.setServerJarPath("pico_limbo_java_wrapper.jar");
+        String config = "bind = \"127.0.0.1:30066\"\n[forwarding]\nmethod = \"MODERN\"\nsecret = \"test-key\"\n";
+        Files.writeString(root.resolve("server.toml"), config);
+        Files.writeString(Path.of(proxy.getPath(), "forwarding.secret"), "test-key");
+        Files.writeString(Path.of(proxy.getPath(), "velocity.toml"), """
+                config-version = "2.7"
+                player-info-forwarding-mode = "modern"
+                forwarding-secret-file = "forwarding.secret"
+                [servers]
+                waiting = "127.0.0.1:30066"
+                try = ["waiting"]
+                """);
+        try (var credentials = NetworkTestCredentials.open()) {
+            DesktopNetworkManager manager = new DesktopNetworkManager(temporaryDirectory);
+            try {
+                NetworkAdoptionReport report = JvmAsyncBridge.toFuture(manager.scanForAdoption(proxy, instances)).join();
+                assertEquals(limbo.getInstanceId(), report.routes().getFirst().instanceId());
+                NetworkDefinition network = JvmAsyncBridge.toFuture(manager.adoptNetwork("Imported", report, instances)).join();
+                NetworkReconciliationPlan plan = manager.plan(network, instances, List.of());
+                assertTrue(plan.canApply(), plan.issues().toString());
+                List<NetworkConfigMutation> settings = plan.mutations().stream().filter(m -> m.instanceId().equals(limbo.getInstanceId())).toList();
+                assertTrue(settings.stream().anyMatch(m -> m.key().equals("forwarding.secret") && m.sensitive()));
+                assertTrue(settings.stream().allMatch(m -> m.path().equals("server.toml")));
+                assertEquals(config, Files.readString(root.resolve("server.toml")));
+                assertFalse(Files.exists(root.resolve("server.properties")));
+            } finally {
+                manager.close();
+            }
+        }
+    }
+
+    @Test
     void blocksUnknownBackendsAndBrokenFallbacks() {
         Instance proxy = instance("Proxy", ModLoader.VELOCITY, 25565);
         String velocity = """

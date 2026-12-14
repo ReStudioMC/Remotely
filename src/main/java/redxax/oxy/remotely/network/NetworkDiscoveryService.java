@@ -66,11 +66,12 @@ public class NetworkDiscoveryService {
                     issues.add(error("backend.proxy.invalid", member.nodeId(), "A backend member cannot be proxy software"));
                     state = NetworkObservationState.DEGRADED;
                 }
-                if (network.forwarding().mode() == ForwardingMode.MODERN && !supportsModernForwarding(instance)) {
+                NetworkBackendForwardingAdapter adapter = DesktopNetworkPlanInput.forwardingAdapter(instance);
+                if (network.forwarding().mode() == ForwardingMode.MODERN && adapter == NetworkBackendForwardingAdapter.UNSUPPORTED) {
                     issues.add(error("backend.forwarding.unsupported", member.nodeId(), "Backend requires a supported modern-forwarding bridge before it can join this network"));
                     state = NetworkObservationState.DEGRADED;
                 }
-                if (Boolean.parseBoolean(instance.getServerProperties().getProperty("online-mode", "true"))) {
+                if (!adapter.isLimbo() && Boolean.parseBoolean(instance.getServerProperties().getProperty("online-mode", "true"))) {
                     issues.add(warning("backend.online-mode.drift", member.nodeId(), "Backend online mode must be disabled only when proxy routing and security controls are ready"));
                     state = NetworkObservationState.DRIFTED;
                 }
@@ -98,7 +99,8 @@ public class NetworkDiscoveryService {
         return new NetworkDiscoveryResult(network, byId, observations, reservations, issues);
     }
 
-    private boolean isVelocity(Instance instance) {
+    static boolean isVelocity(Instance instance) {
+        if (!instance.isProxyServer()) return false;
         if (instance.getModLoader() == ModLoader.VELOCITY) {
             return true;
         }
@@ -106,7 +108,8 @@ public class NetworkDiscoveryService {
     }
 
     public static boolean supportsModernForwarding(Instance instance) {
-        return DesktopNetworkPlanInput.forwardingAdapter(instance) != NetworkBackendForwardingAdapter.UNSUPPORTED;
+        NetworkBackendForwardingAdapter adapter = DesktopNetworkPlanInput.forwardingAdapter(instance);
+        return adapter != NetworkBackendForwardingAdapter.UNSUPPORTED && adapter != NetworkBackendForwardingAdapter.OTHER_LIMBO;
     }
 
     private boolean providerManaged(Instance instance) {
@@ -114,6 +117,7 @@ public class NetworkDiscoveryService {
     }
 
     private int observedPort(Instance instance) {
+        if (!DesktopNetworkPlanInput.usesServerProperties(instance)) return 0;
         try {
             return Integer.parseInt(instance.getServerProperties().getProperty("server-port", "0"));
         } catch (NumberFormatException exception) {

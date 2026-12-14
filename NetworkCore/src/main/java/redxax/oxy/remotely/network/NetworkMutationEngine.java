@@ -31,7 +31,9 @@ public class NetworkMutationEngine {
             if (mutation.action() == NetworkMutationAction.REMOVE && !currentPresent) {
                 currentPresent = !content.equals(adapter.remove(content, mutation.key()));
             }
-            NetworkConfigMutation resolvedMutation = new NetworkConfigMutation(mutation.instanceId(), mutation.path(), mutation.format(), mutation.key(), currentValue, mutation.desiredValue(), mutation.sensitive(), mutation.restartRequired(), mutation.description(), mutation.action(), currentPresent);
+            String desiredValue = desiredValue(mutation, currentValue, currentPresent);
+            NetworkMutationAction action = mutation.action() == NetworkMutationAction.SET_REACHABLE_BIND ? NetworkMutationAction.SET : mutation.action();
+            NetworkConfigMutation resolvedMutation = new NetworkConfigMutation(mutation.instanceId(), mutation.path(), mutation.format(), mutation.key(), currentValue, desiredValue, mutation.sensitive(), mutation.restartRequired(), mutation.description(), action, currentPresent);
             resolved.add(resolvedMutation);
             if (resolvedMutation.changesValue()) {
                 workingDocuments.put(documentKey, resolvedMutation.action() == NetworkMutationAction.REMOVE ? adapter.remove(content, resolvedMutation.key()) : adapter.apply(content, resolvedMutation.key(), resolvedMutation.desiredValue()));
@@ -47,8 +49,21 @@ public class NetworkMutationEngine {
         }
         for (NetworkConfigMutation mutation : mutations) {
             NetworkConfigurationAdapter adapter = adapters.get(mutation.format());
-            updated = mutation.action() == NetworkMutationAction.REMOVE ? adapter.remove(updated, mutation.key()) : adapter.apply(updated, mutation.key(), mutation.desiredValue());
+            updated = switch (mutation.action()) {
+                case SET -> adapter.apply(updated, mutation.key(), mutation.desiredValue());
+                case REMOVE -> adapter.remove(updated, mutation.key());
+                case SET_REACHABLE_BIND -> {
+                    NetworkConfigurationAdapter.Reader current = adapter.prepare(updated);
+                    yield adapter.apply(updated, mutation.key(), desiredValue(mutation, current.read(mutation.key()), current.contains(mutation.key())));
+                }
+            };
         }
         return updated;
+    }
+
+    private String desiredValue(NetworkConfigMutation mutation, String currentValue, boolean currentPresent) {
+        return mutation.action() == NetworkMutationAction.SET_REACHABLE_BIND
+                ? NetworkLimboConfiguration.reachableBind(mutation.format(), currentValue, mutation.desiredValue(), currentPresent)
+                : mutation.desiredValue();
     }
 }

@@ -141,7 +141,8 @@ public class NetworkAttachScreen extends ReScreen {
         String[] address = {defaultAddress(instance)};
         String[] port = {String.valueOf(observedPort(instance, 25566))};
         String[] capacity = {"0"};
-        Boolean[] resync = {Boolean.TRUE};
+        boolean supportsReSync = remotelyClient.getHost().serverScreenHost(remotelyClient).networkMemberSupportsReSync(instance);
+        Boolean[] resync = {supportsReSync};
         routeMappingFlow.showForm(close -> {
             AnimatedButton review = new AnimatedButton.Builder().size(100, 18).label("Review Changes").fitContent().onClick(() -> {
                 if (preparing) {
@@ -188,7 +189,9 @@ public class NetworkAttachScreen extends ReScreen {
             builder.addTextField("Address", "The address the proxy uses to reach this server.", address[0], value -> address[0] = value);
             builder.addTextField("Port", "The port this server accepts connections on.", port[0], value -> port[0] = value);
             builder.addTextField("Capacity", "The player limit for this route. Use zero for no limit.", capacity[0], value -> capacity[0] = value);
-            builder.addDropdown("ReSync", List.of(Boolean.TRUE, Boolean.FALSE), resync[0], value -> value ? "Enabled" : "Disabled", value -> resync[0] = value);
+            if (supportsReSync) {
+                builder.addDropdown("ReSync", List.of(Boolean.TRUE, Boolean.FALSE), resync[0], value -> value ? "Enabled" : "Disabled", value -> resync[0] = value);
+            }
             builder.addRow(new PopupWidget.PopupRow.Builder("", review).contentWidth().build());
             return builder.build();
         });

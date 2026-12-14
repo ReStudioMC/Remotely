@@ -250,7 +250,7 @@ public class NetworkCreationScreen extends ReScreen implements DesktopWindowBeha
             .resettable(false)
             .build() : null;
         reSyncOption = ConfigOption.<Boolean>builder("Install ReSync")
-            .description("Add Live Status, Player Controls, Shared Chat, And Shared Content To Managed Servers")
+            .description("Add Live Status, Player Controls, Shared Chat, And Shared Content To Compatible Servers")
             .bind(() -> true, value -> {})
             .defaultValue(true)
             .resettable(false)
@@ -1133,7 +1133,7 @@ public class NetworkCreationScreen extends ReScreen implements DesktopWindowBeha
                 if (!routes.add(routeName.toLowerCase(Locale.ROOT))) throw new IllegalArgumentException("Backend Route Names Must Be Unique");
             }
         }
-        boolean installReSync = reSyncOption.get();
+        boolean installReSync = reSyncOption.get() && members.stream().anyMatch(member -> !member.proxy && member.supportsReSync());
         List<NetworkCreationPlan.Server> servers = members.stream().map(member -> member.plan(installReSync, hosted)).toList();
         validatePoolCapacity(servers);
         return new NetworkCreationPlan(name, entryPort, servers, firewallVerifiedOption.get(), requestId,
@@ -1517,11 +1517,19 @@ public class NetworkCreationScreen extends ReScreen implements DesktopWindowBeha
                 : source() == Source.EXISTING && panelExisting && hostedNetwork ? new NetworkMemberSource.External(server, displayName(existing), address.get())
                 : external() ? new NetworkMemberSource.External(server, externalName.get(), address.get()) : null;
             boolean outside = external() || source() == Source.EXISTING && panelExisting;
+            boolean reSync = installReSync && supportsReSync();
             return new NetworkCreationPlan.Server(server, current == null ? null : current.target().raw(),
                 create ? host : external() ? null : existingHost, current == null ? "" : current.location(), current == null ? null : current.settings(), proxy,
-                proxy ? "proxy" : route.get(), proxy ? NetworkMemberRole.PROXY : role.get(), 0, installReSync && !outside,
+                proxy ? "proxy" : route.get(), proxy ? NetworkMemberRole.PROXY : role.get(), 0, reSync,
                 proxy ? "" : address.get(), proxy || preferredPort.get() == null ? 0 : preferredPort.get(), source,
                 outside ? NetworkMemberManagement.EXTERNAL : NetworkMemberManagement.MANAGED);
+        }
+
+        private boolean supportsReSync() {
+            if (external() || source() == Source.EXISTING && panelExisting) return false;
+            ServerConfigurationDraft current = source() == Source.NEW ? draft() : null;
+            Object target = current == null ? existing : current.target().raw();
+            return NetworkCreationScreen.this.host.networkMemberSupportsReSync(target);
         }
 
         private boolean hosted() {

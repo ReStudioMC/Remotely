@@ -12,6 +12,7 @@ public class NetworkConfigurationAdapters {
         adapters.put(ConfigurationFormat.PROPERTIES, new PropertiesConfigurationAdapter());
         adapters.put(ConfigurationFormat.TOML, new TomlConfigurationAdapter(structuredParser));
         adapters.put(ConfigurationFormat.YAML, new YamlConfigurationAdapter(structuredParser));
+        adapters.put(ConfigurationFormat.YAML_LITERAL, new YamlConfigurationAdapter(structuredParser, true));
         adapters.put(ConfigurationFormat.SECRET, new SecretConfigurationAdapter());
     }
 

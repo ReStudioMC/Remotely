@@ -57,7 +57,7 @@ public class NetworkDesiredStatePlanner {
         if (proxyMember != null) {
             NetworkServerDescriptor proxy = input.servers().get(proxyMember.instanceId());
             if (proxy != null) {
-                planProxy(network, proxy, proxyMember, forwardingSecret, secrets, enrollments, mutations, issues);
+                planProxy(network, proxy, proxyMember, forwardingSecret, input.servers(), secrets, enrollments, mutations, issues);
             }
         }
         for (NetworkMember member : network.members()) {
@@ -75,7 +75,7 @@ public class NetworkDesiredStatePlanner {
         return new NetworkReconciliationPlan("", network.networkId(), network.revision(), clock.millis(), mutations, issues);
     }
 
-    private void planProxy(NetworkDefinition network, NetworkServerDescriptor proxy, NetworkMember proxyMember, String forwardingSecret, NetworkSecrets secrets, Map<String, NetworkEnrollment> enrollments, List<NetworkConfigMutation> mutations, List<NetworkValidationIssue> issues) {
+    private void planProxy(NetworkDefinition network, NetworkServerDescriptor proxy, NetworkMember proxyMember, String forwardingSecret, Map<String, NetworkServerDescriptor> servers, NetworkSecrets secrets, Map<String, NetworkEnrollment> enrollments, List<NetworkConfigMutation> mutations, List<NetworkValidationIssue> issues) {
         String bind = network.entryPoints().isEmpty() ? "0.0.0.0:" + proxyMember.port() : network.entryPoints().getFirst().bindAddress() + ":" + network.entryPoints().getFirst().port();
         add(mutations, proxy, "velocity.toml", ConfigurationFormat.TOML, "bind", "", quote(bind), false, true, "Set Proxy Address");
         add(mutations, proxy, "velocity.toml", ConfigurationFormat.TOML, "online-mode", "", String.valueOf(network.forwarding().proxyOnlineMode()), false, true, "Set Proxy Online Mode");
@@ -91,7 +91,7 @@ public class NetworkDesiredStatePlanner {
                 if (member.routeName().equals("try")) {
                     issues.add(new NetworkValidationIssue(NetworkValidationIssue.Severity.ERROR, "member.route.reserved", member.nodeId(), "Backend route name try is reserved for Velocity fallback routing"));
                 }
-                routes.put(member.routeName(), quote(member.address() + ":" + member.port()));
+                routes.put(member.routeName(), quote(socketAddress(member.address(), member.port())));
             }
         }
         routes.put("try", tomlArray(fallbackRoutes(network)));
@@ -105,10 +105,10 @@ public class NetworkDesiredStatePlanner {
         }
         remove(mutations, proxy, "velocity.toml", ConfigurationFormat.TOML, "forced-hosts", false, true, "Normalize Forced Hosts");
         add(mutations, proxy, "velocity.toml", ConfigurationFormat.TOML, "forced-hosts.*", "", tomlSection(forcedHosts), false, true, "Set Forced Hosts");
-        planRuntimeHub(network, proxy, secrets, enrollments, mutations, issues);
+        planRuntimeHub(network, proxy, servers, secrets, enrollments, mutations, issues);
     }
 
-    private void planRuntimeHub(NetworkDefinition network, NetworkServerDescriptor proxy, NetworkSecrets secrets, Map<String, NetworkEnrollment> enrollments, List<NetworkConfigMutation> mutations, List<NetworkValidationIssue> issues) {
+    private void planRuntimeHub(NetworkDefinition network, NetworkServerDescriptor proxy, Map<String, NetworkServerDescriptor> servers, NetworkSecrets secrets, Map<String, NetworkEnrollment> enrollments, List<NetworkConfigMutation> mutations, List<NetworkValidationIssue> issues) {
         String path = "plugins/resyncvelocity/network.properties";
         NetworkRuntimePolicy runtime = network.runtime();
         add(mutations, proxy, path, ConfigurationFormat.PROPERTIES, "network.enabled", "", String.valueOf(runtime.enabled()), false, true, "Set ReSync Network Hub");
@@ -138,7 +138,7 @@ public class NetworkDesiredStatePlanner {
             add(mutations, proxy, path, ConfigurationFormat.PROPERTIES, "hub.tls.key-store-password-env", "", "RESYNC_HUB_KEYSTORE_PASSWORD", false, true, "Set ReSync Hub Key Password Source");
             add(mutations, proxy, path, ConfigurationFormat.PROPERTIES, "hub.tls.trust-store-password-env", "", "RESYNC_HUB_TRUSTSTORE_PASSWORD", false, true, "Set ReSync Hub Trust Password Source");
         }
-        List<NetworkMember> nodes = network.members().stream().filter(member -> !member.isProxy() && member.isManaged() && member.resyncEnabled()).toList();
+        List<NetworkMember> nodes = network.members().stream().filter(member -> enrollsInRuntime(member, servers)).toList();
         String operatorNodeId = NetworkRuntimeIdentity.operatorNodeId(network.networkId());
         List<String> nodeIds = new ArrayList<>();
         nodeIds.add(operatorNodeId);
@@ -204,12 +204,25 @@ public class NetworkDesiredStatePlanner {
         return current.equals("127.0.0.1") || current.equals("::1") || current.equalsIgnoreCase("localhost") ? "" : current;
     }
 
+    static boolean enrollsInRuntime(NetworkMember member, Map<String, NetworkServerDescriptor> servers) {
+        NetworkServerDescriptor server = servers.get(member.instanceId());
+        return !member.isProxy() && member.isManaged() && member.resyncEnabled() && (server == null || !server.forwardingAdapter().isLimbo());
+    }
+
+    static String socketAddress(String host, int port) {
+        return (host.contains(":") && !host.startsWith("[") ? "[" + host + "]" : host) + ":" + port;
+    }
+
     static String hubBind(NetworkRuntimePolicy runtime) {
         return runtime.security() == NetworkTransportSecurity.LOOPBACK ? runtime.hubAddress()
                 : runtime.hubAddress().contains(":") ? "::" : "0.0.0.0";
     }
 
     private void planBackend(NetworkDefinition network, NetworkServerDescriptor backend, NetworkMember member, NetworkMember proxyMember, String forwardingSecret, NetworkSecrets secrets, Map<String, NetworkEnrollment> enrollments, List<NetworkConfigMutation> mutations, List<NetworkValidationIssue> issues) {
+        if (backend.forwardingAdapter().isLimbo()) {
+            NetworkLimboConfiguration.plan(backend, member, proxyMember, network.forwarding().mode(), forwardingSecret, mutations, issues);
+            return;
+        }
         boolean runtimeEnabled = network.runtime().enabled() && member.resyncEnabled();
         add(mutations, backend, "server.properties", ConfigurationFormat.PROPERTIES, "server-port", backend.property("server-port", "25565"), String.valueOf(member.port()), false, true, "Set Backend Port");
         add(mutations, backend, "server.properties", ConfigurationFormat.PROPERTIES, "online-mode", backend.property("online-mode", "true"), "false", false, true, "Delegate Authentication To Proxy");

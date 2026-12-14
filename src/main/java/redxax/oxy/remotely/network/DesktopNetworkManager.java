@@ -25,7 +25,7 @@ import restudio.rebase.backend.impl.LocalBackend;
 import restudio.rebase.instance.Instance;
 import restudio.rebase.instance.InstanceManager;
 import restudio.rebase.instance.InstanceState;
-import restudio.rebase.instance.loaders.ModLoader;
+import restudio.rebase.instance.LimboSoftware;
 import restudio.rescreen.platform.Clock;
 import restudio.rescreen.platform.TaskScheduler;
 import restudio.rebase.platform.jvm.JvmClock;
@@ -102,8 +102,9 @@ public final class DesktopNetworkManager implements NetworkManager<Instance, Por
     private final Set<String> mutationLocks = new LinkedHashSet<>();
     private final Object mutationGuard = new Object();
     private final Set<Path> catalogChanges = new LinkedHashSet<>();
-    private final Runnable stopCatalogWatch;
-    private final Runnable stopJobWatch;
+    private volatile Runnable stopCatalogWatch = () -> {};
+    private volatile Runnable stopJobWatch = () -> {};
+    private volatile boolean catalogLoaded;
     private boolean refreshScheduled;
     private boolean notifyingViews;
     private final List<Consumer<List<NetworkDefinition>>> listeners = BrowserSafeState.list();
@@ -224,16 +225,46 @@ public final class DesktopNetworkManager implements NetworkManager<Instance, Por
         this.jobManager = new NetworkJobManager(dataDirectory, configurationTransaction, true, ownership);
         this.lifecycleJobManager = new NetworkLifecycleJobManager(dataDirectory, runtimeMonitor, true, ownership);
         this.preflightManager = new NetworkPreflightManager(dataDirectory, new NetworkPreflightService(discoveryService, desiredStatePlanner, secretStore, configurationTransaction, runtimeMonitor), lazyHistory);
-        stopCatalogWatch = watchCatalog();
-        reload();
-        stopJobWatch = ownership.watch(runtimeScheduler, jobManager, lifecycleJobManager, this::notifyNetworkViews, id -> {
-            releasedNetworks.add(id);
-            recoverReleasedNetworks();
-        });
-        if (!lazyHistory) {
+        if (lazyHistory) {
+            runtimeScheduler.execute(this::initializeBackgroundCatalog);
+        } else {
+            stopCatalogWatch = watchCatalog();
+            reload();
+            stopJobWatch = ownership.watch(runtimeScheduler, jobManager, lifecycleJobManager, this::notifyNetworkViews, id -> {
+                releasedNetworks.add(id);
+                recoverReleasedNetworks();
+            });
             jobManager.reload();
             lifecycleJobManager.reload();
         }
+    }
+
+    private void initializeBackgroundCatalog() {
+        if (closed) return;
+        Runnable catalogWatch = watchCatalog();
+        Runnable jobWatch = ownership.watch(runtimeScheduler, jobManager, lifecycleJobManager, this::notifyNetworkViews, id -> {
+            releasedNetworks.add(id);
+            recoverReleasedNetworks();
+        });
+        boolean alreadyClosed;
+        synchronized (this) {
+            alreadyClosed = closed;
+            if (!alreadyClosed) {
+                stopCatalogWatch = catalogWatch;
+                stopJobWatch = jobWatch;
+            }
+        }
+        if (alreadyClosed) {
+            catalogWatch.run();
+            jobWatch.run();
+            return;
+        }
+        ensureCatalogLoaded();
+    }
+
+    private synchronized void ensureCatalogLoaded() {
+        if (closed || catalogLoaded) return;
+        reload(Set.of());
     }
 
     private synchronized void refreshRuntime(Collection<NetworkDefinition> definitions, Collection<Instance> instances) {
@@ -361,6 +392,7 @@ public final class DesktopNetworkManager implements NetworkManager<Instance, Por
 
     private void reload(Set<Path> changes) {
         if (closed) return;
+        catalogLoaded = true;
         String previousError = loadError;
         try {
             boolean incremental = !changes.isEmpty() && previousError.isBlank() && !changes.contains(repository.getDirectory());
@@ -427,6 +459,7 @@ public final class DesktopNetworkManager implements NetworkManager<Instance, Por
     }
 
     public synchronized NetworkDefinition save(NetworkDefinition network) {
+        ensureCatalogLoaded();
         String id = network.networkId();
         try (NetworkJobOwnership.Lease lease = ownership.tryAcquire(id)) {
             if (lease == null) throw new IllegalStateException("Network Has An Active Operation");
@@ -922,6 +955,9 @@ public final class DesktopNetworkManager implements NetworkManager<Instance, Por
         if (proxy == null) {
             return Async.failed(new IllegalStateException("Proxy is unavailable"));
         }
+        if (requested.stream().map(instancesById::get).filter(Objects::nonNull).anyMatch(instance -> instance.getLimboSoftware() != null)) {
+            return Async.failed(new IllegalArgumentException("ReSync Is Unavailable On Limbo Servers"));
+        }
         return withMutationLock(current.networkId(), () -> {
             List<PortReservation> reservations = portAllocator.discover(getNetworks(), instances, List.of());
             return NetworkPortChecks.allocate(reservations, occupied -> {
@@ -996,7 +1032,7 @@ public final class DesktopNetworkManager implements NetworkManager<Instance, Por
         }
         return ownership.run(network.networkId(), false, () -> {
             requireCurrent(network.networkId(), network);
-            return adoptionService.scan(proxy, instances, List.of())
+            return adoptionService.scan(proxy, List.of(), List.of())
                     .thenCompose(report -> adoptionService.readForwardingSecret(proxy, report))
                     .thenAccept(secret -> secretStore.restoreForwardingSecret(network.forwarding().secretReference(), secret));
         });
@@ -1114,6 +1150,7 @@ public final class DesktopNetworkManager implements NetworkManager<Instance, Por
         } else if (!current.forwarding().firewallVerified()) {
             throw new IllegalStateException(providerManaged ? "Verify Provider Firewall Or Private-Network Protection Before Attach" : "Verify private-network or firewall protection before cross-host attach");
         }
+        requireConfigurableBackend(instance);
         String resolvedRouteName = routeName(requestedRouteName == null || requestedRouteName.isBlank() ? instance.getName() : requestedRouteName);
         String resolvedGroupId = routingGroupId == null ? "" : routingGroupId.trim();
         List<PortReservation> reservations = portAllocator.discover(getNetworks(), instances, externalReservations).stream().filter(reservation -> !reservation.ownerId().equals(instance.getInstanceId())).toList();
@@ -1121,11 +1158,18 @@ public final class DesktopNetworkManager implements NetworkManager<Instance, Por
         if (providerManaged && reservations.stream().anyMatch(reservation -> reservation.hostScope().equals(hostScope) && reservation.port() == resolvedPort)) {
             throw new IllegalStateException("Provider Allocation Is Already Reserved For " + instance.getName());
         }
-        NetworkMember member = new NetworkMember(instance.getInstanceId(), UUID.randomUUID().toString(), resolvedRouteName, role, hostScope, resolvedAddress, resolvedPort, capacity, resyncEnabled);
+        NetworkMember member = new NetworkMember(instance.getInstanceId(), UUID.randomUUID().toString(), resolvedRouteName, role, hostScope, resolvedAddress, resolvedPort, capacity, resyncEnabled && instance.getLimboSoftware() == null);
         NetworkDefinition candidate = current.withMember(member, resolvedGroupId);
-        if (resyncEnabled && !current.runtime().enabled()) candidate = enableReSync(current, candidate);
+        if (member.resyncEnabled() && !current.runtime().enabled()) candidate = enableReSync(current, candidate);
         candidate = ensureAttachRuntime(candidate, proxy, reservations);
         return new ResolvedAttach(current, candidate, member, resolvedGroupId);
+    }
+
+    private static void requireConfigurableBackend(Instance instance) {
+        if (instance == null || instance.isProxyServer()) throw new IllegalArgumentException("Selected Backend Is Unavailable");
+        if (instance.getLimboSoftware() == LimboSoftware.OTHER) {
+            throw new IllegalArgumentException("Configure This Limbo In Velocity And Import The Network Or Register An External Route");
+        }
     }
 
     private ResolvedAttach resolveExternalAttach(NetworkDefinition network, String requestedRouteName, NetworkMemberRole role, String routingGroupId, String address, int port, int capacity, Collection<Instance> instances, Collection<PortReservation> externalReservations) {
@@ -1809,6 +1853,7 @@ public final class DesktopNetworkManager implements NetworkManager<Instance, Por
     }
 
     public Async<Void> recoverCompletedJobs(Collection<Instance> instances) {
+        ensureCatalogLoaded();
         recoveryInstances = instances;
         if (!loadError.isBlank()) reload();
         if (!loadError.isBlank()) {
@@ -1901,6 +1946,7 @@ public final class DesktopNetworkManager implements NetworkManager<Instance, Por
     }
 
     public Async<Void> recoverReleasedBindings(Collection<Instance> instances) {
+        ensureCatalogLoaded();
         if (instances == null || !loadError.isBlank()) return Async.completed(null);
         Map<String, Set<String>> orphans = new LinkedHashMap<>();
         NetworkCatalog catalog = networkCatalog;
@@ -2051,6 +2097,7 @@ public final class DesktopNetworkManager implements NetworkManager<Instance, Por
     }
 
     public synchronized List<NetworkValidationIssue> reconcileInstanceBindings(Collection<Instance> instances) {
+        ensureCatalogLoaded();
         if (instances == null || closed || selectingSavedRecovery || !loadError.isBlank()) {
             return List.of();
         }
@@ -2315,7 +2362,7 @@ public final class DesktopNetworkManager implements NetworkManager<Instance, Por
                 continue;
             }
             Instance backend = instancesById.get(route.instanceId());
-            if (backend == null || getNetworkForInstance(backend.getInstanceId()).isPresent()) {
+            if (backend == null || backend.isProxyServer() || getNetworkForInstance(backend.getInstanceId()).isPresent()) {
                 throw new IllegalStateException("Adoption backend is unavailable: " + route.routeName());
             }
             if (providerAllocationService.isProviderManaged(backend)) {
@@ -3003,7 +3050,7 @@ public final class DesktopNetworkManager implements NetworkManager<Instance, Por
         }
         Map<String, Instance> instancesById = indexInstances(instances);
         Instance proxy = instancesById.get(request.proxyInstanceId());
-        if (proxy == null || !isVelocity(proxy)) {
+        if (proxy == null || !NetworkDiscoveryService.isVelocity(proxy)) {
             throw new IllegalArgumentException("Select One Velocity Proxy");
         }
         if (!isStopped(proxy)) {
@@ -3031,7 +3078,8 @@ public final class DesktopNetworkManager implements NetworkManager<Instance, Por
             throw new IllegalStateException("Provider Proxy Allocation Is Already Reserved");
         }
         reservations.add(new PortReservation(proxyScope, proxyPort, providerManagedProxy ? "provider-allocation" : "network-plan", proxy.getInstanceId(), proxy.getName()));
-        boolean resyncEnabled = request.backends().stream().anyMatch(backend -> backend.management() == NetworkMemberManagement.MANAGED && backend.resyncEnabled());
+        boolean resyncEnabled = request.backends().stream().filter(backend -> backend.management() == NetworkMemberManagement.MANAGED && backend.resyncEnabled())
+                .map(backend -> instancesById.get(backend.instanceId())).filter(Objects::nonNull).anyMatch(backend -> backend.getLimboSoftware() == null);
         NetworkMember proxyMember = new NetworkMember(proxy.getInstanceId(), UUID.randomUUID().toString(), "proxy", NetworkMemberRole.PROXY, proxyScope, providerManagedProxy ? proxyAllocation.address() : "127.0.0.1", proxyPort, 0, resyncEnabled);
         List<NetworkMember> members = new ArrayList<>();
         members.add(proxyMember);
@@ -3061,9 +3109,8 @@ public final class DesktopNetworkManager implements NetworkManager<Instance, Por
                 members.add(new NetworkMember(backendRequest.instanceId(), UUID.randomUUID().toString(), route, backendRequest.role(), scope, address, port, backendRequest.capacity(), false, NetworkMemberManagement.EXTERNAL));
                 continue;
             }
-            if (backend == null || backend.isProxyServer()) {
-                throw new IllegalArgumentException("Selected Backend Is Unavailable");
-            }
+            requireConfigurableBackend(backend);
+            boolean enroll = backendRequest.resyncEnabled() && backend.getLimboSoftware() == null;
             if (!isStopped(backend)) {
                 throw new IllegalStateException("Stop Every Selected Server Before Creating The Network");
             }
@@ -3080,7 +3127,7 @@ public final class DesktopNetworkManager implements NetworkManager<Instance, Por
                     throw new IllegalStateException("Provider Allocation Is Already Reserved For " + route);
                 }
                 reservations.add(new PortReservation(allocation.hostScope(), allocation.port(), "provider-allocation", backend.getInstanceId(), backend.getName()));
-                members.add(new NetworkMember(backend.getInstanceId(), UUID.randomUUID().toString(), route, backendRequest.role(), allocation.hostScope(), allocation.address(), allocation.port(), backendRequest.capacity(), backendRequest.resyncEnabled()));
+                members.add(new NetworkMember(backend.getInstanceId(), UUID.randomUUID().toString(), route, backendRequest.role(), allocation.hostScope(), allocation.address(), allocation.port(), backendRequest.capacity(), enroll));
                 continue;
             }
             String scope = NetworkHostScope.resolve(backend);
@@ -3095,7 +3142,7 @@ public final class DesktopNetworkManager implements NetworkManager<Instance, Por
             int preferredPort = backendRequest.preferredPort() > 0 ? backendRequest.preferredPort() : observedPort(backend, 25566);
             int port = portAllocator.allocate(scope, preferredPort, NetworkPortAllocator.DEFAULT_RANGE_START, NetworkPortAllocator.DEFAULT_RANGE_END, reservations);
             reservations.add(new PortReservation(scope, port, "network-plan", backend.getInstanceId(), backend.getName()));
-            members.add(new NetworkMember(backend.getInstanceId(), UUID.randomUUID().toString(), route, backendRequest.role(), scope, address, port, backendRequest.capacity(), backendRequest.resyncEnabled()));
+            members.add(new NetworkMember(backend.getInstanceId(), UUID.randomUUID().toString(), route, backendRequest.role(), scope, address, port, backendRequest.capacity(), enroll));
         }
         Map<String, NetworkMember> membersByRoute = members.stream().filter(member -> !member.isProxy()).collect(Collectors.toMap(NetworkMember::routeName, member -> member, (first, second) -> first, LinkedHashMap::new));
         List<NetworkMember> fallbackMembers = request.fallbackRoutes().stream().map(this::routeName).map(membersByRoute::get).filter(Objects::nonNull).distinct().toList();
@@ -3562,10 +3609,6 @@ public final class DesktopNetworkManager implements NetworkManager<Instance, Por
 
     private boolean isStopped(Instance instance) {
         return instance.getState() == InstanceState.STOPPED || instance.getState() == InstanceState.CRASHED;
-    }
-
-    private boolean isVelocity(Instance instance) {
-        return instance.getModLoader() == ModLoader.VELOCITY || instance.getServerSoftwareCompatibility().stream().anyMatch(value -> value.equalsIgnoreCase("velocity"));
     }
 
     private int observedPort(Instance instance, int fallback) {

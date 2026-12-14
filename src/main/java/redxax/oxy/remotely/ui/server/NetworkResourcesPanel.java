@@ -59,7 +59,7 @@ final class NetworkResourcesPanel {
     private static final int COLUMN_PADDING = 2;
     private static final int ROW_INSET = 5;
     private static final Duration INVENTORY_TIMEOUT = Duration.ofSeconds(10);
-    private record Member(String node, String instance, String server, String name, String scope, boolean proxy, boolean available) {}
+    private record Member(String node, String instance, String server, String name, String scope, boolean proxy, boolean available, boolean supportsReSync) {}
     private record Row(String search, ProjectRow widget) {}
     private record Columns(int size, int width) {}
 
@@ -116,7 +116,7 @@ final class NetworkResourcesPanel {
             boolean available = view != null && view.managed();
             if (available) next.add(view);
             members.add(new Member(member.nodeId(), member.instanceId(), available ? view.serverId() : "", available ? view.name() : member.routeName(),
-                    available ? view.hostScope() : member.hostScope(), member.isProxy(), available));
+                    available ? view.hostScope() : member.hostScope(), member.isProxy(), available, available && view.supportsReSync()));
         }
         long revision = provider.inventoryGeneration();
         if (membership.equals(members) && inventoryGeneration == revision) return;
@@ -311,6 +311,7 @@ final class NetworkResourcesPanel {
         for (Server server : servers) {
             loaded.put(server.view().id(), server);
             for (ResourceContainerItem file : server.files()) projects.computeIfAbsent(Project.of(file), ignored -> new ArrayList<>()).add(new Copy(server, file));
+            if (!server.view().supportsReSync()) continue;
             String id = server.view().id();
             long installed = server.files().stream().filter(NetworkResourcesPanel::isReSync).count();
             if (installed > 1) reSyncIssues.put(id, "Multiple ReSync Plugins Are Installed");

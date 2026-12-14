@@ -48,7 +48,12 @@ public interface NetworkOverviewProvider {
     }
 
     record ServerView(String id, String name, boolean proxy, boolean managed, String hostScope, String address,
-                      int port, String state, Identifier icon, String serverId) {
+                      int port, String state, Identifier icon, String serverId, boolean supportsReSync) {
+        public ServerView(String id, String name, boolean proxy, boolean managed, String hostScope, String address,
+                          int port, String state, Identifier icon, String serverId) {
+            this(id, name, proxy, managed, hostScope, address, port, state, icon, serverId, true);
+        }
+
         public ServerView(String id, String name, boolean proxy, boolean managed, String hostScope, String address,
                           int port, String state, Identifier icon) {
             this(id, name, proxy, managed, hostScope, address, port, state, icon, id);

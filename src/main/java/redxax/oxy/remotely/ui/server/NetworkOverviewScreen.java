@@ -627,7 +627,7 @@ public class NetworkOverviewScreen extends ReScreen {
             menu.addIconItem("Open Files", "folder.png", () -> currentMember(member.nodeId()).ifPresent(value ->
                     openServerTool(value, ServerScreenHost.Action.FILE_EXPLORER)), "Browse " + displayName(member));
         }
-        if (!member.isProxy() && (member.isManaged() || member.resyncEnabled())) {
+        if (!member.isProxy() && (eligibleForReSync(member) || !member.isManaged() && member.resyncEnabled())) {
             menu.addIconItem("Open ReSync Studio", "ReSync.png", () -> openResources(member.nodeId()), "Edit Custom Content On " + displayName(member));
         }
     }
@@ -649,12 +649,12 @@ public class NetworkOverviewScreen extends ReScreen {
     }
 
     private boolean inventoryPending() {
-        return needsSharingInventory() && network.members().stream().filter(NetworkMember::isManaged)
+        return needsSharingInventory() && network.members().stream().filter(this::eligibleForReSync)
                 .anyMatch(member -> installation(member) == null && reSyncIssue(member).isBlank());
     }
 
     private boolean inventoryFailed() {
-        return network.members().stream().filter(NetworkMember::isManaged).anyMatch(member -> !reSyncIssue(member).isBlank());
+        return network.members().stream().filter(this::eligibleForReSync).anyMatch(member -> !reSyncIssue(member).isBlank());
     }
 
     private void retryInventory() {
@@ -903,8 +903,14 @@ public class NetworkOverviewScreen extends ReScreen {
         return network != null && (!provider.reactorNetwork() || network.runtime().enabled());
     }
 
+    private boolean eligibleForReSync(NetworkMember member) {
+        NetworkOverviewProvider.ServerView server = instancesById.get(member.instanceId());
+        return member.isManaged() && (server == null || server.supportsReSync());
+    }
+
     private boolean reSyncAvailable() {
-        return network != null && network.runtime().enabled() && network.members().stream().filter(NetworkMember::isManaged).allMatch(member -> member.resyncEnabled() && Boolean.TRUE.equals(installation(member)));
+        return network != null && network.runtime().enabled() && network.members().stream().filter(this::eligibleForReSync)
+                .allMatch(member -> member.resyncEnabled() && Boolean.TRUE.equals(installation(member)));
     }
 
     private boolean networkSupports(String operation) {
@@ -1068,11 +1074,11 @@ public class NetworkOverviewScreen extends ReScreen {
 
     private void syncReSyncStatus() {
         if (reSyncSetting == null) return;
-        String issues = network.members().stream().filter(NetworkMember::isManaged).filter(member -> !reSyncIssue(member).isBlank())
+        String issues = network.members().stream().filter(this::eligibleForReSync).filter(member -> !reSyncIssue(member).isBlank())
                 .map(member -> displayName(member) + ": " + reSyncIssue(member)).collect(Collectors.joining(" • "));
         sharingReady = reSyncAvailable();
         boolean checking = issues.isBlank() && inventoryPending();
-        String required = checking ? "Checking ReSync On Managed Servers" : "Install ReSync On All Managed Servers";
+        String required = checking ? "Checking ReSync On Compatible Servers" : "Install ReSync On Compatible Servers";
         if (!networkSupports("resync") && capabilities.containsKey("resync")) required = capabilities.get("resync").reason();
         if (provider.reactorNetwork() && !network.runtime().enabled()) required = "This Host Does Not Support ReSync Network Sharing";
         sharingStatus.setDescription(issues.isBlank() ? required : issues);
@@ -1606,7 +1612,7 @@ public class NetworkOverviewScreen extends ReScreen {
     }
 
     private List<NetworkMember> pathSyncServerMembers() {
-        return network.members().stream().filter(member -> !member.isProxy() && member.isManaged() && member.resyncEnabled()).toList();
+        return network.members().stream().filter(member -> !member.isProxy() && eligibleForReSync(member) && member.resyncEnabled()).toList();
     }
 
     private void validatePathSyncDraft(List<NetworkPathSync> draft) {
@@ -1641,7 +1647,7 @@ public class NetworkOverviewScreen extends ReScreen {
         for (NetworkMember member : network.members()) {
             if (member.isProxy()) continue;
             boolean selected = existing != null && existing.nodeIds().contains(member.nodeId());
-            boolean eligible = member.isManaged() && member.resyncEnabled();
+            boolean eligible = eligibleForReSync(member) && member.resyncEnabled();
             String hint = eligible ? "Include This Server In The Player Group" : "Managed Servers With ReSync Can Join This Group";
             ConfigOption<Boolean> included = groupOption(displayName(member), hint, selected).dependsOn(() -> eligible || selected).build();
             servers.put(member.nodeId(), included);
@@ -2069,7 +2075,7 @@ public class NetworkOverviewScreen extends ReScreen {
             menu.addSeparator();
             admissionActions(menu, member, presence);
         }
-        if (member.isManaged()) {
+        if (eligibleForReSync(member)) {
             boolean installed = member.resyncEnabled() && network.runtime().enabled()
                     && (Boolean.TRUE.equals(installation(member)) || live(presence));
             if (!installed && networkSupports("resync")) {
@@ -2092,6 +2098,7 @@ public class NetworkOverviewScreen extends ReScreen {
 
     private String admissionIssue(NetworkMember member, NetworkRuntimeNodePresence presence) {
         if (applyingNetworkChange) return "Wait For The Current Network Operation";
+        if (!eligibleForReSync(member)) return "This Server Does Not Support ReSync";
         if (!networkSupports("runtimeControl")) {
             NetworkOverviewProvider.NetworkCapability control = capabilities.get("runtimeControl");
             return control == null || control.reason().isBlank() ? "This Host Does Not Support Live Routing" : control.reason();
@@ -2616,7 +2623,7 @@ public class NetworkOverviewScreen extends ReScreen {
         long now = Clock.system().millis();
         Map<String, NetworkCondition> conditions = new LinkedHashMap<>();
         for (NetworkMember member : network.members()) {
-            if (!member.isManaged()) continue;
+            if (!eligibleForReSync(member)) continue;
             String issue = reSyncIssue(member);
             if (!issue.isBlank()) {
                 desired.put("resyncInventory:" + member.instanceId(), new AttentionItem(displayName(member) + " • ReSync Check Failed",
@@ -2924,10 +2931,10 @@ public class NetworkOverviewScreen extends ReScreen {
             openTab(Section.SHARING);
             return;
         }
-        List<NetworkOverviewProvider.ServerView> targets = network.members().stream().filter(NetworkMember::isManaged).map(member -> instancesById.get(member.instanceId())).filter(instance -> instance != null).distinct().toList();
-        List<String> backendIds = network.members().stream().filter(member -> member.isManaged() && !member.isProxy() && instancesById.containsKey(member.instanceId())).map(NetworkMember::instanceId).toList();
-        if (targets.stream().noneMatch(instance -> instance.id().equals(network.proxyInstanceId())) || backendIds.isEmpty()) {
-            new Notification("ReSync Installation Failed", "The Proxy And At Least One Managed Server Are Required", Notification.Type.ERROR);
+        boolean availableBackend = network.members().stream().filter(member -> !member.isProxy() && eligibleForReSync(member))
+                .anyMatch(member -> instancesById.containsKey(member.instanceId()));
+        if (!instancesById.containsKey(network.proxyInstanceId()) || !availableBackend) {
+            new Notification("ReSync Installation Failed", "The Proxy And A Managed Server That Supports ReSync Are Required", Notification.Type.ERROR);
             return;
         }
         setApplyingNetworkChange(true);
@@ -3280,7 +3287,8 @@ public class NetworkOverviewScreen extends ReScreen {
     }
 
     private NetworkOverviewProvider.ServerView withState(NetworkOverviewProvider.ServerView server, String state) {
-        return server.state().equals(state) ? server : new NetworkOverviewProvider.ServerView(server.id(), server.name(), server.proxy(), server.managed(), server.hostScope(), server.address(), server.port(), state, server.icon(), server.serverId());
+        return server.state().equals(state) ? server : new NetworkOverviewProvider.ServerView(server.id(), server.name(), server.proxy(), server.managed(),
+                server.hostScope(), server.address(), server.port(), state, server.icon(), server.serverId(), server.supportsReSync());
     }
 
     private void queueServerState(String serverId, String state) {

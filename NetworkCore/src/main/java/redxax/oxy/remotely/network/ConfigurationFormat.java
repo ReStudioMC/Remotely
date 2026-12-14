@@ -4,5 +4,6 @@ public enum ConfigurationFormat {
     PROPERTIES,
     TOML,
     YAML,
-    SECRET
+    SECRET,
+    YAML_LITERAL
 }

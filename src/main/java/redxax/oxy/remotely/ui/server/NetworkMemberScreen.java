@@ -152,7 +152,7 @@ public final class NetworkMemberScreen extends ReScreen implements DesktopWindow
                 .visibleWhen(() -> source.get() == Source.EXISTING && !servers.isEmpty())
                 .dependsOn(this::editable).resettable(false).build();
         reSync = ConfigOption.<Boolean>builder("Install ReSync").description("Enable Live Status And Shared Network Features")
-                .bind(() -> true, null).defaultValue(true).visibleWhen(() -> source.get() != Source.EXTERNAL)
+                .bind(() -> true, null).defaultValue(true).visibleWhen(this::selectedSupportsReSync)
                 .dependsOn(this::editable).resettable(false).build();
         List<String> rules = new ArrayList<>();
         rules.add("");
@@ -502,6 +502,25 @@ public final class NetworkMemberScreen extends ReScreen implements DesktopWindow
         };
     }
 
+    private NetworkOverviewProvider.ServerView selectedServer() {
+        return servers.stream().filter(value -> value.id().equals(server.get())).findFirst().orElse(null);
+    }
+
+    private boolean selectedSupportsReSync() {
+        return switch (source.get()) {
+            case EXISTING -> {
+                NetworkOverviewProvider.ServerView selected = selectedServer();
+                yield selected == null || selected.supportsReSync();
+            }
+            case NEW -> {
+                Object target = createdServer;
+                if (target == null && draft != null) target = draft.target().raw();
+                yield host.networkMemberSupportsReSync(target);
+            }
+            case EXTERNAL -> false;
+        };
+    }
+
     private void add() {
         if (!canAdd()) return;
         if (pending != null && pending.terminal() != null) {
@@ -519,6 +538,7 @@ public final class NetworkMemberScreen extends ReScreen implements DesktopWindow
         });
         Async<Void> operation;
         try {
+            boolean installReSync = reSync.get() && selectedSupportsReSync();
             if (pending != null) operation = provider.addServer(networkId, null, progress);
             else if (source.get() == Source.EXTERNAL) {
                 operation = provider.attachExternal(networkId, externalRequest()).thenApply(job -> {
@@ -528,14 +548,14 @@ public final class NetworkMemberScreen extends ReScreen implements DesktopWindow
                     return null;
                 });
             } else if (source.get() == Source.EXISTING) {
-                NetworkOverviewProvider.ServerView selected = servers.stream().filter(value -> value.id().equals(server.get())).findFirst()
-                        .orElseThrow(() -> new IllegalStateException("Choose An Available Server"));
-                operation = provider.addServer(networkId, new NetworkOverviewProvider.AttachRequest(selected.serverId(), joinRule.get(), reSync.get(), null, selected.name()), progress);
+                NetworkOverviewProvider.ServerView selected = selectedServer();
+                if (selected == null) throw new IllegalStateException("Choose An Available Server");
+                operation = provider.addServer(networkId, new NetworkOverviewProvider.AttachRequest(selected.serverId(), joinRule.get(), installReSync, null, selected.name()), progress);
             } else if (context.reactor()) {
                 draft.apply();
                 NetworkMemberSource.Draft selected = draft.hostedSource(creation);
                 requireDraft(selected);
-                operation = provider.addServer(networkId, new NetworkOverviewProvider.AttachRequest("", joinRule.get(), reSync.get(), selected, draft.target().name()),
+                operation = provider.addServer(networkId, new NetworkOverviewProvider.AttachRequest("", joinRule.get(), installReSync, selected, draft.target().name()),
                         progress);
             } else {
                 if (createdServer == null) {
@@ -543,7 +563,7 @@ public final class NetworkMemberScreen extends ReScreen implements DesktopWindow
                     requireDraft(null);
                 }
                 NetworkCreationPlan.Server plan = new NetworkCreationPlan.Server("", draft.target().raw(), context.host(), draft.location(), draft.settings(),
-                        false, draft.target().name(), NetworkMemberRole.GAMEPLAY, 0, reSync.get());
+                        false, draft.target().name(), NetworkMemberRole.GAMEPLAY, 0, installReSync);
                 operation = provider.validateServerAddition(networkId).thenCompose(ignored -> {
                     requireCurrent(request);
                     if (createdServer != null) return Async.completed(createdServer);
@@ -561,7 +581,7 @@ public final class NetworkMemberScreen extends ReScreen implements DesktopWindow
                 }).thenCompose(ignored -> {
                     requireCurrent(request);
                     return provider.addServer(networkId,
-                            new NetworkOverviewProvider.AttachRequest(host.configurationTarget(createdServer).id(), joinRule.get(), reSync.get()), progress);
+                            new NetworkOverviewProvider.AttachRequest(host.configurationTarget(createdServer).id(), joinRule.get(), installReSync), progress);
                 });
             }
         } catch (Throwable error) {

@@ -80,7 +80,7 @@ public class NetworkPortAllocator {
         List<PortReservation> reservations = new ArrayList<>();
         String hostScope = NetworkHostScope.resolve(instance);
         Properties properties = instance.getServerProperties();
-        if (!instance.isProxyServer()) {
+        if (!instance.isProxyServer() && DesktopNetworkPlanInput.usesServerProperties(instance)) {
             addPropertyPort(reservations, hostScope, instance, properties, "server-port", "Minecraft");
             if (Boolean.parseBoolean(properties.getProperty("enable-query", "false"))) {
                 addPropertyPort(reservations, hostScope, instance, properties, "query.port", "Query");

@@ -8,6 +8,7 @@ import restudio.rebase.backend.RemotePath;
 import restudio.rebase.backend.RootedFileSystem.Unchanged;
 import restudio.rebase.backend.ServerBackend;
 import restudio.rebase.instance.Instance;
+import restudio.rebase.instance.LimboSoftware;
 import restudio.rebase.platform.jvm.JvmAsyncBridge;
 import restudio.rescreen.platform.Async;
 
@@ -46,7 +47,7 @@ public class NetworkConfigurationTransaction {
         for (NetworkMember member : network.members()) {
             if (!member.isManaged() || member.isProxy()) continue;
             Instance instance = instancesById.get(member.instanceId());
-            if (instance == null) continue;
+            if (instance == null || !DesktopNetworkPlanInput.usesServerProperties(instance)) continue;
             FileSystemProvider fileSystem = requireFileSystem(instance);
             Path target = resolve(instance, "server.properties");
             reads.add(readOptional(fileSystem, target).thenAccept(content -> observed.put(instance, properties(content.orElse(""), instance))));
@@ -92,6 +93,9 @@ public class NetworkConfigurationTransaction {
                     if (!adapters.get(ConfigurationFormat.TOML).contains(content, "config-version")) {
                         throw new IllegalStateException("Start Velocity Once To Migrate velocity.toml Before Applying Network Configuration");
                     }
+                }
+                if (key.path().equals("settings.yml") && instance.getLimboSoftware() == LimboSoftware.NANOLIMBO && content.isBlank()) {
+                    throw new IllegalStateException("Start NanoLimbo Once To Generate settings.yml Before Applying Network Configuration");
                 }
                 snapshots.put(key, new NetworkDocumentSnapshot(key, content, observed.isPresent()));
             }));
@@ -151,7 +155,8 @@ public class NetworkConfigurationTransaction {
             NetworkJobDocument recovery = recoveryByKey.get(operation.change().key());
             if (!operation.change().changed() || recovery != null && (recovery.state() == NetworkJobDocumentState.APPLIED
                     || recovery.state() == NetworkJobDocumentState.UNCHANGED)) {
-                if (operation.change().key().path().equals("server.properties")) {
+                String path = operation.change().key().path();
+                if (path.equals("server.properties") || path.equals("server.toml") || path.equals("settings.yml")) {
                     execution = execution.thenCompose(unused -> verifyOperation(operation));
                 }
                 continue;
