@@ -40,6 +40,8 @@
       "-XX:ParallelGCThreads=4",
       "-XX:ConcGCThreads=2",
       "-XX:CICompilerCount=2",
+      "-XX:Tier4InvocationThreshold=10000",
+      "-XX:Tier4CompileThreshold=30000",
       "--enable-native-access=ALL-UNNAMED"
     ],
     "macosJvmArgs": [
