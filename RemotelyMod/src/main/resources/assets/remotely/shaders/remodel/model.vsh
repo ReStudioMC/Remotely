@@ -68,6 +68,9 @@ void main() {
     vec3 eyePosition = eye.w != 0.0 ? eye.xyz / eye.w : eye.xyz;
     frontColor = p(20).y > 0.0 ? lit(normal, eyePosition, color, false) : color;
     backColor = p(20).y > 0.0 && p(22).y > 0.0 ? lit(-normal, eyePosition, color, true) : frontColor;
+    float local = float(mask >> 6) / 126.0;
+    frontColor.rgb = mix(frontColor.rgb, color.rgb, local);
+    backColor.rgb = mix(backColor.rgb, color.rgb, local);
     vec4 uv = (mask & 2) != 0 ? p(14) : vec4(UV0, 0.0, 1.0);
     textureCoord = matrixAt(8) * uv;
 }
