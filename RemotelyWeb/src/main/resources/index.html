@@ -23,6 +23,8 @@
     </script>
     <script>
         const remotelyPath = window.location.pathname;
+        const remotelyAsset = document.querySelector('meta[name="remotely-script"]');
+        let remotelyPreload;
         if (remotelyPath === "/remotely-web" || remotelyPath.startsWith("/remotely-web/")) {
             document.getElementById("remotely-base").setAttribute("href", "/remotely-web/");
         }
@@ -30,20 +32,52 @@
             const canonical = new URL(window.location.href);
             canonical.pathname += "/";
             window.location.replace(canonical.toString());
+        } else {
+            const bundle = document.createElement("link");
+            bundle.rel = "preload";
+            bundle.as = "script";
+            bundle.fetchPriority = "high";
+            if (remotelyAsset && remotelyAsset.dataset.integrity && "integrity" in bundle && bundle.relList.supports("preload")) {
+                bundle.href = remotelyAsset.content;
+                bundle.integrity = remotelyAsset.dataset.integrity;
+                bundle.crossOrigin = "anonymous";
+                bundle.referrerPolicy = "no-referrer";
+                remotelyPreload = new Promise(resolve => {
+                    const timeout = setTimeout(() => resolve(false), 15000);
+                    bundle.onload = bundle.onerror = event => {
+                        clearTimeout(timeout);
+                        resolve(event.type === "load");
+                    };
+                });
+            } else {
+                bundle.href = "js/remotely-browser.js?v=" + encodeURIComponent(document.querySelector('meta[name="remotely-build-id"]').content);
+            }
+            document.head.appendChild(bundle);
         }
     </script>
     <title>Remotely</title>
     <link rel="icon" type="image/png" href="assets/remotely/Reemotely.png">
     <link rel="stylesheet" href="assets/restudio/web/rescreen-boot.css">
     <link rel="preload" as="image" href="assets/restudio/textures/icons/__RESCREEN_ICON_ATLAS_IMAGE__">
-    <link rel="preload" as="font" type="font/ttf" href="assets/restudio/fonts/web/MinecraftDefault-Regular.ttf" crossorigin>
-    <script>window.__RESCREEN_FONT_CACHE__ = "__RESCREEN_FONT_CACHE__";</script>
+    <link rel="preload" as="fetch" href="assets/restudio/textures/icons/__RESCREEN_ICON_ATLAS_MANIFEST__" crossorigin>
+    <script id="remotely-integrations" type="application/json">__REMOTELY_INTEGRATIONS__</script>
+    <script>
+        window.__RESCREEN_FONT_CACHE__ = "__RESCREEN_FONT_CACHE__";
+        for (const path of ["font/default.json", "font/include/default.json", "font/include/space.json", "textures/font/ascii.png"]) {
+            const link = document.createElement("link");
+            link.rel = "preload";
+            link.as = path.endsWith(".json") ? "fetch" : "image";
+            if (link.as === "fetch") link.crossOrigin = "anonymous";
+            link.href = "assets/minecraft/" + path + "?v=" + window.__RESCREEN_FONT_CACHE__;
+            document.head.appendChild(link);
+        }
+    </script>
     <script src="assets/restudio/web/rescreen-web.js"></script>
-    <script src="assets/restudio/web/downloads.js"></script>
-    <script src="assets/restudio/web/minecraft-assets.js"></script>
-    <script src="assets/minecraft/catalog.js"></script>
-    <script src="assets/restudio/remodel/remodel-web.js"></script>
-    <script src="assets/restudio/remodel/models.js"></script>
+    <script defer src="assets/restudio/web/downloads.js"></script>
+    <script defer src="assets/restudio/web/minecraft-assets.js"></script>
+    <script defer src="assets/minecraft/catalog.js"></script>
+    <script defer src="assets/restudio/remodel/remodel-web.js"></script>
+    <script defer src="assets/restudio/remodel/models.js"></script>
     <script>
         window.__remotelyUpdate = ReScreenWeb.createUpdateMonitor({
             appTitle: "Remotely",
@@ -99,50 +133,55 @@
     };
 </script>
 <script>
-    const remotelyIcons = ReScreenWeb.installIconAtlas({manifestName: "__RESCREEN_ICON_ATLAS_MANIFEST__"}).catch(error => {
-        console.warn("ReScreen icon atlas unavailable", error);
-    });
-    const startRemotely = () => {
+    const loadRemotely = direct => new Promise((resolve, reject) => {
         const remotelyBundle = document.createElement("script");
-        let bundleFinished = false;
-        const finishBundle = () => {
-            if (bundleFinished) return false;
-            bundleFinished = true;
-            window.clearTimeout(bundleTimeout);
-            remotelyBundle.onload = null;
-            remotelyBundle.onerror = null;
-            return true;
-        };
-        const bundleTimeout = window.setTimeout(() => {
-            if (!bundleFinished) window.__remotelySetStatus("Remotely Web Is Still Loading", false);
-        }, 60000);
         remotelyBundle.id = "remotely-bundle";
-        remotelyBundle.src = "js/remotely-browser.js?v=" + encodeURIComponent(window.__remotelyUpdate.localBuildId);
+        if (remotelyAsset) remotelyBundle.integrity = remotelyAsset.dataset.integrity;
+        if (direct) {
+            remotelyBundle.crossOrigin = "anonymous";
+            remotelyBundle.referrerPolicy = "no-referrer";
+            remotelyBundle.src = remotelyAsset.content;
+        } else {
+            remotelyBundle.src = "js/remotely-browser.js?v=" + encodeURIComponent(window.__remotelyUpdate.localBuildId);
+        }
         remotelyBundle.onload = () => {
-            if (!finishBundle()) return;
-            remotelyIcons.then(() => window.__remotelyUpdate.preflight()).then(shouldStart => {
-                if (!shouldStart) return;
-                if (typeof window.main !== "function") {
-                    window.__remotelySetStatus("Remotely Web Bundle Did Not Load");
-                    return;
-                }
-                try {
-                    window.main([]);
-                    window.__remotelyUpdate.started();
-                    document.getElementById("remotely-status").hidden = true;
-                } catch (error) {
-                    window.__remotelySetStatus("Remotely Web Could Not Start");
-                }
-            }, () => window.__remotelySetStatus("Remotely Web Update Could Not Load"));
+            performance.mark("remotely-bundle-ready");
+            resolve();
         };
         remotelyBundle.onerror = () => {
-            if (finishBundle()) window.__remotelySetStatus("Remotely Web Bundle Did Not Load. Reload To Retry");
+            remotelyBundle.remove();
+            if (direct) resolve(loadRemotely(false));
+            else reject(new Error("Remotely Web Bundle Did Not Load. Reload To Retry"));
         };
         document.body.appendChild(remotelyBundle);
+    });
+    const startRemotely = async () => {
+        const timeout = window.setTimeout(() => window.__remotelySetStatus("Remotely Web Is Still Loading", false), 60000);
+        try {
+            ReScreenWeb.installIconAtlas({manifestName: "__RESCREEN_ICON_ATLAS_MANIFEST__"}).catch(error => {
+                console.warn("ReScreen icon atlas unavailable", error);
+            });
+            const [shouldStart] = await Promise.all([
+                window.__remotelyUpdate.preflight(),
+                Promise.resolve(remotelyPreload).then(loadRemotely),
+                new Promise(resolve => document.addEventListener("DOMContentLoaded", resolve, {once: true}))
+            ]);
+            if (!shouldStart) return;
+            if (typeof window.main !== "function") {
+                window.__remotelySetStatus("Remotely Web Bundle Did Not Load");
+                return;
+            }
+            performance.mark("remotely-main");
+            window.main([]);
+            window.__remotelyUpdate.started();
+        } catch (error) {
+            console.error("Remotely Web Could Not Start", error);
+            window.__remotelySetStatus("Remotely Web Could Not Start. Reload To Retry");
+        } finally {
+            window.clearTimeout(timeout);
+        }
     };
-    window.__remotelyUpdate.preflight().then(shouldStart => {
-        if (shouldStart) startRemotely();
-    }, () => window.__remotelySetStatus("Remotely Web Update Could Not Load"));
+    if (remotelyPath !== "/remotely-web") startRemotely();
 </script>
 </body>
 </html>

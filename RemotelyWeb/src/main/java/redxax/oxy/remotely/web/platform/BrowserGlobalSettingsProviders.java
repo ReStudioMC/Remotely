@@ -214,7 +214,6 @@ final class BrowserGlobalSettingsProviders {
     }
 
     private static ThemeSettingsProvider browserThemeSettings(BrowserRemotelyConfigStore config) {
-        restoreBrowserThemes(config);
         return new ThemeSettingsProvider() {
             public Screen currentScreen() { return ScreenManager.getInstance().getCurrentScreen(); }
             public Theme currentTheme() { return ThemeManager.getCurrentTheme(); }
@@ -269,7 +268,7 @@ final class BrowserGlobalSettingsProviders {
         config.save();
     }
 
-    private static void restoreBrowserThemes(BrowserRemotelyConfigStore config) {
+    static void restoreBrowserThemes(BrowserRemotelyConfigStore config) {
         String serialized = config.get("ui.browserThemes", "");
         if (serialized.isBlank()) {
             ThemeManager.setCurrentTheme(config.getCurrentTheme());

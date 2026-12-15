@@ -809,6 +809,7 @@ public final class BrowserHttpTransport implements HttpTransport {
                 if (!response.body) return Promise.resolve(new Uint8Array(0));
                 if (typeof response.body.getReader !== 'function') throw new Error('Browser Drain Transport Is Unavailable');
                 var reader = response.body.getReader();
+                var limit = method === "GET" && target.pathname === "/api/user/data" ? 1048576 : 65536;
                 var parts = [];
                 var length = 0;
                 function next() {
@@ -820,7 +821,7 @@ public final class BrowserHttpTransport implements HttpTransport {
                             return bytes;
                         }
                         length += part.value.length;
-                        if (length > 65536) {
+                        if (length > limit) {
                             reader.cancel().catch(function() {});
                             controller.abort();
                             throw new Error('Browser Drain Response Is Too Large');

@@ -2,8 +2,11 @@ package redxax.oxy.remotely.web.platform;
 
 import restudio.rescreen.theme.ThemeManager;
 import org.teavm.jso.JSBody;
+import org.teavm.jso.JSFunctor;
+import org.teavm.jso.JSObject;
 import com.google.gson.JsonElement;
 import restudio.rescreen.util.JsonTreeParser;
+import redxax.oxy.remotely.config.MobileUiSettings;
 import redxax.oxy.remotely.config.RemotelyGroup;
 import redxax.oxy.remotely.config.RemotelyConfigStore;
 import redxax.oxy.remotely.config.RemotelyViewStateStore;
@@ -48,14 +51,73 @@ public final class BrowserRemotelyConfigStore implements RemotelyConfigStore, Re
     private static final String VIEW_STATE_TERMINALS_KEY = VIEW_STATE_PREFIX + "terminals";
     private static final String VIEW_STATE_TERMINAL_INDEX_KEY = VIEW_STATE_PREFIX + "terminal-index";
     private final Storage storage;
+    private final boolean mobile;
+    private MobileUiSettings<UiSession> ui;
+    private final Runnable accountChanged = () -> { if (ui != null) ui.accountChanged(); };
+    private Visibility visibility;
 
-    public BrowserRemotelyConfigStore() {
-        this(new NativeStorage());
+    public BrowserRemotelyConfigStore(boolean mobile) {
+        this(new NativeStorage(), mobile);
     }
 
     BrowserRemotelyConfigStore(Storage storage) {
-        this.storage = storage;
+        this(storage, false);
     }
+
+    BrowserRemotelyConfigStore(Storage storage, boolean mobile) {
+        this.storage = storage;
+        this.mobile = mobile;
+    }
+
+    public void restoreThemes() {
+        BrowserGlobalSettingsProviders.restoreBrowserThemes(this);
+    }
+
+    public void connectUi(BrowserHttpTransport http) {
+        if (!mobile || ui != null) return;
+        ui = new MobileUiSettings<>(this, BrowserRemotelyConfigStore::uiSession, session -> session.endpoint() + "." + session.subject(),
+                (session, body) -> http.sendWithoutRedirect(MobileUiSettings.request(session.endpoint(), body).build(), () -> session.equals(uiSession())));
+        BrowserLaunchSession.addAuthStateListener(accountChanged);
+        BrowserLaunchSession.addTicketListener(accountChanged);
+        BrowserLaunchSession.addSessionExpiryListener(accountChanged);
+        visibility = onVisible(ui::refresh);
+        ui.accountChanged();
+    }
+
+    public void disconnectUi() {
+        if (ui == null) return;
+        BrowserLaunchSession.removeAuthStateListener(accountChanged);
+        BrowserLaunchSession.removeTicketListener(accountChanged);
+        BrowserLaunchSession.removeSessionExpiryListener(accountChanged);
+        visibility.run();
+        visibility = null;
+        ui.close();
+        ui = null;
+    }
+
+    private record UiSession(String endpoint, String subject, String authority) {}
+
+    private static UiSession uiSession() {
+        if (!BrowserLaunchSession.authenticated() || !BrowserLaunchSession.impersonationToken().isBlank()) return null;
+        BrowserLaunchSession.Metadata metadata = BrowserLaunchSession.metadata();
+        if (metadata.demo() || metadata.subjectId().isBlank() || BrowserLaunchSession.authorityKey().isBlank()) return null;
+        return new UiSession(BrowserLaunchSession.apiBaseUrl(), metadata.subjectId(), BrowserLaunchSession.authorityKey());
+    }
+
+    @JSFunctor
+    private interface Visibility extends JSObject { void run(); }
+
+    @JSBody(params = "refresh", script = """
+            const resume = () => { if (!document.hidden) refresh(); };
+            document.addEventListener("visibilitychange", resume);
+            return () => document.removeEventListener("visibilitychange", resume);
+            """)
+    private static native Visibility onVisible(Visibility refresh);
+
+    @Override public boolean getDesktopMode() { return !mobile; }
+    @Override public float getDefaultGuiScale() { return mobile ? MobileUiSettings.DEFAULT_SCALE : 2f; }
+    @Override public float getGuiScale() { return MobileUiSettings.scale(this); }
+
     static final String APPEARANCE_DESKTOP_MODE = "settings.appearance.desktop-mode";
     static final String APPEARANCE_COVER_PANORAMA = "settings.appearance.cover-panorama";
     static final String APPEARANCE_WALLPAPER = "settings.appearance.wallpaper";
@@ -132,6 +194,8 @@ public final class BrowserRemotelyConfigStore implements RemotelyConfigStore, Re
     }
 
     public String get(String key, String fallback) {
+        String synced = ui == null ? null : ui.get(key);
+        if (synced != null) return synced;
         if (RemotelyConfigStore.RECENT_RESTUDIO_ITEMS_KEY.equals(key)) {
             if (!hasAuthenticatedAccount()) {
                 return fallback;
@@ -145,6 +209,9 @@ public final class BrowserRemotelyConfigStore implements RemotelyConfigStore, Re
         }
         String storageKey = scopedStorageKey(key);
         String value = storage.read(storageKey);
+        if (value == null && "ui.guiScale".equals(key)) {
+            value = storage.read(mobile ? "restudio.rescreen.guiScale.mobile" : "restudio.rescreen.guiScale");
+        }
         if (value == null && accountScoped(key)) {
             String legacy = storage.read(PREFIX + key);
             if (legacy != null) {
@@ -173,6 +240,7 @@ public final class BrowserRemotelyConfigStore implements RemotelyConfigStore, Re
     }
 
     public void set(String key, String value) {
+        if (ui != null && ui.set(key, value)) return;
         boolean recentItems = RemotelyConfigStore.RECENT_RESTUDIO_ITEMS_KEY.equals(key);
         if (recentItems) {
             if (!hasAuthenticatedAccount()) {
@@ -539,6 +607,7 @@ public final class BrowserRemotelyConfigStore implements RemotelyConfigStore, Re
     }
 
     private String scopedStorageKey(String key) {
+        if ("ui.guiScale".equals(key)) return PREFIX + (mobile ? "ui.guiScale.mobile" : "ui.guiScale.desktop");
         return PREFIX + key + (accountScoped(key) ? "." + accountScope() : "");
     }
 

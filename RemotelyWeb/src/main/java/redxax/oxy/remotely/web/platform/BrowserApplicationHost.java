@@ -136,8 +136,9 @@ public final class BrowserApplicationHost implements ApplicationHost {
         String authority = BrowserLaunchSession.authorityKey();
         boolean authenticated = BrowserLaunchSession.authenticated();
         if (reSyncSessionAuthenticated && authenticated && Objects.equals(reSyncSessionAuthority, authority)) {
+            if (reSyncServerContext.isBlank()) return;
             FlowManager manager = FlowManager.getInstance();
-            if (manager != null && !reSyncServerContext.isBlank()) {
+            if (manager != null) {
                 var flowClient = manager.existingFlowClient(reSyncServerContext);
                 if (flowClient != null) manager.withCurrentFlowClientNow(reSyncServerContext, flowClient,
                     current -> current.renewRelaySession(BrowserLaunchSession.ticket()));
@@ -223,7 +224,9 @@ public final class BrowserApplicationHost implements ApplicationHost {
 
     @Override
     public void ensureTextRenderer() {
-        TextRenderer.setTextRendererAdapter(new BrowserTextRenderer());
+        if (!(TextRenderer.getTextRendererAdapter() instanceof BrowserTextRenderer)) {
+            TextRenderer.setTextRendererAdapter(new BrowserTextRenderer());
+        }
         RemotelyClient.tr = TextRenderer.getTr();
     }
 

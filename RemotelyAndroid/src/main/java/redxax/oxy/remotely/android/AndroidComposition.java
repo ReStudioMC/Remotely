@@ -135,6 +135,7 @@ public final class AndroidComposition {
                 value -> application.connections(this, value), AndroidDiagnostics.enabled(application));
         host.notice(notice);
         notice.start();
+        config.connectUi(studio, application.http());
         assetPreparation = Async.supplyAsync(() -> MinecraftAssetsManager.prepare(config, directory));
         assetPreparation.thenAccept(assets -> view.execute(() -> {
             if (closeAttempt != null) return;
@@ -188,7 +189,10 @@ public final class AndroidComposition {
         try {
             closeStage = "Asset Preparation";
             if (assetPreparation != null) assetPreparation.cancel();
-            if (config != null) config.closePanorama();
+            if (config != null) {
+                config.disconnectUi();
+                config.closePanorama();
+            }
             closeStage = "Session Notice";
             if (notice != null) notice.close();
             closeStage = "Client Drain";

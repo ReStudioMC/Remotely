@@ -82,7 +82,6 @@ import restudio.rebase.ui.widgets.TerminalModelProvider;
 
 import java.util.List;
 import java.util.Objects;
-import java.util.function.Supplier;
 import java.time.Duration;
 
 public final class RemotelyBrowserComposition {
@@ -106,34 +105,7 @@ public final class RemotelyBrowserComposition {
                 .thenApply(recovery -> recovery);
     }
 
-    public static Async<Runtime> startAsync(String canvasId, BrowserLaunchSession.Metadata metadata) {
-        Async<Runtime> result = Async.pending();
-        BrowserTaskScheduler preparation = new BrowserTaskScheduler();
-        Async<CollaborationRecovery> opening;
-        try { opening = metadata.demo() ? Async.completed(null) : openCollaborationRecovery(); }
-        catch (Throwable failure) { opening = Async.failed(failure); }
-        Async.withTimeout(opening, preparation, Duration.ofSeconds(10)).whenComplete((recovery, failure) -> {
-            preparation.cancelAll();
-            if (result.isCancelled()) return;
-            Async<CollaborationRecovery> initial = failure == null ? Async.completed(recovery) : Async.failed(failure);
-            boolean[] first = {true};
-            try {
-                BrowserLaunchSession.Metadata current = metadata.demo() ? metadata : BrowserLaunchSession.metadata();
-                result.complete(start(canvasId, current, () -> {
-                    if (first[0]) { first[0] = false; return initial; }
-                    return openCollaborationRecovery();
-                }));
-            } catch (Throwable error) { result.fail(error); }
-        });
-        return result;
-    }
-
     public static Runtime start(String canvasId, BrowserLaunchSession.Metadata metadata) {
-        return start(canvasId, metadata, RemotelyBrowserComposition::openCollaborationRecovery);
-    }
-
-    private static Runtime start(String canvasId, BrowserLaunchSession.Metadata metadata,
-                                 Supplier<Async<CollaborationRecovery>> recoveryFactory) {
         Objects.requireNonNull(metadata, "metadata");
         if (pendingClose != null) throw new IllegalStateException("Browser Cleanup Is Pending");
         CodeCompletionRegistry.installDefaults();
@@ -181,9 +153,9 @@ public final class RemotelyBrowserComposition {
             previousOptionCatalogCache = OptionCatalogCache.install(BrowserReSyncStorage.fromKey("remotely.option-catalogs"),
                 new BrowserReSyncClock());
             host = new BrowserApplicationHost(canvasId, metadata);
-            config = new BrowserRemotelyConfigStore();
+            config = new BrowserRemotelyConfigStore(!desktopMode);
             Config.setConfigManager(config);
-            config.apply();
+            config.restoreThemes();
             host.setMinecraftAssetsEnabled(config::enabled);
             ApplicationHostRegistry.install(host);
             browserWorldMapProvider = new BrowserWorldMapProvider();
@@ -237,6 +209,7 @@ public final class RemotelyBrowserComposition {
                 }
             };
             composition = RemotelyComposition.browser(host)
+                .startupMarker(RemotelyBrowserMain::mark)
                 .configManager(config)
                 .storageBreakdownStore(BrowserKeyValueStore.local("remotely:storage-breakdown:v1"), 1_500_000)
                 .apiClient(serverApi)
@@ -260,7 +233,7 @@ public final class RemotelyBrowserComposition {
                             }), activeAdapters.webSocket(),
                             activeAdapters.clock(), activeAdapters.scheduler(),
                             () -> BrowserLaunchSession.authenticated() ? BrowserLaunchSession.authorityKey() : "",
-                            () -> BrowserLaunchSession.authenticated() ? BrowserLaunchSession.metadata().subjectId() : "", recoveryFactory);
+                            () -> BrowserLaunchSession.authenticated() ? BrowserLaunchSession.metadata().subjectId() : "", RemotelyBrowserComposition::openCollaborationRecovery);
                     closeState.collaboration(collaboration);
                     collaboration.onReady(() -> {
                         var runtime = collaboration.runtime();
@@ -287,6 +260,7 @@ public final class RemotelyBrowserComposition {
                 .reSyncFlowClientFactory(flowFactory)
                 .reSyncFrameTransportFactory(transportFactory)
                 .reSyncIdentityProvider(identity)
+                .serverSettingsRegistryStorage(registry -> new BundledServerSettingsRegistry(registry, new PortableYamlServerSettingsMetadataParser()))
                 .serverSettingsCatalogServiceFactory(registry -> new ServerSettingsCatalogService(
                     BrowserMetadataRepository.create(activeAdapters.http()), registry))
                 .enable(RemotelyComposition.Capability.PRIMARY_SCREEN)
@@ -294,7 +268,6 @@ public final class RemotelyBrowserComposition {
                 .build();
             client = new RemotelyClient(composition);
             closeState.client(client);
-            BundledServerSettingsRegistry.loadInto(composition.serverSettingsRegistry(), new PortableYamlServerSettingsMetadataParser());
             if (developerAdapter != null) {
                 RemotelyClient activeClient = client;
                 developerAdapter.collaboration(value -> {
@@ -313,13 +286,13 @@ public final class RemotelyBrowserComposition {
             serverSettingsStorage = composition.serverSettingsRegistryStorageSnapshot();
             if (demo) host.notify("Reactor Demo", "Shared With Other Visitors. Resets When Everyone Is Idle", ReSyncNotificationLevel.INFO);
             browserRoot = host.getCurrentScreen();
-            screenClient = new BrowserReScreenClient(canvasId, host::getCurrentScreen, desktopMode, BrowserRenderAssetResolver.NONE, host.hostActionHandler()).diagnostics(diagnostics);
-            config.applyBrowserAppearance();
+            screenClient = new BrowserReScreenClient(canvasId, host::getCurrentScreen, desktopMode, BrowserRenderAssetResolver.NONE, host.hostActionHandler(), config).diagnostics(diagnostics);
+            if (!demo) config.connectUi(activeAdapters.http());
             if (!(browserRoot instanceof ServerManagerScreen root)) {
                 throw new IllegalStateException("Remotely Server Manager Did Not Start");
             }
             return new Runtime(canvasId, host, client, root, metadata, config, adapters, serverApi,
-                client.getFlowManager(), screenClient, communityProvider, previousCommunityProvider,
+                screenClient, communityProvider, previousCommunityProvider,
                 browserWorldMapProvider, previousWorldMapProvider, developerAdapter, previousConfig, previousApplicationHost,
                 previousScheduler, previousAsync, previousRecentNodes, previousFileExplorerProviders, previousFileExplorerRuntime,
                 previousScreenManager, previousApplicationDirectory, previousTextRenderer, previousRemotelyRenderer, previousClient,
@@ -343,7 +316,7 @@ public final class RemotelyBrowserComposition {
     public record Runtime(String canvasId, BrowserApplicationHost host, RemotelyClient client,
                           ServerManagerScreen root,
                           BrowserLaunchSession.Metadata launch, BrowserRemotelyConfigStore config, BrowserAdapters adapters,
-                          BrowserRemotelyServerApi serverApi, FlowManager flowManager,
+                          BrowserRemotelyServerApi serverApi,
                           BrowserReScreenClient screenClient, BrowserCommunityProvider communityProvider,
                           ReStudioCommunityProvider previousCommunityProvider, WorldMapProvider browserWorldMapProvider,
                           WorldMapProvider previousWorldMapProvider, BrowserDeveloperCapabilityAdapter developerAdapter,
@@ -358,6 +331,10 @@ public final class RemotelyBrowserComposition {
                           ServerSettingsRegistry.StorageSnapshot serverSettingsStorage,
                           OptionCatalogCache previousOptionCatalogCache,
                           BrowserRewindTransport rewindTransport, CloseState closeState) implements AutoCloseable {
+        public FlowManager flowManager() {
+            return client.getFlowManager();
+        }
+
         @Override
         public void close() {
             drainedClose();
@@ -396,6 +373,7 @@ public final class RemotelyBrowserComposition {
                                        BrowserRewindTransport rewindTransport, BrowserNetworkManager networkManager, CloseState closeState,
                                        boolean clearSession) {
         return closeState.close(() -> {
+            if (config != null) config.disconnectUi();
             if (rewindTransport != null) rewindTransport.close();
             if (networkManager != null) networkManager.close();
             if (serverSettingsStorage != null) {

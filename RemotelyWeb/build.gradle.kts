@@ -4,6 +4,7 @@ import org.gradle.api.attributes.Usage
 import org.gradle.api.attributes.Category
 import org.gradle.api.tasks.Sync
 import org.gradle.api.tasks.compile.JavaCompile
+import org.teavm.gradle.api.JSModuleType
 import org.teavm.gradle.api.SourceFilePolicy
 import org.teavm.gradle.tasks.GenerateJavaScriptTask
 
@@ -11,6 +12,7 @@ import java.io.File
 import java.security.MessageDigest
 import java.util.ArrayDeque
 import java.util.function.BiFunction
+import java.util.zip.GZIPOutputStream
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 import java.time.LocalDate
@@ -397,6 +399,7 @@ teavm {
     }
     js {
         targetFileName = "remotely-browser.js"
+        moduleType = JSModuleType.NONE
         sourceMap = true
         sourceFilePolicy = SourceFilePolicy.DO_NOTHING
         obfuscated = true
@@ -636,11 +639,18 @@ tasks.register<Sync>("browserDist") {
         }
         val buildId = digest.digest().joinToString("") { "%02x".format(it.toInt() and 0xff) }
         val markerPattern = Regex("""(<meta\s+name="remotely-build-id"\s+content=")[^"]*(">)""")
-        val indexHtml = index.readText()
+        val runtimeAsset = Regex("""((?:src|href)=")(assets/[^"]+\.(?:js|css|json))(")""")
+        val indexHtml = runtimeAsset.replace(index.readText()) { match ->
+            val path = match.groupValues[2]
+            val hash = digest.digest(root.resolve(path).readBytes()).joinToString("") { "%02x".format(it.toInt() and 0xff) }
+            "${match.groupValues[1]}$path?v=$hash${match.groupValues[3]}"
+        }
         require(markerPattern.containsMatchIn(indexHtml)) { "Remotely Web build marker meta tag is missing: $index" }
         val manifests = atlasDirectory.get().asFile.listFiles { candidate -> candidate.isFile && candidate.name.matches(Regex("atlas-[0-9a-f]{64}\\.json")) }.orEmpty()
         require(manifests.size == 1) { "Remotely Web Distribution Requires Exactly One Content-Versioned Icon Atlas" }
         require(indexHtml.contains("__RESCREEN_ICON_ATLAS_MANIFEST__")) { "Remotely Web Index Icon Atlas Placeholder Is Missing" }
+        val integrations = root.resolve("assets/remotely/reproxy/integrations.json").readText()
+        require(integrations.toByteArray().size <= 262144 && JsonSlurper().parseText(integrations) is Map<*, *>)
         val identity = manifests.single().name.removePrefix("atlas-").removeSuffix(".json")
         @Suppress("UNCHECKED_CAST")
         val versionRescreenWebFonts = project.extra["versionRescreenWebFonts"] as BiFunction<String, File, String>
@@ -648,8 +658,26 @@ tasks.register<Sync>("browserDist") {
         root.resolve("remotely-web-build-id.txt").writeText("$buildId\n")
         index.writeText(versionRescreenWebFonts.apply(
                 markerPattern.replace(indexHtml) { match -> "${match.groupValues[1]}$buildId${match.groupValues[2]}" }
+                        .replace("__REMOTELY_INTEGRATIONS__", integrations.replace("<", "\\u003c"))
                         .replace("__RESCREEN_ICON_ATLAS_MANIFEST__", manifests.single().name)
                         .replace("__RESCREEN_ICON_ATLAS_IMAGE__", "atlas-$identity.png"),
                 root))
+        for (script in listOf(bundle, catalogWorker, minecraftCatalog, root.resolve("assets/restudio/web/rescreen-web.js")) + rendering) {
+            val compressed = script.resolveSibling("${script.name}.gz")
+            GZIPOutputStream(compressed.outputStream().buffered()).use { output ->
+                script.inputStream().use { it.copyTo(output) }
+            }
+            compressed.setLastModified(script.lastModified())
+        }
+        val brotli = ProcessBuilder("node", "-e", """
+            const fs = require("node:fs");
+            const zlib = require("node:zlib");
+            const path = process.argv[1];
+            const compressed = zlib.brotliCompressSync(fs.readFileSync(path), {
+                params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 10, [zlib.constants.BROTLI_PARAM_MODE]: zlib.constants.BROTLI_MODE_TEXT }
+            });
+            fs.writeFileSync(path + ".br", compressed);
+        """.trimIndent(), bundle.absolutePath).inheritIO().start()
+        require(brotli.waitFor() == 0) { "Remotely Web bundle compression failed" }
     }
 }

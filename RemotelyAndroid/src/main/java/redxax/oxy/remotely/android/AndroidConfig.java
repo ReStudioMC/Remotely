@@ -1,13 +1,19 @@
 package redxax.oxy.remotely.android;
 
+import redxax.oxy.remotely.config.MobileUiSettings;
 import redxax.oxy.remotely.config.RemotelyConfigStore;
 import redxax.oxy.remotely.config.RemotelyGroup;
 import restudio.rebase.backend.CapabilityDescriptor;
 import restudio.rebase.config.PanoramaConfigManager;
 import restudio.rebase.minecraft.assets.PanoramaPlatform;
+import restudio.rebase.restudio.AuthStateListener;
 import restudio.rebase.restudio.ReStudio;
+import restudio.rebase.restudio.SessionState;
 import restudio.rebase.settings.SettingsCapabilityProvider;
 import restudio.rescreen.config.BackgroundSource;
+import restudio.rescreen.platform.http.HttpResponse;
+import restudio.rescreen.platform.http.HttpTransport;
+import restudio.rescreen.ui.core.ScreenManager;
 import restudio.rescreen.ui.desktop.ConfigGroupStore;
 import restudio.rescreen.ui.desktop.DesktopGroup;
 import restudio.rescreen.ui.desktop.GroupStore;
@@ -20,7 +26,7 @@ import java.util.Properties;
 
 public final class AndroidConfig extends PanoramaConfigManager implements RemotelyConfigStore, SettingsCapabilityProvider {
     private static final RemotelyConfigStore DEFAULTS = new RemotelyDefaults() {
-        @Override public float getDefaultGuiScale() { return 4f; }
+        @Override public float getDefaultGuiScale() { return MobileUiSettings.DEFAULT_SCALE; }
         @Override public BackgroundSource getBackgroundSource() { return BackgroundSource.MINECRAFT_PANORAMA; }
     };
 
@@ -55,6 +61,11 @@ public final class AndroidConfig extends PanoramaConfigManager implements Remote
             ABOUT, CapabilityDescriptor.supported(ABOUT),
             DEVELOPMENT, CapabilityDescriptor.supported(DEVELOPMENT));
     private final GroupStore groups;
+    private MobileUiSettings<ReStudio.ApiSession> ui;
+    private AuthStateListener accountListener;
+    private final Runnable presentation = () -> {
+        if (ui != null && ScreenManager.getInstance().presentationActive()) ui.refresh();
+    };
     private NotificationOptions notifications;
     private Runnable notificationListener;
 
@@ -122,11 +133,44 @@ public final class AndroidConfig extends PanoramaConfigManager implements Remote
         return DEFAULTS.getDefaultGuiScale();
     }
 
+    @Override public float getGuiScale() { return MobileUiSettings.scale(this); }
+    @Override public String getCurrentTheme() { return get("ui.theme", "default"); }
+
     @Override
-    public float getGuiScale() {
-        float fallback = getDefaultGuiScale();
-        float value = decimal("ui.guiScale", fallback);
-        return Float.isFinite(value) ? Math.clamp(value, 1f, 4f) : fallback;
+    public String get(String key, String fallback) {
+        String synced = ui == null ? null : ui.get(key);
+        return synced == null ? super.get(key, fallback) : synced;
+    }
+
+    @Override
+    public void set(String key, String value) {
+        if (ui == null || !ui.set(key, value)) super.set(key, value);
+    }
+
+    void connectUi(ReStudio studio, HttpTransport http) {
+        ui = new MobileUiSettings<>(this, () -> studio.isImpersonating() ? null : studio.apiSession(),
+                session -> session.endpoint() + "." + session.userId(), (session, body) -> {
+            String auth = studio.apiAuthorization(session).firstValue("Authorization").orElseThrow();
+            return http.sendAsync(MobileUiSettings.request(session.endpoint(), body).header("Authorization", auth).build(), HttpResponse.BodyHandlers.ofString());
+        });
+        accountListener = new AuthStateListener() {
+            @Override public void onLogin(String email) { changed(); }
+            @Override public void onLogout() { changed(); }
+            @Override public void onSessionExpired() { changed(); }
+            @Override public void onSessionStateChanged(SessionState state) { changed(); }
+            private void changed() { if (ui != null) ui.accountChanged(); }
+        };
+        studio.addListener(accountListener);
+        ScreenManager.getInstance().addPresentationListener(presentation);
+        ui.accountChanged();
+    }
+
+    void disconnectUi() {
+        if (ui == null) return;
+        ReStudio.getInstance().removeListener(accountListener);
+        ScreenManager.getInstance().removePresentationListener(presentation);
+        ui.close();
+        ui = null;
     }
 
     @Override
