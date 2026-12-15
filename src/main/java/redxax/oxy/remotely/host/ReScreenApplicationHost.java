@@ -9,6 +9,7 @@ import restudio.rescreen.platform.GalleryMediaProvider;
 
 import redxax.oxy.remotely.config.RemotelyConfigManager;
 import redxax.oxy.remotely.RemotelyClient;
+import redxax.oxy.remotely.collaboration.CollaborationComposition;
 import redxax.oxy.remotely.StartupLane;
 import redxax.oxy.remotely.discord.DiscordRpcBridge;
 import redxax.oxy.remotely.data.flow.DesktopFlowManagerUiAdapter;
@@ -274,6 +275,12 @@ public class ReScreenApplicationHost implements ApplicationHost, LocalFiles {
     public void openReSyncStudio(Object parent, Object instance, Object serverView, RemotelyClient client) {
         if (client == null || client.getFlowManager() == null) return;
         ServerModels.ClientServerView view = serverView instanceof ServerModels.ClientServerView value ? value : null;
+        if (CollaborationComposition.isGuest(view) || CollaborationComposition.isGuest(instance)) {
+            ServerModels.ClientServerView shared = CollaborationComposition.isGuest(view) ? view : serverScreenHost(client).serverView(instance);
+            if (shared != null) client.getFlowManager().openReSyncStudio(shared.identifier, shared, "");
+            else reportReSyncPreparationFailure("Reconnect To The Shared Server");
+            return;
+        }
         if (instance instanceof Instance value) {
             String serverId = value.getInstanceId();
             String loader = value.getModLoader() == null ? "" : value.getModLoader().name();

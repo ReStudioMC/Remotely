@@ -71,8 +71,7 @@ final class HistoryMap extends ServerMap {
     private final Object server;
     private String world;
     private final FlowManager manager;
-    private final String serverId;
-    private final MapContainerInspection containers;
+    private MapContainerInspection containers;
     private PlayerManagementScreen.WorldMapComposition composition;
     private final ReSyncWorldMapDataProvider provider;
     private final List<Long> cursors = new ArrayList<>();
@@ -120,16 +119,24 @@ final class HistoryMap extends ServerMap {
     private float lastX, lastY, lastZoom;
     private int lastWidth, lastHeight, panelTop = -1, panelBottom = -1;
 
-    HistoryMap(Screen parent, Object server, String world, FlowManager manager, String serverId,
+    HistoryMap(Screen parent, Object server, String world, FlowManager manager, String liveServer,
                PlayerManagementScreen.WorldMapComposition composition, Consumer<MinecraftPlayerLocation> selected, ReSyncWorldMapDataProvider provider) {
         super(parent, composition.source(server, world, provider), world, selected);
         this.server = server;
         this.world = world == null || world.isBlank() ? "world" : world;
         this.manager = manager;
-        this.serverId = serverId;
-        containers = new MapContainerInspection(this, manager, serverId);
+        this.liveServer = liveServer;
+        containers = new MapContainerInspection(this, manager, liveServer);
         this.composition = composition;
         this.provider = provider;
+    }
+
+    void connect(ServerScreenHost host, String serverId) {
+        if (!provider.connect(serverId)) return;
+        liveServer = serverId;
+        containers = new MapContainerInspection(this, manager, serverId);
+        bindPack(host, server, serverId);
+        invalidateScene();
     }
 
     @Override public void init() {
@@ -160,7 +167,7 @@ final class HistoryMap extends ServerMap {
     }
 
     @Override public void render(IDrawContext context, int mouseX, int mouseY, float delta) {
-        ReSyncFlowClient current = manager.existingFlowClient(serverId);
+        ReSyncFlowClient current = liveServer.isBlank() ? null : manager.existingFlowClient(liveServer);
         if (flow != current) {
             release();
             flow = current;
@@ -219,7 +226,7 @@ final class HistoryMap extends ServerMap {
     }
 
     private void update(long now) {
-        if (inspector == null && roster != manager.getPlayerTrackingSnapshotRevision(serverId)) updatePlayers();
+        if (inspector == null && roster != manager.getPlayerTrackingSnapshotRevision(liveServer)) updatePlayers();
         updateHeatViewport(now);
         if (inspector != null || search != null || discovering || querying || cursors.size() > 1 || activityAction() == Action.INSPECT) return;
         if (now >= refreshAt) {
@@ -236,7 +243,7 @@ final class HistoryMap extends ServerMap {
         ReSyncFlowClient source = flow;
         int generation = source.collaborationGeneration();
         Set<Action> grants = source.retraceActions();
-        admitted = () -> manager.existingFlowClient(serverId) == source && generation == source.collaborationGeneration()
+        admitted = () -> manager.existingFlowClient(liveServer) == source && generation == source.collaborationGeneration()
             && source.retraceActions().containsAll(grants);
         if (!supports(Action.TRANSFERS)) action = null;
         changeTypes.setOptions(supports(Action.TRANSFERS) ? List.of("All Changes", "Blocks", "Items") : List.of("All Changes", "Blocks"));
@@ -250,7 +257,7 @@ final class HistoryMap extends ServerMap {
         rows = panel.container();
         panel.toolbar().setActive(true);
         panel.expand(false);
-        if (supports(Action.INSPECT)) rosterWatch = manager.addPlayerTrackingListener(serverId,
+        if (supports(Action.INSPECT)) rosterWatch = manager.addPlayerTrackingListener(liveServer,
             update -> ScreenManager.getInstance().execute(this::invalidateScene), () -> ScreenManager.getInstance().execute(this::invalidateScene));
         toggle.setAccent(ThemeManager.getAccent("calm"));
         toolbar();
@@ -336,7 +343,7 @@ final class HistoryMap extends ServerMap {
     private void switchWorld(String name) {
         if (!historyOpen() || name == null || world.equals(name)) return;
         worlds.setItems(List.copyOf(worlds.getItems()), world);
-        WorldHistoryNavigation.openHistoryDimension(this, server, name, manager, serverId, composition, actor);
+        WorldHistoryNavigation.openHistoryDimension(this, server, name, manager, liveServer, composition, actor);
     }
 
     @Override void displayDimension(String name, PlayerManagementScreen.WorldMapComposition next) {
@@ -365,9 +372,9 @@ final class HistoryMap extends ServerMap {
     }
 
     private void updatePlayers() {
-        roster = manager.getPlayerTrackingSnapshotRevision(serverId);
-        var tracked = manager.getPlayerRoster(serverId);
-        var available = tracked == null ? manager.getOnlinePlayersForServer(serverId) : tracked.getDossiers();
+        roster = manager.getPlayerTrackingSnapshotRevision(liveServer);
+        var tracked = manager.getPlayerRoster(liveServer);
+        var available = tracked == null ? manager.getOnlinePlayersForServer(liveServer) : tracked.getDossiers();
         for (var entry : available) {
             if (entry == null || entry.getPlayerName() == null || entry.getPlayerName().isBlank() || entry.getPlayerId() == null) continue;
             try { players.put(UUID.fromString(entry.getPlayerId()), entry.getPlayerName()); }
@@ -487,7 +494,7 @@ final class HistoryMap extends ServerMap {
 
     String knownName(UUID id) {
         if (id == null) return "";
-        var dossier = manager.getPlayerDossier(serverId, id);
+        var dossier = manager.getPlayerDossier(liveServer, id);
         return dossier == null || dossier.getPlayerName() == null || dossier.getPlayerName().isBlank()
             ? "" : dossier.getPlayerName();
     }
@@ -777,7 +784,7 @@ final class HistoryMap extends ServerMap {
         String location = change.x() + ", " + change.y() + ", " + change.z();
         String time = CLOCK.format(Instant.ofEpochMilli(change.time()));
         var mounted = new ArrayList<AnimatedWidget>(2);
-        var model = HistoryItemIcon.resolve(serverId, RetraceScreen.changeModel(change));
+        var model = HistoryItemIcon.resolve(liveServer, RetraceScreen.changeModel(change));
         if (model != null) mounted.add(HistoryItemIcon.framed(model));
         mounted.add(icon("map.png", "Locate " + location, () -> locate(change.x(), change.z())));
         var row = new PlayerHeadButton(label, mounted, () -> {
@@ -1045,8 +1052,8 @@ final class HistoryMap extends ServerMap {
 
     @Override protected void inspectBlock(int x, int y, int z, String state, boolean exact) {
         if (suspended || !MapContainerInspection.supported(state)) return;
-        if (!exact) {
-            super.inspectBlock(x, y, z, state, false);
+        if (!exact || liveServer.isBlank()) {
+            super.inspectBlock(x, y, z, state, exact);
             return;
         }
         containers.inspect(world, x, y, z);

@@ -198,7 +198,7 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
     private final BrowserApplicationHost application;
     private final RemotelyServerApi serverApi;
     private final TaskScheduler scheduler;
-    private final FlowManager flowManager;
+    private final FlowManager suppliedFlowManager;
     private final RemotelyClient remotelyClient;
     private BrowserRemoteHosts remoteHosts;
     private HostedNetworkPendingStore pendingHostedNetworks;
@@ -290,7 +290,11 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
     public BrowserServerScreenHost(BrowserApplicationHost application, RemotelyClient remotelyClient) {
         this(application, remotelyClient == null ? null : remotelyClient.getComposition().apiClient(),
                 remotelyClient == null ? null : remotelyClient.getComposition().scheduler(),
-                remotelyClient == null ? null : remotelyClient.getFlowManager(), remotelyClient);
+                null, remotelyClient);
+    }
+
+    private FlowManager flowManager() {
+        return remotelyClient == null ? suppliedFlowManager : remotelyClient.getFlowManager();
     }
 
     @Override
@@ -303,7 +307,7 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
         this.application = application;
         this.serverApi = serverApi;
         this.scheduler = scheduler;
-        this.flowManager = flowManager;
+        this.suppliedFlowManager = flowManager;
         this.remotelyClient = remotelyClient;
         this.fileExplorerPersistence = new BrowserFileExplorerPersistence(configStore() instanceof BrowserRemotelyConfigStore config ? config : null);
         this.iconProvider = new BrowserServerIconProvider(() -> configStore() instanceof BrowserRemotelyConfigStore config ? config : null);
@@ -601,7 +605,7 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
         if (admitted == null) return ServerUiCapabilityProvider.unavailable();
         source = terminalSources.get(serverId);
         if (source == null) return ServerUiCapabilityProvider.unavailable();
-        provider = ServerUiCapabilityProvider.api(serverApi, flowManager, admitted.namespace());
+        provider = ServerUiCapabilityProvider.api(serverApi, flowManager(), admitted.namespace());
         capabilityProviders.put(serverId, provider);
         ServerUiCapabilityProvider selected = provider;
         long association = source.association();
@@ -708,9 +712,8 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
 
     @Override
     public boolean supportsDevelopment(Object target) {
-        if (shared(target)) return false;
-        if (demo()) return false;
         ServerModels.ClientServerView server = serverView(target);
+        if (shared(target) || !serverActionAvailability(server, Action.DEVELOPMENT).available()) return false;
         String serverId = serverId(server);
         if (serverId.isBlank() || browserApi() == null || !authenticated()) return false;
         resolveDevelopmentBinding(server, null);
@@ -1027,6 +1030,7 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
                 if (!mergeServerScreen(current, server, false)) recentUnavailable(item);
                 return;
             }
+            FlowManager flowManager = flowManager();
             if (flowManager == null) {
                 recentUnavailable(item);
                 return;
@@ -2399,8 +2403,7 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
 
     @Override
     public void openDevelopment(Screen current, ServerModels.ClientServerView server) {
-        if (shared(server)) { unavailable(Action.DEVELOPMENT); return; }
-        if (demo()) {
+        if (!serverActionAvailability(server, Action.DEVELOPMENT).available()) {
             unavailable(Action.DEVELOPMENT);
             return;
         }
@@ -2423,7 +2426,7 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
     public void openReSyncStudio(Screen current, ServerModels.ClientServerView server) {
         if (shared(server)) {
             CollaborationGuestTarget guest = collaborationGuest(server);
-            if (guest != null) CollaborationReSyncTransport.open(guest, flowManager, scheduler)
+            if (guest != null) CollaborationReSyncTransport.open(guest, flowManager(), scheduler)
                     .exceptionally(failure -> { application.notify("ReSync Connection Failed", NotificationDetails.describe(failure), ReSyncNotificationLevel.ERROR, failure); return null; });
             return;
         }
@@ -2435,6 +2438,7 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
             unavailable(Action.RESYNC_STUDIO);
             return;
         }
+        FlowManager flowManager = flowManager();
         if (flowManager == null) {
             unavailable(Action.RESYNC_STUDIO);
             return;
@@ -2691,6 +2695,7 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
         }
         HostedSettingsDocuments documents = configurationDocuments(target, false);
         var catalogs = remotelyClient == null ? null : remotelyClient.getComposition().serverSettingsCatalogService();
+        FlowManager flowManager = flowManager();
         var token = flowManager == null ? null : flowManager.currentServerConnectionToken(target.id());
         var view = catalogs == null ? null : catalogs.open(target.id(), token == null ? 0L : token.generation(), target.minecraftVersion());
         return documents.controller(target, view, ScreenManager.getInstance()::execute);
@@ -2831,7 +2836,7 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
     }
 
     private ServerLiveSettingsProvider browserLiveSettingsProvider(BrowserServerConfigurationTarget target) {
-        return new ServerLiveSettingsAuthority(new ReSyncServerLiveSettingsProvider(flowManager, target.id()),
+        return new ServerLiveSettingsAuthority(new ReSyncServerLiveSettingsProvider(flowManager(), target.id()),
                 new UnavailableServerLiveSettingsProvider("MSMP Requires A Direct Authenticated Management Connection"));
     }
 
@@ -3004,6 +3009,7 @@ public final class BrowserServerScreenHost implements ServerScreenHost {
             return;
         }
         if (!isCurrent(captureContext())) return;
+        FlowManager flowManager = flowManager();
         if (flowManager == null) {
             unavailable(Action.WORLD);
             return;

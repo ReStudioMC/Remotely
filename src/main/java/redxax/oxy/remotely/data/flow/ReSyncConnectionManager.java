@@ -650,19 +650,28 @@ public class ReSyncConnectionManager {
                 result.complete(ReSyncFlowClient.ReadinessState.DISCONNECTED);
                 return;
             }
-            awaitFlowClientReadiness(serverId, flowClient, result,
+            awaitFlowClientReadiness(serverId, flowClient, null, result,
                 System.nanoTime() + ((FLOW_CLIENT_READINESS_TIMEOUT_SECONDS) * 1_000_000_000L));
         });
         return result;
     }
 
-    private void awaitFlowClientReadiness(String serverId, ReSyncFlowClient expected,
+    Async<ReSyncFlowClient.ReadinessState> awaitNetworkClient(ReSyncFrameTransport transport) {
+        ReSyncFlowClient expected = getNetworkClient(transport);
+        if (expected == null) return Async.completed(ReSyncFlowClient.ReadinessState.DISCONNECTED);
+        Async<ReSyncFlowClient.ReadinessState> result = Async.pending();
+        long budget = Math.max(Duration.ofSeconds(FLOW_CLIENT_READINESS_TIMEOUT_SECONDS).toNanos(), transport.responseWaitBudget().toNanos());
+        awaitFlowClientReadiness(expected.getServerId(), expected, transport, result, System.nanoTime() + budget);
+        return result;
+    }
+
+    private void awaitFlowClientReadiness(String serverId, ReSyncFlowClient expected, ReSyncFrameTransport transport,
                                           Async<ReSyncFlowClient.ReadinessState> result, long deadline) {
         if (result.isDone()) {
             return;
         }
         ReSyncFlowClient current = getFlowClient(serverId);
-        if (current != expected || connectionLifecycleClosed) {
+        if (current != expected || connectionLifecycleClosed || transport != null && getNetworkClient(transport) != expected) {
             result.complete(ReSyncFlowClient.ReadinessState.DISCONNECTED);
             return;
         }
@@ -673,7 +682,8 @@ public class ReSyncConnectionManager {
             return;
         }
         if (readiness == ReSyncFlowClient.ReadinessState.DISCONNECTED
-            && current.connectionFailure() != ReSyncFlowClient.ConnectionFailure.NONE) {
+            && (current.connectionFailure() != ReSyncFlowClient.ConnectionFailure.NONE
+                || transport != null && (transport.state() == ReSyncFrameTransport.State.CLOSED || transport.state() == ReSyncFrameTransport.State.FAILED))) {
             result.complete(readiness);
             return;
         }
@@ -682,7 +692,7 @@ public class ReSyncConnectionManager {
             return;
         }
         try {
-            profileTimeoutExecutor.schedule(() -> awaitFlowClientReadiness(serverId, expected, result, deadline),
+            profileTimeoutExecutor.schedule(() -> awaitFlowClientReadiness(serverId, expected, transport, result, deadline),
                 Duration.ofMillis(FLOW_CLIENT_READINESS_RETRY_MILLIS));
         } catch (IllegalStateException rejected) {
             result.complete(ReSyncFlowClient.ReadinessState.DISCONNECTED);
@@ -2287,6 +2297,7 @@ public class ReSyncConnectionManager {
             && (hasLiveConnection(serverId) || getProfile(connectionKey(serverId)) != null)) {
             return Async.completed(null);
         }
+        if (hasNetworkSession(serverId)) return Async.completed("ReSync Disconnected");
         return resolveAndStoreProfile(serverId, server).thenCompose(resolution ->
             "ReSyncProfileChanged".equals(resolution.issue())
                 ? resolveAndStoreProfile(serverId, server).thenApply(ProfileResolution::issue)
@@ -2303,6 +2314,7 @@ public class ReSyncConnectionManager {
             && (hasLiveConnection(actualServerId) || getProfile(connectionKey(actualServerId)) != null)) {
             return null;
         }
+        if (hasNetworkSession(actualServerId)) return "ReSync Disconnected";
         ProfileResolution resolution = resolveAndStoreProfile(serverId, server).getNow(null);
         return resolution != null ? resolution.issue() : "ReSyncProfileLoading";
     }

@@ -2125,7 +2125,19 @@ public interface ServerScreenHost {
     }
 
     default ActionAvailability serverActionAvailability(ServerModels.ClientServerView server, Action action) {
-        return managerAction(action, server);
+        if (!CollaborationComposition.isGuest(server)) return managerAction(action, server);
+        CollaborationGuestTarget guest = collaborationGuest(server);
+        if (guest == null || !guest.active()) return ActionAvailability.disabled("Shared Server Is Unavailable");
+        if (action == Action.WORLD) return guest.mapAccess();
+        String capability = switch (action) {
+            case FILE_EXPLORER -> "files.list";
+            case SERVER_CONFIGURATION -> "settings.read";
+            case RESYNC_STUDIO -> "resync.open";
+            default -> "";
+        };
+        if (capability.isEmpty() || !supports(action)) return ActionAvailability.disabled("This Action Is Unavailable In Collaboration");
+        var available = guest.capabilities().availability(guest.view(), capability);
+        return available.available() ? ActionAvailability.enabled() : ActionAvailability.disabled(available.reason());
     }
 
     default void openGlobalTerminal(Screen current) {
@@ -2218,15 +2230,10 @@ public interface ServerScreenHost {
         if (!openCollaborationWorld(current, server)) unavailable(Action.WORLD);
     }
 
-    default boolean collaborationWorldMapAvailable(Object server) {
-        CollaborationGuestTarget target = collaborationGuest(server);
-        return target != null && target.worldMapAvailable();
-    }
-
     default boolean openCollaborationWorld(Screen current, ServerModels.ClientServerView server) {
         if (!CollaborationComposition.isGuest(server)) return false;
         CollaborationComposition composition = collaboration();
-        if (composition == null || !composition.pluginServer(server)) return false;
+        if (composition == null) return false;
         composition.openWorldMap(current, server);
         return true;
     }

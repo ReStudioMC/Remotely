@@ -974,7 +974,7 @@ public final class AndroidHost implements ApplicationHost, ServerScreenHost, Aut
 
     @Override public ServerSettingsFeature.Access configurationAccess(Object target) {
         CollaborationGuestTarget guest = collaborationGuest(target);
-        if (guest != null) return guest.capabilities().action("settings.read").available() ? ServerSettingsFeature.Access.FILES : ServerSettingsFeature.Access.NONE;
+        if (guest != null) return guest.configurationAccess();
         ServerModels.ClientServerView server = target instanceof RemoteServerConfigurationTarget remote ? remote.view() : serverView(target);
         return server != null && capabilities(server).availability(server, "settings.read").available() ? ServerSettingsFeature.Access.FILES : ServerSettingsFeature.Access.NONE;
     }
@@ -1173,6 +1173,8 @@ public final class AndroidHost implements ApplicationHost, ServerScreenHost, Aut
     }
 
     @Override public ActionAvailability serverActionAvailability(ServerModels.ClientServerView server, Action action) {
+        if (CollaborationComposition.isGuest(server)) return ServerScreenHost.super.serverActionAvailability(server, action);
+        if (action == Action.WORLD && !AndroidSshHosts.server(server)) return ActionAvailability.disabled("World Map Is Unavailable");
         boolean ssh = AndroidSshHosts.server(server);
         if (!ssh && (!authenticated() || server == null || identity(server).id().isBlank())) return ActionAvailability.disabled("Sign In To Manage The Server");
         String capability = switch (action) {

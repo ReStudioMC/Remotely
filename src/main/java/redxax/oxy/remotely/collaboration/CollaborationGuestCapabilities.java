@@ -196,16 +196,7 @@ public final class CollaborationGuestCapabilities implements ServerUiCapabilityP
 
     @Override public Availability availability(Object server, Capability capability) {
         if (!owns(server)) return Availability.missing("Shared Server Is Unavailable");
-        return availability(server, switch (capability) {
-            case FILES -> "file.list";
-            case CONSOLE -> "terminal.sendCommand";
-            case TERMINAL -> "terminal.view";
-            case PLAYERS -> "players.list";
-            case RESOURCES -> "resources.read";
-            case RESYNC -> "resync.open";
-            case LOCAL_LIFECYCLE -> "server.lifecycle";
-            default -> "unsupported";
-        });
+        return availability(server, capability.action());
     }
 
     @Override public Availability availability(ServerModels.ClientServerView server, Capability capability) { return availability((Object) server, capability); }

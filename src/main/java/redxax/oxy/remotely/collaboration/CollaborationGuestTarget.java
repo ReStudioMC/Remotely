@@ -146,6 +146,7 @@ public final class CollaborationGuestTarget implements ServerDetailsTarget, Auto
 
     private CollaborationReSyncTransport reSync;
     private Async<Void> reSyncOpening;
+    volatile CollaborationComposition.WorldPicker worldPicker;
     private volatile String reSyncServerId = "";
     private ContentResourceUi resourceUi;
     private ControllerOperations resourceOperations;
@@ -257,12 +258,27 @@ public final class CollaborationGuestTarget implements ServerDetailsTarget, Auto
 
     public record Worlds(CatalogResponse catalog, ControllerWorldMapSource.Transport transport) {}
 
+    public ServerScreenHost.ActionAvailability mapAccess() {
+        if (!active()) return ServerScreenHost.ActionAvailability.disabled("The Shared Session Has Ended");
+        if (worldMapAvailable() || capabilities.action("resync.open").available()) return ServerScreenHost.ActionAvailability.enabled();
+        if (!CollaborationAccess.worldMapSource(server.kind())) return ServerScreenHost.ActionAvailability.disabled("This Host Does Not Share Saved Terrain And ReSync Is Unavailable");
+        if (!CollaborationAccess.permits(authorization.permissions(), Set.of(WorldMapCapabilities.GRANT_READ))) {
+            return ServerScreenHost.ActionAvailability.disabled("Ask The Owner To Grant View World Map Access");
+        }
+        if (worldReader == null && !controllerAvailable()) return ServerScreenHost.ActionAvailability.disabled("Shared Controller Access Is Required For Saved Terrain");
+        for (String action : List.of(WorldMapCapabilities.CATALOG_ID, WorldMapCapabilities.SURFACE_BATCH_ID)) {
+            var capability = capabilities.action(action);
+            if (!capability.available()) return ServerScreenHost.ActionAvailability.disabled("Saved Terrain Is Unavailable. " + capability.detail());
+        }
+        return ServerScreenHost.ActionAvailability.disabled("View World Map Requires Shared Access To The Server Root");
+    }
+
     public boolean worldMapAvailable() {
         return (worldReader != null || controllerAvailable()) && worldMapAction(WorldMapCapabilities.CATALOG_ID) && worldMapAction(WorldMapCapabilities.SURFACE_BATCH_ID);
     }
 
     private boolean worldMapAction(String action) {
-        return server.plugin() && capabilities.action(action).available()
+        return CollaborationAccess.worldMapSource(server.kind()) && capabilities.action(action).available()
                 && authorization.scopes().stream().anyMatch(scope -> CollaborationAccess.worldMapScope(scope.root(), scope.recursive(), scope.actions(), action));
     }
 
@@ -273,7 +289,7 @@ public final class CollaborationGuestTarget implements ServerDetailsTarget, Auto
     }
 
     private <Q, R> Async<R> readWorldMap(String action, String route, Q request, ControllerCodec<Q> codec, Class<R> response) {
-        if (!worldMapAction(action)) return Async.failed(new SecurityException("World Map Requires Scoped RemotelyLink Access"));
+        if (!worldMapAction(action)) return Async.failed(new SecurityException("World Map Access Requires A Shared Server Root"));
         if (worldReader != null) return worldReader.apply(action, codec.encode(request)).thenApply(data -> {
             if (!worldMapAction(action)) throw new SecurityException("World Map Access Has Ended");
             return CODECS.require(response).decode(data);
@@ -952,6 +968,8 @@ public final class CollaborationGuestTarget implements ServerDetailsTarget, Auto
             appearanceObserver = value -> {};
             nameObserver = value -> {};
         }
+        CollaborationComposition.WorldPicker picker = worldPicker;
+        if (picker != null) ScreenManager.getInstance().execute(picker::close);
         if (opening != null) opening.cancel();
         List<Async<JsonObject>> operations;
         synchronized (pending) { operations = List.copyOf(pending); pending.clear(); }

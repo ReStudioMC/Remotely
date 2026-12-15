@@ -1778,21 +1778,30 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         } else if (info != null) {
             screenHost().application().setLocalTerminalActivity();
         }
-        if (!ScreenManager.getInstance().presentationActive()) {
+        if (context != null && !ScreenManager.getInstance().presentationActive()) {
             presentationDirty = true;
             return;
         }
         boolean panel = server && screenHost().isPanel(context.instance);
         DevelopmentTabState development = developmentTabs.get(context);
-        boolean developmentAvailable = development != null || server && screenHost().supportsDevelopment(context.instance);
+        boolean developmentAvailable = development != null || server && !CollaborationComposition.isGuest(target) && screenHost().supportsDevelopment(target);
+        CollaborationGuestTarget guest = screenHost().collaborationGuest(target);
+        ServerModels.ClientServerView toolsServer = guest == null ? serverView : guest.view();
+        ServerUiCapabilityProvider toolsCapabilities = guest == null ? knownCapabilities(context) : guest.capabilities();
+        boolean sharedResources = guest != null && guest.active() && guest.controllerAvailable()
+                && guest.capabilities().action("content.inventory").available();
+        if (info != null && sharedResources && resourceEntry(context) == null) {
+            addResourcesView(context, info, target, toolsServer, 15);
+            if (resourceEntry(context) != null) showViewSwitcher(context);
+        }
         header().setButtonVisible("steve.png", server && !screenHost().collaborationResourceId(target).isBlank());
         header().setButtonVisible("history.png", target != null && recoveryActionAvailable(detailsTarget(target)));
-        header().setButtonVisible("ReSync.png", server && serverActionAvailable(serverView, ServerScreenHost.Action.RESYNC_STUDIO));
-        header().setButtonVisible("map.png", screenHost().collaborationWorldMapAvailable(serverView));
-        header().setButtonVisible("explorer.png", serverView != null && serverActionAvailable(serverView, ServerScreenHost.Action.FILE_EXPLORER)
-                && knownCapabilities(context).availability(serverView, ServerUiCapabilityProvider.Capability.FILES).available());
-        header().setButtonVisible("edit.png", serverView != null && serverActionAvailable(serverView, ServerScreenHost.Action.SERVER_CONFIGURATION));
-        header().setButtonVisible("merge.png", !panel && developmentAvailable && serverActionAvailable(serverView, ServerScreenHost.Action.DEVELOPMENT));
+        header().setButtonVisible("ReSync.png", (server || guest != null) && serverActionAvailable(toolsServer, ServerScreenHost.Action.RESYNC_STUDIO));
+        header().setButtonVisible("map.png", toolsServer != null && screenHost().serverActionAvailability(toolsServer, ServerScreenHost.Action.WORLD).available());
+        header().setButtonVisible("explorer.png", toolsServer != null && serverActionAvailable(toolsServer, ServerScreenHost.Action.FILE_EXPLORER)
+                && toolsCapabilities.availability(toolsServer, ServerUiCapabilityProvider.Capability.FILES).available());
+        header().setButtonVisible("edit.png", serverActionAvailable(toolsServer, ServerScreenHost.Action.SERVER_CONFIGURATION));
+        header().setButtonVisible("merge.png", !panel && developmentAvailable && (development != null || serverActionAvailable(serverView, ServerScreenHost.Action.DEVELOPMENT)));
         if (context != null) bindCapabilityListener(context, serverView);
         if (server) showProxy(context, info);
         else {
@@ -1805,7 +1814,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         }
         boolean resourceView = info != null && info.getResourceContainer() != null && activeView != null
                 && info.getResourceContainer().widget() == activeView.widget();
-        header().setButtonVisible("resources.png", info != null && server && resourceEntry(context) != null);
+        header().setButtonVisible("resources.png", info != null && (guest == null ? server : sharedResources) && resourceEntry(context) != null);
         boolean resourceUpdates = resourceView && info.getResourceContainer().capability(ResourceContainerAdapter.CAPABILITY_UPDATE_SELECTION).available();
         header().setButtonVisible("download.png", resourceUpdates);
         if (info != null && info.getResourceContainer() != null) {
@@ -1844,15 +1853,6 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
 
     private boolean serverActionAvailable(ServerModels.ClientServerView server, ServerScreenHost.Action action) {
         if (server == null || !screenHost().supports(action)) return false;
-        if (CollaborationComposition.isGuest(server)) {
-            String capability = switch (action) {
-                case FILE_EXPLORER -> "files.list";
-                case SERVER_CONFIGURATION -> "settings.read";
-                case RESYNC_STUDIO -> "resync.open";
-                default -> "";
-            };
-            return !capability.isBlank() && screenHost().capabilities(server).availability(server, capability).available();
-        }
         return screenHost().serverActionAvailability(server, action).available();
     }
 
@@ -1881,6 +1881,12 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         TabContext context = tabContexts.get(tab);
         if (context == null) return;
 
+        if (instance != null && instance != context.instance) {
+            CollaborationGuestTarget previous = screenHost().collaborationGuest(instance);
+            if (previous != null && previous != screenHost().collaborationGuest(context.instance)) {
+                CollaborationComposition.dismissWorldPicker(this, previous);
+            }
+        }
         if (instance != null) screenHost().removeStateListener(instance, stateListener);
         long binding = ++stateGeneration;
         if (viewSwitcher != null && viewSwitcher != context.viewSwitcher) {
@@ -2119,6 +2125,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
     private void onTabClosed(TabsManager.Tab tab){
         TabContext context = tabContexts.remove(tab);
         if (context == null) return;
+        CollaborationComposition.dismissWorldPicker(this, screenHost().collaborationGuest(context.instance));
         removeViewSwitcher(context);
         if (proxyContext == context) closeProxyObservation();
         ReLog.logger(LogTypes.USER_INTERFACE).component(ServerDetailsScreen.class)
@@ -2184,7 +2191,9 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
     }
 
     private void bindCapabilityListener(TabContext context, ServerModels.ClientServerView server) {
-        ServerUiCapabilityProvider provider = server == null ? null : knownCapabilities(context);
+        CollaborationGuestTarget shared = screenHost().collaborationGuest(context.instance);
+        ServerUiCapabilityProvider provider = shared != null ? shared.capabilities() : server == null ? null : knownCapabilities(context);
+        ServerModels.ClientServerView observed = shared == null ? server : shared.view();
         if (context.capabilityProvider == provider) return;
         if (context.capabilityProvider != null && context.capabilityListener != null) {
             context.capabilityProvider.removeCapabilityListener(context.capabilityListener);
@@ -2198,7 +2207,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
             TerminalSession session = contextInfos.get(context);
             CollaborationGuestTarget guest = screenHost().collaborationGuest(context.instance);
             if (session == null || !session.current()) {
-                boolean admitted = provider.admittedObservation(server).filter(value -> value.inventory().action("console.terminal").supported()).isPresent();
+                boolean admitted = provider.admittedObservation(observed).filter(value -> value.inventory().action("console.terminal").supported()).isPresent();
                 if (admitted || guest != null && guest.active()) refreshTerminalViews(true);
             }
             if (proxyContext == context && guest != null && context.proxyView != null
@@ -3691,7 +3700,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
     }
 
     private void openDevelopment(Object source, boolean toggle) {
-        if (source == null) return;
+        if (source == null || CollaborationComposition.isGuest(source)) return;
         if (developmentPanel == null && !developmentProvider().available()) {
             screenHost().openDevelopment(this, screenHost().serverView(source));
             return;
@@ -5109,6 +5118,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
             super.removed();
             return;
         }
+        CollaborationComposition.dismissWorldPicker(this, screenHost().collaborationGuest(instance));
         lifecycleTargetRequests.values().forEach(Async::cancel);
         lifecycleTargetRequests.clear();
         lifecyclePopupHosts.clear();

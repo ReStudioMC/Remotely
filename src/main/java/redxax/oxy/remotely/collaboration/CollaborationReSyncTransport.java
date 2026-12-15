@@ -90,8 +90,12 @@ public final class CollaborationReSyncTransport implements ReSyncFrameTransport 
     }
 
     public static Async<Void> open(CollaborationGuestTarget target, FlowManager flows, TaskScheduler scheduler) {
+        return open(target, flows, scheduler, () -> true);
+    }
+
+    public static Async<Void> open(CollaborationGuestTarget target, FlowManager flows, TaskScheduler scheduler, BooleanSupplier admission) {
         Async<Void> opening = ensure(target, flows, scheduler).thenCompose(ignored ->
-                flows.openNetworkReSyncStudio(target.reSyncServerId(), target.name(), target.reSyncTransport(), target::active));
+                flows.openConnectedReSyncStudio(target.reSyncConnection(flows), target.view(), () -> target.active() && admission.getAsBoolean()));
         Notification[] notice = {null};
         ScreenManager.getInstance().execute(() -> {
             if (!opening.isDone()) notice[0] = new Notification.Builder().message("Connecting To ReSync").loading(true).autoSlideOut(false).build();
@@ -108,20 +112,24 @@ public final class CollaborationReSyncTransport implements ReSyncFrameTransport 
         var capability = target.capabilities().action("resync.open");
         if (!capability.available()) return Async.failed(new IllegalStateException(capability.detail()));
         return target.openReSync(() -> {
-            CollaborationReSyncTransport current = target.reSyncTransport();
-            Async<Void> connection = current != null && current.isOpen() && target.reSyncConnection(flows) != null
+            FlowManager.ServerConnectionToken existing = target.reSyncConnection(flows);
+            Async<Void> connection = flows.isCurrentServerConnection(existing)
                     ? Async.completed(null) : connect(target, flows, scheduler);
             return connection.thenCompose(ignored -> {
                 CollaborationReSyncTransport transport = target.reSyncTransport();
-                String server = target.reSyncServerId();
-                if (server.isBlank()) return Async.failed(new IllegalStateException("The Shared ReSync Connection Has Ended"));
-                return flows.awaitFlowClientConnected(server, true).thenApply(readiness -> {
-                    FlowManager.ServerConnectionToken token = flows.networkConnectionToken(server, transport);
+                if (transport == null) return Async.failed(new IllegalStateException("The Shared ReSync Connection Has Ended"));
+                return flows.awaitNetworkClient(transport).thenApply(readiness -> {
+                    FlowManager.ServerConnectionToken token = target.reSyncConnection(flows);
                     if (readiness != ReSyncFlowClient.ReadinessState.READY || !target.active()
                             || target.reSyncTransport() != transport || token == null || !flows.isCurrentServerConnection(token)) {
-                        throw new IllegalStateException("The Shared ReSync Connection Is Not Ready");
+                        String reason = transport.closeReason();
+                        transport.close();
+                        if (readiness == ReSyncFlowClient.ReadinessState.INCOMPATIBLE) {
+                            throw new IllegalStateException("Update ReSync And Remotely To Use This Server");
+                        }
+                        throw new IllegalStateException(reason.isBlank() ? "The Shared ReSync Connection Is Not Ready" : reason);
                     }
-                    flows.nameStudioServer(server, target.name());
+                    flows.nameStudioServer(token.serverId(), target.name());
                     CollaborationComposition composition = flows.getClient().collaboration();
                     if (composition != null) composition.bindReSyncTarget(token.source(), target.view());
                     return null;
@@ -149,7 +157,7 @@ public final class CollaborationReSyncTransport implements ReSyncFrameTransport 
                     CollaborationWire.integer(result, "sendWindow", 1, 1, 4));
             target.reSync(transport, CollaborationWire.string(result, "serverId"));
             return flows.connectNetworkReSync(CollaborationWire.string(result, "serverId"),
-                    CollaborationWire.string(result, "credential"), transport, target::active)
+                    CollaborationWire.string(result, "credential"), transport, () -> target.active() && target.reSyncTransport() == transport)
                     .whenComplete((ignored, failure) -> { if (failure != null) transport.close(); });
         });
     }

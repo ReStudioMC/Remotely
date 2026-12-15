@@ -32,7 +32,6 @@ import restudio.rebase.restudio.community.ReStudioCommunityProvider;
 import restudio.rebase.restudio.community.ReStudioCommunityProvider.AccountSnapshot;
 import redxax.oxy.remotely.ui.server.ServerDetailsScreen;
 import redxax.oxy.remotely.ui.server.WorldHistoryNavigation;
-import redxax.oxy.remotely.data.flow.FlowManager;
 import redxax.oxy.remotely.ui.server.ServerScreenHost;
 import redxax.oxy.remotely.ui.server.ServerDetailsTarget;
 import redxax.oxy.remotely.ui.server.RemoteServerConfigurationTarget;
@@ -40,7 +39,6 @@ import redxax.oxy.remotely.ui.server.ServerTerminalPlatform;
 import redxax.oxy.remotely.ui.settings.controllers.ServerCollaborationSettingsController;
 import redxax.oxy.remotely.ui.settings.controllers.ServerCollaborationSettingsProvider;
 import restudio.rebase.backend.RemotePath;
-import restudio.rebase.capability.WorldMapCapabilities;
 import restudio.rebase.restudio.api.models.ServerModels.ClientServerView;
 import restudio.rebase.ui.screens.explorer.FileExplorerScreen;
 import restudio.rebase.ui.worldmap.CapabilityTerrain;
@@ -1089,14 +1087,14 @@ public final class CollaborationComposition implements AutoCloseable {
         if (!closed) CollaborationScreen.openTab(parent, "SERVERS", ReStudioCommunityProviders.current());
     }
 
-    public boolean pluginServer(ClientServerView view) {
-        Server server = view == null ? null : directory.get(view.identifier);
-        return server != null && server.plugin();
-    }
-
     public void openWorldMap(Screen parent, ClientServerView server) {
         CollaborationGuestTarget target = guest(server);
         openWorldMap(parent, attachedClient, target, () -> guest(server) == target);
+    }
+
+    public static void dismissWorldPicker(Screen owner, CollaborationGuestTarget target) {
+        WorldPicker picker = target == null ? null : target.worldPicker;
+        if (picker != null && picker.owner == owner) picker.close();
     }
 
     public static void openWorldMap(Screen parent, RemotelyClient client, CollaborationGuestTarget target, BooleanSupplier selected) {
@@ -1104,64 +1102,169 @@ public final class CollaborationComposition implements AutoCloseable {
             new Notification("World Map Unavailable", "Open The Server And Connect First", Notification.Type.WARN);
             return;
         }
-        var catalog = target.capabilities().action(WorldMapCapabilities.CATALOG_ID);
-        var terrain = target.capabilities().action(WorldMapCapabilities.SURFACE_BATCH_ID);
-        if (!catalog.available() || !terrain.available()) {
-            new Notification("World Map Unavailable", catalog.available() ? terrain.detail() : catalog.detail(), Notification.Type.WARN);
+        Screen owner = parent == null ? ScreenManager.getInstance().getCurrentScreen() : parent;
+        if (!selected.getAsBoolean() || owner != null && !ScreenManager.getInstance().isScreenActive(owner)) return;
+        WorldPicker existing = target.worldPicker;
+        if (existing != null) {
+            if (existing.owner == owner && existing.current() && existing.focus()) return;
+            existing.close();
+        }
+        var access = target.mapAccess();
+        if (!access.available()) {
+            new Notification("World Map Unavailable", access.reason(), Notification.Type.WARN);
             return;
         }
-        if (!target.worldMapAvailable()) {
-            new Notification("World Map Unavailable", "World Map Requires Scoped RemotelyLink Access", Notification.Type.WARN);
-            return;
+        WorldPicker picker = new WorldPicker(owner, client, target, selected);
+        target.worldPicker = picker;
+        picker.load();
+    }
+
+    static final class WorldPicker {
+        private final Screen owner;
+        private final RemotelyClient client;
+        private final CollaborationGuestTarget target;
+        private final BooleanSupplier selected;
+        private PopupWidget popup;
+        private boolean launching;
+
+        private WorldPicker(Screen owner, RemotelyClient client, CollaborationGuestTarget target, BooleanSupplier selected) {
+            this.owner = owner;
+            this.client = client;
+            this.target = target;
+            this.selected = selected;
         }
-        target.worlds().whenComplete((worlds, failure) -> client.getHost().execute(() -> {
-            if (!currentWorldMap(parent, selected, target)) return;
-            if (failure != null) {
-                Notification.error("World Map Unavailable", failure);
-                return;
+
+        private boolean current() {
+            return target.worldPicker == this && target.active() && selected.getAsBoolean() && target.mapAccess().available()
+                    && (owner == null || ScreenManager.getInstance().isScreenActive(owner));
+        }
+
+        private boolean focus() {
+            if (popup == null || launching) return true;
+            if (!popup.isVisible() || !popup.isActive() || !popup.isManagedByOverlay()) return false;
+            popup.show();
+            return true;
+        }
+
+        private void release() {
+            if (target.worldPicker == this) target.worldPicker = null;
+        }
+
+        void close() {
+            release();
+            if (popup != null && popup.isManagedByOverlay()) ScreenManager.getInstance().getPopupOverlay().hidePopup(popup);
+        }
+
+        private void finish(Throwable failure) {
+            boolean report = failure != null && current();
+            close();
+            if (report) Notification.error("World Map Unavailable", failure);
+        }
+
+        private void load() {
+            try {
+                if (!target.worldMapAvailable()) {
+                    openWorldMap(owner, client, target, "world", this::current).whenComplete((screen, failure) ->
+                            client.getHost().execute(() -> finish(failure)));
+                    return;
+                }
+                target.worlds().whenComplete((worlds, failure) -> client.getHost().execute(() -> {
+                    if (failure != null || !current()) {
+                        finish(failure);
+                        return;
+                    }
+                    try {
+                        present(worlds);
+                    } catch (RuntimeException unavailable) {
+                        finish(unavailable);
+                    }
+                }));
+            } catch (RuntimeException unavailable) {
+                finish(unavailable);
             }
-            List<WorldChoice> choices = worlds.catalog().worlds().stream().flatMap(world -> world.dimensions().stream()
-                    .map(dimension -> new WorldChoice(world.name(), dimension))).toList();
+        }
+
+        private void present(CollaborationGuestTarget.Worlds worlds) {
+            List<WorldChoice> choices = worldChoices(worlds);
             if (choices.isEmpty()) {
+                close();
                 new Notification("World Map Unavailable", "The Server Has No World Maps Available", Notification.Type.WARN);
                 return;
             }
             if (choices.size() == 1) {
-                showWorldMap(client, parent, target, worlds, choices.getFirst(), () -> currentWorldMap(parent, selected, target));
+                launch(worlds, choices.getFirst());
                 return;
             }
-            PopupWidget popup = new PopupWidget.Builder("Worlds").build();
+            popup = new PopupWidget(0, 0, 340, 300, "Worlds") {
+                @Override public void detachFromOverlay() {
+                    super.detachFromOverlay();
+                    if (!launching) WorldPicker.this.release();
+                }
+            };
             PopupWidget.Builder builder = new PopupWidget.Builder(popup).width(340).setResizable(false).setAntiOutOfBound(true)
                     .virtualizeRows(true).padding(5).rowGap(4);
             for (WorldChoice choice : choices) {
-                DimensionDescriptor dimension = choice.dimension();
-                builder.addRow("", new MountableButtonWidget.Builder(choice.name()).description(dimension.dimensionKey()).iconPath("map.png")
-                        .onClick(() -> {
-                            popup.hide();
-                            if (currentWorldMap(parent, selected, target)) {
-                                showWorldMap(client, parent, target, worlds, choice, () -> currentWorldMap(parent, selected, target));
-                            }
-                        }).build());
+                builder.addRow("", new MountableButtonWidget.Builder(choice.name()).description(choice.dimension().dimensionKey()).iconPath("map.png")
+                        .onClick(() -> launch(worlds, choice)).build());
             }
             builder.build();
-            popup.setOwnerScreen(parent);
+            popup.setOwnerScreen(owner);
             popup.setVisible(false);
             popup.fitContentHeight(Math.max(120, ScreenManager.getInstance().getDesktopWorkArea().height() - 20));
             popup.centerOnOwner();
             popup.show();
-        }));
+        }
+
+        private void launch(CollaborationGuestTarget.Worlds worlds, WorldChoice choice) {
+            if (launching) return;
+            if (!current()) {
+                close();
+                return;
+            }
+            launching = true;
+            if (popup != null) popup.hide();
+            try {
+                showWorldMap(client, owner, target, worlds, choice, this::current).whenComplete((screen, failure) -> finish(failure));
+            } catch (RuntimeException unavailable) {
+                finish(unavailable);
+            }
+        }
     }
 
-    private static boolean currentWorldMap(Screen parent, BooleanSupplier selected, CollaborationGuestTarget target) {
-        return selected.getAsBoolean() && target.active() && (parent == null || ScreenManager.getInstance().isScreenActive(parent));
+    private static List<WorldChoice> worldChoices(CollaborationGuestTarget.Worlds worlds) {
+        return worlds.catalog().worlds().stream().flatMap(entry -> entry.dimensions().stream()
+                .map(dimension -> new WorldChoice(entry.name(), dimension))).toList();
     }
 
     public static Async<WorldMapScreen> openWorldMap(Screen parent, RemotelyClient client, CollaborationGuestTarget target, String world,
                                                      BooleanSupplier current) {
+        if (!target.worldMapAvailable()) {
+            var access = target.mapAccess();
+            if (!access.available()) return Async.failed(new IllegalStateException(access.reason()));
+            var manager = client.getFlowManager();
+            if (manager == null) return Async.failed(new IllegalStateException("Live World Map Requires ReSync"));
+            return CollaborationReSyncTransport.ensure(target, manager, client.getComposition().scheduler()).thenCompose(ignored -> {
+                Async<WorldMapScreen> result = Async.pending();
+                client.getHost().execute(() -> {
+                    try {
+                        var token = target.reSyncConnection(manager);
+                        if (!current.getAsBoolean() || !target.capabilities().action("resync.open").available()
+                                || token == null || !manager.isCurrentServerConnection(token)) {
+                            result.fail(new IllegalStateException("Live World Map Access Has Ended"));
+                            return;
+                        }
+                        result.complete(WorldHistoryNavigation.openMap(parent, target.view(), world, manager, token.serverId(),
+                                (server, name, live) -> new WorldMapSource(server, live)));
+                    } catch (RuntimeException failure) {
+                        result.fail(failure);
+                    }
+                });
+                return result;
+            });
+        }
         return target.worlds().thenCompose(worlds -> {
             if (!current.getAsBoolean() || !target.active()) return Async.failed(new IllegalStateException("World Map Access Has Ended"));
-            List<WorldChoice> choices = worlds.catalog().worlds().stream().flatMap(entry -> entry.dimensions().stream()
-                    .map(dimension -> new WorldChoice(entry.name(), dimension))).toList();
+            List<WorldChoice> choices = worldChoices(worlds);
             WorldChoice choice = choices.stream().filter(value -> world.equals(value.world())).findFirst().orElse(null);
             if (choice == null) {
                 List<WorldChoice> matches = choices.stream().filter(value -> world.equals(value.dimension().dimensionKey())).toList();
@@ -1175,23 +1278,20 @@ public final class CollaborationComposition implements AutoCloseable {
     private static Async<WorldMapScreen> showWorldMap(RemotelyClient client, Screen parent, CollaborationGuestTarget target,
                                                         CollaborationGuestTarget.Worlds worlds, WorldChoice choice, BooleanSupplier current) {
         Async<WorldMapScreen> result = Async.pending();
-        FlowManager manager = client.getFlowManager();
-        var connection = manager != null && target.capabilities().action("resync.open").available()
-                ? CollaborationReSyncTransport.ensure(target, manager, client.getComposition().scheduler()) : Async.completed(null);
-        connection.whenComplete((ignored, failure) -> client.getHost().execute(() -> {
+        client.getHost().execute(() -> {
             if (result.isCancelled()) return;
-            if (!current.getAsBoolean() || !target.active()) {
+            if (!current.getAsBoolean() || !target.active() || !target.worldMapAvailable()) {
                 result.fail(new IllegalStateException("World Map Access Has Ended"));
                 return;
             }
             try {
                 String dimensionId = choice.dimension().dimensionId();
-                result.complete(WorldHistoryNavigation.openMap(parent, target.view(), choice.world(), manager, target.reSyncServerId(), dimensionId,
+                result.complete(WorldHistoryNavigation.openMap(parent, target.view(), choice.world(), client.getFlowManager(), target.reSyncServerId(), dimensionId,
                         (server, name, live) -> new WorldMapSource(server, live, () -> 0, new CapabilityTerrain(worlds.transport(), dimensionId))));
             } catch (RuntimeException unavailable) {
                 result.fail(unavailable);
             }
-        }));
+        });
         return result;
     }
 

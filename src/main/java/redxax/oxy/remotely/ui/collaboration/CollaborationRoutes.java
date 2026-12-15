@@ -114,10 +114,13 @@ public final class CollaborationRoutes {
             Async<ReSyncFlowClient> connection;
             if (guest != null) {
                 connection = CollaborationReSyncTransport.ensure(guest, manager, client.getComposition().scheduler())
-                        .thenApply(ignored -> manager.existingFlowClient(guest.reSyncServerId()));
+                        .thenApply(ignored -> {
+                            FlowManager.ServerConnectionToken token = guest.reSyncConnection(manager);
+                            return manager.isCurrentServerConnection(token) ? token.source() : null;
+                        });
             } else {
                 var server = host().serverView(target);
-                if (server == null || !current.getAsBoolean()) return unavailable();
+                if (server == null || CollaborationComposition.isGuest(server) || !current.getAsBoolean()) return unavailable();
                 connection = manager.resolveReSyncProfile(host().identity(target).id(), server).thenCompose(resolution -> {
                     if (!current.getAsBoolean() || resolution == null || !resolution.available()) return Async.failed(new IllegalStateException("ReSync Is Unavailable"));
                     Async<ReSyncFlowClient> ready = Async.pending();
@@ -262,17 +265,11 @@ public final class CollaborationRoutes {
     private Async<Void> map(Screen parent, Object target, String state, BooleanSupplier current) {
         if (state.isBlank() || state.length() > 192 || state.indexOf('/') >= 0 || state.indexOf('\\') >= 0 || state.equals("..")) return unavailable();
         CollaborationGuestTarget guest = composition.guest(target);
-        if (guest != null && guest.worldMapAvailable()) {
-            return CollaborationComposition.openWorldMap(parent, client, guest, state, current).thenApply(ignored -> null);
-        }
-        Async<Void> ready = guest == null ? Async.completed(null)
-                : CollaborationReSyncTransport.ensure(guest, client.getFlowManager(), client.getComposition().scheduler());
-        return ready.thenCompose(ignored -> {
-            if (!current.getAsBoolean()) return unavailable();
-            String server = PlayerManagerController.getOrCreate(target).getReSyncServerId();
-            WorldHistoryNavigation.openMap(parent, target, state, client.getFlowManager(), server);
-            return Async.completed(null);
-        });
+        if (guest != null) return CollaborationComposition.openWorldMap(parent, client, guest, state, current).thenApply(ignored -> null);
+        if (!current.getAsBoolean()) return unavailable();
+        String server = PlayerManagerController.getOrCreate(target).getReSyncServerId();
+        WorldHistoryNavigation.openMap(parent, target, state, client.getFlowManager(), server);
+        return Async.completed(null);
     }
 
     private Async<Void> permissions(Screen parent, Object target, String state, BooleanSupplier current) {

@@ -3,6 +3,7 @@ package redxax.oxy.remotely.ui.server;
 import redxax.oxy.remotely.RemotelyClient;
 import redxax.oxy.remotely.collaboration.CollaborationComposition;
 import redxax.oxy.remotely.collaboration.CollaborationGuestTarget;
+import redxax.oxy.remotely.collaboration.CollaborationReSyncTransport;
 import redxax.oxy.remotely.data.flow.FlowManager;
 import redxax.oxy.remotely.data.flow.FlowManagerUiAdapter;
 import redxax.oxy.remotely.data.flow.ReSyncWorldMapDataProvider;
@@ -43,6 +44,8 @@ public final class WorldHistoryNavigation {
         Object authority = FlowManagerUiAdapter.forHost(application).worldMapAuthority(server);
         ScreenManager screens = ScreenManager.getInstance();
         String liveServer = manager == null || serverId == null ? "" : serverId.trim();
+        CollaborationGuestTarget pending = manager != null && liveServer.isBlank() && dimensionId != null
+                && key.server() instanceof CollaborationGuestTarget guest && guest.capabilities().action("resync.open").available() ? guest : null;
         ServerMap replaced = null;
         ServerMap existing = null;
         for (Screen screen : screens.getOpenScreens()) {
@@ -61,12 +64,13 @@ public final class WorldHistoryNavigation {
                     existing.displayDimension(dimension, composition);
                     existing.key = key;
                 }
+                if (pending != null && existing instanceof HistoryMap history) connect(history, pending, manager);
                 return existing;
             }
             replaced = existing;
         }
         Screen destination = replaced == null ? parent : replaced.closeDestinationPreview();
-        ServerMap map = liveServer.isBlank()
+        ServerMap map = liveServer.isBlank() && pending == null
                 ? new ServerMap(destination, composition.source(server, dimension, null), dimension, null)
                 : new HistoryMap(destination, server, dimension, manager, liveServer, composition, null, new ReSyncWorldMapDataProvider(manager, liveServer));
         map.key = key;
@@ -76,14 +80,24 @@ public final class WorldHistoryNavigation {
         if (application != null && client != null && !liveServer.isBlank()) map.bindPack(application.serverScreenHost(client), server, liveServer);
         if (replaced == null) show(application, parent, map);
         else screens.replaceScreen(replaced, map);
+        if (pending != null && map instanceof HistoryMap history) connect(history, pending, manager);
         return map;
+    }
+
+    private static void connect(HistoryMap map, CollaborationGuestTarget guest, FlowManager manager) {
+        RemotelyClient client = manager.getClient();
+        CollaborationReSyncTransport.ensure(guest, manager, client.getComposition().scheduler()).thenRun(() -> client.getHost().execute(() -> {
+            if (!map.liveServer.isBlank() || !guest.active() || !guest.worldMapAvailable() || guest(guest.view(), manager) != guest) return;
+            var token = guest.reSyncConnection(manager);
+            if (token != null && manager.isCurrentServerConnection(token)) map.connect(client.getHost().serverScreenHost(client), token.serverId());
+        }));
     }
 
     static void openHistoryDimension(HistoryMap owner, Object server, String world, FlowManager manager, String serverId,
                                       PlayerManagementScreen.WorldMapComposition composition, UUID actor) {
         CollaborationGuestTarget guest = CollaborationComposition.isGuest(server) ? guest(server, manager) : null;
         if (CollaborationComposition.isGuest(server)) {
-            if (guest == null || !guest.worldMapAvailable()) {
+            if (guest == null || !guest.mapAccess().available()) {
                 new Notification("World Map Access Unavailable", Notification.Type.WARN);
                 return;
             }

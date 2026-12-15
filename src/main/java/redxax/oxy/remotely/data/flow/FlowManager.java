@@ -27,6 +27,9 @@ import redxax.oxy.remotely.data.flow.world.WorldProfileSettings;
 import redxax.oxy.remotely.data.flow.world.WorldRegistryEntry;
 import redxax.oxy.remotely.data.flow.world.WorldSnapshot;
 import redxax.oxy.remotely.data.player.model.UnifiedPlayer;
+import redxax.oxy.remotely.collaboration.CollaborationComposition;
+import redxax.oxy.remotely.collaboration.CollaborationGuestTarget;
+import redxax.oxy.remotely.collaboration.CollaborationReSyncTransport;
 import redxax.oxy.remotely.flow.data.FlowGraph;
 import redxax.oxy.remotely.flow.data.FlowJson;
 import redxax.oxy.remotely.flow.data.FlowSerializer;
@@ -1840,6 +1843,23 @@ public class FlowManager {
             return;
         }
         long generation = studioOpenGeneration.incrementAndGet();
+        if (CollaborationComposition.isGuest(server)) {
+            CollaborationComposition composition = client.collaboration();
+            CollaborationGuestTarget guest = composition == null ? null : composition.guest(server);
+            if (guest == null) {
+                host.reportReSyncPreparationFailure("Reconnect To The Shared Server");
+                return;
+            }
+            BooleanSupplier current = () -> !closed && studioOpenGeneration.get() == generation && admission != null && admission.getAsBoolean();
+            if (!current.getAsBoolean()) return;
+            CollaborationReSyncTransport.open(guest, this, client.getComposition().scheduler(), current)
+                .whenComplete((ignored, failure) -> {
+                    if (failure != null) host.execute(() -> {
+                        if (current.getAsBoolean()) reportReSyncPreparationFailure(host, null, failure);
+                    });
+                });
+            return;
+        }
         Async<ReSyncProvisioningService.StartupProbeResult> preparation;
         try {
             preparation = host.prepareReSyncServerContextAsync(actualServerId, server, loaderHint);
@@ -1915,14 +1935,35 @@ public class FlowManager {
         }
         FlowEditorScreen existingScreen = FlowEditorScreen.getStudioScreen(actualServerId);
         if (existingScreen != null) {
-            if (network) existingScreen.prepareLiveStudioWorkspace();
+            if (network) existingScreen.prepareNetworkStudioWorkspace(server);
             activateStudioScreen(existingScreen, false);
             requestInitialFlowData(actualServerId, false);
             return;
         }
         FlowEditorScreen screen = new FlowEditorScreen(new FlowGraph(), actualServerId, ScreenManager.getInstance().getCurrentScreen(), server, loaderHint, serverTitle).enableStudioMode();
-        if (network) screen.prepareLiveStudioWorkspace();
+        if (network) screen.prepareNetworkStudioWorkspace(server);
         client.getHost().setScreen(screen);
+    }
+
+    public Async<ReSyncFlowClient.ReadinessState> awaitNetworkClient(ReSyncFrameTransport transport) {
+        return connectionManager.awaitNetworkClient(transport);
+    }
+
+    public Async<Void> openConnectedReSyncStudio(ServerConnectionToken token, ClientServerView server, BooleanSupplier admission) {
+        Async<Void> result = Async.pending();
+        ScreenManager.getInstance().execute(() -> {
+            try {
+                if (!admission.getAsBoolean() || !isCurrentServerConnection(token)) {
+                    throw new IllegalStateException("The Shared ReSync Connection Has Ended");
+                }
+                studioOpenGeneration.incrementAndGet();
+                openResolvedReSyncStudio(token.serverId(), server, "", server.name, true);
+                result.complete(null);
+            } catch (RuntimeException | Error failure) {
+                result.fail(failure);
+            }
+        });
+        return result;
     }
 
     public Async<Void> openNetworkReSyncStudio(String serverHint, String displayName, ReSyncFrameTransport transport, BooleanSupplier admission) {
@@ -3923,7 +3964,13 @@ public class FlowManager {
             "generation", flowClient != null ? flowClient.activeTransportGeneration() : -1,
             "authorityEpoch", flowClient != null ? flowClient.authorityEpoch() : 0L, "revision", 0L,
             "queued", true, "queueSize", pending.size(), "workspaceReady", false);
-        studioScreen.prepareLiveStudioWorkspace();
+        CollaborationComposition composition = client == null ? null : client.collaboration();
+        Object target = flowClient == null || composition == null ? null : composition.reSyncTarget(flowClient);
+        if (CollaborationComposition.isGuest(target)) {
+            studioScreen.prepareNetworkStudioWorkspace(client.getHost().serverScreenHost(client).serverView(target));
+        } else {
+            studioScreen.prepareLiveStudioWorkspace();
+        }
         if (created) {
             client.getHost().setScreen(studioScreen);
         } else {

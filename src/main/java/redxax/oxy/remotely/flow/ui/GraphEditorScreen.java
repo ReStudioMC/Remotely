@@ -702,6 +702,8 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
     private volatile boolean reSyncUpdateProbeRunning;
     private boolean studioChromeBuilt;
     private boolean liveStudioWorkspaceRequested;
+    private boolean networkStudio;
+    private ClientServerView sharedStudioServer;
     private boolean liveStudioFullEditorMode;
     private long lastStartupProbeAt;
     private String reSyncUpdateChannel = "";
@@ -2474,7 +2476,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         if (source == null || !source.isConnectedState() || !source.handshakeObservation().authenticated()
                 || !source.collaboration().current(serverId, source.collaborationGeneration())) return null;
         RemotelyClient client = manager.getClient();
-        if (startupServer != null && client != null && client.collaboration() != null) {
+        if (!networkStudio && startupServer != null && client != null && client.collaboration() != null) {
             Object target = client.getHost().serverScreenHost(client).iconTarget(startupServer);
             client.collaboration().bindReSyncTarget(source, target == null ? startupServer : target);
         }
@@ -3743,13 +3745,35 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         return this;
     }
 
+    public void prepareNetworkStudioWorkspace(ClientServerView server) {
+        networkStudio = true;
+        sharedStudioServer = server;
+        cancelStartupProbe();
+        reSyncUpdateGeneration++;
+        reSyncUpdateProbeRunning = false;
+        reSyncUpdateAvailable = false;
+        installationStatus = null;
+        applyInstallationStatusToContentBrowser();
+        startupReadinessReason = RemotelyServerApi.ReSyncReadinessReason.NONE;
+        prepareLiveStudioWorkspace();
+    }
+
     public void prepareLiveStudioWorkspace() {
         if (!studioMode) return;
         liveStudioWorkspaceRequested = true;
         if (isStudioWorkspaceReady()) return;
         if (initialized) {
-            enterStudioReadyState();
+            startLiveWorkspace();
         }
+    }
+
+    private void startLiveWorkspace() {
+        FlowManager manager = FlowManager.getInstance();
+        if (networkStudio && (manager == null || !manager.isFlowClientReady(serverId))) {
+            setStartupState(StudioStartupState.LOADING, "Loading...\nConnecting To ReSync", "remotely.png", false);
+            return;
+        }
+        enterStudioReadyState();
     }
 
     private String nodeRegistryServerId() {
@@ -8962,7 +8986,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
                 studioEmptyMessage = new IconMessage(0, 0, 180, 96, "Open Or Create An Asset", "remotely.png");
                 studioEmptyMessage.entranceAnimationEnabled = false;
                 if (liveStudioWorkspaceRequested) {
-                    enterStudioReadyState();
+                    startLiveWorkspace();
                 } else {
                     ensureStartupWidgets();
                     setStartupState(StudioStartupState.LOADING, "Loading...\nDetecting ReSync", "remotely.png", false);
@@ -9023,8 +9047,8 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             }
             return;
         }
-        boolean offline = showOfflineStartup(startupTarget());
-        if (startupState == StudioStartupState.INSTALLED) {
+        boolean offline = !networkStudio && showOfflineStartup(startupTarget());
+        if (!networkStudio && startupState == StudioStartupState.INSTALLED) {
             if (!startupProbeRunning) {
                 beginStartupProbe(false);
             }
@@ -9037,7 +9061,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
                 setStartupState(StudioStartupState.LOADING, "Loading...\nConnecting To ReSync", "remotely.png", false);
             } else if (connectionState != ReSyncFlowClient.ConnectionState.CONNECTING
                 && (startupState != StudioStartupState.NOT_SUPPORTED || startupIcon == null)) {
-                setStartupState(StudioStartupState.NOT_SUPPORTED, "ReSync Disconnected\nOpen The Server And Reconnect", "stop.png", false);
+                setStartupState(StudioStartupState.NOT_SUPPORTED, sharedStudioServer == null ? "ReSync Disconnected\nOpen The Server And Reconnect" : "ReSync Disconnected", "stop.png", sharedStudioServer != null);
             }
             return;
         }
@@ -9106,6 +9130,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
     }
 
     private Object startupTargetValue(ServerScreenHost host) {
+        if (networkStudio) return null;
         if (startupTargetKnown) {
             return startupStateTarget;
         }
@@ -9157,7 +9182,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
     }
 
     private void refreshWelcomeServerIcon(boolean load) {
-        if (lifecycleClosed || welcomeServerButton == null) {
+        if (networkStudio || lifecycleClosed || welcomeServerButton == null) {
             return;
         }
         ServerScreenHost host = startupHost();
@@ -9256,7 +9281,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
             boolean migration = state == StudioStartupState.MIGRATION_REQUIRED && installationStatus != null;
             boolean update = state != StudioStartupState.SETUP && (reSyncUpdateAvailable
                 || startupReadinessReason == RemotelyServerApi.ReSyncReadinessReason.PROTOCOL_INCOMPATIBLE);
-            String action = migration ? installationStatus.actionLabel() : update ? "Update ReSync"
+            String action = sharedStudioServer != null ? "Retry Connection" : migration ? installationStatus.actionLabel() : update ? "Update ReSync"
                 : state == StudioStartupState.SECURE_CONNECTION_REPAIR ? "Open Server"
                 : state == StudioStartupState.LOADING ? "Retry Connection" : "Setup ReSync";
             setupReSyncButton.setMessage(action);
@@ -9265,15 +9290,15 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
                 && state != StudioStartupState.INSTALLED && state != StudioStartupState.INSTALLING) && !setupRunning && !reSyncUpdateRunning);
         }
         if (welcomeServerButton != null) {
-            welcomeServerButton.setVisible(state == StudioStartupState.INSTALLED || state == StudioStartupState.SERVER_STOPPED
+            welcomeServerButton.setVisible(!networkStudio && (state == StudioStartupState.INSTALLED || state == StudioStartupState.SERVER_STOPPED
                 || state == StudioStartupState.LOADING || state == StudioStartupState.SECURE_CONNECTION_REPAIR
-                    && (reSyncUpdateAvailable || startupReadinessReason == RemotelyServerApi.ReSyncReadinessReason.PROTOCOL_INCOMPATIBLE));
+                    && (reSyncUpdateAvailable || startupReadinessReason == RemotelyServerApi.ReSyncReadinessReason.PROTOCOL_INCOMPATIBLE)));
         }
         updateStartupWidgets();
     }
 
     private void beginStartupProbe(boolean force) {
-        if (reSyncUpdateRunning) {
+        if (networkStudio || reSyncUpdateRunning) {
             return;
         }
         FlowManager manager = FlowManager.getInstance();
@@ -9401,17 +9426,18 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         if (!resolvedResult.current()) {
             return;
         }
-        installationStatus = resolvedStatus;
+        FlowManager manager = FlowManager.getInstance();
+        boolean connected = manager != null && manager.isFlowClientConnected(serverId);
+        installationStatus = connected && resolvedStatus != null && resolvedStatus.blocksStartup() ? null : resolvedStatus;
         applyInstallationStatusToContentBrowser();
+        if (connected) {
+            enterStudioReadyState();
+            return;
+        }
         if (resolvedStatus != null && resolvedStatus.blocksStartup() && startupState != StudioStartupState.INSTALLED) {
             setStartupState(StudioStartupState.MIGRATION_REQUIRED,
                 resolvedStatus.title() + "\n" + resolvedStatus.summary() + "\nYour Existing Files Will Stay Untouched",
                 "stop.png", true);
-            return;
-        }
-        FlowManager manager = FlowManager.getInstance();
-        if (manager != null && manager.isFlowClientConnected(serverId)) {
-            enterStudioReadyState();
             return;
         }
         if ((resolvedResult.status() == ReSyncProvisioningService.StartupStatus.LOADING
@@ -9562,6 +9588,11 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
     }
 
     private void runReSyncStartupAction() {
+        if (networkStudio) {
+            ServerScreenHost host = startupHost();
+            if (host != null && sharedStudioServer != null) host.openReSyncStudio(this, sharedStudioServer);
+            return;
+        }
         if (startupState == StudioStartupState.MIGRATION_REQUIRED && installationStatus != null) {
             showReSyncInstallationStatus(installationStatus);
             return;
@@ -9614,32 +9645,30 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
         } catch (RuntimeException | Error failure) {
             archive = Async.failed(failure);
         }
-        archive.handle((result, failure) -> failure == null && result != null ? result
-                : ReSyncProvisioningService.OperationResult.failed(lifecycleFailure(failure, "Archive Request Failed")))
-            .whenComplete((result, failure) -> {
-                ReSyncProvisioningService.OperationResult resolved = failure == null && result != null ? result
-                    : ReSyncProvisioningService.OperationResult.failed(lifecycleFailure(failure, "Archive Request Failed"));
-                ScreenManager.getInstance().execute(() -> {
-                    if (!lifecycleTaskCurrent(generation)) {
-                        return;
-                    }
-                    installationActionRunning = false;
-                    if (!resolved.success()) {
-                        setStartupState(StudioStartupState.MIGRATION_REQUIRED,
-                            status.title() + "\n" + status.summary() + "\nYour Existing Files Will Stay Untouched",
-                            "stop.png", true);
-                        Notification.error("Archive Preparation Failed", resolved.failureMessage().isBlank()
-                            ? "Could Not Prepare The Archive" : resolved.failureMessage(), failure);
-                        return;
-                    }
-                    setStartupState(StudioStartupState.MIGRATION_PREPARED,
-                        "Archive Requested\nRestart The Server To Preserve The Old Data\nAnd Open A Clean ReSync Workspace",
-                        "ReSync.png", false);
-                    if (welcomeServerButton != null) {
-                        welcomeServerButton.setVisible(true);
-                    }
-                });
+        archive.whenComplete((result, failure) -> {
+            ReSyncProvisioningService.OperationResult resolved = failure == null && result != null ? result
+                : ReSyncProvisioningService.OperationResult.failed(lifecycleFailure(failure, "Archive Request Failed"));
+            ScreenManager.getInstance().execute(() -> {
+                if (!lifecycleTaskCurrent(generation)) {
+                    return;
+                }
+                installationActionRunning = false;
+                if (!resolved.success()) {
+                    setStartupState(StudioStartupState.MIGRATION_REQUIRED,
+                        status.title() + "\n" + status.summary() + "\nYour Existing Files Will Stay Untouched",
+                        "stop.png", true);
+                    Notification.error("Archive Preparation Failed", resolved.failureMessage().isBlank()
+                        ? "Could Not Prepare The Archive" : resolved.failureMessage(), failure);
+                    return;
+                }
+                setStartupState(StudioStartupState.MIGRATION_PREPARED,
+                    "Archive Requested\nRestart The Server To Preserve The Old Data\nAnd Open A Clean ReSync Workspace",
+                    "ReSync.png", false);
+                if (welcomeServerButton != null) {
+                    welcomeServerButton.setVisible(true);
+                }
             });
+        });
     }
 
     private void applyInstallationStatusToContentBrowser() {
@@ -9706,7 +9735,7 @@ public class GraphEditorScreen extends StudioScreen implements StudioHeaderProvi
     }
 
     private void runUpdateFlow() {
-        if (setupRunning || reSyncUpdateRunning) {
+        if (networkStudio || setupRunning || reSyncUpdateRunning) {
             return;
         }
         reSyncUpdateRunning = true;
