@@ -7,13 +7,13 @@ import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.Commands;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.Bootstrap;
-import net.minecraft.server.dedicated.DedicatedServer;
+import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.commands.data.EntityDataAccessor;
+import net.minecraft.server.dedicated.DedicatedServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.level.Level;
 import org.slf4j.Logger;
-import redxax.oxy.remotely.servercontroller.LinkSettings;
 import redxax.oxy.remotely.servercontroller.MinecraftHost;
 import redxax.oxy.remotely.servercontroller.ServerController;
 
@@ -37,18 +37,18 @@ public final class MojangHost implements MinecraftHost, AutoCloseable {
     private final AtomicBoolean closed = new AtomicBoolean();
     private volatile boolean started;
 
-    private MojangHost(DedicatedServer server, String loader, Logger logger) {
+    private MojangHost(DedicatedServer server, String loader, String filename, Logger logger) {
         this.server = server;
         this.root = server.getServerDirectory().toAbsolutePath().normalize();
         this.state = MinecraftHost.selectStateDirectory(root.resolve(".remotely-link"), root.resolve(".remotely"));
         this.loader = loader;
-        this.controller = new ServerController(this, LinkSettings.apiOrigin(state), logger::info);
+        this.controller = new ServerController(this, filename, logger::info);
     }
 
-    public static MojangHost start(DedicatedServer server, String loader, Logger logger) {
+    public static MojangHost start(DedicatedServer server, String loader, String filename, Logger logger) {
         MojangHost host = null;
         try {
-            host = new MojangHost(server, loader, logger);
+            host = new MojangHost(server, loader, filename, logger);
             if (!ACTIVE.compareAndSet(null, host)) {
                 throw new IllegalStateException("RemotelyLink Is Already Active");
             }
@@ -64,13 +64,25 @@ public final class MojangHost implements MinecraftHost, AutoCloseable {
         }
     }
 
+    public static void stop(MinecraftServer server) {
+        MojangHost host = ACTIVE.get();
+        if (host != null && host.server == server) host.close();
+    }
+
     public static boolean handleLocalInput(DedicatedServer server, String command) {
-        if (!Commands.trimOptionalPrefix(command.strip()).equals("remotely pair")) {
-            return false;
-        }
+        String input = Commands.trimOptionalPrefix(command.strip());
+        String[] parts = input.split("\\s+");
+        boolean settings = parts.length >= 2 && parts[0].equalsIgnoreCase("remotely") && parts[1].equalsIgnoreCase("settings");
+        if (!settings && !input.equals("remotely pair")) return false;
         MojangHost host = ACTIVE.get();
         if (host == null || host.server != server || !host.started || !host.running()) {
             Bootstrap.realStdoutPrintln("RemotelyLink Is Unavailable");
+            return true;
+        }
+        if (settings) {
+            host.controller.settings(parts, message -> {
+                if (host.running()) Bootstrap.realStdoutPrintln("[RemotelyLink] " + message);
+            });
             return true;
         }
         host.controller.pair().whenComplete((code, failure) -> {

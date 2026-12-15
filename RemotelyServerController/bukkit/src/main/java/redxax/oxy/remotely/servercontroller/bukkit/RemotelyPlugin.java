@@ -12,7 +12,6 @@ import org.bukkit.event.server.ServiceUnregisterEvent;
 import org.bukkit.event.server.ServerCommandEvent;
 import org.bukkit.plugin.Plugin;
 import org.bukkit.plugin.java.JavaPlugin;
-import redxax.oxy.remotely.servercontroller.LinkSettings;
 import redxax.oxy.remotely.servercontroller.MinecraftHost;
 import redxax.oxy.remotely.servercontroller.ServerController;
 
@@ -36,6 +35,7 @@ public final class RemotelyPlugin extends JavaPlugin implements Listener {
     private Path state;
     private volatile ServerController controller;
     private volatile BukkitOwnerMenu menu;
+    private boolean configured;
     private volatile String menuFailure = MENU_REQUIRED;
     private BukkitOwnerMenu.Factory attached;
 
@@ -60,7 +60,7 @@ public final class RemotelyPlugin extends JavaPlugin implements Listener {
                 ? List.of("open") : List.of());
         getServer().getPluginManager().registerEvents(this, this);
 
-        ServerController next = new ServerController(new BukkitHost(this, state), LinkSettings.apiOrigin(state), getLogger()::info);
+        ServerController next = new ServerController(new BukkitHost(this, state), getFile().getName(), getLogger()::info);
         try {
             next.start();
         } catch (RuntimeException e) {
@@ -72,21 +72,26 @@ public final class RemotelyPlugin extends JavaPlugin implements Listener {
             throw e;
         }
         controller = next;
-        Plugin sunscreen = getServer().getPluginManager().getPlugin(SUNSCREEN);
-        if (sunscreen != null && sunscreen.isEnabled()) enableMenu(sunscreen);
+        next.whenConfigured(() -> {
+            if (controller != next) return;
+            configured = true;
+            Plugin sunscreen = getServer().getPluginManager().getPlugin(SUNSCREEN);
+            if (sunscreen != null && sunscreen.isEnabled()) enableMenu(sunscreen);
+        });
     }
 
     @Override
     public void onDisable() {
         ServerController current = controller;
         controller = null;
+        configured = false;
         disableMenu();
         if (current != null) current.close();
     }
 
     private boolean remotely(CommandSender sender, String[] args) {
-        if (!(sender instanceof Player player) || (args.length == 1 && args[0].equalsIgnoreCase("pair"))) {
-            sender.sendMessage("Run remotely pair In The Minecraft Server Terminal To Pair RemotelyLink");
+        if (!(sender instanceof Player player) || (args.length > 0 && (args[0].equalsIgnoreCase("pair") || args[0].equalsIgnoreCase("settings")))) {
+            sender.sendMessage("Run remotely pair Or remotely settings In The Minecraft Server Terminal");
             return true;
         }
         if (args.length > 1 || (args.length == 1 && !args[0].equalsIgnoreCase("open"))) {
@@ -121,7 +126,7 @@ public final class RemotelyPlugin extends JavaPlugin implements Listener {
 
     private void enableMenu(Plugin sunscreen) {
         ServerController current = controller;
-        if (current == null || menu != null) return;
+        if (!configured || current == null || menu != null) return;
         try {
             var registration = getServer().getServicesManager().getRegistrations(BukkitOwnerMenu.Factory.class).stream()
                     .filter(entry -> entry.getPlugin() == sunscreen).findFirst().orElse(null);
@@ -158,11 +163,18 @@ public final class RemotelyPlugin extends JavaPlugin implements Listener {
         String input = event.getCommand().strip();
         if (input.startsWith("/")) input = input.substring(1).stripLeading();
         String[] parts = input.split("\\s+");
-        if (parts.length != 2 || !parts[1].equalsIgnoreCase("pair")) return;
+        boolean settings = parts.length >= 2 && parts[1].equalsIgnoreCase("settings");
+        if (!settings && (parts.length != 2 || !parts[1].equalsIgnoreCase("pair"))) return;
         if (!parts[0].equalsIgnoreCase("remotely") && !parts[0].equalsIgnoreCase("remotelylink:remotely")
                 && !parts[0].equalsIgnoreCase("remotelyservercontroller:remotely")) return;
 
         event.setCancelled(true);
+        if (settings) {
+            current.settings(parts, message -> {
+                if (controller == current) LOCAL_CONSOLE.println("[RemotelyLink] " + message);
+            });
+            return;
+        }
         current.pair().whenComplete((code, failure) -> {
             if (controller != current) return;
             if (failure != null) LOCAL_CONSOLE.println("[RemotelyLink] " + failure.getMessage());

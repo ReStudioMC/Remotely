@@ -7,7 +7,7 @@ description: Connects a Minecraft server to Remotely
 softdepend: [Sunscreen]
 commands:
   remotely:
-    description: Open the Remotely menu or pair RemotelyLink from the local console
+    description: Open the Remotely menu or use remotely pair and remotely settings in the local console
     usage: /remotely open
 permissions:
   remotely.sunscreen.operator:

@@ -28,6 +28,7 @@ import restudio.rebase.controller.ControllerRegistration;
 import restudio.rebase.controller.ControllerRequest;
 import restudio.rebase.controller.ControllerWireCodecs;
 import restudio.rebase.controller.ControllerWorkspace;
+import restudio.rebase.process.ControllerAccountPlatform;
 import restudio.rebase.process.EmbeddedServerController;
 import restudio.rebase.process.ManagedControllerAssembly;
 import restudio.rebase.process.ManagedControllerFeature;
@@ -45,6 +46,7 @@ import restudio.rescreen.platform.TaskScheduler;
 
 import java.io.IOException;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -59,7 +61,7 @@ import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 
 final class PluginServices implements AutoCloseable {
-    private static final String NO_BACKUPS = "A Writable Backup Directory Outside The Minecraft Server Directory Is Required";
+    private static final String NO_BACKUPS = "Private Backup Storage Is Unavailable";
     private static final Set<String> BACKUP_ACTIONS = Set.of("backup.list", "backup.create", "backup.delete", "backup.extend", "backup.policy", "backup.cleanup", "backup.download");
     private static final Set<String> PLAYER_ROUTES = Set.of("snapshot", "history", "coverage", "read", "details", "policies", "action", "action-status",
             "custom-actions", "custom-action");
@@ -83,6 +85,8 @@ final class PluginServices implements AutoCloseable {
         this.files = files;
         this.root = root;
         this.diagnostics = diagnostics;
+        DurableFiles.directories(state, directory -> ManagedControllerJournal.privatePath(directory, true));
+        ManagedControllerJournal.privatePath(state, true);
         properties = new MinecraftProperties(files, root);
         resync = new PluginReSyncBridge(nativeFiles.rooted(), root, clock, scheduler, active);
         backupStorage = files.supportsAdmission() ? backupStorage(root, state) : null;
@@ -98,7 +102,8 @@ final class PluginServices implements AutoCloseable {
             controller = new EmbeddedServerController(state, registration, () -> {
                 if (!active.getAsBoolean() || !root.equals(root.toRealPath())) throw new IOException("Minecraft Server Directory Changed");
                 if (files.supportsAdmission()) files.requireResourceRoot(root);
-            }, files.supportsAdmission() ? nativeFiles.rooted() : null, worker, (workspaces, storage) -> {
+                else if (files.mountsAvailable()) files.requireMounts();
+            }, files.supportsAdmission() ? nativeFiles.rooted() : null, files.mountsAvailable() ? files::mountLease : null, worker, (workspaces, storage) -> {
                 List<ManagedControllerFeature.Factory> features = new ArrayList<>();
                 features.add(feature(ServerExecutionFeature.ID, context -> {
                     PluginMetrics owner = new PluginMetrics(context, host, minecraft, files, nativeFiles, timers, worker);
@@ -109,7 +114,7 @@ final class PluginServices implements AutoCloseable {
                     };
                 }));
                 features.add(feature("players", context -> players(context, minecraft)));
-                features.add(feature(ManagedWorldMapFeature.ID, ManagedWorldMapFeature::new));
+                if (files.mountsAvailable()) features.add(feature(ManagedWorldMapFeature.ID, ManagedWorldMapFeature::new));
                 if (files.supportsAdmission()) {
                     features.add(new ManagedRewind.Factory(new ManagedRewind.Lifecycle() {
                         @Override public ExecutionControl.Scope scope(String process) { return minecraft.scope(); }
@@ -165,20 +170,33 @@ final class PluginServices implements AutoCloseable {
     }
 
     private Path backupStorage(Path root, Path state) {
-        Path parent = state.startsWith(root) ? root.getParent() : state;
-        if (parent == null) return null;
-        Path candidate = parent.resolve(state.startsWith(root) ? "." + root.getFileName() + "-remotely-backups-" + state.getFileName() : "backups");
+        Path local = state.resolve("backups");
+        boolean embedded = state.startsWith(root);
         try {
-            DurableFiles.directories(candidate, directory -> ManagedControllerJournal.privatePath(directory, true));
-            ManagedControllerJournal.privatePath(candidate, true);
-            if (!candidate.equals(candidate.toRealPath()) || candidate.startsWith(root) || !Files.isWritable(candidate)) return null;
-            Path probe = Files.createTempFile(candidate, ".write-", ".tmp");
-            Files.delete(probe);
-            return candidate;
+            if (!embedded) return prepareBackupStorage(local);
+            if (root.getParent() != null && Files.notExists(local, LinkOption.NOFOLLOW_LINKS)) {
+                Path outside = root.resolveSibling("." + root.getFileName() + "-remotely-backups-" + state.getFileName());
+                try { return prepareBackupStorage(outside); }
+                catch (IOException | RuntimeException unavailable) {
+                    if (Files.exists(outside, LinkOption.NOFOLLOW_LINKS)) throw unavailable;
+                }
+            }
+            files.requireResourceRoot(root);
+            if (files.resourcePathVisible(root, local)) throw new IOException(NO_BACKUPS);
+            ControllerAccountPlatform.createPrivateStateDirectory(state, local);
+            return prepareBackupStorage(local);
         } catch (IOException | RuntimeException unavailable) {
-            diagnostics.accept("RemotelyLink Backups Are Unavailable. " + NO_BACKUPS);
+            diagnostics.accept("RemotelyLink Backups Are Unavailable. " + unavailable.getMessage());
             return null;
         }
+    }
+
+    private static Path prepareBackupStorage(Path candidate) throws IOException {
+        DurableFiles.directories(candidate, directory -> ManagedControllerJournal.privatePath(directory, true));
+        if (!candidate.equals(candidate.toRealPath())) throw new IOException(NO_BACKUPS);
+        ManagedControllerJournal.privatePath(candidate, true);
+        Files.delete(Files.createTempFile(candidate, ".write-", ".tmp"));
+        return candidate;
     }
 
     ControllerWorkspace workspace() { return controller.workspace(); }
@@ -234,7 +252,7 @@ final class PluginServices implements AutoCloseable {
             return Map.copyOf(available);
         }
 
-        @Override public String capabilityStamp() { return (resync.available() ? "resync-ready" : "resync-unavailable") + (backups == null ? ":backups-unavailable" : ":backups-ready"); }
+        @Override public String capabilityStamp() { return resync.capabilityStamp() + (backups == null ? ":backups-unavailable" : ":backups-ready"); }
 
         @Override public Async<JsonObject> invoke(Authorization authorization, ExecutionAdmission admission, String action, JsonObject arguments) {
             return switch (action) {

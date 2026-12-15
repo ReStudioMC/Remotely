@@ -44,7 +44,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.function.BooleanSupplier;
 import java.util.function.Predicate;
 
-final class ServerFiles implements RootedFileSystem, FileCapabilities {
+final class ServerFiles implements RootedFileSystem, FileCapabilities, AutoCloseable {
     private static final Map<String, CapabilityDescriptor> PINNED = Map.of(CapabilityIds.FILES, CapabilityDescriptor.supported(CapabilityIds.FILES));
     private static final Map<String, CapabilityDescriptor> UNAVAILABLE = Map.of(CapabilityIds.FILES, CapabilityDescriptor.unavailable(CapabilityIds.FILES, "RemotelyLink Cannot Access The Server Directory"));
     private static final Set<String> PRIVATE = Set.of(".env", ".sys_internal_cache", ".ssh", "credentials.store", "server.properties", "banned-ips.json", "ops.json");
@@ -55,14 +55,18 @@ final class ServerFiles implements RootedFileSystem, FileCapabilities {
     private static final Set<String> TRASH_CHANGES = Set.of("content.trashRemove", "content.trashRestore", "content.trashPurge");
     private static final Set<String> CODE_DIRECTORIES = Set.of("mods", "libraries", "versions", "scripts", "kubejs", "datapacks", "plugins");
     private final RootedFileSystem nativeFiles;
+    private final Path root;
     private final List<String> hidden;
     private final Clock clock;
     private final Predicate<ExecutionAdmission.Stamp> player;
     private volatile ExecutionAdmission.Anchor rootAnchor;
     private volatile Object resourceRoot;
+    private RootedBinaryFiles.MountBoundary mounts;
+    private volatile boolean mountsAdmitted;
 
     ServerFiles(RootedFileSystem nativeFiles, Path root, Path state, Clock clock, Predicate<ExecutionAdmission.Stamp> player) throws IOException {
         this.nativeFiles = nativeFiles;
+        this.root = root;
         this.clock = clock;
         this.player = player;
         List<String> paths = new ArrayList<>(List.of("/plugins/resync/config.properties", "/plugins/remotelyservercontroller", "/plugins/remotelylink"));
@@ -117,9 +121,16 @@ final class ServerFiles implements RootedFileSystem, FileCapabilities {
         return path.equals("/") || hidden.stream().anyMatch(privatePath -> privatePath.startsWith(path + "/"));
     }
 
-    void pin(Path path, Device device, BooleanSupplier current) throws IOException {
-        if (nativeFiles == null || !nativeFiles.supportsAdmission()) throw new IOException("Guarded Native File Access Is Unavailable On This Host");
+    synchronized void pin(Path path, Device device, BooleanSupplier current) throws IOException {
+        if (!root.equals(path)) throw new IOException("Minecraft Server Directory Changed");
+        if (mounts == null) mounts = RootedBinaryFiles.embeddedMountBoundary(path);
+        var boundary = mountProof();
         Object key = NativeFileAttributes.read(path).fileKey();
+        if (key == null || resourceRoot != null && !key.equals(resourceRoot)) throw new IOException("Minecraft Server Directory Identity Changed");
+        boundary.requireCurrent();
+        resourceRoot = key;
+        mountsAdmitted = true;
+        if (nativeFiles == null || !nativeFiles.supportsAdmission()) throw new IOException("Guarded Native File Access Is Unavailable On This Host");
         RemotePath root = RemotePath.of(path.toString());
         ExecutionAdmission.Stamp stamp = new ExecutionAdmission.Stamp(UUID.randomUUID().toString(), device.ownerId().toString(), device.resourceId(),
                 "minecraft-controller-root", "1", "1", UUID.randomUUID().toString(), "0".repeat(64), "file.list", clock.instant().plusSeconds(5).toString());
@@ -133,8 +144,8 @@ final class ServerFiles implements RootedFileSystem, FileCapabilities {
         try {
             JsonObject resolved = JvmAsyncBridge.toFuture(resolving).get(5, TimeUnit.SECONDS);
             if (!resolved.get("directory").getAsBoolean() || !root.value().equals(resolved.get("root").getAsString())) throw new IOException("Server Directory Identity Changed");
-            if (key == null || !key.equals(NativeFileAttributes.read(path).fileKey())) throw new IOException("Server Directory Identity Changed");
-            resourceRoot = key;
+            if (!key.equals(NativeFileAttributes.read(path).fileKey())) throw new IOException("Server Directory Identity Changed");
+            boundary.requireCurrent();
             rootAnchor = new ExecutionAdmission.Anchor("/", root.value(), resolved.get("identity").getAsString());
         } catch (InterruptedException stopped) {
             resolving.cancel();
@@ -152,6 +163,45 @@ final class ServerFiles implements RootedFileSystem, FileCapabilities {
     @Override public Map<String, CapabilityDescriptor> capabilities() { return supportsAdmission() ? PINNED : UNAVAILABLE; }
 
     @Override public boolean supportsAdmission() { return rootAnchor != null; }
+
+    boolean mountsAvailable() { return mountsAdmitted; }
+
+    private synchronized RootedBinaryFiles.MountBoundary mountProof() throws IOException {
+        if (mounts == null) throw new IOException("RemotelyLink Cannot Verify The Server Mounts");
+        try { mounts.requireCurrent(); }
+        catch (RootedBinaryFiles.MountTopologyChanged changed) {
+            var previous = mounts;
+            var replacement = RootedBinaryFiles.embeddedMountBoundary(root);
+            try {
+                if (resourceRoot != null && !resourceRoot.equals(NativeFileAttributes.read(root).fileKey())) {
+                    throw new IOException("Minecraft Server Directory Identity Changed");
+                }
+                mounts = replacement;
+            } finally {
+                if (mounts != replacement) replacement.close();
+                else previous.close();
+            }
+            mounts.requireCurrent();
+        }
+        return mounts;
+    }
+
+    void requireMounts() throws IOException { mountProof(); }
+
+    ManagedControllerAuthority.Isolation.Lease mountLease() throws IOException {
+        var boundary = mountProof();
+        return new ManagedControllerAuthority.Isolation.Lease() {
+            @Override public void requireCurrent() throws IOException { boundary.requireCurrent(); }
+            @Override public void close() { }
+        };
+    }
+
+    @Override public synchronized void close() throws IOException {
+        var current = mounts;
+        mounts = null;
+        mountsAdmitted = false;
+        if (current != null) current.close();
+    }
 
     @Override public Async<JsonObject> admission(RemotePath root, String kind, JsonObject arguments, ExecutionAdmission admission) {
         try {
@@ -186,7 +236,13 @@ final class ServerFiles implements RootedFileSystem, FileCapabilities {
         if (pinned == null || !pinned.canonical().equals(root.value())) throw new SecurityException("RemotelyLink Cannot Access The Server Directory");
         List<ExecutionAdmission.Anchor> anchors = new ArrayList<>(admission.anchors());
         if (!anchors.contains(pinned)) anchors.add(pinned);
-        return admission.anchored(anchors);
+        try {
+            var boundary = mountProof();
+            return admission.anchored(anchors).fenced(() -> {
+                try { boundary.requireCurrent(); }
+                catch (IOException failure) { throw new SecurityException(failure.getMessage(), failure); }
+            });
+        } catch (IOException failure) { throw new SecurityException(failure.getMessage(), failure); }
     }
 
     Async<JsonObject> properties(RemotePath root, String kind, JsonObject arguments, ExecutionAdmission proof, byte[] replacement) {
@@ -209,6 +265,7 @@ final class ServerFiles implements RootedFileSystem, FileCapabilities {
     }
 
     void requireResourceRoot(Path path) throws IOException {
+        requireMounts();
         ExecutionAdmission.Anchor pinned = rootAnchor;
         Object key = resourceRoot;
         if (pinned == null || key == null || !pinned.canonical().equals(RemotePath.of(path.toString()).value()) || !path.equals(path.toRealPath())

@@ -16,8 +16,8 @@ java {
 
 sourceSets.main {
     java.srcDirs(rootProject.file("neoforge/src/main/java"), rootProject.file("mojang/src/main/java"),
-        rootProject.file("mojang/src/modern/java"), rootProject.file("mojang/src/stdinConsole/java"))
-    resources.srcDirs(rootProject.file("neoforge/src/main/resources"), rootProject.file("mojang/src/main/resources"))
+        rootProject.file("mojang/src/modern/java"), rootProject.file("mojang/src/stdinConsole/java"), rootProject.file("variants/src/main/java"))
+    resources.srcDir(rootProject.file("neoforge/src/main/resources"))
 }
 
 neoForge {
@@ -31,8 +31,8 @@ neoForge {
 }
 
 dependencies {
-    implementation(project(":core"))
-    jarJar(project(":core"))
+    implementation(project(":bootstrap"))
+    jarJar(project(":bootstrap"))
 }
 
 tasks.processResources {

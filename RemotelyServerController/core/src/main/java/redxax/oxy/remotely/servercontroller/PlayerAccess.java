@@ -21,11 +21,13 @@ import restudio.rebase.collaboration.jvm.ControllerCollaborationServices;
 import restudio.rebase.collaboration.ServerCollaborationModels.Authorization;
 import restudio.rebase.collaboration.ServerCollaborationModels.Scope;
 import restudio.rebase.controller.ControllerBinding;
+import restudio.rebase.platform.jvm.JvmAsyncBridge;
 import restudio.rebase.settings.MinecraftPropertySettings;
 import restudio.rescreen.platform.Async;
 import restudio.rescreen.platform.Clock;
 import restudio.rescreen.platform.TaskScheduler;
 import restudio.rescreen.platform.TaskScheduler.ScheduledTask;
+import restudio.rescreen.util.JsonTreeParser;
 
 import java.time.Duration;
 import java.time.Instant;
@@ -37,6 +39,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.function.BooleanSupplier;
@@ -105,12 +108,12 @@ final class PlayerAccess implements ControllerCollaborationServices.LocalAccess 
         return PlayerControllerSession.RESOURCE_READ.contains(action) || PlayerControllerSession.RESOURCE_INSTALL.contains(action);
     }
 
-    synchronized PlayerControllerSession open(UUID player, BooleanSupplier connection, List<Scope> requested) {
+    synchronized PlayerControllerSession open(UUID player, BooleanSupplier connection, List<PlayerControllerSession.Scope> requested) {
         Objects.requireNonNull(player);
         Objects.requireNonNull(connection);
         if (retired || !hosting.getAsBoolean() || !connection.getAsBoolean()) throw ended();
-        List<Scope> scopes = List.copyOf(requested);
-        if (scopes.isEmpty() || scopes.size() > 64) throw new SecurityException("No RemotelyLink Access Is Granted");
+        if (requested.isEmpty() || requested.size() > 64) throw new SecurityException("No RemotelyLink Access Is Granted");
+        List<Scope> scopes = requested.stream().map(scope -> new Scope(scope.root(), scope.recursive(), scope.actions())).toList();
         Map<String, Descriptor> descriptors = descriptors();
         ControllerBinding binding = workspace.get();
         Target target = new Target(binding.authorityResourceId(), binding.scope().revision());
@@ -242,14 +245,25 @@ final class PlayerAccess implements ControllerCollaborationServices.LocalAccess 
             return new Request(descriptor.action(), target.id(), path, destination, "server", descriptor.controller());
         }
 
-        @Override public Grant grant() { requireCurrent(); return grant; }
-        @Override public ControllerBinding binding() { requireCurrent(); return binding; }
+        @Override public Access access() {
+            requireCurrent();
+            var stamp = grant.stamp();
+            var association = binding.association();
+            Set<String> available = new HashSet<>();
+            List<PlayerControllerSession.Scope> scopes = grant.scopes().stream().map(scope -> {
+                scope.actions().stream().filter(this::available).forEach(available::add);
+                return new PlayerControllerSession.Scope(scope.root(), scope.recursive(), List.copyOf(scope.actions()));
+            }).toList();
+            return new Access(stamp.principal().id(), stamp.target().id(), stamp.target().generation(), stamp.sessionId(), stamp.revision(),
+                    stamp.issuer().id(), stamp.issuer().epoch(), grant.leaseExpiresAt(), grant.expiresAt(), grant.permissions(), scopes, available,
+                    association.sourceId(), association.ownerId());
+        }
 
         @Override public boolean active() { return gate.current(verified, clock.instant()); }
 
         private void requireCurrent() { if (!active()) throw ended(); }
 
-        @Override public boolean available(String action) {
+        private boolean available(String action) {
             if (!active() || !actions.contains(action)) return false;
             CapabilityDescriptor capability = execution.capabilities().get(action);
             return capability != null && capability.available();
@@ -259,28 +273,34 @@ final class PlayerAccess implements ControllerCollaborationServices.LocalAccess 
             return gate.evaluate(verified, descriptor, request, clock.instant()) == CollaborationAccess.Decision.ALLOW;
         }
 
-        @Override public Async<JsonObject> invoke(String action, String path, JsonObject arguments) {
+        @Override public CompletableFuture<String> request(String action, String path, String arguments) {
             try {
-                JsonObject input = Objects.requireNonNull(arguments).deepCopy();
-                if (resource(action)) {
-                    if (!"/".equals(path)) throw new IllegalArgumentException("Resource Request Requires The Server Scope");
-                    return dispatch(action, path, input);
-                }
-                if (PLAYERS.equals(action) && "/".equals(path) && input.keySet().equals(Set.of("controller"))) return dispatch(action, path, input);
-                if (!GENERAL.contains(action)) throw new IllegalArgumentException("RemotelyLink Action Is Unavailable");
-                if (input.has("controllerInvoke") || input.has("controllerCatalogue") || input.has("controller") || input.has("roster")) {
-                    throw new IllegalArgumentException("Invalid RemotelyLink Player Request");
-                }
-                if (action.equals("file.write")) conditionalWrite(input);
-                return dispatch(action, path, input);
-            } catch (RuntimeException failure) { return Async.failed(failure); }
+                JsonObject input = JsonTreeParser.parseStrict(arguments).getAsJsonObject();
+                return JvmAsyncBridge.toFuture(invoke(action, path, input).thenApply(JsonTreeParser::write));
+            } catch (RuntimeException failure) { return CompletableFuture.failedFuture(failure); }
         }
 
-        @Override public Async<JsonElement> invokeController(String operation, JsonElement input) {
+        private Async<JsonObject> invoke(String action, String path, JsonObject input) {
+            if (resource(action)) {
+                if (!"/".equals(path)) throw new IllegalArgumentException("Resource Request Requires The Server Scope");
+                return dispatch(action, path, input);
+            }
+            if (PLAYERS.equals(action) && "/".equals(path) && input.keySet().equals(Set.of("controller"))) return dispatch(action, path, input);
+            if (!GENERAL.contains(action)) throw new IllegalArgumentException("RemotelyLink Action Is Unavailable");
+            if (input.has("controllerInvoke") || input.has("controllerCatalogue") || input.has("controller") || input.has("roster")) {
+                throw new IllegalArgumentException("Invalid RemotelyLink Player Request");
+            }
+            if (action.equals("file.write")) conditionalWrite(input);
+            return dispatch(action, path, input);
+        }
+
+        @Override public CompletableFuture<String> world(String operation, String arguments) {
             try {
+                JsonElement input = JsonTreeParser.parseStrict(arguments);
                 if (!WorldMapCapabilities.byId().containsKey(operation)) throw new IllegalArgumentException("RemotelyLink Operation Is Unavailable");
-                return dispatch(operation, "/", services.playerInvocation(binding, operation, input)).thenApply(PluginServices::playerResult);
-            } catch (RuntimeException failure) { return Async.failed(failure); }
+                return JvmAsyncBridge.toFuture(dispatch(operation, "/", services.playerInvocation(binding, operation, input))
+                        .thenApply(PluginServices::playerResult).thenApply(JsonTreeParser::write));
+            } catch (RuntimeException failure) { return CompletableFuture.failedFuture(failure); }
         }
 
         private Async<JsonObject> dispatch(String action, String path, JsonObject input) {

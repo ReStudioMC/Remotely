@@ -25,11 +25,11 @@ import org.bukkit.plugin.IllegalPluginAccessException;
 import org.bukkit.plugin.Plugin;
 import org.bukkit.plugin.java.JavaPlugin;
 import redxax.oxy.remotely.servercontroller.PlayerControllerSession;
+import redxax.oxy.remotely.servercontroller.PlayerControllerSession.Scope;
 import redxax.oxy.remotely.servercontroller.ServerController;
 import redxax.oxy.remotely.servercontroller.bukkit.BukkitOwnerMenu;
 import restudio.rebase.capability.WorldMapCapabilities;
 import restudio.rebase.settings.MinecraftPropertySettings;
-import restudio.rebase.collaboration.ServerCollaborationModels.Scope;
 
 import java.io.IOException;
 import java.util.ArrayList;

@@ -14,7 +14,7 @@ pluginManagement {
 
 rootProject.name = "RemotelyLink"
 
-include(":core", ":bukkit", ":fabric", ":fabricModern", ":neoforge", ":neoforgeModern")
+include(":bootstrap", ":core", ":bukkit", ":fabric", ":fabricModern", ":neoforge", ":neoforgeModern")
 
 apply(from = file("../../Rebase/gradle/restudio-workspace.settings.gradle"))
 

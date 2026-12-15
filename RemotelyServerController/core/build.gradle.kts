@@ -24,6 +24,7 @@ val serverLibraries by configurations.creating {
 }
 
 dependencies {
+    compileOnly(project(path = ":bootstrap", configuration = "linkApi"))
     serverLibraries("dev.restudio:rebase:1.0-SNAPSHOT")
     compileOnly(files(serverLibraries))
 }

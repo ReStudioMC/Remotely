@@ -21,6 +21,7 @@ import restudio.rescreen.platform.websocket.BinaryWebSocketListener;
 import restudio.rescreen.platform.websocket.WebSocketTransport;
 import restudio.resync.protocol.ReSyncHandshakeCodec;
 import restudio.resync.protocol.ReSyncHandshakeRequest;
+import restudio.resync.protocol.ReSyncMessagePayloadCodec;
 
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -35,16 +36,40 @@ import java.util.function.BooleanSupplier;
 
 import static restudio.resync.protocol.ReSyncProtocolContract.CHANNEL_CONTROL_ID;
 import static restudio.resync.protocol.ReSyncProtocolContract.MAX_ENCODED_FRAME_BYTES;
+import static restudio.resync.protocol.ReSyncProtocolContract.MESSAGE_ERROR;
 import static restudio.resync.protocol.ReSyncProtocolContract.MESSAGE_HANDSHAKE_REQUEST;
 import static restudio.resync.protocol.ReSyncProtocolContract.MESSAGE_HANDSHAKE_RESPONSE;
 import static restudio.resync.protocol.ReSyncProtocolContract.PROTOCOL_VERSION;
 
 final class PluginReSyncBridge implements AutoCloseable {
     static final Set<String> ACTIONS = Set.of("resync.open", "resync.send", "resync.poll", "resync.close");
-    private static final String UNAVAILABLE = "Local ReSync Is Unavailable Or Its API Key Was Rejected";
     private static final Duration TIMEOUT = Duration.ofSeconds(3);
-    private static final Map<String, CapabilityDescriptor> SUPPORTED = describe(true);
-    private static final Map<String, CapabilityDescriptor> MISSING = describe(false);
+    private static final String INVALID_KEY = "Invalid API key";
+
+    private enum Status {
+        READY(""),
+        UNAVAILABLE("Local ReSync Is Unavailable"),
+        PROFILE("Local ReSync Configuration Or Server ID Is Unavailable. Check ReSync Startup In The Server Log"),
+        OFFLINE("Local ReSync Is Offline Or Timed Out. Check ReSync Startup In The Server Log"),
+        HANDSHAKE("Local ReSync Handshake Failed. Check The ReSync Version And Port"),
+        IDENTITY("Local ReSync Server ID Does Not Match. Check The ReSync Configuration"),
+        REJECTED("Local ReSync Rejected Its API Key");
+
+        final String stamp;
+        final String detail;
+        final Map<String, CapabilityDescriptor> capabilities;
+
+        Status(String detail) {
+            stamp = "resync-" + name();
+            this.detail = detail;
+            Map<String, CapabilityDescriptor> result = new LinkedHashMap<>();
+            for (String action : ACTIONS) result.put(action, detail.isEmpty() ? CapabilityDescriptor.supported(action) : CapabilityDescriptor.unavailable(action, detail));
+            capabilities = Map.copyOf(result);
+        }
+    }
+
+    private record Probe(RelayEndpoint endpoint, Status status) { }
+
     private final CollaborationReSyncProfile profile;
     private final CollaborationReSyncHost relay;
     private final Loopback sockets = new Loopback();
@@ -53,6 +78,7 @@ final class PluginReSyncBridge implements AutoCloseable {
     private final BooleanSupplier active;
     private final String probeId = UUID.randomUUID().toString();
     private RelayEndpoint admitted;
+    private Status status = Status.UNAVAILABLE;
     private Async<Boolean> refreshing;
     private long nextProbe;
     private boolean closed;
@@ -66,15 +92,9 @@ final class PluginReSyncBridge implements AutoCloseable {
         relay = new CollaborationReSyncHost(this::endpoint, sockets, scheduler, clock);
     }
 
-    synchronized boolean available() { return admitted != null && !closed; }
+    synchronized String capabilityStamp() { return status.stamp; }
 
-    Map<String, CapabilityDescriptor> capabilities() { return available() ? SUPPORTED : MISSING; }
-
-    private static Map<String, CapabilityDescriptor> describe(boolean available) {
-        Map<String, CapabilityDescriptor> result = new LinkedHashMap<>();
-        for (String action : ACTIONS) result.put(action, available ? CapabilityDescriptor.supported(action) : CapabilityDescriptor.unavailable(action, UNAVAILABLE));
-        return Map.copyOf(result);
-    }
+    synchronized Map<String, CapabilityDescriptor> capabilities() { return status.capabilities; }
 
     Async<Boolean> refresh() { return refresh(false); }
 
@@ -87,13 +107,14 @@ final class PluginReSyncBridge implements AutoCloseable {
             result = Async.pending();
             refreshing = result;
         }
-        Async.supply(profile::get).thenCompose(value -> value).thenCompose(this::checkEndpoint).whenComplete((target, failure) -> {
+        loadProfile().thenCompose(this::checkEndpoint).whenComplete((probe, failure) -> {
             boolean available;
             synchronized (this) {
                 if (refreshing != result) return;
                 refreshing = null;
-                available = failure == null && current();
-                RelayEndpoint next = available ? target : null;
+                status = !current() ? Status.UNAVAILABLE : failure != null ? Status.OFFLINE : probe.status();
+                available = status == Status.READY;
+                RelayEndpoint next = available ? probe.endpoint() : null;
                 if (admitted != null && !admitted.equals(next)) sockets.reset();
                 admitted = next;
                 nextProbe = clock.millis() + (available ? 60_000 : 5_000);
@@ -103,19 +124,26 @@ final class PluginReSyncBridge implements AutoCloseable {
         return view(result);
     }
 
+    private Async<RelayEndpoint> loadProfile() {
+        return Async.supply(profile::get).thenCompose(value -> value).exceptionally(failure -> null);
+    }
+
     private Async<RelayEndpoint> endpoint() {
-        return Async.supply(profile::get).thenCompose(value -> value).thenCompose(target -> {
+        return loadProfile().thenCompose(target -> {
+            if (target == null) return Async.failed(new IllegalStateException(Status.PROFILE.detail));
             synchronized (this) {
                 if (!current()) return Async.failed(new SecurityException("RemotelyLink Hosting Has Ended"));
                 if (target.equals(admitted)) return Async.completed(target);
             }
             return refresh(true).thenApply(ready -> {
                 synchronized (this) {
-                    if (!ready || !current() || !target.equals(admitted)) throw new IllegalStateException(UNAVAILABLE);
+                    if (!ready || !current() || !target.equals(admitted)) {
+                        throw new IllegalStateException(status == Status.READY ? Status.UNAVAILABLE.detail : status.detail);
+                    }
                     return admitted;
                 }
             });
-        }).exceptionally(failure -> { throw new IllegalStateException(UNAVAILABLE); });
+        });
     }
 
     private static <T> Async<T> view(Async<T> source) {
@@ -127,28 +155,26 @@ final class PluginReSyncBridge implements AutoCloseable {
         return copy;
     }
 
-    private Async<RelayEndpoint> checkEndpoint(RelayEndpoint target) {
-        if (serving(target)) return Async.completed(target);
-        return verify(target).exceptionally(failure -> {
-            if (serving(target)) return target;
-            throw new IllegalStateException(UNAVAILABLE);
-        });
+    private Async<Probe> checkEndpoint(RelayEndpoint target) {
+        if (target == null) return Async.completed(new Probe(null, Status.PROFILE));
+        if (serving(target)) return Async.completed(new Probe(target, Status.READY));
+        return verify(target).thenApply(outcome -> new Probe(target, outcome == Status.READY || serving(target) ? Status.READY : outcome));
     }
 
     private synchronized boolean serving(RelayEndpoint target) {
         return current() && target.equals(admitted) && sockets.hasOpenRelay();
     }
 
-    private Async<RelayEndpoint> verify(RelayEndpoint target) {
-        Async<RelayEndpoint> result = Async.pending();
+    private Async<Status> verify(RelayEndpoint target) {
+        Async<Status> result = Async.pending();
         ReSyncFrameCodec frames = new ReSyncFrameCodec();
         ReSyncHandshakeCodec handshakes = new ReSyncHandshakeCodec();
-        var timeout = scheduler.schedule(() -> result.fail(new IllegalStateException(UNAVAILABLE)), TIMEOUT);
+        var timeout = scheduler.schedule(() -> result.complete(Status.OFFLINE), TIMEOUT);
         var connection = sockets.connect(target.url(), Map.of(), new BinaryWebSocketListener() {
             @Override public void onOpen(BinaryWebSocket socket) {
                 byte[] request = handshakes.encodeRequest(new ReSyncHandshakeRequest(target.credential(), probeId, PROTOCOL_VERSION, "RemotelyLink", "[]", ""));
                 socket.sendBinary(frames.encode(MESSAGE_HANDSHAKE_REQUEST, request, CHANNEL_CONTROL_ID, 0)).whenComplete((ignored, failure) -> {
-                    if (failure != null) result.fail(new IllegalStateException(UNAVAILABLE));
+                    if (failure != null) result.complete(Status.OFFLINE);
                 });
             }
 
@@ -156,21 +182,29 @@ final class PluginReSyncBridge implements AutoCloseable {
                 if (result.isDone()) return;
                 try {
                     var frame = frames.decode(data, null);
-                    if (frame.channel() != CHANNEL_CONTROL_ID || frame.messageType() != MESSAGE_HANDSHAKE_RESPONSE) throw new IllegalArgumentException();
+                    if (frame.channel() != CHANNEL_CONTROL_ID) throw new IllegalArgumentException();
+                    if (frame.messageType() == MESSAGE_ERROR) {
+                        var error = ReSyncMessagePayloadCodec.decodeError(frame.payload());
+                        result.complete(error.code() == 401 && INVALID_KEY.equals(error.message()) ? Status.REJECTED : Status.HANDSHAKE);
+                        return;
+                    }
+                    if (frame.messageType() != MESSAGE_HANDSHAKE_RESPONSE) throw new IllegalArgumentException();
                     var response = handshakes.decodeResponse(frame.payload());
                     if (!response.success() || response.serverProtocolVersion() != PROTOCOL_VERSION) throw new IllegalArgumentException();
                     var server = JsonParser.parseString(response.capabilitiesJson()).getAsJsonObject().get("serverId");
-                    if (server == null || !target.serverId().equals(server.getAsString())) throw new IllegalArgumentException();
-                    result.complete(target);
-                } catch (RuntimeException invalid) { result.fail(new IllegalStateException(UNAVAILABLE)); }
+                    result.complete(server != null && target.serverId().equals(server.getAsString()) ? Status.READY : Status.IDENTITY);
+                } catch (RuntimeException invalid) { result.complete(Status.HANDSHAKE); }
             }
 
-            @Override public void onText(String text) { result.fail(new IllegalStateException(UNAVAILABLE)); }
-            @Override public void onClose(int code, String reason) { result.fail(new IllegalStateException(UNAVAILABLE)); }
-            @Override public void onError(Throwable failure) { result.fail(new IllegalStateException(UNAVAILABLE)); }
+            @Override public void onText(String text) { result.complete(Status.HANDSHAKE); }
+            @Override public void onClose(int code, String reason) {
+                if (code == 1006) result.complete(Status.OFFLINE);
+                else result.complete(code == 1008 && INVALID_KEY.equals(reason) ? Status.REJECTED : Status.HANDSHAKE);
+            }
+            @Override public void onError(Throwable failure) { result.complete(Status.OFFLINE); }
         }, false);
         connection.whenComplete((socket, failure) -> {
-            if (failure != null) result.fail(new IllegalStateException(UNAVAILABLE));
+            if (failure != null) result.complete(Status.OFFLINE);
         });
         result.whenComplete((value, failure) -> {
             timeout.cancel();
@@ -197,6 +231,7 @@ final class PluginReSyncBridge implements AutoCloseable {
         synchronized (this) {
             closed = true;
             admitted = null;
+            status = Status.UNAVAILABLE;
             pending = refreshing;
             refreshing = null;
         }

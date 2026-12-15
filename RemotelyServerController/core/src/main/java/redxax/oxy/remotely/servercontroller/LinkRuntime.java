@@ -1,8 +1,8 @@
 package redxax.oxy.remotely.servercontroller;
 
 import com.google.gson.JsonObject;
+import redxax.oxy.remotely.servercontroller.PlayerControllerSession.Scope;
 import restudio.rebase.collaboration.ControllerCollaborationTransport.Device;
-import restudio.rebase.collaboration.ServerCollaborationModels.Scope;
 import restudio.rebase.collaboration.ServerCollaborationRuntime.Failure;
 import restudio.rebase.controller.jvm.ControllerDeviceAccess;
 import restudio.rebase.platform.jvm.JvmHttpClients;
@@ -37,7 +37,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 
-public final class ServerController implements AutoCloseable {
+public final class LinkRuntime implements LinkService {
     private final MinecraftHost host;
     private final URI origin;
     private final Consumer<String> diagnostics;
@@ -49,6 +49,7 @@ public final class ServerController implements AutoCloseable {
     private final AtomicBoolean started = new AtomicBoolean();
     private final AtomicBoolean closed = new AtomicBoolean();
     private final CompletableFuture<Void> initialized = new CompletableFuture<>();
+    private final CompletableFuture<Void> stopped = new CompletableFuture<>();
     private Path root;
     private Path directory;
     private FileChannel lockFile;
@@ -62,7 +63,7 @@ public final class ServerController implements AutoCloseable {
     private boolean polling;
     private String previousDiagnostic = "";
 
-    public ServerController(MinecraftHost host, URI api, Consumer<String> diagnostics) {
+    public LinkRuntime(MinecraftHost host, URI api, Consumer<String> diagnostics) {
         this.host = Objects.requireNonNull(host);
         origin = Objects.requireNonNull(api).resolve("/");
         if (!"https".equalsIgnoreCase(api.getScheme()) || api.getHost() == null || api.getRawUserInfo() != null
@@ -70,38 +71,23 @@ public final class ServerController implements AutoCloseable {
         this.diagnostics = Objects.requireNonNull(diagnostics);
     }
 
-    public String name() {
+    @Override public String name() {
         HostingSession current = hosting;
         return current == null ? host.name() : current.name();
     }
 
-    public String minecraftVersion() {
-        return host.minecraftVersion();
-    }
-
-    public String loader() {
-        return host.loader();
-    }
-
-    public void start() {
+    @Override public CompletableFuture<Void> start() {
         if (!closed.get() && started.compareAndSet(false, true)) post(this::initialize);
+        return initialized.copy();
     }
 
-    public URI origin() {
-        return origin;
-    }
-
-    public Path stateDirectory() {
-        return host.stateDirectory();
-    }
-
-    public PlayerControllerSession openPlayer(UUID player, BooleanSupplier connected, List<Scope> scopes) {
+    @Override public PlayerControllerSession openPlayer(UUID player, BooleanSupplier connected, List<Scope> scopes) {
         HostingSession current = hosting;
         if (closed.get() || current == null) throw new SecurityException("Pair RemotelyLink Before Opening Player Access");
         return current.openPlayer(player, connected, scopes);
     }
 
-    public CompletableFuture<String> pair() {
+    @Override public CompletableFuture<String> pair() {
         if (!started.get() || closed.get()) return CompletableFuture.failedFuture(new IllegalStateException("The RemotelyLink Is Stopped"));
         CompletableFuture<String> result = new CompletableFuture<>();
         initialized.whenComplete((ignored, failure) -> {
@@ -134,15 +120,15 @@ public final class ServerController implements AutoCloseable {
             enrollment = new PluginEnrollment(installation, origin, http, name, loader, version);
             devices.initialize(directory).whenComplete((ignored, failure) -> post(() -> {
                 if (closed.get()) return;
-                if (failure != null) { initializationFailed(); return; }
+                if (failure != null) { initializationFailed(failure); return; }
                 try { attempt = enrollment.restore(); }
-                catch (RuntimeException invalid) { initializationFailed(); return; }
+                catch (RuntimeException | LinkageError invalid) { initializationFailed(invalid); return; }
                 initialized.complete(null);
                 if (attempt != null) pollEnrollment(attempt);
                 refresh();
             }));
         } catch (IOException | RuntimeException | LinkageError failure) {
-            initializationFailed();
+            initializationFailed(failure);
         }
     }
 
@@ -154,10 +140,9 @@ public final class ServerController implements AutoCloseable {
         return cleaned.substring(0, end);
     }
 
-    private void initializationFailed() {
-        initialized.completeExceptionally(new IllegalStateException("RemotelyLink Storage Could Not Be Initialized"));
-        report("RemotelyLink Could Not Initialize Its Storage");
-        close();
+    private void initializationFailed(Throwable failure) {
+        initialized.completeExceptionally(new IllegalStateException("RemotelyLink Storage Could Not Be Initialized", cause(failure)));
+        shutdown();
     }
 
     private void pair(CompletableFuture<String> result) {
@@ -300,30 +285,52 @@ public final class ServerController implements AutoCloseable {
         else target.completeExceptionally(failure);
     }
 
-    @Override public void close() {
-        if (!closed.compareAndSet(false, true)) return;
-        initialized.completeExceptionally(new IllegalStateException("The RemotelyLink Is Stopped"));
-        post(() -> {
-            if (pairing != null) pairing.completeExceptionally(new IllegalStateException("The RemotelyLink Is Stopped"));
-            if (enrollmentRequest != null) enrollmentRequest.cancel(false);
-            CompletableFuture<Void> retiring = hosting == null ? CompletableFuture.completedFuture(null) : hosting.retire();
-            retiring.orTimeout(30, TimeUnit.SECONDS).whenComplete((ignored, failure) -> post(() -> {
-                if (failure != null) report("RemotelyLink Hosting Cleanup Requires Recovery");
-                if (devices != null) devices.close();
-                CompletableFuture<Void> drained = devices == null ? CompletableFuture.completedFuture(null) : devices.drain();
-                drained.orTimeout(5, TimeUnit.SECONDS).whenComplete((value, error) -> post(this::release));
-            }));
-        });
+    @Override public CompletableFuture<Void> shutdown() {
+        if (closed.compareAndSet(false, true)) {
+            IllegalStateException stopping = new IllegalStateException("The RemotelyLink Is Stopped");
+            initialized.completeExceptionally(stopping);
+            post(() -> {
+                if (pairing != null) pairing.completeExceptionally(stopping);
+                if (enrollmentRequest != null) enrollmentRequest.cancel(false);
+                try {
+                    CompletableFuture<Void> retiring = hosting == null ? CompletableFuture.completedFuture(null) : hosting.retire().copy();
+                    retiring.orTimeout(30, TimeUnit.SECONDS).whenComplete((ignored, failure) -> post(() -> drain(failure)));
+                } catch (RuntimeException | LinkageError failure) {
+                    drain(failure);
+                }
+            });
+        }
+        return stopped.copy();
     }
 
-    private void release() {
-        try { if (lock != null) lock.close(); }
-        catch (IOException ignored) { }
-        try { if (lockFile != null) lockFile.close(); }
-        catch (IOException ignored) { }
-        scheduler.close();
-        worker.shutdownNow();
-        deviceWorker.shutdownNow();
+    private void drain(Throwable failure) {
+        if (devices == null) {
+            release(failure);
+            return;
+        }
+        try {
+            devices.close();
+            devices.drain().copy().orTimeout(5, TimeUnit.SECONDS)
+                    .whenComplete((ignored, error) -> post(() -> release(failure == null ? error : failure)));
+        } catch (RuntimeException | LinkageError error) {
+            release(failure == null ? error : failure);
+        }
+    }
+
+    private void release(Throwable failure) {
+        try (FileChannel channel = lockFile; FileLock held = lock) {
+            scheduler.close();
+            worker.shutdownNow();
+            deviceWorker.shutdownNow();
+        } catch (IOException | RuntimeException | LinkageError error) {
+            if (failure == null) failure = error;
+            else failure.addSuppressed(error);
+        }
         lifecycle.shutdownNow();
+        if (failure == null) stopped.complete(null);
+        else {
+            report("RemotelyLink Hosting Cleanup Requires Recovery");
+            stopped.completeExceptionally(failure);
+        }
     }
 }

@@ -20,7 +20,7 @@ sourceSets.main {
     java.srcDir(rootProject.file("mojang/src/main/java"))
     java.srcDir(rootProject.file("mojang/src/legacy/java"))
     java.srcDir(rootProject.file("mojang/src/commandSourceConsole/java"))
-    resources.srcDir(rootProject.file("mojang/src/main/resources"))
+    java.srcDir(rootProject.file("variants/src/main/java"))
 }
 
 dependencies {
@@ -28,19 +28,13 @@ dependencies {
     mappings(loom.officialMojangMappings())
     modImplementation("net.fabricmc:fabric-loader:0.18.4")
 
-    listOf("fabric-api-base:1.0.0+14b92d896f", "fabric-lifecycle-events-v1:2.6.9+33df5e6e6f").forEach { module ->
-        val dependency = "net.fabricmc.fabric-api:$module"
-        modImplementation(dependency)
-        include(dependency)
-    }
-
-    implementation(project(":core"))
-    include(project(":core"))
+    implementation(project(":bootstrap"))
+    include(project(":bootstrap"))
 }
 
 tasks.processResources {
     val metadata = mapOf("modVersion" to project.version.toString(), "loaderVersion" to "0.18.4", "minecraftVersion" to "1.21.10",
-        "javaVersion" to "21", "lifecycleVersion" to "2.6.9")
+        "javaVersion" to "21")
     inputs.properties(metadata)
     filesMatching("fabric.mod.json") {
         expand(metadata)

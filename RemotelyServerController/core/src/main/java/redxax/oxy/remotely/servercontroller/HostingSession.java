@@ -1,5 +1,6 @@
 package redxax.oxy.remotely.servercontroller;
 
+import redxax.oxy.remotely.servercontroller.PlayerControllerSession.Scope;
 import restudio.rebase.backend.impl.LocalHostFileSystem;
 import restudio.rebase.backend.ServerExecutionRequests.Appearance;
 import restudio.rebase.collaboration.CapabilityCollaborationExecution;
@@ -9,7 +10,6 @@ import restudio.rebase.collaboration.ControllerCollaborationTransport.Device;
 import restudio.rebase.collaboration.ServerCollaborationClient;
 import restudio.rebase.collaboration.ServerCollaborationModels.Server;
 import restudio.rebase.collaboration.ServerCollaborationModels.Session;
-import restudio.rebase.collaboration.ServerCollaborationModels.Scope;
 import restudio.rebase.collaboration.ServerCollaborationRuntime;
 import restudio.rebase.collaboration.jvm.CollaborationNativeFiles;
 import restudio.rebase.collaboration.jvm.ControllerCollaborationRecovery;
@@ -153,7 +153,8 @@ final class HostingSession {
         } catch (IOException unavailable) {
             diagnostics.accept("RemotelyLink Files And Server Settings Are Unavailable For " + root + ". " + unavailable.getMessage());
         }
-        Set<String> features = new LinkedHashSet<>(List.of("server-execution", "players", ManagedWorldMapFeature.ID, "settings", "schedules"));
+        Set<String> features = new LinkedHashSet<>(List.of("server-execution", "players", "settings", "schedules"));
+        if (files.mountsAvailable()) features.add(ManagedWorldMapFeature.ID);
         if (files.supportsAdmission()) features.addAll(List.of(ManagedRewind.ID, ContentService.FEATURE, "backups"));
         InstanceEdit edit = InstanceEdit.create(server.name(), host.minecraftVersion(), root.toString(), instance, true, JvmInstancePaths.INSTANCE);
         edit.applyServerSoftware(host.loader(), List.of(), ResourceCompatibilityTokens.compatibleTokens(host.loader(), host.minecraftVersion()));
@@ -253,6 +254,9 @@ final class HostingSession {
             synchronized (this) { released = services; services = null; }
             try { if (released != null) released.close(); }
             finally { minecraft.finishHistory(); }
+        }).whenComplete((ignored, failure) -> {
+            try { files.close(); }
+            catch (IOException cleanup) { diagnostics.accept("RemotelyLink Could Not Close The Server Mount Check. " + cleanup.getMessage()); }
         });
     }
 

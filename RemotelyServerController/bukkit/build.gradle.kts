@@ -1,5 +1,6 @@
 import groovy.json.JsonSlurper
 import org.gradle.api.attributes.LibraryElements
+import org.gradle.api.attributes.Usage
 import org.gradle.api.attributes.java.TargetJvmVersion
 import java.net.URI
 import java.nio.file.Path
@@ -20,7 +21,7 @@ repositories {
 }
 
 dependencies {
-    implementation(project(":core"))
+    implementation(project(":bootstrap"))
     compileOnly("org.spigotmc:spigot-api:1.21-R0.1-SNAPSHOT")
     compileOnly("org.apache.logging.log4j:log4j-core:2.22.1")
 }
@@ -43,6 +44,7 @@ tasks.jar {
 tasks.shadowJar {
     archiveBaseName.set("remotely-link-bukkit")
     archiveClassifier.set("")
+    manifest.attributes["paperweight-mappings-namespace"] = "mojang"
     mergeServiceFiles()
 }
 
@@ -157,7 +159,16 @@ sunscreenJar.orNull?.let { path ->
         attributes.attribute(LibraryElements.LIBRARY_ELEMENTS_ATTRIBUTE, objects.named(LibraryElements.JAR))
         attributes.attribute(TargetJvmVersion.TARGET_JVM_VERSION_ATTRIBUTE, 25)
     }
+    val sunscreenLibraries = configurations.create("sunscreenLibraries") {
+        isCanBeConsumed = false
+        attributes {
+            attribute(Usage.USAGE_ATTRIBUTE, objects.named(Usage.JAVA_RUNTIME))
+            attribute(LibraryElements.LIBRARY_ELEMENTS_ATTRIBUTE, objects.named(LibraryElements.CLASSES))
+        }
+    }
     repositories {
+        maven("https://packages.jetbrains.team/maven/p/ij/intellij-dependencies")
+        maven("https://repo.gradle.org/gradle/libs-releases")
         maven("https://repo.papermc.io/repository/maven-public/") {
             content {
                 includeGroup("io.papermc.paper")
@@ -169,7 +180,9 @@ sunscreenJar.orNull?.let { path ->
         }
     }
     dependencies {
-        add(sunscreen.compileOnlyConfigurationName, project(":core"))
+        add(sunscreenLibraries.name, "dev.restudio:rebase:1.0-SNAPSHOT")
+        add(sunscreen.compileOnlyConfigurationName, project(":bootstrap"))
+        add(sunscreen.compileOnlyConfigurationName, files(sunscreenLibraries))
         val paperJar = providers.gradleProperty("remotely.sunscreenPaperJar").orNull
         if (paperJar == null) {
             add(sunscreen.compileOnlyConfigurationName, "io.papermc.paper:paper-api:26.3.build.273-stable")
@@ -179,6 +192,22 @@ sunscreenJar.orNull?.let { path ->
             add(sunscreen.compileOnlyConfigurationName, "net.md-5:bungeecord-chat:1.21-R0.2-deprecated+build.21")
         }
         add(sunscreen.compileOnlyConfigurationName, files(api))
+    }
+    val packager = rootProject.file("../../ReStudio/scripts/packaging")
+    val packageScript = rootProject.file("core/package_runtime.py")
+    val bundledLibraries = layout.buildDirectory.file("sunscreen/libraries.jar")
+    val libraryRoots = listOf("restudio.rebase.platform.jvm.JvmHttpTransport", "restudio.rescreen.util.JsonTreeParser")
+    val packageLibraries = tasks.register<Exec>("packageSunscreenLibraries") {
+        inputs.file(packageScript)
+        inputs.file(packager.resolve("controller.py"))
+        inputs.files(sunscreenLibraries)
+        inputs.property("libraryRoots", libraryRoots)
+        outputs.file(bundledLibraries)
+        notCompatibleWithConfigurationCache("Sunscreen Packaging Uses The Resolved Dependency Files")
+        doFirst {
+            commandLine(listOf("python3", "-B", packageScript.absolutePath, packager.absolutePath, bundledLibraries.get().asFile.absolutePath) +
+                    libraryRoots.flatMap { listOf("--class", it) } + sunscreenLibraries.files.filter(File::exists).sortedBy(File::getAbsolutePath).map(File::getAbsolutePath))
+        }
     }
     tasks.named<JavaCompile>(sunscreen.compileJavaTaskName) {
         javaCompiler.set(javaToolchains.compilerFor {
@@ -213,8 +242,9 @@ sunscreenJar.orNull?.let { path ->
         from(sunscreen.output.classesDirs) { include(addonClasses) }
     }
     tasks.shadowJar {
-        dependsOn(gradle.includedBuild("Remotely").task(":packageSunscreen"), writePackUrl)
+        dependsOn(gradle.includedBuild("Remotely").task(":packageSunscreen"), writePackUrl, packageLibraries)
         from(sunscreen.output) { exclude(addonClasses) }
+        from(bundledLibraries.map { zipTree(it) })
         into("remotely") {
             from(rootProject.file("../build/sunscreen/sunscreen-app.zip"))
             from(sunscreenPack.flatMap { it.archiveFile })

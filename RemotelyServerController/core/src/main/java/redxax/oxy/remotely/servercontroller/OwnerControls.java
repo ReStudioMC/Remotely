@@ -84,6 +84,7 @@ final class OwnerControls implements CollaborationOwnerControls.Handler {
         Receipt accepted = new Receipt(envelope.digest(), action(envelope), ControllerOperation.State.ACCEPTED, clock.millis());
         journal.write(id, accepted);
         running.add(id);
+        Reply admission = reply(envelope, accepted);
         runtime.ownerCommand(binding.get(), envelope, current).whenComplete((value, failure) -> work(() -> {
             try {
                 ControllerOperation.State outcome = failure == null ? ControllerOperation.State.SUCCEEDED : ControllerOperation.State.RECOVERY;
@@ -98,7 +99,7 @@ final class OwnerControls implements CollaborationOwnerControls.Handler {
             }
             return null;
         }));
-        return reply(envelope, accepted);
+        return admission;
     }
 
     private Receipt existing(Envelope envelope) throws IOException {
@@ -118,8 +119,9 @@ final class OwnerControls implements CollaborationOwnerControls.Handler {
         }
         ControllerOperation.State state = receipt.state();
         if (state == ControllerOperation.State.ACCEPTED && !running.contains(envelope.request().id())) state = ControllerOperation.State.RECOVERY;
+        String revision = state == ControllerOperation.State.ACCEPTED ? "1" : "2";
         String detail = state == ControllerOperation.State.RECOVERY ? "The Owner Action Outcome Requires Review" : "";
-        return new Reply(new ControllerOperation(envelope.request().id(), envelope.binding().scope(), FEATURE, receipt.action(), "1", state,
+        return new Reply(new ControllerOperation(envelope.request().id(), envelope.binding().scope(), FEATURE, receipt.action(), revision, state,
                 state == ControllerOperation.State.SUCCEEDED ? 100 : 0, detail), null);
     }
 

@@ -7,13 +7,9 @@
   "authors": ["RedxAx"],
   "license": "Remotely License",
   "environment": "server",
-  "entrypoints": {
-    "server": ["redxax.oxy.remotely.servercontroller.fabric.FabricServerController"]
-  },
   "mixins": ["remotely-link.mixins.json"],
   "depends": {
     "fabricloader": ">=${loaderVersion}",
-    "fabric-lifecycle-events-v1": ">=${lifecycleVersion}",
     "minecraft": "${minecraftVersion}",
     "java": ">=${javaVersion}"
   }

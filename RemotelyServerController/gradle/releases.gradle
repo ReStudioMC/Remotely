@@ -1,0 +1,174 @@
+import groovy.json.JsonOutput
+import groovy.json.JsonSlurper
+import org.objectweb.asm.ClassReader
+import org.objectweb.asm.ClassWriter
+import org.objectweb.asm.commons.ClassRemapper
+import org.objectweb.asm.commons.SimpleRemapper
+
+import java.util.jar.Manifest
+import java.util.zip.ZipFile
+
+buildscript {
+    repositories { mavenCentral() }
+    dependencies { classpath 'org.ow2.asm:asm-commons:9.9.1' }
+}
+
+def targets = [fabric: 'remapJar', fabricModern: 'jar', neoforge: 'jar', neoforgeModern: 'jar']
+def archives = targets.collectEntries { name, task ->
+    [name, project(":$name").tasks.withType(AbstractArchiveTask).matching { it.name == task }]
+}
+def bukkit = project(':bukkit').tasks.withType(AbstractArchiveTask).matching { it.name == 'shadowJar' }
+def variants = layout.buildDirectory.dir('generated/linkVariants')
+def modVersion = version.toString()
+
+def prepare = tasks.register('prepareLinkVariants') {
+    inputs.files(archives.values()).withPathSensitivity(PathSensitivity.NAME_ONLY)
+    inputs.property('targets', targets)
+    inputs.property('version', modVersion)
+    outputs.dir(variants)
+
+    doLast {
+        def directory = variants.get().asFile
+        if (directory.exists() && !directory.deleteDir()) throw new GradleException("Cannot clear $directory")
+        def prefix = 'redxax/oxy/remotely/servercontroller/'
+        def mixinPrefix = prefix + 'mojang/mixin/'
+        def common = ['LinkVariants', 'LinkMixinPlugin']
+        def loaders = [fabric: ['fabric/FabricMixinPlugin'], neoforge: ['neoforge/NeoForgeMixinPlugin', 'neoforge/RemotelyNeoForge']]
+        def stable = [:]
+        def configs = [:]
+        def fabric = 'fabric.mod.json'
+        def neo = 'META-INF/neoforge.mods.toml'
+        def mixins = 'remotely-link.mixins.json'
+        def fabricMetadata = []
+        def neoMetadata = []
+        def index = new StringBuilder()
+        def json = new JsonSlurper()
+
+        archives.eachWithIndex { name, tasksForTarget, number ->
+            def loader = name.startsWith('fabric') ? 'fabric' : 'neoforge'
+            def variant = "v$number".toString()
+            def roots = (common + loaders[loader]).collect { prefix + it } as Set
+            new ZipFile(tasksForTarget.getByName(targets[name]).archiveFile.get().asFile).withCloseable { jar ->
+                def config = json.parse(readEntry(jar, mixins), 'UTF-8')
+                def names = config.remove('server')
+                if (config.package != mixinPrefix.dropRight(1).replace('/', '.') || !names || names.unique(false) != names ||
+                        ['mixins', 'client', 'plugin', 'refmap'].any { config.containsKey(it) }) {
+                    throw new GradleException("Unexpected mixin configuration in $name")
+                }
+                configs.putIfAbsent(loader, config)
+                if (configs[loader] != config) throw new GradleException("Different mixin options in $name")
+                String minecraft
+                if (loader == 'fabric') {
+                    def metadata = json.parse(readEntry(jar, fabric), 'UTF-8')
+                    if (metadata.version != modVersion || metadata.mixins != [mixins] || metadata.entrypoints ||
+                            metadata.jars?.size() != 1 || !metadata.jars[0].file.startsWith('META-INF/jars/remotely-link-bootstrap-')) {
+                        throw new GradleException("Unexpected Fabric metadata in $name")
+                    }
+                    if (name == 'fabric') {
+                        def manifest = new Manifest(jar.getInputStream(jar.getEntry('META-INF/MANIFEST.MF')))
+                        if (manifest.mainAttributes.getValue('Fabric-Loom-Mixin-Remap-Type') != 'static') {
+                            throw new GradleException('Expected statically remapped Fabric mixins')
+                        }
+                    }
+                    minecraft = metadata.depends.minecraft
+                    index.append("fabric.${minecraft}.loaderVersion=${metadata.depends.fabricloader.substring(2)}\n")
+                    metadata.remove('jars')
+                    fabricMetadata.add(metadata)
+                } else {
+                    def metadata = new String(readEntry(jar, neo), 'UTF-8')
+                    def ranges = (metadata =~ /(?m)^versionRange="([^"]+)"/).collect { it[1] }
+                    if (ranges.size() != 2 || !metadata.contains("version=\"${modVersion}\"") || !metadata.contains("config=\"${mixins}\"")) {
+                        throw new GradleException("Unexpected NeoForge metadata in $name")
+                    }
+                    minecraft = ranges[1].substring(1, ranges[1].length() - 1)
+                    neoMetadata.add([text: metadata, loader: ranges[0], game: ranges[1]])
+                }
+                index.append("${loader}.${minecraft}=${variant}\n${variant}.mixins=${names.join(',')}\n")
+
+                def classes = new TreeMap<String, byte[]>()
+                jar.entries().each { entry ->
+                    if (entry.directory || entry.name in [fabric, neo, mixins, 'META-INF/MANIFEST.MF', 'META-INF/jarjar/metadata.json'] ||
+                            entry.name ==~ /META-INF\/(jars|jarjar)\/(redxax\.oxy\.remotely\.)?remotely-link-bootstrap-.*\.jar/) return
+                    if (!entry.name.startsWith(prefix) || !entry.name.endsWith('.class')) {
+                        throw new GradleException("Unexpected resource ${entry.name} in $name")
+                    }
+                    String type = entry.name.dropRight(6)
+                    byte[] bytes = readEntry(jar, entry.name)
+                    if (roots.contains(type)) {
+                        byte[] previous = stable.putIfAbsent(type, bytes)
+                        if (previous != null && !Arrays.equals(normalize(previous), normalize(bytes))) {
+                            throw new GradleException("Shared class $type differs in $name")
+                        }
+                        roots.remove(type)
+                    } else {
+                        classes[type] = bytes
+                    }
+                }
+                if (roots || !names.every { classes.containsKey(mixinPrefix + it) }) {
+                    throw new GradleException("Missing entrypoint or mixin in $name")
+                }
+                def relocation = classes.keySet().collectEntries { type ->
+                    String destination = type.startsWith(mixinPrefix)
+                            ? "${prefix}variant/mixin/${variant}/${type.substring(mixinPrefix.length())}"
+                            : "${prefix}variant/${variant}/${type.substring(prefix.length())}"
+                    [type, destination]
+                }
+                def remapper = new SimpleRemapper(relocation)
+                classes.each { type, bytes ->
+                    def writer = new ClassWriter(0)
+                    new ClassReader(bytes).accept(new ClassRemapper(writer, remapper), 0)
+                    emit(directory, relocation[type] + '.class', writer.toByteArray())
+                }
+            }
+        }
+
+        stable.each { type, bytes -> emit(directory, type + '.class', bytes) }
+        configs.each { loader, config ->
+            config.package = 'redxax.oxy.remotely.servercontroller.variant.mixin'
+            config.plugin = (prefix + loaders[loader].first()).replace('/', '.')
+            emit(directory, "remotely-link.${loader}.mixins.json", JsonOutput.toJson(config))
+        }
+        def metadata = fabricMetadata.first()
+        metadata.depends.minecraft = fabricMetadata.collect { it.depends.minecraft }
+        metadata.mixins = ['remotely-link.fabric.mixins.json']
+        emit(directory, fabric, JsonOutput.toJson(metadata))
+        def baseline = neoMetadata.first()
+        emit(directory, neo, baseline.text.replace(baseline.game, neoMetadata*.game.join(','))
+                .replace(baseline.loader, neoMetadata*.loader.join(',')).replace(mixins, 'remotely-link.neoforge.mixins.json'))
+        emit(directory, 'remotely-link-variants.properties', index.toString())
+    }
+}
+
+def release = tasks.register('releaseJars', Jar) {
+    group = 'build'
+    description = 'Build one RemotelyLink plugin for Bukkit, Fabric and NeoForge.'
+    archiveBaseName.set('remotely-link')
+    destinationDirectory.set(layout.buildDirectory.dir('releases'))
+    duplicatesStrategy = DuplicatesStrategy.FAIL
+    preserveFileTimestamps = false
+    reproducibleFileOrder = true
+    manifest.attributes('Fabric-Loom-Mixin-Remap-Type': 'static', 'paperweight-mappings-namespace': 'mojang')
+    dependsOn bukkit
+    from({ zipTree(bukkit.getByName("shadowJar").archiveFile.get().asFile) }) { exclude 'META-INF/MANIFEST.MF' }
+    from prepare
+}
+
+tasks.named('assemble') { dependsOn release }
+
+byte[] readEntry(ZipFile jar, String name) {
+    def entry = jar.getEntry(name)
+    if (!entry) throw new GradleException("Missing $name in ${jar.name}")
+    jar.getInputStream(entry).withCloseable { it.readAllBytes() }
+}
+
+byte[] normalize(byte[] bytes) {
+    def writer = new ClassWriter(0)
+    new ClassReader(bytes).accept(writer, ClassReader.SKIP_DEBUG | ClassReader.EXPAND_FRAMES)
+    return writer.toByteArray()
+}
+
+void emit(File directory, String path, Object value) {
+    File output = new File(directory, path)
+    output.parentFile.mkdirs()
+    output.bytes = value instanceof byte[] ? value : value.getBytes('UTF-8')
+}

@@ -22,6 +22,7 @@ import restudio.rebase.instance.InstanceState;
 import restudio.rebase.instance.JvmInstancePaths;
 import restudio.rebase.instance.loaders.ModLoader;
 import restudio.rebase.localcontrol.ControllerBackupAccess;
+import restudio.rebase.process.ControllerAccountPlatform;
 import restudio.rebase.process.ControllerBinaryFiles;
 import restudio.rebase.process.ControllerFileSource;
 import restudio.rebase.process.ControllerFileSystem;
@@ -145,15 +146,14 @@ final class PluginBackups extends PluginFeature {
             root = host.root().toAbsolutePath().normalize();
             requireRoot(context, files, root);
             Path state = context.stateDirectory().toAbsolutePath().normalize();
-            if (state.startsWith(root)) throw new IOException("Backup Storage Must Be Outside The Minecraft Server Directory");
             this.files = files;
             this.host = host;
             this.nativeFiles = nativeFiles;
             this.transfers = transfers;
             this.diagnostics = diagnostics;
             target = PluginBackups.target(context);
-            stage = privateDirectory(state.resolve("capture"));
-            archives = new PrivateBackupArchiveAccess(privateDirectory(state.resolve("archives")));
+            stage = privateDirectory(state, "capture");
+            archives = new PrivateBackupArchiveAccess(privateDirectory(state, "archives"));
         }
 
         @Override public BackupTarget target(Context context) { return target; }
@@ -227,7 +227,7 @@ final class PluginBackups extends PluginFeature {
 
         @Override public BackupArchiveAccess archives(Context context, ManagedControllerAuthority authority, ManagedControllerJobs.Context job,
                                                       ManagedControllerEffects.Permit mutation) throws IOException {
-            var access = new Archives(archives, () -> {
+            var access = new Archives(archives, root, files, () -> {
                 context.requireCurrent();
                 authority.check();
                 if (job != null) job.requireCurrent();
@@ -237,9 +237,15 @@ final class PluginBackups extends PluginFeature {
             return access;
         }
 
-        private static Path privateDirectory(Path path) throws IOException {
-            DurableFiles.directories(path, directory -> ManagedControllerJournal.privatePath(directory, true));
-            ManagedControllerJournal.privatePath(path, true);
+        private Path privateDirectory(Path storage, String name) throws IOException {
+            Path path = storage.resolve(name);
+            if (storage.startsWith(root)) {
+                if (files.resourcePathVisible(root, path)) throw new IOException("Backup Storage Is Visible From The Server");
+                ControllerAccountPlatform.createPrivateStateDirectory(storage, path);
+            } else {
+                DurableFiles.directories(path, directory -> ManagedControllerJournal.privatePath(directory, true));
+                ManagedControllerJournal.privatePath(path, true);
+            }
             return path;
         }
     }
@@ -289,7 +295,7 @@ final class PluginBackups extends PluginFeature {
         @Override public Metadata writeScript(String relative, Metadata expected, ControllerFileSource source, ScriptMode mode) throws IOException { throw restoreUnavailable(); }
     }
 
-    private record Archives(PrivateBackupArchiveAccess base, BackupAccess.Check current, long deadline) implements BackupArchiveTransactions {
+    private record Archives(PrivateBackupArchiveAccess base, Path root, ServerFiles files, BackupAccess.Check current, long deadline) implements BackupArchiveTransactions {
         private void requireCurrent() throws IOException {
             current.run();
             if (deadline > 0 && System.currentTimeMillis() >= deadline) throw new IOException("Backup Job Deadline Ended");
@@ -297,9 +303,17 @@ final class PluginBackups extends PluginFeature {
 
         @Override public BackupArchiveAccess withDeadline(long until) throws IOException {
             if (until <= System.currentTimeMillis()) throw new IOException("Backup Job Deadline Ended");
-            var bounded = new Archives(base, current, deadline == 0 ? until : Math.min(deadline, until));
+            var bounded = new Archives(base, root, files, current, deadline == 0 ? until : Math.min(deadline, until));
             bounded.requireCurrent();
             return bounded;
+        }
+
+        @Override public void requireStaging(Path instanceRoot, Path directory) throws IOException {
+            if (!instanceRoot.equals(root)) throw new IOException("Backup Target Changed");
+            if (!directory.startsWith(root)) return;
+            files.requireResourceRoot(root);
+            if (files.resourcePathVisible(root, directory)) throw new IOException("Backup Storage Is Visible From The Server");
+            base.requireDirectory(directory);
         }
 
         @Override public InputStream open(BackupInfo archive) throws IOException { requireCurrent(); return base.open(archive); }

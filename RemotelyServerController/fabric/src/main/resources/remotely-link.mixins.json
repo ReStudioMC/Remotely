@@ -1,0 +1,9 @@
+{
+  "required": true,
+  "package": "redxax.oxy.remotely.servercontroller.mojang.mixin",
+  "compatibilityLevel": "JAVA_21",
+  "server": ["DedicatedConsoleMixin", "FabricLifecycleMixin"],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}
