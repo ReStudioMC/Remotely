@@ -1,5 +1,6 @@
 package redxax.oxy.remotely.ui.server;
 
+import redxax.oxy.remotely.flow.ui.NetworkReSync;
 import redxax.oxy.remotely.RemotelyClient;
 import redxax.oxy.remotely.ui.settings.controllers.ServerSubdomainSettingsController;
 import redxax.oxy.remotely.ui.settings.controllers.ReProxyServerSettingsController;
@@ -654,7 +655,7 @@ public class NetworkOverviewScreen extends ReScreen {
     }
 
     private boolean inventoryFailed() {
-        return network.members().stream().filter(this::eligibleForReSync).anyMatch(member -> !reSyncIssue(member).isBlank());
+        return network.members().stream().filter(this::sharingMember).anyMatch(member -> !reSyncIssue(member).isBlank());
     }
 
     private void retryInventory() {
@@ -908,9 +909,19 @@ public class NetworkOverviewScreen extends ReScreen {
         return member.isManaged() && (server == null || server.supportsReSync());
     }
 
+    private boolean sharingMember(NetworkMember member) {
+        return eligibleForReSync(member) && (member.isProxy() || member.resyncEnabled());
+    }
+
     private boolean reSyncAvailable() {
-        return network != null && network.runtime().enabled() && network.members().stream().filter(this::eligibleForReSync)
-                .allMatch(member -> member.resyncEnabled() && Boolean.TRUE.equals(installation(member)));
+        return network != null && network.runtime().enabled() && network.proxyMember() != null
+                && network.members().stream().anyMatch(member -> !member.isProxy() && sharingMember(member))
+                && network.members().stream().filter(this::sharingMember).allMatch(member -> Boolean.TRUE.equals(installation(member)));
+    }
+
+    private boolean canAddReSyncServers() {
+        return !provider.reactorNetwork() && networkSupports("resync")
+                && network.members().stream().anyMatch(member -> !member.isProxy() && !member.resyncEnabled() && eligibleForReSync(member));
     }
 
     private boolean networkSupports(String operation) {
@@ -935,9 +946,9 @@ public class NetworkOverviewScreen extends ReScreen {
         sharingReady = reSyncAvailable();
         pathSyncRows.clear();
         playerDataRows.clear();
-        reSyncInstall = networkAction("Install ReSync", () -> {
+        reSyncInstall = networkAction("Choose Servers", () -> {
             if (inventoryFailed()) retryInventory();
-            else installNetworkReSync();
+            else setupNetworkReSync();
         });
         sharingStatus = new MountableButtonWidget.Builder("Network Sharing").description("ReSync Required").addWidget(reSyncInstall).build();
         reSyncSetting = new Setting.Builder("ReSync").addRow("", sharingStatus).build();
@@ -950,7 +961,7 @@ public class NetworkOverviewScreen extends ReScreen {
         syncPathSyncRows();
         syncPlayerDataRows();
 
-        ConfigOption<Boolean> chatEnabled = ConfigOption.<Boolean>builder("Enabled").description("Send Chat Messages Across Servers")
+        ConfigOption<Boolean> chatEnabled = ConfigOption.<Boolean>builder("Enabled").description("Send Chat Messages Between Servers With ReSync Enabled")
                 .bind(() -> sharedChat, value -> sharedChat = value).defaultValue(false).resettable(false).dependsOn(() -> sharingReady).build();
         ConfigOption<NetworkSharedDataPolicy.SelectionMode> channelMode = ConfigOption.<NetworkSharedDataPolicy.SelectionMode>builder("Channels").description("Choose Which Channels Reach Other Servers")
                 .options(List.of(NetworkSharedDataPolicy.SelectionMode.values())).display(this::selectionModeLabel)
@@ -1074,20 +1085,22 @@ public class NetworkOverviewScreen extends ReScreen {
 
     private void syncReSyncStatus() {
         if (reSyncSetting == null) return;
-        String issues = network.members().stream().filter(this::eligibleForReSync).filter(member -> !reSyncIssue(member).isBlank())
+        String issues = network.members().stream().filter(this::sharingMember).filter(member -> !reSyncIssue(member).isBlank())
                 .map(member -> displayName(member) + ": " + reSyncIssue(member)).collect(Collectors.joining(" • "));
         sharingReady = reSyncAvailable();
         boolean checking = issues.isBlank() && inventoryPending();
-        String required = checking ? "Checking ReSync On Compatible Servers" : "Install ReSync On Compatible Servers";
+        String required = checking ? "Checking ReSync On Compatible Servers" : sharingReady
+                ? "ReSync Is Configured On Selected Servers" : "Choose Servers For Live Status And Sharing";
         if (!networkSupports("resync") && capabilities.containsKey("resync")) required = capabilities.get("resync").reason();
         if (provider.reactorNetwork() && !network.runtime().enabled()) required = "This Host Does Not Support ReSync Network Sharing";
         sharingStatus.setDescription(issues.isBlank() ? required : issues);
         sharingStatus.setHint(sharingStatus.description);
-        reSyncInstall.setMessage(issues.isBlank() ? "Install ReSync" : "Retry");
+        reSyncInstall.setMessage(!issues.isBlank() ? "Retry" : provider.reactorNetwork() ? "Set Up ReSync" : "Choose Servers");
         reSyncInstall.setVisible(!issues.isBlank() || !checking && networkSupports("resync"));
         reSyncInstall.setActive(!applyingNetworkChange && !checking);
-        reSyncSetting.setVisible(!sharingReady);
-        if (!sharingReady) reSyncSetting.fitContentHeight();
+        boolean visible = !sharingReady || canAddReSyncServers();
+        reSyncSetting.setVisible(visible);
+        if (visible) reSyncSetting.fitContentHeight();
         if (contentReady && section == Section.SHARING) syncHeaderActions();
     }
 
@@ -1280,7 +1293,7 @@ public class NetworkOverviewScreen extends ReScreen {
         if (!provider.reactorNetwork() && (runtimeSnapshot == null || !runtimeSnapshot.connected())) {
             NetworkMember proxy = network.proxyMember();
             if (!network.runtime().enabled() || proxy != null && Boolean.FALSE.equals(installation(proxy))) {
-                status = networkSupports("resync") ? "Install ReSync In Maintenance" : "ReSync Unavailable";
+                status = networkSupports("resync") ? "Set Up ReSync In Maintenance" : "ReSync Unavailable";
             } else if (canStart(memberState(proxy))) status = "Start The Proxy";
             else if (runtimeSnapshot != null && runtimeSnapshot.state() == NetworkRuntimeConnectionState.UNAVAILABLE) status = "ReSync Offline";
             else status = "Waiting For ReSync";
@@ -1339,7 +1352,7 @@ public class NetworkOverviewScreen extends ReScreen {
         }
         if (networkSupports("preflight")) menu.addIconItem("Test Joins", "flow.png", maintenanceAction(this::runPreflight), "Check How Players Reach Each Server");
         addForwardingRepair(menu);
-        boolean install = !reSyncAvailable() && networkSupports("resync");
+        boolean install = !reSyncAvailable() && networkSupports("resync") || canAddReSyncServers();
         boolean operator = provider.operatorCapability().supported();
         boolean modern = network.forwarding().mode() == ForwardingMode.MODERN;
         boolean view = modern && network.members().stream().anyMatch(member -> !member.isManaged());
@@ -1366,7 +1379,7 @@ public class NetworkOverviewScreen extends ReScreen {
         if (inventoryPending() || inventoryFailed()) {
             menu.addIconItem("Check ReSync", "ReSync.png", maintenanceAction(() -> openTab(Section.SHARING)), "Review Installation On Managed Servers In Sharing");
         } else {
-            menu.addIconItem("Install ReSync", "download.png", maintenanceAction(this::installNetworkReSync), "Enable Commands And Sharing On Managed Servers");
+            menu.addIconItem("Set Up ReSync", "ReSync.png", maintenanceAction(this::setupNetworkReSync), "Enable Commands And Sharing On Managed Servers");
         }
     }
 
@@ -2922,7 +2935,7 @@ public class NetworkOverviewScreen extends ReScreen {
         }));
     }
 
-    private void installNetworkReSync() {
+    private void setupNetworkReSync() {
         if (applyingNetworkChange) {
             return;
         }
@@ -2931,25 +2944,71 @@ public class NetworkOverviewScreen extends ReScreen {
             openTab(Section.SHARING);
             return;
         }
-        boolean availableBackend = network.members().stream().filter(member -> !member.isProxy() && eligibleForReSync(member))
-                .anyMatch(member -> instancesById.containsKey(member.instanceId()));
-        if (!instancesById.containsKey(network.proxyInstanceId()) || !availableBackend) {
-            new Notification("ReSync Installation Failed", "The Proxy And A Managed Server That Supports ReSync Are Required", Notification.Type.ERROR);
+        if (provider.reactorNetwork()) {
+            applyNetworkReSync(network.revision(), Set.of(), NetworkReSync.preferred());
             return;
         }
+        NetworkMember proxy = network.proxyMember();
+        if (proxy == null || !instancesById.containsKey(proxy.instanceId())) {
+            new Notification("ReSync Setup Failed", "Network Proxy Is Unavailable", Notification.Type.ERROR);
+            return;
+        }
+        long revision = network.revision();
+        PopupWidget[] popup = new PopupWidget[1];
+        PopupWidget.Builder builder = new PopupWidget.Builder("Set Up ReSync").width(420).scrolling(true);
+        Set<String> selected = new LinkedHashSet<>();
+        boolean missing = !Boolean.TRUE.equals(installation(proxy));
+        builder.addRow(displayName(proxy), new MountableButtonWidget.Builder(missing ? "Proxy • Missing" : "Proxy • Installed").build());
+        for (NetworkMember member : network.members()) {
+            if (member.isProxy() || !eligibleForReSync(member)) continue;
+            String issue = reSyncIssue(member);
+            if (!issue.isBlank()) {
+                builder.addRow(displayName(member), new MountableButtonWidget.Builder(issue).build());
+                continue;
+            }
+            boolean installed = Boolean.TRUE.equals(installation(member));
+            missing |= !installed;
+            String id = member.instanceId();
+            if (member.resyncEnabled()) {
+                selected.add(id);
+                builder.addRow(displayName(member), new MountableButtonWidget.Builder(installed ? "Enabled" : "Enabled • Missing").build());
+            } else {
+                if (installed && !network.runtime().enabled()) selected.add(id);
+                builder.addToggle(displayName(member), installed ? "Use Installed ReSync" : "ReSync Is Missing", selected.contains(id), enabled -> {
+                    if (enabled) selected.add(id);
+                    else selected.remove(id);
+                });
+            }
+        }
+        NetworkReSync[] mode = {missing ? NetworkReSync.preferred() : NetworkReSync.INSTALLED};
+        if (missing) builder.addDropdown("ReSync", "Dev Includes Network Support. Existing Plugins Are Kept",
+                List.of(NetworkReSync.INSTALLED, NetworkReSync.STABLE, NetworkReSync.DEV), mode[0], NetworkReSync::label, value -> mode[0] = value);
+        builder.addTitleAction("Enable ReSync", () -> {
+            if (selected.isEmpty()) {
+                new Notification("Choose A Server", "Select At Least One Backend For Sharing", Notification.Type.WARN);
+                return;
+            }
+            popup[0].hide();
+            applyNetworkReSync(revision, Set.copyOf(selected), mode[0]);
+        }, PopupWidget.TitleActionRole.PRIMARY);
+        popup[0] = showPopup(builder.build());
+    }
+
+    private void applyNetworkReSync(long revision, Set<String> selected, NetworkReSync mode) {
+        if (!requireNetworkCapability("resync")) return;
         setApplyingNetworkChange(true);
-        Notification notification = operationNotification("Installing ReSync", "Preparing Live Network Features");
-        provider.installReSync(networkId).whenComplete((job, throwable) -> ScreenManager.getInstance().execute(() -> {
+        Notification notification = operationNotification("Setting Up ReSync", "Preparing Network Sharing");
+        Async<NetworkJob> setup = provider.enableReSync(networkId, revision, selected, mode);
+        setup.whenComplete((job, throwable) -> ScreenManager.getInstance().execute(() -> {
             if (resourcesPanel != null) resourcesPanel.refresh();
             setApplyingNetworkChange(false);
             if (throwable != null || job == null || job.status() != NetworkJobStatus.SUCCEEDED) {
-                notification.update().message("ReSync Installation Failed").description(throwable != null ? rootMessage(throwable) : job == null ? "Network Job Did Not Finish" : job.message()).cause(throwable)
+                notification.update().message("ReSync Setup Failed").description(throwable != null ? rootMessage(throwable) : job == null ? "Network Job Did Not Finish" : job.message()).cause(throwable)
                         .type(Notification.Type.ERROR).loading(false).autoSlideOut(true).commit();
                 refresh();
-                return;
+            } else {
+                finishOperation(notification, job, null, "ReSync Configured");
             }
-            notification.update().message("ReSync Installed").description("Live Network Features Are Ready").type(Notification.Type.SUCCESS).loading(false).autoSlideOut(true).commit();
-            refresh();
         }));
     }
 

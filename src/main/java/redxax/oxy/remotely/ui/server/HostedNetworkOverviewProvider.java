@@ -2,6 +2,7 @@ package redxax.oxy.remotely.ui.server;
 
 import redxax.oxy.remotely.RemotelyClient;
 import redxax.oxy.remotely.RemotelyServerApi;
+import redxax.oxy.remotely.flow.ui.NetworkReSync;
 import redxax.oxy.remotely.network.ForwardingMode;
 import redxax.oxy.remotely.network.HostedNetworkClient;
 import redxax.oxy.remotely.network.HostedNetworkPendingStore;
@@ -545,7 +546,8 @@ public class HostedNetworkOverviewProvider implements NetworkOverviewProvider {
     }
 
     @Override
-    public Async<NetworkJob> installReSync(String networkId) {
+    public Async<NetworkJob> enableReSync(String networkId, long revision, Set<String> backendIds, NetworkReSync mode) {
+        if (!backendIds.isEmpty()) return NetworkOverviewProvider.unavailable("Choosing ReSync Servers Is Unavailable On This Host");
         return jobRequest(networkId, "/resync", Map.of());
     }
 

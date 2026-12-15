@@ -1,5 +1,6 @@
 package redxax.oxy.remotely.ui.server;
 
+import redxax.oxy.remotely.flow.ui.NetworkReSync;
 import redxax.oxy.remotely.network.NetworkDefinition;
 import redxax.oxy.remotely.network.NetworkMember;
 import redxax.oxy.remotely.ui.server.NetworkOverviewProvider.ServerView;
@@ -313,9 +314,11 @@ final class NetworkResourcesPanel {
             for (ResourceContainerItem file : server.files()) projects.computeIfAbsent(Project.of(file), ignored -> new ArrayList<>()).add(new Copy(server, file));
             if (!server.view().supportsReSync()) continue;
             String id = server.view().id();
-            long installed = server.files().stream().filter(NetworkResourcesPanel::isReSync).count();
-            if (installed > 1) reSyncIssues.put(id, "Multiple ReSync Plugins Are Installed");
-            else if (!server.pending()) reSync.put(id, installed == 1);
+            List<ResourceContainerItem> plugins = server.files().stream().filter(NetworkResourcesPanel::isReSync).toList();
+            if (plugins.size() > 1) reSyncIssues.put(id, "Multiple ReSync Plugins Are Installed");
+            else if (!plugins.isEmpty() && !plugins.getFirst().isEnabled()) reSyncIssues.put(id, "Enable ReSync In Resources And Retry");
+            else if (!plugins.isEmpty() && !plugins.getFirst().pendingFile()) reSync.put(id, true);
+            else if (!server.pending()) reSync.put(id, false);
             else if (now >= metadataDeadline) reSyncIssues.put(id, "ReSync Installation Check Timed Out");
         }
         layoutPending = true;
@@ -324,7 +327,7 @@ final class NetworkResourcesPanel {
     }
 
     private static boolean isReSync(ResourceContainerItem file) {
-        return "ReSync".equalsIgnoreCase(file.getName()) || "ReSyncVelocity".equalsIgnoreCase(file.getName());
+        return NetworkReSync.matches(file.getType(), file.getName(), file.getRequirements(), file.getVelocityPluginId(), file.getFileName());
     }
 
     private int columnCount() {

@@ -1,5 +1,6 @@
 package redxax.oxy.remotely.ui.server;
 
+import redxax.oxy.remotely.flow.ui.NetworkReSync;
 import redxax.oxy.remotely.RemotelyClient;
 import redxax.oxy.remotely.network.NetworkDefinition;
 import redxax.oxy.remotely.network.NetworkEditorConnection;
@@ -26,6 +27,7 @@ import restudio.rescreen.util.Identifier;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.Consumer;
 import java.util.function.BiConsumer;
 import java.util.function.BooleanSupplier;
@@ -111,12 +113,21 @@ public interface NetworkOverviewProvider {
         }
     }
 
-    record AttachRequest(String serverId, String joinRule, boolean installReSync, NetworkMemberSource source, String name) {
+    record AttachRequest(String serverId, String joinRule, NetworkReSync reSync, NetworkMemberSource source, String name) {
+        public AttachRequest(String serverId, String joinRule, boolean installReSync, NetworkMemberSource source, String name) {
+            this(serverId, joinRule, installReSync ? NetworkReSync.preferred() : NetworkReSync.OFF, source, name);
+        }
+
+        public boolean installReSync() {
+            return reSync != NetworkReSync.OFF;
+        }
+
         public AttachRequest(String serverId, String joinRule, boolean installReSync) {
             this(serverId, joinRule, installReSync, null, "");
         }
 
         public AttachRequest {
+            if (reSync == null) reSync = NetworkReSync.OFF;
             serverId = serverId == null ? "" : serverId;
             joinRule = joinRule == null ? "" : joinRule;
             name = name == null ? "" : name.trim();
@@ -312,8 +323,8 @@ public interface NetworkOverviewProvider {
         return unavailable("Runtime Controls Are Unavailable");
     }
 
-    default Async<NetworkJob> installReSync(String networkId) {
-        return unavailable("ReSync Installation Is Unavailable");
+    default Async<NetworkJob> enableReSync(String networkId, long revision, Set<String> backendIds, NetworkReSync mode) {
+        return unavailable("ReSync Setup Is Unavailable");
     }
 
     default Async<Void> executeProxyCommand(String networkId, String command) {

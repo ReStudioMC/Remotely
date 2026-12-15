@@ -1,5 +1,6 @@
 package redxax.oxy.remotely.ui.server;
 
+import redxax.oxy.remotely.flow.ui.NetworkReSync;
 import redxax.oxy.remotely.RemotelyClient;
 import redxax.oxy.remotely.DesktopRemotelyPaths;
 import redxax.oxy.remotely.network.DesktopNetworkManager;
@@ -81,7 +82,8 @@ public class DesktopNetworkOverviewProvider implements NetworkOverviewProvider {
             ServerBackend backend = instance.getBackend();
             if (backend == null) throw new IllegalStateException("Server Access Is Unavailable");
             ControllerUiAccess access = backend.getFeature(ControllerUiAccess.class).orElse(null);
-            return access == null ? Async.<Void>completed(null) : access.refresh();
+            Async<Void> ready = access == null ? Async.completed(null) : access.refresh();
+            return ready.thenCompose(ignored -> JvmAsyncBridge.fromFuture(Rebase.get().getResourceManager().watchResources(instance)));
         }).thenCompose(ready -> ready);
     }
 
@@ -167,10 +169,8 @@ public class DesktopNetworkOverviewProvider implements NetworkOverviewProvider {
                 requireAttachment(network, instance, host);
                 if (installReSync) {
                     Instance proxy = findInstance(snapshot, network.proxyInstanceId());
-                    List<Instance> targets = !network.runtime().enabled() && proxy != null && !NetworkReSyncSetup.isInstalled(proxy)
-                            ? List.of(proxy, instance) : List.of(instance);
-                    NetworkReSyncSetup.SetupResult result = NetworkReSyncSetup.installLatest(targets);
-                    if (!result.successful()) throw new IllegalStateException(result.failureMessage());
+                    if (proxy == null) throw new IllegalStateException("Network Proxy Is Unavailable");
+                    NetworkReSyncSetup.ensure(List.of(proxy, instance), request.reSync());
                 }
                 return null;
             })).thenCompose(ignored -> {
@@ -301,30 +301,28 @@ public class DesktopNetworkOverviewProvider implements NetworkOverviewProvider {
     }
 
     @Override
-    public Async<NetworkJob> installReSync(String networkId) {
-        return Async.supplyAsync(() -> requireNetwork(networkId)).thenCompose(network -> {
+    public Async<NetworkJob> enableReSync(String networkId, long revision, Set<String> backendIds, NetworkReSync mode) {
+        BooleanSupplier current = mutationAdmission();
+        return Async.supplyAsync(() -> {
+            requireAdmission(current);
+            NetworkDefinition network = requireNetwork(networkId);
+            if (network.revision() != revision) throw new IllegalStateException("Network Changed. Review The Selected Servers");
             List<Instance> snapshot = instances();
             requireConfiguration(network, snapshot);
             Map<String, Instance> managed = members(network, snapshot);
-            List<Instance> backends = reSyncBackends(network, managed);
-            if (backends.isEmpty()) return NetworkOverviewProvider.unavailable("Add A Managed Server That Supports ReSync");
+            List<Instance> targets = new ArrayList<>(reSyncBackends(network, managed).stream()
+                    .filter(instance -> backendIds.contains(instance.getInstanceId())).toList());
+            if (mode == NetworkReSync.OFF || targets.isEmpty() || targets.size() != backendIds.size()) {
+                throw new IllegalArgumentException("Choose Available Servers That Support ReSync");
+            }
             Instance proxy = managed.get(network.proxyInstanceId());
-            if (proxy == null) return NetworkOverviewProvider.unavailable("Network Proxy Is Unavailable");
-            List<Instance> targets = new ArrayList<>(backends);
+            if (proxy == null) throw new IllegalStateException("Network Proxy Is Unavailable");
             targets.addFirst(proxy);
-            List<String> backendIds = backends.stream().map(Instance::getInstanceId).toList();
-            return Async.supplyAsync(() -> {
-                        requireRevision(network);
-                        return NetworkReSyncSetup.installLatest(targets);
-                    })
-                    .thenApply(result -> {
-                        if (!result.successful()) {
-                            throw new IllegalStateException(result.failureMessage());
-                        }
-                        return network;
-                    })
-                    .thenCompose(updated -> manager.enableReSyncSafely(updated, backendIds, instances(), "Network Overview"));
-        });
+            requireRevision(network);
+            NetworkReSyncSetup.ensure(targets, mode);
+            requireAdmission(current);
+            return network;
+        }).thenCompose(network -> manager.enableReSyncSafely(network, backendIds, instances(), "Network Overview"));
     }
 
     @Override

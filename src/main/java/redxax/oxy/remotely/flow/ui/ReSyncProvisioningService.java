@@ -92,16 +92,8 @@ public final class ReSyncProvisioningService {
             return false;
         }
 
-        default OperationResult installLatest(Object instance) {
+        default OperationResult ensureNetworkPlugin(Object instance, NetworkReSync mode) {
             return OperationResult.failed("ReSync Provisioning Is Unavailable");
-        }
-
-        default String instanceId(Object instance) {
-            return instance == null ? "" : String.valueOf(instance);
-        }
-
-        default String instanceName(Object instance) {
-            return instance == null ? "Server" : String.valueOf(instance);
         }
 
         default String installedMessage(String serverId, ServerModels.ClientServerView startupServer) {
@@ -227,19 +219,9 @@ public final class ReSyncProvisioningService {
         return adapter != null && adapter.isInstalled(instance);
     }
 
-    public OperationResult installLatest(Object instance) {
+    public OperationResult ensureNetworkPlugin(Object instance, NetworkReSync mode) {
         Adapter adapter = adapter();
-        return adapter == null ? OperationResult.failed("ReSync Provisioning Is Unavailable") : adapter.installLatest(instance);
-    }
-
-    public String instanceId(Object instance) {
-        Adapter adapter = adapter();
-        return adapter == null ? instance == null ? "" : String.valueOf(instance) : adapter.instanceId(instance);
-    }
-
-    public String instanceName(Object instance) {
-        Adapter adapter = adapter();
-        return adapter == null ? instance == null ? "Server" : String.valueOf(instance) : adapter.instanceName(instance);
+        return adapter == null ? OperationResult.failed("ReSync Provisioning Is Unavailable") : adapter.ensureNetworkPlugin(instance, mode);
     }
 
     public String installedMessage(String serverId, ServerModels.ClientServerView startupServer) {

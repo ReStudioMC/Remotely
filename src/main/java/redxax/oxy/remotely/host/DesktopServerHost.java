@@ -11,6 +11,7 @@ import restudio.rebase.platform.jvm.JvmBackupSettingsProvider;
 
 import restudio.rebase.backend.ServerBackend;
 import redxax.oxy.remotely.network.NetworkBootstrap;
+import redxax.oxy.remotely.flow.ui.NetworkReSync;
 import redxax.oxy.remotely.flow.ui.ReSyncProvisioningService;
 import redxax.oxy.remotely.network.HostedNetworkClient;
 import redxax.oxy.remotely.network.HostedNetworkPendingStore;
@@ -24,7 +25,6 @@ import restudio.rebase.collaboration.CollaborationServices;
 import restudio.rebase.collaboration.CollaborationService;
 import redxax.oxy.remotely.collaboration.CollaborationSettings;
 import restudio.rebase.collaboration.CollaborationReSyncHost;
-import redxax.oxy.remotely.collaboration.CollaborationReSyncTransport;
 import restudio.rebase.platform.jvm.JvmWebSocketTransport;
 import restudio.rebase.settings.controllers.DesktopVersionSettingsAdapters;
 import redxax.oxy.remotely.ui.settings.controllers.DesktopServerJvmSettingsProvider;
@@ -4619,7 +4619,7 @@ public final class DesktopServerHost implements ServerScreenHost {
                     if (reSyncTargets.isEmpty()) return Async.completed(null);
                     String issue = localNetworkIssue(manager);
                     if (!issue.isBlank()) return Async.failed(new NetworkCreationFailure(job.networkId(), new IllegalStateException(issue)));
-                    if (progress != null) progress.accept(new InstallationProgress("Installing ReSync", -1));
+                    if (progress != null) progress.accept(new InstallationProgress("Setting Up ReSync", -1));
                     return Async.supply(() -> installReSync(reSyncTargets.stream().distinct().toList()))
                             .thenCompose(installation -> installation)
                             .exceptionallyCompose(failure -> Async.failed(new NetworkCreationFailure(job.networkId(),
@@ -4787,7 +4787,7 @@ public final class DesktopServerHost implements ServerScreenHost {
             }
             setup = setup.thenCompose(ignored -> Async.supplyAsync(() -> {
                 if (!networkMemberSupportsReSync(target)) return null;
-                ReSyncProvisioningService.OperationResult result = provisioning.installLatest(target);
+                ReSyncProvisioningService.OperationResult result = provisioning.ensureNetworkPlugin(target, NetworkReSync.preferred());
                 if (!result.success()) throw new IllegalStateException(target.getName() + ": " + result.failureMessage());
                 return null;
             }));
@@ -6964,17 +6964,14 @@ public final class DesktopServerHost implements ServerScreenHost {
 
     @Override
     public void openDevelopment(Screen current, ServerModels.ClientServerView server) {
-        Instance instance = resolve(server);
-        if (instance != null && developmentProvider().available() && mergeServerScreen(current, server, true)) return;
+        if (serverActionAvailability(server, Action.DEVELOPMENT).available() && mergeServerScreen(current, server, true)) return;
         unavailable(Action.DEVELOPMENT);
     }
 
     @Override
     public void openReSyncStudio(Screen current, ServerModels.ClientServerView server) {
-        CollaborationGuestTarget guest = guest(server);
-        if (guest != null) {
-            CollaborationReSyncTransport.open(guest, client.getFlowManager(), client.getComposition().scheduler())
-                    .exceptionally(failure -> { application().notify("ReSync Connection Failed", NotificationDetails.describe(failure), ReSyncNotificationLevel.ERROR, failure); return null; });
+        if (CollaborationComposition.isGuest(server)) {
+            client.getFlowManager().openReSyncStudio(server.identifier, server, "");
             return;
         }
         Instance instance = resolve(server);
@@ -7241,15 +7238,13 @@ public final class DesktopServerHost implements ServerScreenHost {
 
     @Override
     public ActionAvailability serverActionAvailability(ServerModels.ClientServerView server, Action action) {
-        if (CollaborationComposition.isGuest(server)) {
-            if (action == Action.FILE_EXPLORER) {
-                ServerUiCapabilityProvider.Availability available = capabilities(server).availability(server, "files.list");
-                return available.available() ? ActionAvailability.enabled() : ActionAvailability.disabled(available.reason());
-            }
-            return ActionAvailability.disabled("This Action Is Unavailable In Collaboration");
-        }
+        if (CollaborationComposition.isGuest(server)) return ServerScreenHost.super.serverActionAvailability(server, action);
         Instance instance = resolve(server);
         return switch (action) {
+            case DEVELOPMENT -> supportsDevelopment(instance) && !isPanel(server) && developmentProvider().available()
+                    ? ActionAvailability.enabled() : ActionAvailability.disabled("Development Is Unavailable");
+            case WORLD -> !isPanel(server) && (instance != null || isReStudioTarget(server) || server != null && "REACTOR".equalsIgnoreCase(server.backendType))
+                    ? ActionAvailability.enabled() : ActionAvailability.disabled("World Map Is Unavailable");
             case SERVER_CONFIGURATION -> configurationAccess(instance) == ServerSettingsFeature.Access.NONE
                     ? ActionAvailability.disabled("Server Settings Are Unavailable") : ActionAvailability.enabled();
             case DUPLICATE_SERVER -> canMutateStandalone(instance)

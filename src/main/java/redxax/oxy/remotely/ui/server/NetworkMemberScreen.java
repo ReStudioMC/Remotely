@@ -1,5 +1,6 @@
 package redxax.oxy.remotely.ui.server;
 
+import redxax.oxy.remotely.flow.ui.NetworkReSync;
 import redxax.oxy.remotely.RemotelyClient;
 import redxax.oxy.remotely.network.HostedNetworkPendingStore;
 import redxax.oxy.remotely.network.NetworkDefinition;
@@ -78,7 +79,7 @@ public final class NetworkMemberScreen extends ReScreen implements DesktopWindow
     private Setting statusSetting;
     private ConfigOption<Source> source;
     private ConfigOption<String> server;
-    private ConfigOption<Boolean> reSync;
+    private ConfigOption<NetworkReSync> reSync;
     private ConfigOption<String> joinRule;
     private ConfigOption<String> externalName;
     private ConfigOption<String> address;
@@ -151,9 +152,13 @@ public final class NetworkMemberScreen extends ReScreen implements DesktopWindow
                 .displayFunction(value -> servers.stream().filter(item -> item.id().equals(value)).map(NetworkOverviewProvider.ServerView::name).findFirst().orElse("Choose A Server"))
                 .visibleWhen(() -> source.get() == Source.EXISTING && !servers.isEmpty())
                 .dependsOn(this::editable).resettable(false).build();
-        reSync = ConfigOption.<Boolean>builder("Install ReSync").description("Enable Live Status And Shared Network Features")
-                .bind(() -> true, null).defaultValue(true).visibleWhen(this::selectedSupportsReSync)
-                .dependsOn(this::editable).resettable(false).build();
+        NetworkReSync preferred = NetworkReSync.preferred();
+        reSync = ConfigOption.<NetworkReSync>builder("ReSync")
+                .description(provider.reactorNetwork() ? "Enable Live Status And Shared Network Features" : "Reuse ReSync On The Proxy And Server. Dev Includes Network Support")
+                .options(provider.reactorNetwork() ? List.of(NetworkReSync.OFF, preferred) : List.of(NetworkReSync.values()))
+                .display(mode -> provider.reactorNetwork() && mode != NetworkReSync.OFF ? "Enabled" : mode.label())
+                .editor(ConfigOption.Editor.DROPDOWN).bind(() -> preferred, null).defaultValue(preferred).visibleWhen(this::selectedSupportsReSync)
+                .dependsOn(() -> !inputBlocked() && !adding && pending == null).resettable(false).build();
         List<String> rules = new ArrayList<>();
         rules.add("");
         network.routingGroups().stream().map(RoutingGroup::id).forEach(rules::add);
@@ -431,9 +436,10 @@ public final class NetworkMemberScreen extends ReScreen implements DesktopWindow
         if (content == null || closed) return;
         boolean editable = editable();
         boolean setup = pendingChecked && pending == null && createdServer == null && !ownerChanged;
-        sourceSetting.setVisible(setup);
+        boolean retryAttach = createdServer != null && !ownerChanged && pending == null;
+        sourceSetting.setVisible(setup || retryAttach);
+        sourceSetting.setActive(editable || retryAttach && !adding);
         sourceSetting.refreshState();
-        sourceSetting.setActive(editable);
         if (ownerChanged) {
             status.setName("Account Changed");
             status.setDescription("Reopen The Network Using The Current Account");
@@ -538,7 +544,8 @@ public final class NetworkMemberScreen extends ReScreen implements DesktopWindow
         });
         Async<Void> operation;
         try {
-            boolean installReSync = reSync.get() && selectedSupportsReSync();
+            NetworkReSync mode = selectedSupportsReSync() ? reSync.get() : NetworkReSync.OFF;
+            boolean installReSync = mode != NetworkReSync.OFF;
             if (pending != null) operation = provider.addServer(networkId, null, progress);
             else if (source.get() == Source.EXTERNAL) {
                 operation = provider.attachExternal(networkId, externalRequest()).thenApply(job -> {
@@ -550,7 +557,7 @@ public final class NetworkMemberScreen extends ReScreen implements DesktopWindow
             } else if (source.get() == Source.EXISTING) {
                 NetworkOverviewProvider.ServerView selected = selectedServer();
                 if (selected == null) throw new IllegalStateException("Choose An Available Server");
-                operation = provider.addServer(networkId, new NetworkOverviewProvider.AttachRequest(selected.serverId(), joinRule.get(), installReSync, null, selected.name()), progress);
+                operation = provider.addServer(networkId, new NetworkOverviewProvider.AttachRequest(selected.serverId(), joinRule.get(), mode, null, selected.name()), progress);
             } else if (context.reactor()) {
                 draft.apply();
                 NetworkMemberSource.Draft selected = draft.hostedSource(creation);
@@ -581,7 +588,7 @@ public final class NetworkMemberScreen extends ReScreen implements DesktopWindow
                 }).thenCompose(ignored -> {
                     requireCurrent(request);
                     return provider.addServer(networkId,
-                            new NetworkOverviewProvider.AttachRequest(host.configurationTarget(createdServer).id(), joinRule.get(), installReSync), progress);
+                            new NetworkOverviewProvider.AttachRequest(host.configurationTarget(createdServer).id(), joinRule.get(), mode, null, draft.target().name()), progress);
                 });
             }
         } catch (Throwable error) {

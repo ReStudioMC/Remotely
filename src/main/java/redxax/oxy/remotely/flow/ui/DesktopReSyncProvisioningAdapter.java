@@ -115,23 +115,13 @@ public final class DesktopReSyncProvisioningAdapter implements ReSyncProvisionin
     }
 
     @Override
-    public ReSyncProvisioningService.OperationResult installLatest(Object instance) {
+    public ReSyncProvisioningService.OperationResult ensureNetworkPlugin(Object instance, NetworkReSync mode) {
         if (!(instance instanceof Instance value)) {
             return ReSyncProvisioningService.OperationResult.failed("Server Not Found");
         }
         readGeneration.incrementAndGet();
-        DesktopReSyncProvisioningService.OperationResult result = delegate.installLatest(value);
+        DesktopReSyncProvisioningService.OperationResult result = delegate.ensureNetworkPlugin(value, mode);
         return new ReSyncProvisioningService.OperationResult(result.success(), result.failureMessage());
-    }
-
-    @Override
-    public String instanceId(Object instance) {
-        return instance instanceof Instance value ? value.getInstanceId() : ReSyncProvisioningService.Adapter.super.instanceId(instance);
-    }
-
-    @Override
-    public String instanceName(Object instance) {
-        return instance instanceof Instance value ? value.getName() : ReSyncProvisioningService.Adapter.super.instanceName(instance);
     }
 
     @Override

@@ -6,6 +6,7 @@ import redxax.oxy.remotely.util.AsyncTools;
 
 import redxax.oxy.remotely.util.BrowserSafeState;
 import redxax.oxy.remotely.DesktopRemotelyPaths;
+import redxax.oxy.remotely.flow.ui.NetworkReSync;
 import redxax.oxy.remotely.flow.ui.ReSyncProvisioningService;
 import redxax.oxy.remotely.servers.JvmReProxyConnectorCapability;
 import redxax.oxy.remotely.servers.ReProxyManager;
@@ -1463,7 +1464,7 @@ public final class DesktopNetworkManager implements NetworkManager<Instance, Por
                 } catch (Exception failure) {
                     throw new IllegalStateException("Cannot Prepare " + instance.getName() + ": " + failure.getMessage(), failure);
                 }
-                ReSyncProvisioningService.OperationResult result = provisioning.installLatest(instance);
+                ReSyncProvisioningService.OperationResult result = provisioning.ensureNetworkPlugin(instance, NetworkReSync.preferred());
                 if (!result.success()) throw new IllegalStateException("Cannot Install ReSync On " + instance.getName() + ": " + result.failureMessage());
             }
         });

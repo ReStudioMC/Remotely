@@ -8,7 +8,9 @@ import restudio.rebase.Rebase;
 import restudio.rebase.backend.BackendConfig;
 import restudio.rebase.backend.FileSystemProvider;
 import restudio.rebase.backend.ServerBackend;
+import restudio.rebase.backend.UncertainFileEffect;
 import restudio.rebase.backend.feature.NetworkTransferFeature;
+import restudio.rebase.backend.impl.PteroBackend;
 import restudio.rebase.content.jvm.DesktopContentNetwork;
 import restudio.rebase.content.jvm.VerifiedTransfer;
 import restudio.rebase.instance.Instance;
@@ -58,6 +60,7 @@ import java.util.function.BooleanSupplier;
 
 public final class DesktopReSyncProvisioningService {
     public static final int RESYNC_PORT = 12441;
+    private static final String INSTALL_AUTHORITY = "plugins/ReSync/authority/install.json";
     private static final String RESYNC_RELEASE_METADATA_URL = "https://restudiomc.net/api/releases/resync/latest?platform=universal";
     private static final long MAX_JAR_BYTES = 256L * 1024 * 1024;
     private static final Map<String, Installation> installations = new ConcurrentHashMap<>();
@@ -65,9 +68,7 @@ public final class DesktopReSyncProvisioningService {
     private final DesktopContentNetwork content = new DesktopContentNetwork();
     private final SecureRandom secureRandom = new SecureRandom();
     private final Object releaseLock = new Object();
-    private ReSyncRelease latestReSyncRelease;
-    private String releaseChannel = "";
-    private CompletableFuture<ReSyncRelease> releaseRequest;
+    private final Map<String, CompletableFuture<ReSyncRelease>> releases = new HashMap<>();
 
     public DesktopReSyncProvisioningService() { this(Duration.ofSeconds(30)); }
 
@@ -123,7 +124,7 @@ public final class DesktopReSyncProvisioningService {
     Async<StartupProbeResult> computeStartupState(String serverId, ClientServerView startupServer, String loaderHint,
                                                  Instance instance, BooleanSupplier current) {
         FlowManager manager = FlowManager.getInstance();
-        if (manager == null) return Async.completed(new StartupProbeResult(StartupStatus.NOT_SUPPORTED, false, false));
+        if (manager == null) return Async.completed(new StartupProbeResult(StartupStatus.LOADING, false, false));
         if (manager.isFlowClientReady(serverId)) return Async.completed(new StartupProbeResult(StartupStatus.READY, false, false));
         Boolean pluginCompatible = isPluginCompatible(instance, startupServer, loaderHint);
         if (Boolean.FALSE.equals(pluginCompatible)) return Async.completed(new StartupProbeResult(StartupStatus.NOT_SUPPORTED, false, false));
@@ -241,8 +242,7 @@ public final class DesktopReSyncProvisioningService {
 
     void clearReleaseCache() {
         synchronized (releaseLock) {
-            latestReSyncRelease = null;
-            releaseRequest = null;
+            releases.clear();
         }
     }
 
@@ -253,18 +253,33 @@ public final class DesktopReSyncProvisioningService {
             ServerBackend backend = instance.getBackend();
             FileSystemProvider fileSystem = backend == null ? null : backend.getFileSystem();
             if (fileSystem == null) return Async.completed(Optional.empty());
-            Path path = Path.of(instance.getPath()).resolve(ReSyncInstallationStatus.FILE_PATH);
+            Path root = Path.of(instance.getPath());
+            Path path = root.resolve(ReSyncInstallationStatus.FILE_PATH);
             return JvmAsyncBridge.fromFuture(fileSystem.exists(path)).thenCompose(exists -> {
                 if (!current.getAsBoolean()) return Async.failed(new Async.Cancellation());
                 if (!Boolean.TRUE.equals(exists)) return Async.<Optional<ReSyncInstallationStatus>>completed(Optional.empty());
-                return JvmAsyncBridge.fromFuture(fileSystem.read(path)).thenApply(content -> {
-                    if (!current.getAsBoolean()) throw new Async.Cancellation();
-                    return Optional.of(ReSyncInstallationStatus.decode(content));
-                });
+                return JvmAsyncBridge.fromFuture(readInstallationStatus(fileSystem, root, current));
             }).exceptionally(ignored -> Optional.empty());
         } catch (RuntimeException ignored) {
             return Async.completed(Optional.empty());
         }
+    }
+
+    private static CompletableFuture<Optional<ReSyncInstallationStatus>> readInstallationStatus(FileSystemProvider files, Path root,
+                                                                                              BooleanSupplier current) {
+        return files.read(root.resolve(ReSyncInstallationStatus.FILE_PATH)).thenCompose(content -> {
+            if (!current.getAsBoolean()) throw new Async.Cancellation();
+            ReSyncInstallationStatus status = ReSyncInstallationStatus.decode(content);
+            if (!status.blocksStartup()) return CompletableFuture.completedFuture(Optional.of(status));
+            Path authority = root.resolve(INSTALL_AUTHORITY);
+            return files.exists(authority.getParent()).thenCompose(present -> {
+                if (!current.getAsBoolean()) throw new Async.Cancellation();
+                return present ? files.exists(authority) : CompletableFuture.completedFuture(false);
+            }).thenApply(installed -> {
+                if (!current.getAsBoolean()) throw new Async.Cancellation();
+                return Boolean.FALSE.equals(installed) ? Optional.of(status) : Optional.empty();
+            });
+        });
     }
 
     OperationResult archiveLegacyData(String serverId, ClientServerView startupServer,
@@ -282,41 +297,87 @@ public final class DesktopReSyncProvisioningService {
         if (fileSystem == null) {
             return OperationResult.failed("Server Files Are Unavailable");
         }
-        Path marker = Path.of(instance.getPath()).resolve(status.markerPath());
-        fileSystem.write(marker, UUID.randomUUID() + "\n").get(30, TimeUnit.SECONDS);
+        Path root = Path.of(instance.getPath());
+        Runnable current = fileSystem.captureFileView();
+        BooleanSupplier active = () -> {
+            current.run();
+            FlowManager manager = FlowManager.getInstance();
+            return instance.currentBackend() == backend && root.equals(Path.of(instance.getPath()))
+                && manager != null && !manager.isFlowClientConnected(serverId);
+        };
+        return requestArchive(fileSystem, root, status, active);
+    }
+
+    static OperationResult requestArchive(FileSystemProvider files, Path root, ReSyncInstallationStatus status, BooleanSupplier current) throws Exception {
+        Path marker = root.resolve(ReSyncInstallationStatus.ARCHIVE_MARKER_PATH);
+        boolean pending = files.exists(marker).get(10, TimeUnit.SECONDS);
+        Optional<ReSyncInstallationStatus> latest = readInstallationStatus(files, root, current).get(10, TimeUnit.SECONDS);
+        if (latest.isEmpty() || !latest.get().equals(status) || !status.blocksStartup() || !current.getAsBoolean()) {
+            return OperationResult.failed("ReSync Installation Changed. Reopen Studio");
+        }
+        if (pending) {
+            String token = readMarker(files, marker).strip();
+            if (!current.getAsBoolean()) return OperationResult.failed("ReSync Installation Changed. Reopen Studio");
+            try {
+                if (token.isEmpty() || UUID.fromString(token).toString().equalsIgnoreCase(token)) return OperationResult.successful();
+            } catch (IllegalArgumentException ignored) {
+            }
+            return OperationResult.failed("Check The Existing Archive Request In " + ReSyncInstallationStatus.ARCHIVE_MARKER_PATH);
+        }
+        String request = UUID.randomUUID() + "\n";
+        try {
+            files.write(marker, request).get(30, TimeUnit.SECONDS);
+        } catch (ExecutionException | TimeoutException failure) {
+            if (failure instanceof ExecutionException && !(failure.getCause() instanceof UncertainFileEffect)) throw failure;
+            try {
+                if (request.equals(readMarker(files, marker)) && current.getAsBoolean()) return OperationResult.successful();
+            } catch (ExecutionException | TimeoutException | IOException readFailure) {
+                failure.addSuppressed(readFailure);
+            }
+            throw new IOException("Could Not Confirm The Archive Request. Check " + ReSyncInstallationStatus.ARCHIVE_MARKER_PATH, failure);
+        }
         return OperationResult.successful();
     }
 
-    public boolean isInstalled(Instance instance) {
-        if (instance == null) {
-            return false;
+    private static String readMarker(FileSystemProvider files, Path marker) throws Exception {
+        if (!files.supportsBoundedRead()) {
+            String token = files.read(marker).get(10, TimeUnit.SECONDS);
+            if (token.length() > 128) throw new IOException("ReSync Archive Request Is Too Large");
+            return token;
         }
-        FlowManager manager = FlowManager.getInstance();
-        if (manager == null) {
-            return false;
-        }
-        if (isReStudioTarget(instance.getInstanceId(), null)) {
-            try {
-                return Boolean.TRUE.equals(manager.isReSyncPluginInstalled(instance.getInstanceId()).join());
-            } catch (Exception ignored) {
-                return false;
-            }
-        }
-        return isReSyncResourcePresent(instance);
+        var value = files.readBounded(marker, 128).get(10, TimeUnit.SECONDS);
+        if (value.truncated()) throw new IOException("ReSync Archive Request Is Too Large");
+        return value.text();
     }
 
-    public OperationResult installLatest(Instance instance) {
+    public boolean isInstalled(Instance instance) {
+        if (instance == null) return false;
+        if ("RESTUDIO".equalsIgnoreCase(resolveBackendType(instance))) {
+            FlowManager manager = FlowManager.getInstance();
+            if (manager == null) throw new IllegalStateException("ReSync Is Unavailable");
+            try {
+                return !safeText(JvmAsyncBridge.toFuture(manager.getReSyncVersionForReStudioServer(instance.getInstanceId())).get(5, TimeUnit.SECONDS)).isBlank();
+            } catch (Exception failure) {
+                throw new IllegalStateException("ReSync Installation Could Not Be Checked", failure);
+            }
+        }
+        InstanceResource resource = findReSyncResource(instance);
+        if (resource == null) return false;
+        if (!resource.isEnabled()) throw new IllegalStateException("Enable ReSync In Resources And Retry");
+        return true;
+    }
+
+    public OperationResult ensureNetworkPlugin(Instance instance, NetworkReSync mode) {
         if (instance == null) return OperationResult.failed("Server Not Found");
         try {
-            FlowManager manager = FlowManager.getInstance();
-            if (manager == null) return OperationResult.failed("ReSync Is Unavailable");
-            boolean installed = isReStudioTarget(instance.getInstanceId(), null)
-                ? !safeText(JvmAsyncBridge.toFuture(manager.getReSyncVersionForReStudioServer(instance.getInstanceId())).get(5, TimeUnit.SECONDS)).isBlank()
-                : isReSyncResourcePresent(instance);
-            if (!installed) return setup(instance.getInstanceId(), null);
-            return isReSyncUpdateAvailable(instance.getInstanceId(), null) ? update(instance.getInstanceId(), null) : OperationResult.successful();
+            if (mode == null) return OperationResult.failed("Choose How To Set Up ReSync");
+            if (mode == NetworkReSync.OFF || isInstalled(instance)) return OperationResult.successful();
+            if (mode == NetworkReSync.INSTALLED) return OperationResult.failed("ReSync Is Missing. Choose An Install Channel");
+            if ("RESTUDIO".equalsIgnoreCase(resolveBackendType(instance))) return setup(instance.getInstanceId(), null);
+            return setupForNonReStudio(instance, mode);
         } catch (Exception failure) {
-            return OperationResult.failed("ReSync Installation Could Not Be Checked");
+            String message = safeText(failure.getMessage());
+            return OperationResult.failed(message.isBlank() ? "ReSync Installation Could Not Be Checked" : message);
         }
     }
 
@@ -336,6 +397,8 @@ public final class DesktopReSyncProvisioningService {
                 }
             }
             if (!safeText(loaderHint).isBlank()) {
+                if (PteroBackend.isPanelType(backendType) && "VANILLA".equalsIgnoreCase(loaderHint.trim())
+                        && instance.getConfiguredServerSoftwareType() == null) return null;
                 return isPluginCompatibleFromLoader(loaderHint);
             }
             if ("SSH".equalsIgnoreCase(backendType)) {
@@ -382,7 +445,8 @@ public final class DesktopReSyncProvisioningService {
 
     private InstanceResource findReSyncResource(Instance instance) {
         try {
-            return findReSyncResource(Rebase.get().getResourceManager().getResources(instance).get(15, TimeUnit.SECONDS));
+            var resources = Rebase.get().getResourceManager();
+            return findReSyncResource(resources.watchResources(instance).thenCompose(ignored -> resources.getResources(instance)).get(15, TimeUnit.SECONDS));
         } catch (Exception failure) {
             throw new IllegalStateException(failure.getMessage() == null ? "ReSync Installation Could Not Be Checked" : failure.getMessage(), failure);
         }
@@ -392,10 +456,11 @@ public final class DesktopReSyncProvisioningService {
         InstanceResource found = null;
         for (InstanceResource resource : resources) {
             if (resource == null) continue;
-            String name = safeText(resource.getName()).toLowerCase(Locale.ROOT);
-            if (!"resync".equals(name) && !"resyncvelocity".equals(name)) continue;
+            InstanceResource match = resource.isModpack() ? findReSyncResource(resource.getChildren())
+                : NetworkReSync.matches(resource.getType(), resource.getName(), resource.getRequirements(), resource.getVelocityPluginId(), resource.getFileName()) ? resource : null;
+            if (match == null) continue;
             if (found != null) throw new IllegalStateException("Multiple ReSync Plugins Are Installed");
-            found = resource;
+            found = match;
         }
         return found;
     }
@@ -438,21 +503,19 @@ public final class DesktopReSyncProvisioningService {
 
     private ReSyncRelease fetchLatestReSyncRelease() {
         String channel = ReSyncProvisioningService.releaseChannel();
+        ReSyncRelease release = fetchLatestReSyncRelease(channel);
+        return channel.equals(ReSyncProvisioningService.releaseChannel()) ? release : null;
+    }
+
+    private ReSyncRelease fetchLatestReSyncRelease(String channel) {
         CompletableFuture<ReSyncRelease> pending;
         boolean fetch;
         synchronized (releaseLock) {
-            if (!channel.equals(releaseChannel)) {
-                latestReSyncRelease = null;
-                releaseRequest = null;
-                releaseChannel = channel;
-            }
-            ReSyncRelease resident = latestReSyncRelease;
-            if (resident != null) return resident;
-            pending = releaseRequest;
+            pending = releases.get(channel);
             fetch = pending == null;
             if (fetch) {
                 pending = new CompletableFuture<>();
-                releaseRequest = pending;
+                releases.put(channel, pending);
             }
         }
         if (!fetch) return pending.join();
@@ -478,12 +541,8 @@ public final class DesktopReSyncProvisioningService {
         } catch (Exception ignored) {
         } finally {
             synchronized (releaseLock) {
-                if (releaseRequest == pending && channel.equals(releaseChannel) && channel.equals(ReSyncProvisioningService.releaseChannel())) {
-                    latestReSyncRelease = result;
-                    releaseRequest = null;
-                } else {
-                    result = null;
-                }
+                if (releases.get(channel) != pending) result = null;
+                else if (result == null) releases.remove(channel);
             }
             pending.complete(result);
         }
@@ -560,29 +619,25 @@ public final class DesktopReSyncProvisioningService {
             return OperationResult.failed();
         }
         Instance instance = (Instance) manager.getInstanceByServerId(serverId);
-        if (instance == null) {
-            return OperationResult.failed("Server Not Found");
-        }
+        if (instance == null) return OperationResult.failed("Server Not Found");
+        return setupForNonReStudio(instance, null);
+    }
+
+    private OperationResult setupForNonReStudio(Instance instance, NetworkReSync mode) throws Exception {
         ServerBackend backend = instance.getBackend();
-        if (backend == null) {
-            return OperationResult.failed();
-        }
+        if (backend == null) return OperationResult.failed("Server Access Is Unavailable");
         NetworkTransferFeature transfer = backend.getFeature(NetworkTransferFeature.class).orElse(null);
-        if (transfer == null) {
-            return OperationResult.failed("Network Transfer Missing");
-        }
+        if (transfer == null) return OperationResult.failed("Network Transfer Missing");
         FileSystemProvider fileSystem = backend.getFileSystem();
-        if (fileSystem == null) {
-            return OperationResult.failed();
-        }
+        if (fileSystem == null) return OperationResult.failed("Server Files Are Unavailable");
 
         Path serverPath = Path.of(instance.getPath());
         Path pluginsPath = serverPath.resolve(resolvePluginsDirectory(instance));
         Path reSyncJarPath = pluginsPath.resolve("ReSync.jar");
         ensureDirectory(fileSystem, pluginsPath);
-        ReSyncRelease release = fetchLatestReSyncRelease();
+        ReSyncRelease release = mode == null ? fetchLatestReSyncRelease() : fetchLatestReSyncRelease(mode == NetworkReSync.DEV ? "dev" : "stable");
         if (release == null) return OperationResult.failed("Release Not Found");
-        installVerified(instance, fileSystem, transfer, pluginsPath, release);
+        installVerified(instance, fileSystem, transfer, pluginsPath, release, mode == null);
         registerReSyncResource(instance, reSyncJarPath);
 
         Path configuration = DesktopReSyncLocalInstances.resolveReSyncConfigPath(pluginsPath, fileSystem);
@@ -670,6 +725,10 @@ public final class DesktopReSyncProvisioningService {
     }
 
     void installVerified(Instance instance, FileSystemProvider files, NetworkTransferFeature transfer, Path plugins, ReSyncRelease release) throws Exception {
+        installVerified(instance, files, transfer, plugins, release, true);
+    }
+
+    private void installVerified(Instance instance, FileSystemProvider files, NetworkTransferFeature transfer, Path plugins, ReSyncRelease release, boolean replace) throws Exception {
         String key = NetworkHostScope.resolve(instance) + ":" + plugins.toAbsolutePath().normalize();
         Installation installation = installations.computeIfAbsent(key, unused -> new Installation());
         synchronized (installation) {
@@ -678,6 +737,7 @@ public final class DesktopReSyncProvisioningService {
             }
             installation.pending = null;
             recoverInstallation(instance, files, plugins, installation);
+            if (!replace && isInstalled(instance)) return;
             checkExistingData(instance, files, plugins);
             String checksum = safeText(release.checksum()).toLowerCase(Locale.ROOT);
             if (!checksum.matches("[a-f0-9]{64}") || !safeText(release.id()).matches("[A-Za-z0-9-]+")) {
@@ -688,14 +748,23 @@ public final class DesktopReSyncProvisioningService {
             Path candidate = stage.resolve("ReSync.jar");
             String url = "https://restudiomc.net/api/releases/" + release.id() + "/file";
             BackendConfig backend = instance.getBackendConfig();
-            if (backend != null && "SSH".equalsIgnoreCase(backend.type) && files instanceof FileSystemProvider.FencedUploads uploads) {
-                stageVerifiedSsh(uploads, stage, url, checksum);
-            } else {
-                awaitTransfer(transfer.downloadFile(url, candidate, null), 90, "ReSync Release Download");
-                verifyReSyncJar(instance, files, candidate, checksum);
+            try {
+                if (backend != null && "SSH".equalsIgnoreCase(backend.type) && files instanceof FileSystemProvider.FencedUploads uploads) {
+                    stageVerifiedSsh(uploads, stage, url, checksum);
+                } else {
+                    awaitTransfer(transfer.downloadFile(url, candidate, null), 90, "ReSync Release Download");
+                    verifyReSyncJar(instance, files, candidate, checksum);
+                }
+            } catch (InvalidJar failure) {
+                try { files.delete(List.of(stage)).get(10, TimeUnit.SECONDS); }
+                catch (Exception cleanup) { failure.addSuppressed(cleanup); }
+                throw failure;
             }
             Path target = plugins.resolve("ReSync.jar");
             InstanceResource installed = findReSyncResource(instance);
+            if (!replace && (installed != null || Boolean.TRUE.equals(files.exists(target).get(10, TimeUnit.SECONDS)))) {
+                throw new IOException("ReSync Changed During Setup. Refresh Resources And Retry");
+            }
             Path original = installed == null || installed.getPath() == null ? target : installed.getPath();
             if (!Boolean.TRUE.equals(files.exists(original).get(10, TimeUnit.SECONDS))) original = target;
             Path previousPath = original;
@@ -864,7 +933,13 @@ public final class DesktopReSyncProvisioningService {
 
     private void requireUniversalJar(Path path) throws IOException {
         try (JarFile jar = new JarFile(path.toFile())) {
-            if (jar.getJarEntry("plugin.yml") == null || jar.getJarEntry("velocity-plugin.json") == null) {
+            boolean bukkit = jar.getJarEntry("plugin.yml") != null;
+            boolean velocity = jar.getJarEntry("velocity-plugin.json") != null;
+            if (bukkit && !velocity && jar.getJarEntry("restudio/resync/ReSync.class") != null
+                && jar.getJarEntry("restudio/resync/network/paper/ReSyncNetworkAgent.class") == null) {
+                throw new InvalidJar("This ReSync Release Predates Network Support. Choose Dev Or Use An Installed Universal Jar");
+            }
+            if (!bukkit || !velocity) {
                 throw new InvalidJar("ReSync Universal Jar Is Required");
             }
         } catch (ZipException failure) {

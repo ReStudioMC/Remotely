@@ -249,8 +249,8 @@ public class NetworkCreationScreen extends ReScreen implements DesktopWindowBeha
             .defaultValue("")
             .resettable(false)
             .build() : null;
-        reSyncOption = ConfigOption.<Boolean>builder("Install ReSync")
-            .description("Add Live Status, Player Controls, Shared Chat, And Shared Content To Compatible Servers")
+        reSyncOption = ConfigOption.<Boolean>builder("Enable ReSync")
+            .description("Use Existing Plugins And Install Missing Copies For Live Status And Sharing")
             .bind(() -> true, value -> {})
             .defaultValue(true)
             .resettable(false)

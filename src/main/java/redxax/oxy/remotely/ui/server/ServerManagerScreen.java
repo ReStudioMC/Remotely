@@ -59,6 +59,7 @@ import restudio.rescreen.theme.ThemeManager;
 import restudio.rescreen.theme.Accent;
 import restudio.rescreen.ui.core.ScreenManager;
 import restudio.rescreen.ui.desktop.DesktopBounds;
+import restudio.rescreen.ui.desktop.DesktopGrid;
 import restudio.rescreen.ui.desktop.DesktopGroup;
 import restudio.rescreen.ui.desktop.DesktopGroupWidget;
 import restudio.rebase.ui.widgets.account.ReStudioInboxButton;
@@ -553,18 +554,14 @@ public class ServerManagerScreen extends DesktopShellScreen {
     }
 
     protected void setupNoServersOverlay(Container overlayContainer) {
-        localNoServersIcon = new IconMessage(width / 2 - 32, height / 4, 64, 64, "No Local Servers\nChoose Create To Start", "remotely.png");
-        reactorsNoServersIcon = new IconMessage(width / 2 - 32, height / 4, 64, 64,
+        localNoServersIcon = new IconMessage(0, 0, 64, 64, "No Local Servers\nChoose Create To Start", "remotely.png");
+        reactorsNoServersIcon = new IconMessage(0, 0, 64, 64,
             "Reactor By ReStudio\nHigh-End & Affordable\nHosting For Everyone.\nOrder And Control Your\nServer Right Here & Now!", "Reactor.png");
-        collaborationNoServersIcon = new IconMessage(width / 2 - 32, height / 4, 64, 64, "No ReCollab Servers\nPaired And Shared Servers Appear Here", "ReCollab.png");
-        pteroNoServersIcon = new IconMessage(width / 2 - 32, height / 4, 64, 64, "Panel Host\nLoading Servers...\nOpen Your Panel If No Servers Appear.", "server.png");
-        sshNoServersIcon = new IconMessage(width / 2 - 32, height / 4, 64, 64, "No Servers On This Host", "server.png");
+        collaborationNoServersIcon = new IconMessage(0, 0, 64, 64, "No ReCollab Servers\nPaired And Shared Servers Appear Here", "ReCollab.png");
+        pteroNoServersIcon = new IconMessage(0, 0, 64, 64, "Panel Host\nLoading Servers...\nOpen Your Panel If No Servers Appear.", "server.png");
+        sshNoServersIcon = new IconMessage(0, 0, 64, 64, "No Servers On This Host", "server.png");
         reactorInfo = new IconButton.Builder().size(300, 18).label(authenticated() ? "Learn More Here" : "Sign In").imagePath("external").autoWidthOnTextChange(true).onClick(this::openReactorAccessAction).build();
-        reactorInfo.setX(width / 2 - (reactorInfo.getWidth() / 2));
-        reactorInfo.setY(reactorsNoServersIcon.getY() + reactorsNoServersIcon.getContentHeight() + 5);
         pteroInfo = new IconButton.Builder().size(300, 18).label("Open Panel").imagePath("external").autoWidthOnTextChange(true).onClick(this::openActivePteroPanel).build();
-        pteroInfo.setX(width / 2 - (pteroInfo.getWidth() / 2));
-        pteroInfo.setY(pteroNoServersIcon.getY() + pteroNoServersIcon.getHeight() + (12 * 5));
 
         noServersOverlay.addWidget(localNoServersIcon);
         noServersOverlay.addWidget(reactorsNoServersIcon);
@@ -761,10 +758,10 @@ public class ServerManagerScreen extends DesktopShellScreen {
         if (reactorInfo == null) {
             return;
         }
-        boolean authenticated = authenticated();
-        reactorInfo.setMessage(authenticated ? "Learn More Here" : "Sign In");
-        reactorInfo.setOnClick(authenticated ? () -> serverHost().openReactorPlans(this) : this::openReStudioLogin);
-        reactorInfo.setX(width / 2 - (reactorInfo.getWidth() / 2));
+        String label = authenticated() ? "Learn More Here" : "Sign In";
+        if (label.equals(reactorInfo.getMessage())) return;
+        reactorInfo.setMessage(label);
+        positionEmptyState(reactorsNoServersIcon, reactorInfo);
     }
 
     private void openReactorAccessAction() {
@@ -2420,11 +2417,11 @@ public class ServerManagerScreen extends DesktopShellScreen {
             lifecycle.setActive(!pending && !waiting && state != InstanceState.STOPPING && state != InstanceState.INSTALLING);
         });
         widget.addTileAction(() -> "File Explorer", () -> filesIcon,
-                () -> serverHost().serverActionAvailability(widget.getItem(), ServerScreenHost.Action.FILE_EXPLORER).available(),
-                () -> serverHost().openFileExplorer(this, widget.getItem()));
+                () -> CollaborationComposition.isGuest(widget.getItem()) || serverHost().serverActionAvailability(widget.getItem(), ServerScreenHost.Action.FILE_EXPLORER).available(),
+                () -> openServerTool(widget.getItem(), ServerScreenHost.Action.FILE_EXPLORER));
         widget.addTileAction(() -> "Server Settings", () -> settingsIcon,
-                () -> serverHost().serverActionAvailability(widget.getItem(), ServerScreenHost.Action.SERVER_CONFIGURATION).available(),
-                () -> serverHost().openServerConfiguration(this, widget.getItem()));
+                () -> CollaborationComposition.isGuest(widget.getItem()) || serverHost().serverActionAvailability(widget.getItem(), ServerScreenHost.Action.SERVER_CONFIGURATION).available(),
+                () -> openServerTool(widget.getItem(), ServerScreenHost.Action.SERVER_CONFIGURATION));
         refreshServerIcon(widget);
         return widget;
     }
@@ -2832,17 +2829,17 @@ public class ServerManagerScreen extends DesktopShellScreen {
         ContextMenuWidget.Builder builder = new ContextMenuWidget.Builder(this)
                 .addHeaderButton(running ? "stop.png" : "start.png", () -> setServerPower(server, !running), running ? "Stop Server" : "Start Server",
                         running ? ThemeManager.getAccent("danger") : ThemeManager.getAccent("nice"));
-        if (!identity.local() && !isPanel) {
+        if (!identity.local() && !isPanel && host.serverActionAvailability(server, ServerScreenHost.Action.DEVELOPMENT).available()) {
             builder.addHeaderButton("merge.png", () -> host.openDevelopment(this, server), "Development");
         }
-        if (host.serverActionAvailability(server, ServerScreenHost.Action.SERVER_CONFIGURATION).available()) {
-            builder.addHeaderButton("edit.png", () -> host.openServerConfiguration(this, server), "Edit Server's Settings");
+        if (CollaborationComposition.isGuest(server) || host.serverActionAvailability(server, ServerScreenHost.Action.SERVER_CONFIGURATION).available()) {
+            builder.addHeaderButton("edit.png", () -> openServerTool(server, ServerScreenHost.Action.SERVER_CONFIGURATION), "Edit Server's Settings");
         }
-        builder.addHeaderButton("explorer.png", () -> host.openFileExplorer(this, server), "Open Server's Files");
+        builder.addHeaderButton("explorer.png", () -> openServerTool(server, ServerScreenHost.Action.FILE_EXPLORER), "Open Server's Files");
         if (remoteHost == null || !remoteHost.panel() && !isPanel) {
             builder.addHeaderButton("map.png", () -> openWorldScreen(server), "View World Map");
         }
-        builder.addHeaderButton("ReSync.png", () -> host.openReSyncStudio(this, server), "ReSync");
+        builder.addHeaderButton("ReSync.png", () -> openServerTool(server, ServerScreenHost.Action.RESYNC_STUDIO), "ReSync");
         if (network != null) {
             addManagedNetworkActions(builder, network);
         } else if (remotelyClient.getNetworkManager() != null && isVelocityProxy(server)) {
@@ -3064,13 +3061,13 @@ public class ServerManagerScreen extends DesktopShellScreen {
             return;
         }
         PopupWidget[] popup = new PopupWidget[1];
-        PopupWidget.Builder builder = new PopupWidget.Builder("Install ReSync").width(400);
-        builder.addRow(new PopupWidget.PopupRow.Builder("Enable Live Server Features").id("resync").description("Install The Latest ReSync On " + serverName(instance) + " For Player Controls, Shared Features, Events, And Live Status.").build());
+        PopupWidget.Builder builder = new PopupWidget.Builder("Set Up ReSync").width(400);
+        builder.addRow(new PopupWidget.PopupRow.Builder("Enable Live Server Features").id("resync").description("Use Existing ReSync Or Install It On " + serverName(instance) + " For Player Controls, Shared Features, Events, And Live Status.").build());
         builder.addTitleAction("Continue Without ReSync", () -> {
             popup[0].hide();
             runAutomaticNetworkAttach(network, instance, false);
         }, PopupWidget.TitleActionRole.SECONDARY);
-        builder.addTitleAction("Install ReSync", () -> {
+        builder.addTitleAction("Enable ReSync", () -> {
             popup[0].hide();
             runAutomaticNetworkAttach(network, instance, true);
         }, PopupWidget.TitleActionRole.PRIMARY);
@@ -3094,7 +3091,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
         }
         networkOperationInFlight = true;
         pendingNetworkMembershipInstances.add(serverId(instance));
-        Notification notification = new Notification.Builder().message(installReSync ? "Installing ReSync" : "Adding Server").description(installReSync ? "Preparing Live Server Features" : "Allocating Port And Updating Velocity").type(Notification.Type.INFO).loading(true).autoSlideOut(false).build();
+        Notification notification = new Notification.Builder().message(installReSync ? "Setting Up ReSync" : "Adding Server").description(installReSync ? "Preparing Live Server Features" : "Allocating Port And Updating Velocity").type(Notification.Type.INFO).loading(true).autoSlideOut(false).build();
         long generation = callbackGeneration;
         serverHost().networkServerAction(network.id(), serverId(instance), installReSync ? "attach-resync" : "attach", installReSync).whenComplete((ignored, throwable) -> ScreenManager.getInstance().execute(() -> {
             if (!isCurrentCallback(generation)) {
@@ -3325,15 +3322,15 @@ public class ServerManagerScreen extends DesktopShellScreen {
         long reSyncCandidates = serverHost().networkReSyncEnabled(network) ? candidates.stream().filter(serverHost()::networkMemberSupportsReSync).count() : 0;
         if (reSyncCandidates > 0) {
             PopupWidget[] popup = new PopupWidget[1];
-            PopupWidget.Builder builder = new PopupWidget.Builder("Install ReSync").width(400);
+            PopupWidget.Builder builder = new PopupWidget.Builder("Set Up ReSync").width(400);
             builder.addRow(new PopupWidget.PopupRow.Builder("Enable Live Server Features").id("resync")
-                    .description("Install The Latest ReSync On " + reSyncCandidates + (reSyncCandidates == 1 ? " Server" : " Servers")
+                    .description("Use Existing ReSync Or Install It On " + reSyncCandidates + (reSyncCandidates == 1 ? " Server" : " Servers")
                             + " For Player Controls, Shared Features, Events, And Live Status.").build());
             builder.addTitleAction("Continue Without ReSync", () -> {
                 popup[0].hide();
                 runNetworkGroupAttach(network, candidates, false);
             }, PopupWidget.TitleActionRole.SECONDARY);
-            builder.addTitleAction("Install ReSync", () -> {
+            builder.addTitleAction("Enable ReSync", () -> {
                 popup[0].hide();
                 runNetworkGroupAttach(network, candidates, true);
             }, PopupWidget.TitleActionRole.PRIMARY);
@@ -3356,7 +3353,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
         String groupContext = activeServerGroupContext();
         List<DesktopGroup> groups = new ArrayList<>(instanceGroups);
         joinedMembers.stream().map(ServerManagerScreen::serverId).forEach(pendingNetworkMembershipInstances::add);
-        Notification notification = new Notification.Builder().message(installReSync ? "Installing ReSync" : "Adding Group").description(joinedMembers.size() + " Servers").type(Notification.Type.INFO).loading(true).autoSlideOut(false).build();
+        Notification notification = new Notification.Builder().message(installReSync ? "Setting Up ReSync" : "Adding Group").description(joinedMembers.size() + " Servers").type(Notification.Type.INFO).loading(true).autoSlideOut(false).build();
         Async<Void> operations = NetworkGroupAttachmentTransaction.execute(joinedMembers,
                 instance -> serverHost().networkServerAction(network.id(), serverId(instance), "attach", installReSync && serverHost().networkMemberSupportsReSync(instance))
                         .thenApply(ignored -> true),
@@ -3627,7 +3624,38 @@ public class ServerManagerScreen extends DesktopShellScreen {
     }
 
     public void openWorldScreen(ServerModels.ClientServerView instance) {
-        serverHost().openWorld(this, instance);
+        openServerTool(instance, ServerScreenHost.Action.WORLD);
+    }
+
+    private void openServerTool(ServerModels.ClientServerView server, ServerScreenHost.Action action) {
+        ServerScreenHost host = serverHost();
+        if (CollaborationComposition.isGuest(server)) {
+            CollaborationComposition collaboration = remotelyClient.collaboration();
+            Object target = collaboration == null ? null : collaboration.cursorTarget(server.identifier);
+            if (target == null) {
+                openServerScreen(server);
+                return;
+            }
+            server = host.serverView(target);
+            if (server == null) {
+                host.unavailable(action);
+                return;
+            }
+            if (CollaborationComposition.isGuest(server)) {
+                var access = host.serverActionAvailability(server, action);
+                if (!access.available()) {
+                    new Notification("Action Unavailable", access.reason(), Notification.Type.WARN);
+                    return;
+                }
+            }
+        }
+        switch (action) {
+            case SERVER_CONFIGURATION -> host.openServerConfiguration(this, server);
+            case FILE_EXPLORER -> host.openFileExplorer(this, server);
+            case WORLD -> host.openWorld(this, server);
+            case RESYNC_STUDIO -> host.openReSyncStudio(this, server);
+            default -> host.unavailable(action);
+        }
     }
 
     private void createPopups() {
@@ -5003,20 +5031,31 @@ public class ServerManagerScreen extends DesktopShellScreen {
             noServersOverlay.setPosition(contentBounds.x(), contentBounds.y());
             noServersOverlay.setSize(contentBounds.width(), contentBounds.height());
             noServersOverlay.updateWidgetPositions();
-            reactorsNoServersIcon.setX(width / 2 - (reactorsNoServersIcon.getWidth() / 2));
-            reactorsNoServersIcon.setY(height / 4);
-            reactorInfo.setX(width / 2 - (reactorInfo.getWidth() / 2));
-            reactorInfo.setY(reactorsNoServersIcon.getY() + reactorsNoServersIcon.getContentHeight() + 5);
-            localNoServersIcon.setX(width / 2 - (localNoServersIcon.getWidth() / 2));
-            localNoServersIcon.setY(height / 4);
-            collaborationNoServersIcon.setX(width / 2 - (collaborationNoServersIcon.getWidth() / 2));
-            collaborationNoServersIcon.setY(height / 4);
-            pteroNoServersIcon.setX(width / 2 - (pteroNoServersIcon.getWidth() / 2));
-            pteroNoServersIcon.setY(height / 4);
-            sshNoServersIcon.setX(width / 2 - (sshNoServersIcon.getWidth() / 2));
-            sshNoServersIcon.setY(height / 4);
-            pteroInfo.setX(width / 2 - (pteroInfo.getWidth() / 2));
-            pteroInfo.setY(pteroNoServersIcon.getY() + pteroNoServersIcon.getHeight() + (12 * 5));
+            positionEmptyState(localNoServersIcon, null);
+            positionEmptyState(reactorsNoServersIcon, reactorInfo);
+            positionEmptyState(collaborationNoServersIcon, null);
+            positionEmptyState(pteroNoServersIcon, pteroInfo);
+            positionEmptyState(sshNoServersIcon, null);
+        }
+    }
+
+    private void positionEmptyState(IconMessage message, IconButton action) {
+        DesktopBounds.Bounds area = desktopBounds().popupSafeArea();
+        int textWidth = message.wrapText(area.width());
+        int top = area.y();
+        if (message != pteroNoServersIcon && area.width() < 2 * DesktopGrid.STEP_X + Math.max(64, textWidth)) {
+            top += DesktopGrid.STEP_Y;
+        }
+        int bottom = area.bottom() - (action == null ? 0 : action.getHeight() + DesktopMetrics.DEFAULT_GAP);
+        message.fitIcon(Math.min(64, area.width()), bottom - top);
+        int messageWidth = Math.max(message.iconSize, textWidth);
+        int messageHeight = message.getContentHeight();
+        int y = Math.min(Math.max(height / 4, top), bottom - messageHeight);
+        message.setWidth(messageWidth);
+        message.setHeight(messageHeight);
+        message.setPosition(area.x() + (area.width() - messageWidth) / 2, y);
+        if (action != null) {
+            action.setPosition(area.x() + (area.width() - action.getWidth()) / 2, y + messageHeight + DesktopMetrics.DEFAULT_GAP);
         }
     }
 
@@ -5147,10 +5186,10 @@ public class ServerManagerScreen extends DesktopShellScreen {
             }
             return true;
         }
-        if (reactorInfo.isVisible() && reactorInfo.isMouseOver(event.x(), event.y())) {
+        if (noServersOverlayVisible && reactorInfo.isVisible() && reactorInfo.isMouseOver(event.x(), event.y())) {
             return reactorInfo.mouseClicked(event.retarget(reactorInfo, event.x(), event.y()));
         }
-        if (pteroInfo.isVisible() && pteroInfo.isMouseOver(event.x(), event.y())) {
+        if (noServersOverlayVisible && pteroInfo.isVisible() && pteroInfo.isMouseOver(event.x(), event.y())) {
             return pteroInfo.mouseClicked(event.retarget(pteroInfo, event.x(), event.y()));
         }
         return super.mouseClicked(event);

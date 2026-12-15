@@ -1,5 +1,6 @@
 package redxax.oxy.remotely.ui.server;
 
+import redxax.oxy.remotely.flow.ui.NetworkReSync;
 import redxax.oxy.remotely.util.TaskSchedulers;
 
 import redxax.oxy.remotely.util.AsyncTools;
@@ -142,7 +143,7 @@ public class NetworkAttachScreen extends ReScreen {
         String[] port = {String.valueOf(observedPort(instance, 25566))};
         String[] capacity = {"0"};
         boolean supportsReSync = remotelyClient.getHost().serverScreenHost(remotelyClient).networkMemberSupportsReSync(instance);
-        Boolean[] resync = {supportsReSync};
+        NetworkReSync[] resync = {supportsReSync ? NetworkReSync.preferred() : NetworkReSync.OFF};
         routeMappingFlow.showForm(close -> {
             AnimatedButton review = new AnimatedButton.Builder().size(100, 18).label("Review Changes").fitContent().onClick(() -> {
                 if (preparing) {
@@ -155,17 +156,16 @@ public class NetworkAttachScreen extends ReScreen {
                     NetworkMemberRole requestedRole = role[0];
                     String requestedGroup = group[0];
                     String requestedAddress = address[0];
-                    boolean installReSync = resync[0];
+                    NetworkReSync mode = resync[0];
+                    boolean installReSync = mode != NetworkReSync.OFF;
                     preparing = true;
-                    Notification notification = new Notification.Builder().message(installReSync ? "Installing ReSync" : "Preparing Attach").description(instance.getName()).type(Notification.Type.INFO).loading(true).autoSlideOut(false).build();
+                    Notification notification = new Notification.Builder().message(installReSync ? "Setting Up ReSync" : "Preparing Attach").description(instance.getName()).type(Notification.Type.INFO).loading(true).autoSlideOut(false).build();
                     List<Instance> reSyncTargets = new ArrayList<>();
-                    reSyncTargets.add(instance);
                     instances.stream().filter(candidate -> candidate.getInstanceId().equals(network.proxyInstanceId())).findFirst().ifPresent(reSyncTargets::add);
-                    Async<Void> setup = installReSync ? AsyncTools.supply(TaskSchedulers.current(), () -> NetworkReSyncSetup.installLatest(reSyncTargets)).thenApply(result -> {
-                        if (!result.successful()) {
-                            throw new IllegalStateException(new IllegalStateException(result.failureMessage()));
-                        }
-                        return null;
+                    reSyncTargets.add(instance);
+                    Async<Void> setup = installReSync ? AsyncTools.run(TaskSchedulers.current(), () -> {
+                        if (reSyncTargets.size() != 2) throw new IllegalStateException("Network Proxy Is Unavailable");
+                        NetworkReSyncSetup.ensure(reSyncTargets, mode);
                     }) : Async.completed(null);
                     setup.thenCompose(unused -> DesktopNetworkAccess.capability(remotelyClient).prepareAttach(network, instance, requestedRoute, requestedRole, requestedGroup, requestedAddress, preferredPort, resolvedCapacity, installReSync, instances, List.of())).whenComplete((prepared, throwable) -> ScreenManager.getInstance().execute(() -> {
                         preparing = false;
@@ -190,7 +190,7 @@ public class NetworkAttachScreen extends ReScreen {
             builder.addTextField("Port", "The port this server accepts connections on.", port[0], value -> port[0] = value);
             builder.addTextField("Capacity", "The player limit for this route. Use zero for no limit.", capacity[0], value -> capacity[0] = value);
             if (supportsReSync) {
-                builder.addDropdown("ReSync", List.of(Boolean.TRUE, Boolean.FALSE), resync[0], value -> value ? "Enabled" : "Disabled", value -> resync[0] = value);
+                builder.addDropdown("ReSync", List.of(NetworkReSync.values()), resync[0], NetworkReSync::label, value -> resync[0] = value);
             }
             builder.addRow(new PopupWidget.PopupRow.Builder("", review).contentWidth().build());
             return builder.build();
