@@ -144,6 +144,7 @@ public final class RemotelyActivity extends Activity {
     void showScreen(AndroidReScreenView view) {
         screen = view;
         view.setViewportInsets(content.getPaddingTop(), keyboardOverlap);
+        content.setBackground(null);
         content.removeAllViews();
         content.addView(view, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
         if (resumed) application().resume(this);
