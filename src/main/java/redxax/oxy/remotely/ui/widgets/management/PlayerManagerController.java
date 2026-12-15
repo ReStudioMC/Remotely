@@ -3283,7 +3283,7 @@ public class PlayerManagerController {
             if (policyOwnerChanged || previous != null && !samePlayerOwner(previous.stamp(), snapshot.stamp())) retirePolicies();
             else if (previous != null && previous.availability().status() != snapshot.availability().status()) invalidatePolicyRead();
             backendPlayers = snapshot;
-            if (!snapshot.epoch().isBlank() && playerDataManager.admit(snapshot)) {
+            if (playerDataManager.admit(snapshot)) {
                 if (playerManagementService != null) playerManagementService.invalidateData();
                 if (playerAnalytics != null) playerAnalytics.invalidateStatistics();
             }

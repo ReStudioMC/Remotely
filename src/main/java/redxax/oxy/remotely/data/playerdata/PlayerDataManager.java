@@ -136,7 +136,7 @@ public class PlayerDataManager {
             if (read.pending != null) return read.pending;
             if (read.result != null && System.currentTimeMillis() - read.checkedAt < minIntervalMs) return read.result;
             read.pending = result = Async.pending();
-            chain = savedSources;
+            chain = savedSources.stream().filter(source -> source.available(roster)).toList();
         }
         BooleanSupplier valid = () -> {
             synchronized (lock) { return statistics.get(uuid) == read; }
@@ -228,7 +228,7 @@ public class PlayerDataManager {
             if (cached != null && cached.getValue() != null && last != null && minIntervalMs > 0 && now - last < minIntervalMs) return Async.completed(cached.getValue());
             Comparator<PlayerDataSource> comparator = Comparator.comparingInt(PlayerDataSource::getPriority).reversed();
             if (online) comparator = Comparator.comparingInt((PlayerDataSource source) -> source.isOnlineOnly() ? 1 : 0).reversed().thenComparing(comparator);
-            List<PlayerDataSource> chain = sources.stream().filter(source -> online || !source.isOnlineOnly()).sorted(comparator).toList();
+            List<PlayerDataSource> chain = sources.stream().filter(source -> (online || !source.isOnlineOnly()) && source.available(roster)).sorted(comparator).toList();
             playerTokens.put(uuid, ++nextToken);
             Load load = new Load(uuid, name, online, token(uuid), chain);
             problems.put(uuid, new LinkedHashMap<>());
@@ -311,6 +311,7 @@ public class PlayerDataManager {
                 timer[0] = TaskSchedulers.current().schedule(() -> {
                     synchronized (lock) {
                         if (!current(load.uuid, load.token) || advanced[0]) return;
+                        if (index + 1 == load.chain.size() && load.results.isEmpty()) return;
                         advanced[0] = true;
                         problem(load, source, PlayerDataFailure.from("Request Timed Out"));
                         start(load, index + 1);

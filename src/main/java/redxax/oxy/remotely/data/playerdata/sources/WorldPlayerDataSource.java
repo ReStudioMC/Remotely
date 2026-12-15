@@ -11,6 +11,7 @@ import redxax.oxy.remotely.data.playerdata.PlayerDataSnapshot;
 import redxax.oxy.remotely.data.playerdata.PlayerDataSource;
 import restudio.rebase.api.RebaseAPI;
 import restudio.rebase.backend.ServerBackend;
+import restudio.rebase.backend.player.PlayerSnapshot;
 import restudio.rebase.instance.Instance;
 import restudio.rebase.minecraft.MinecraftWorldPaths;
 
@@ -33,14 +34,14 @@ public class WorldPlayerDataSource implements PlayerDataSource {
 
     private final Instance instance;
     private final RebaseAPI api;
-    private final int priority;
+    private final boolean hosted;
     private final Map<StatisticsKey, Async<PlayerData>> statisticsReads = new HashMap<>();
     private record StatisticsKey(Path world, UUID player) {}
 
-    public WorldPlayerDataSource(Instance instance, RebaseAPI api, int priority) {
+    public WorldPlayerDataSource(Instance instance, RebaseAPI api, boolean hosted) {
         this.instance = instance;
         this.api = api;
-        this.priority = priority;
+        this.hosted = hosted;
     }
 
     @Override
@@ -50,7 +51,12 @@ public class WorldPlayerDataSource implements PlayerDataSource {
 
     @Override
     public int getPriority() {
-        return priority;
+        return hosted ? 10 : 40;
+    }
+
+    @Override
+    public boolean available(PlayerSnapshot roster) {
+        return !hosted || roster != null && roster.epoch().isBlank() && roster.availability().status() == PlayerSnapshot.Status.UNAVAILABLE;
     }
 
     @Override
@@ -70,13 +76,13 @@ public class WorldPlayerDataSource implements PlayerDataSource {
                     new PlayerData(data.health(), data.food(), data.saturation(), data.experienceLevel(), data.experienceProgress(),
                             data.totalExperience(), data.location(), data.gameMode(), data.flying(), data.fallFlying(), data.inventory(),
                             data.armor(), data.offhand(), data.enderChest(), data.effects(), data.attributes(), stats.statistics(), stats.flattenedStatistics(),
-                            stats.lastModified(), data.onlineOnly(), data.selectedSlot(), data.absorption()), ID, priority));
+                            stats.lastModified(), data.onlineOnly(), data.selectedSlot(), data.absorption()), ID, getPriority()));
         });
     }
 
     @Override public Async<PlayerDataSnapshot> fetchStatistics(UUID uuid, String name, BooleanSupplier valid) {
         if (uuid == null || instance == null || !valid.getAsBoolean()) return Async.completed(null);
-        return loadStatistics(worldRoot(), uuid).thenApply(stats -> valid.getAsBoolean() ? new PlayerDataSnapshot(uuid, stats, ID, priority) : null);
+        return loadStatistics(worldRoot(), uuid).thenApply(stats -> valid.getAsBoolean() ? new PlayerDataSnapshot(uuid, stats, ID, getPriority()) : null);
     }
 
     @Override public void invalidate(UUID player) {

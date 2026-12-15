@@ -1180,8 +1180,8 @@ public interface DesktopServerUiCapabilities extends ServerUiCapabilityProvider 
             ServerBackend backend = instance.getBackend();
             if (backend != null && backend.getFeature(PlayerManagementFeature.class).filter(PlayerManagementFeature::resident).isPresent()) return List.of();
             BackendConfig config = instance.getBackendConfig();
-            int priority = config != null && "RESTUDIO".equalsIgnoreCase(config.type) ? 10 : 40;
-            return List.of(new WorldPlayerDataSource(instance, api, priority));
+            boolean hosted = config != null && "RESTUDIO".equalsIgnoreCase(config.type);
+            return List.of(new WorldPlayerDataSource(instance, api, hosted));
         }
 
         @Override

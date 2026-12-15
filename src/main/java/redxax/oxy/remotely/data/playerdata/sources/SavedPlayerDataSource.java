@@ -29,6 +29,7 @@ public final class SavedPlayerDataSource implements PlayerDataSource {
 
     @Override public String getId() { return "controller-saved"; }
     @Override public int getPriority() { return 20; }
+    @Override public boolean available(PlayerSnapshot roster) { return roster != null && !roster.owner().isBlank() && !roster.epoch().isBlank(); }
     @Override public boolean isOnlineOnly() { return false; }
     @Override public Async<PlayerDataSnapshot> fetch(UUID player, String name) { return fetch(player, name, () -> true); }
 
@@ -62,10 +63,9 @@ public final class SavedPlayerDataSource implements PlayerDataSource {
             load = new Read(request, Async.pending());
             pending.put(player, load);
         }
-        Async<PlayerDetails.Result> work;
-        try { work = read.apply(request); }
-        catch (RuntimeException failure) { work = Async.failed(failure); }
+        Async<PlayerDetails.Result> work = Async.supply(() -> read.apply(request)).thenCompose(value -> value);
         Async.withTimeout(work, TaskSchedulers.current(), Duration.ofSeconds(5)).whenComplete((result, failure) -> {
+            if (failure != null) work.cancel();
             synchronized (pending) { pending.remove(player, load); }
             if (failure != null) load.result().fail(failure);
             else if (result == null || !player.equals(result.playerId()) || !sameOwner(result.stamp(), request.expected()) || !result.available()) load.result().complete(null);
