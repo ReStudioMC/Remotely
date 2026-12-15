@@ -31,6 +31,7 @@ final class PlayerPreviewScene {
     static final long CONTROL_TICK = SceneActors.CONTROL_TICK;
     private static final float WORLD_PITCH = 54f;
     private static final float WORLD_DISTANCE = 6.1f;
+    private static final float MIN_FOCUS = .1f;
     private static final Matrix4f IDENTITY = new Matrix4f();
     private final UUID playerId;
     private final MinecraftScene scene = new MinecraftScene();
@@ -514,11 +515,8 @@ final class PlayerPreviewScene {
             yaw = wrap((controlled ? controlYaw : view.eyeYaw()) + 180);
             pitch = controlled ? controlPitch : view.eyePitch();
             fov = Math.min(eyeFov * fovModifier * lens, wideView ? PlayerSceneView.MAX_VIEW_FOV : PlayerSceneView.EYE_FOV);
-            focus = .1f;
-            double azimuth = Math.toRadians(yaw), tilt = Math.toRadians(pitch);
-            cx += (float) (focus * Math.sin(azimuth) * Math.cos(tilt));
-            cy = player.y + cameraEye - (float) (focus * Math.sin(tilt));
-            cz -= (float) (focus * Math.cos(azimuth) * Math.cos(tilt));
+            focus = 0;
+            cy = player.y + cameraEye;
         } else {
             if (clearance < distance) {
                 distance = clearance;
@@ -543,10 +541,20 @@ final class PlayerPreviewScene {
                 focus = (float) Math.hypot(run, rise);
             }
         }
+        if (focus < MIN_FOCUS) {
+            double azimuth = Math.toRadians(yaw), tilt = Math.toRadians(pitch);
+            float extension = MIN_FOCUS - focus;
+            double run = extension * Math.cos(tilt);
+            cx += (float) (run * Math.sin(azimuth));
+            cy -= (float) (extension * Math.sin(tilt));
+            cz -= (float) (run * Math.cos(azimuth));
+            focus = MIN_FOCUS;
+        }
         if (!playback && aspect > maxAspect) {
             double slope = Math.tan(Math.toRadians(fov) * .5) * maxAspect / aspect;
-            fov = Math.max(2f, (float) Math.toDegrees(2 * Math.atan(slope)));
+            fov = (float) Math.toDegrees(2 * Math.atan(slope));
         }
+        fov = Math.max(2f, fov);
         MinecraftScene.Camera camera = scene.camera();
         if (camera.yaw() != yaw || camera.pitch() != pitch || camera.x() != cx || camera.y() != cy || camera.z() != cz
                 || camera.distance() != focus || camera.fov() != fov) {
