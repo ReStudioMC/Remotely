@@ -66,6 +66,7 @@ import restudio.rebase.controller.ControllerRequest;
 import restudio.rebase.controller.ControllerTransport;
 import restudio.rebase.controller.ControllerWorkspace;
 import restudio.rebase.process.ControllerLocalInstall;
+import restudio.rebase.restudio.reporting.TesterReports.Enrollment;
 import restudio.rebase.util.UserDataPaths;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -341,6 +342,23 @@ public class RemotelyManager implements IRebaseManager, AutoCloseable {
         if (servicesClosed || servicesDraining || controllerProfile == null || controllerConnection == null
                 || !controllerConnection.isDone() || controllerConnection.isCompletedExceptionally()) return false;
         return controller.profileReady(controllerProfile);
+    }
+
+    public synchronized Enrollment diagnosticEnrollment() {
+        if (servicesClosed || servicesDraining) return Enrollment.UNAVAILABLE;
+        try {
+            var snapshot = controller.projection().snapshot();
+            if (snapshot.info().ready() == ControllerReady.RECOVERY) return Enrollment.RECOVERY;
+            ControllerWorkspace profile = snapshot.workspaces().get(controller.profileId());
+            if (profile != null && profile.features().stream().anyMatch(feature -> feature.ready() == ControllerReady.RECOVERY)) return Enrollment.RECOVERY;
+        } catch (ControllerProjection.Unavailable pending) { }
+        if (controllerStartup == null || controllerStartup.isCancelled()) return Enrollment.NOT_READY;
+        boolean connected = controllerConnected();
+        if (!controllerStartup.isDone()) return connected ? Enrollment.ENROLLING_SERVERS : Enrollment.CONNECTING;
+        if (controllerStartup.isCompletedExceptionally()) {
+            return ControllerRecovery.find(controllerStartup.exceptionNow()) != null ? Enrollment.RECOVERY : Enrollment.BLOCKED;
+        }
+        return connected && controllerStarted ? Enrollment.READY : Enrollment.NOT_READY;
     }
 
     public boolean localOptionalFeatureAbsent(String feature) {
@@ -950,6 +968,8 @@ public class RemotelyManager implements IRebaseManager, AutoCloseable {
 
     @Override
     public Path getLauncherJarPath() throws IOException {
+        String host = System.getProperty("restudio.desktop.host");
+        if (host != null) return Path.of(host);
         try {
             return Path.of(RemotelyInit.class.getProtectionDomain().getCodeSource().getLocation().toURI());
         } catch (Exception error) {
@@ -967,8 +987,6 @@ public class RemotelyManager implements IRebaseManager, AutoCloseable {
         return "Remotely";
     }
 
-        String host = System.getProperty("restudio.desktop.host");
-        if (host != null) return Path.of(host);
     @Override
     public Path getInstancesDir() {
         return instanceManager.getInstancesDir();

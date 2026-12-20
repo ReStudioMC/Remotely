@@ -373,16 +373,13 @@ public class RemotelyEntry extends ReStudioEntry {
                 return diagnosticSsh(host.id());
             }
         }
-        return DesktopTesterReports.localController();
+        return Rebase.get() instanceof RemotelyManager manager ? DesktopTesterReports.localController(manager::diagnosticEnrollment) : DesktopTesterReports.localController();
     }
 
     private static TesterReports.Target diagnosticSsh(String hostId) {
         if (hostId == null || hostId.isBlank()) return TesterReports.Target.unavailable("ssh");
         if (!(Rebase.get() instanceof RemotelyManager manager)) return TesterReports.Target.unavailable("ssh", hostId);
-        return DesktopTesterReports.sshController(hostId, () -> {
-            var bound = manager.boundSshController(hostId);
-            return bound == null ? null : bound.connectedPeer();
-        });
+        return DesktopTesterReports.sshController(hostId, () -> manager.boundSshController(hostId));
     }
 
     @Override
