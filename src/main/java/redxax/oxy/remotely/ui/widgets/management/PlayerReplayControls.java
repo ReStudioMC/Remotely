@@ -151,6 +151,7 @@ final class PlayerReplayControls {
         if (uncertainTerrain != replay.uncertainTerrain()) {
             uncertainTerrain = replay.uncertainTerrain();
             list.setHint("Recordings (Esc)" + (recording.bytes() < 0 ? "" : " · " + recording.size())
+                    + (recording.active() ? "\nPublished Frames Only · New Footage Appears After Saving" : "")
                     + (uncertainTerrain ? "\nLegacy Recording · Exact Terrain Visibility Unavailable" : ""));
         }
         layout(x, y, width);

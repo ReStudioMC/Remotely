@@ -1,6 +1,10 @@
 package redxax.oxy.remotely.ui.widgets.management;
 
+import com.google.gson.JsonObject;
 import redxax.oxy.remotely.data.player.model.UnifiedPlayer;
+import restudio.rescreen.platform.Async;
+import restudio.rescreen.ui.core.ScreenManager;
+import restudio.rescreen.util.Notification;
 import redxax.oxy.remotely.flow.data.FlowJson;
 import restudio.rescreen.platform.input.ReKey;
 import restudio.rescreen.platform.input.ReKeyEvent;
@@ -23,10 +27,49 @@ public final class ReplayScreen extends ReScreen {
         public Moment {
             if (player == null || millis <= 0) throw new IllegalArgumentException();
         }
+
+        void bind(JsonObject request) {
+            if (world == null) return;
+            request.addProperty("recordingWorld", world.dimension());
+            request.addProperty("recordingAuthority", world.authority().toString());
+            request.addProperty("recordingIncarnation", Long.toString(world.incarnation()));
+            request.addProperty("recordingTick", Long.toString(world.tick()));
+            request.addProperty("recordingSequence", Long.toString(world.sequence()));
+        }
+
+        public static Moment at(Retrace.Change change, Retrace.Cut source) {
+            return new Moment(change.actorId(), null, change.time(), new Retrace.Cut(source.authority(), source.incarnation(),
+                source.dimension(), change.tick(), change.sequence()));
+        }
     }
 
     public static boolean canFind(ReSyncFlowClient source) {
         return PlayerReplay.playback(source) && FlowJson.integer(source.getPlayerControlCapabilities(), "playerRecordingFindVersion", 0) == 1;
+    }
+
+    public static boolean canPreserve(ReSyncFlowClient source) {
+        return canFind(source) && FlowJson.integer(source.getPlayerControlCapabilities(), "recordingCatalogVersion", 0) == 1
+            && source.retraceActions().contains(Retrace.Action.PIN) && source.retraceActions().contains(Retrace.Action.INSPECT);
+    }
+
+    public static void preserve(ReSyncFlowClient source, Moment moment) {
+        if (!canPreserve(source) || moment.world() == null) return;
+        long generation = source.retraceGeneration();
+        var request = PlayerReplay.request("find", moment.player(), null);
+        request.addProperty("since", moment.millis());
+        request.addProperty("recordingCatalogVersion", 1);
+        moment.bind(request);
+        PlayerReplay.send(source, request).thenCompose(reply -> {
+            if (!canPreserve(source) || source.retraceGeneration() != generation) return Async.failed(new IllegalStateException("Recording Access Changed"));
+            var entry = PlayerReplay.metadata(FlowJson.object(reply, "recording"), moment.player());
+            int frame = FlowJson.integer(reply, "tick", -1);
+            if (entry.active()) return Async.failed(new IllegalStateException("Wait Until This Recording Is Saved"));
+            if (frame < 0 || frame >= entry.durationTicks()) return Async.failed(new IllegalStateException("Invalid Recording Time"));
+            return new ReplayFiles(source, UUID.fromString(entry.id())).pin(entry.durationTicks(), true);
+        }).whenComplete((ignored, failure) -> ScreenManager.getInstance().execute(() -> {
+            if (failure != null) Notification.error("Could Not Preserve Evidence", failure);
+            else new Notification("Recording Protected", "Remove Protection In Recordings To Allow Cleanup", Notification.Type.SUCCESS);
+        }));
     }
 
     private final Screen parent;

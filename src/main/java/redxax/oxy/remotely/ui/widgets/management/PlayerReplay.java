@@ -4,6 +4,7 @@ import com.google.gson.JsonObject;
 import redxax.oxy.remotely.data.flow.ReSyncFlowClient;
 import redxax.oxy.remotely.data.flow.player.PlayerVisualEvent;
 import redxax.oxy.remotely.flow.data.FlowJson;
+import redxax.oxy.remotely.ui.widgets.management.PlayerReplayPage.Step;
 import redxax.restudio.Remodel.minecraft.MinecraftPlayerAnimation;
 import restudio.rebase.minecraft.player.PlayerData;
 import restudio.rebase.ui.worldmap.WorldMapSession;
@@ -24,6 +25,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
+import static redxax.oxy.remotely.ui.widgets.management.SceneActors.wrap;
 import static restudio.resync.protocol.PlayerRecording.PAGE_TICKS;
 
 final class PlayerReplay implements AutoCloseable {
@@ -40,7 +42,8 @@ final class PlayerReplay implements AutoCloseable {
     private Page showing;
     private volatile Fetch fetching;
     private JsonObject command;
-    private long renewAt;
+    private long renewAt, seenRevision;
+    private boolean refreshing;
     private int cursor;
     private volatile int target = -1;
     private long clock = ORIGIN, last;
@@ -161,6 +164,11 @@ final class PlayerReplay implements AutoCloseable {
         if (closed || busy() || current != null) return;
         JsonObject request = request(action, id);
         boolean find = "find".equals(action);
+        if (FlowJson.integer(client.getPlayerControlCapabilities(), "recordingCatalogVersion", 0) == 1) {
+            request.addProperty("recordingCatalogVersion", 1);
+            seenRevision = client.recordingRevision(player);
+            if (find && incident instanceof ReplayScreen.Moment moment) moment.bind(request);
+        }
         if (find) request.addProperty("since", since);
         command = request;
         send(request).whenComplete((reply, failure) -> ScreenManager.getInstance().execute(() -> {
@@ -174,7 +182,7 @@ final class PlayerReplay implements AutoCloseable {
                 Recording entry = metadata(FlowJson.object(reply, "recording"), player);
                 if (id != null && !id.equals(entry.id())) throw new IllegalArgumentException("Incorrect Recording");
                 if (!authorized()) throw new IllegalStateException("Recording Access Changed");
-                if (entry.active() || entry.durationTicks() <= 0 || entry.pages() != 1 + (entry.durationTicks() - 1) / PAGE_TICKS)
+                if (entry.durationTicks() <= 0 || entry.pages() != 1 + (entry.durationTicks() - 1) / PAGE_TICKS)
                     throw new IllegalArgumentException("Recording Is Not Ready");
                 int frame = find ? FlowJson.integer(reply, "tick", -1) : 0;
                 if (frame < 0 || frame >= entry.durationTicks()) throw new IllegalArgumentException("Invalid Recording Time");
@@ -215,29 +223,54 @@ final class PlayerReplay implements AutoCloseable {
     void seek(int tick) {
         if (current == null) return;
         target = Math.clamp(tick, 0, current.durationTicks() - 1);
+        Fetch pending = fetching;
+        if (pending != null && pending.index != target / PAGE_TICKS) {
+            fetching = null;
+            pending.cancel();
+        }
         seeking = showing == null || target != cursor + 1;
         resolve();
         listener.changed();
     }
 
+    private void refresh(Recording entry, long now) {
+        refreshing = true;
+        seenRevision = client.recordingRevision(player);
+        renewAt = now + 60_000_000_000L;
+        send(request("open", entry.id())).whenComplete((reply, failure) -> ScreenManager.getInstance().execute(() -> {
+            refreshing = false;
+            if (entry != current || closed || !authorized()) return;
+            if (failure != null) {
+                renewAt = System.nanoTime() + 10_000_000_000L;
+                return;
+            }
+            try {
+                Recording updated = metadata(FlowJson.object(reply, "recording"), player);
+                if (!entry.id().equals(updated.id()) || updated.durationTicks() < entry.durationTicks()
+                        || updated.pages() != 1 + (updated.durationTicks() - 1) / PAGE_TICKS)
+                    throw new IllegalArgumentException("Recording Changed");
+                if (entry.equals(updated)) return;
+                current = updated;
+                if (showing != null) prefetch();
+                listener.changed();
+            } catch (RuntimeException invalid) {
+                error(invalid);
+            }
+        }));
+    }
+
     void advance() {
         if (current == null) return;
         long now = System.nanoTime();
-        if (renewAt != 0 && now >= renewAt && !standalone() && authorized()) {
-            Recording entry = current;
-            renewAt = now + 60_000_000_000L;
-            send(request("open", entry.id())).whenComplete((reply, failure) -> ScreenManager.getInstance().execute(() -> {
-                if (entry != current || closed || failure == null) return;
-                renewAt = System.nanoTime() + 10_000_000_000L;
-            }));
-        }
+        if (!refreshing && !standalone() && (renewAt != 0 && now >= renewAt || current.active() && client.recordingRevision(player) > seenRevision)
+                && authorized()) refresh(current, now);
         if (loading() || paused) return;
         long elapsed = Math.clamp((long) ((now - last) * speed), 0, 5 * TICK);
         last = now;
         long next = Math.min(time(current.durationTicks()), clock + elapsed);
         int through = Math.min(current.durationTicks() - 1, (int) ((next - ORIGIN) / TICK));
-        PlayerReplayPage.Step latest = null;
-        PlayerReplayPage.Step latestData = null;
+        Step latest = null;
+        Step latestData = null;
         while (cursor < through) {
             if (cursor + 1 == (showing.index() + 1) * PAGE_TICKS) {
                 flushStep(latest, latestData);
@@ -250,7 +283,7 @@ final class PlayerReplay implements AutoCloseable {
                     return;
                 }
             } else {
-                PlayerReplayPage.Step step = step(cursor + 1, latestData);
+                Step step = step(cursor + 1, latestData);
                 if (step.dataChanged() && step.events().isEmpty()) latestData = step;
                 else if (!step.events().isEmpty()) latestData = null;
                 latest = step;
@@ -261,7 +294,7 @@ final class PlayerReplay implements AutoCloseable {
         if (clock == time(current.durationTicks())) pause(true);
     }
 
-    private void flushStep(PlayerReplayPage.Step latest, PlayerReplayPage.Step latestData) {
+    private void flushStep(Step latest, Step latestData) {
         if (latest == null) return;
         surface.show(latest.surface());
         Long previous = MinecraftPlayerAnimation.playback(clock);
@@ -273,7 +306,7 @@ final class PlayerReplay implements AutoCloseable {
         }
     }
 
-    private PlayerReplayPage.Step step(int tick, PlayerReplayPage.Step pendingData) {
+    private Step step(int tick, Step pendingData) {
         cursor = tick;
         clock = time(tick);
         var step = showing.replay().at(tick);
@@ -326,7 +359,7 @@ final class PlayerReplay implements AutoCloseable {
     private void restore(int tick) {
         cursor = tick;
         clock = time(tick);
-        PlayerReplayPage.Step step = showing.replay().at(tick);
+        Step step = showing.replay().at(tick);
         surface.show(step.surface());
         Long previous = MinecraftPlayerAnimation.playback(clock);
         try {
@@ -359,7 +392,7 @@ final class PlayerReplay implements AutoCloseable {
         }
     }
 
-    private void preview(PlayerReplayPage.Step step) {
+    private void preview(Step step) {
         int next = cursor + 1;
         if (next >= current.durationTicks()) return;
         Page page = next % PAGE_TICKS == 0 ? pages.get(next / PAGE_TICKS) : showing;
@@ -374,10 +407,56 @@ final class PlayerReplay implements AutoCloseable {
                 if (update != null && update.motionEpoch() == step.update().motionEpoch()) listener.preview(update);
             }
         }
-        if (paused || future.pose() == admittedPose || step.pose().motionEpoch() != future.pose().motionEpoch()) return;
-        if (future.pose().pose().crouching() == step.pose().pose().crouching()
-                && future.pose().pose().usingItem() == step.pose().pose().usingItem()
-                && future.pose().pose().dead() == step.pose().pose().dead()) listener.visual(admittedPose = future.pose());
+    }
+
+    private Step adjacent(Step from, int tick) {
+        if (tick < 0 || tick >= current.durationTicks()) return from;
+        Page page = tick / PAGE_TICKS == showing.index() ? showing : pages.get(tick / PAGE_TICKS);
+        if (page == null) return from;
+        Step other = page.replay().at(tick);
+        if (other == null || from.scene().motionEpoch() != other.scene().motionEpoch() || from.pose().motionEpoch() != other.pose().motionEpoch()) return from;
+        var a = from.scene().scene();
+        var b = other.scene().scene();
+        if (!a.world().equals(b.world()) || Math.abs(a.x() - b.x()) + Math.abs(a.y() - b.y()) + Math.abs(a.z() - b.z()) > 5) return from;
+        return other;
+    }
+
+    void camera(SceneActors.Position camera, int originX, int originY, int originZ) {
+        Step start = showing.replay().at(cursor);
+        Step end = adjacent(start, cursor + 1);
+        Step before = adjacent(start, cursor - 1);
+        Step after = end == start ? end : adjacent(end, cursor + 2);
+        double t = Math.clamp((clock - time(cursor)) / (double) TICK, 0, 1);
+        var a = before.scene().scene();
+        var b = start.scene().scene();
+        var c = end.scene().scene();
+        var d = after.scene().scene();
+        camera.x = (float) (b.x() - originX + offset(b.x() - a.x(), c.x() - b.x(), d.x() - c.x(), t));
+        camera.y = (float) (b.y() - originY + offset(b.y() - a.y(), c.y() - b.y(), d.y() - c.y(), t));
+        camera.z = (float) (b.z() - originZ + offset(b.z() - a.z(), c.z() - b.z(), d.z() - c.z(), t));
+        var look = start.pose().look();
+        if (look == null) {
+            camera.yaw = camera.pitch = Float.NaN;
+            return;
+        }
+        var previous = before.pose().look();
+        var next = end.pose().look();
+        var following = after.pose().look();
+        if (previous == null) previous = look;
+        if (next == null) next = look;
+        if (following == null) following = next;
+        camera.yaw = look.yaw() + (float) offset(wrap(look.yaw() - previous.yaw()), wrap(next.yaw() - look.yaw()), wrap(following.yaw() - next.yaw()), t);
+        camera.pitch = look.pitch() + (float) offset(look.pitch() - previous.pitch(), next.pitch() - look.pitch(), following.pitch() - next.pitch(), t);
+    }
+
+    private static double offset(double before, double change, double after, double t) {
+        if (change == 0 || t == 0) return 0;
+        double u = 1 - t;
+        return t * (t * (3 - 2 * t) * change + u * (u * slope(before, change) - t * slope(change, after)));
+    }
+
+    private static double slope(double a, double b) {
+        return a * b > 0 ? 2 * a * b / (a + b) : 0;
     }
 
     private void fetch(int index) {
@@ -433,11 +512,19 @@ final class PlayerReplay implements AutoCloseable {
                 request.addProperty("recordingVisibilityVersion", 1);
                 request.addProperty("playerRecordingSparseVersion", 1);
                 if (baseline == null) request.addProperty("baseline", true);
-                return send(request);
+                pending = send(request);
+                if (obsolete()) pending.cancel();
+                return pending;
             }).thenCompose(result -> result).whenComplete(this::part);
         }
 
         private boolean rolling;
+        private volatile Async<JsonObject> pending;
+
+        void cancel() {
+            var request = pending;
+            if (request != null) request.cancel();
+        }
 
         void part(JsonObject reply, Throwable failure) {
             if (obsolete() || failure != null || reply == null) {
@@ -544,7 +631,9 @@ final class PlayerReplay implements AutoCloseable {
         bundle = null;
         current = null;
         renewAt = 0;
+        Fetch pending = fetching;
         fetching = null;
+        if (pending != null) pending.cancel();
         showing = null;
         admittedPose = null;
         pages.clear();
