@@ -1,6 +1,7 @@
 package redxax.oxy.remotely.universal;
 
 import org.spongepowered.asm.mixin.extensibility.IMixinConfigPlugin;
+import restudio.distribution.MinecraftRuntime;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -20,6 +21,7 @@ final class Variant {
         String target = loader + "." + minecraft;
         String name = INDEX.getProperty(target);
         if (name == null) throw new IllegalStateException("Remotely does not support " + loader + " on Minecraft " + minecraft);
+        System.setProperty("restudio.minecraft.target", loader + "-" + minecraft);
         return new Variant(name);
     }
 
@@ -29,6 +31,16 @@ final class Variant {
             return Class.forName(name).asSubclass(contract).getConstructor(parameters).newInstance(arguments);
         } catch (ReflectiveOperationException error) {
             throw new IllegalStateException("Could not start Remotely " + name + " " + type, error);
+        }
+    }
+
+    void observeStartup() {
+        try {
+            Class<?> manager = Class.forName("redxax.oxy.remotely.universal.variant." + name + ".util.InitializationManager");
+            manager.getMethod("observeStartup", Runnable.class, Runnable.class)
+                    .invoke(null, (Runnable) MinecraftRuntime::ready, (Runnable) MinecraftRuntime::failed);
+        } catch (ReflectiveOperationException error) {
+            throw new IllegalStateException("Could not observe Remotely startup for " + name, error);
         }
     }
 

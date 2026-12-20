@@ -33,6 +33,8 @@ public final class InitializationManager {
     private record Startup(State state, MinecraftApplicationHost host, RemotelySession session) { }
 
     private static volatile Startup startup = new Startup(State.WAITING, null, null);
+    private static Runnable onReady;
+    private static Runnable onFailure;
     private static Async<Void> preparation;
     private static Async<Void> closing;
     private static volatile boolean stopping;
@@ -45,6 +47,11 @@ public final class InitializationManager {
     private static boolean statusFailed;
 
     private InitializationManager() {
+    }
+
+    public static void observeStartup(Runnable ready, Runnable failed) {
+        onReady = ready;
+        onFailure = failed;
     }
 
     public static boolean isReady() {
@@ -107,6 +114,7 @@ public final class InitializationManager {
                 MouseCursor.reset(false);
                 startup = new Startup(State.READY, current.host(), current.session());
                 DesktopRemotelyPaths.migrateLegacyAppDataAsync();
+                if (onReady != null) onReady.run();
             } catch (RuntimeException | Error failure) {
                 fail(current.host(), current.session(), failure);
             }
@@ -156,6 +164,7 @@ public final class InitializationManager {
 
     private static void fail(MinecraftApplicationHost host, RemotelySession session, Throwable failure) {
         startup = new Startup(State.FAILED, host, session);
+        if (onFailure != null) onFailure.run();
         LogManager.getLogger("Remotely").error("Remotely could not start. Restart Minecraft to try again", failure);
     }
 

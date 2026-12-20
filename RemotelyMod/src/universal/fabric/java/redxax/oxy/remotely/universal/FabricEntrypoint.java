@@ -9,6 +9,7 @@ public final class FabricEntrypoint implements ModInitializer, ClientModInitiali
     }
 
     @Override public void onInitializeClient() {
+        FabricMixins.current().observeStartup();
         FabricMixins.current().create("Entrypoint", ClientModInitializer.class, new Class<?>[0]).onInitializeClient();
     }
 }

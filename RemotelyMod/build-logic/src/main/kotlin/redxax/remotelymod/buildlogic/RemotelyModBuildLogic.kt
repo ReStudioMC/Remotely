@@ -38,6 +38,7 @@ import java.io.File
 import java.util.Properties
 import java.util.UUID
 import java.util.zip.CRC32
+import java.util.zip.Deflater
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 import java.util.zip.ZipInputStream
@@ -393,6 +394,23 @@ private fun Project.configureSharedDependencies() {
 
     tasks.matching { it.name == "processIncludeJars" }.configureEach {
         dependsOn(remotelyAppBuild, networkCoreBuild, remotelySnakeYamlBuild, rescreenJsoupBuild)
+    }
+
+    if (isNeoForge) {
+        tasks.register("stageMinecraftDependencies", action<Task> { task ->
+            val runtimeJars = configurations.getByName("nestedRuntimeJars")
+            val archive = layout.buildDirectory.file("runtime/dependencies.jar")
+            task.inputs.files(runtimeJars).withPathSensitivity(PathSensitivity.NAME_ONLY)
+            task.inputs.property("version", modVersion())
+            task.outputs.file(archive)
+            task.doLast {
+                val file = archive.get().asFile
+                file.parentFile.mkdirs()
+                ZipOutputStream(file.outputStream()).close()
+                injectNestedJars(file, "neoforge", modVersion(), runtimeJars.files, Deflater.NO_COMPRESSION)
+                verifyPackagedRuntime(file, "neoforge", runtimeJars.files)
+            }
+        })
     }
 
     configureSourceRuntimeClasspath()
@@ -932,7 +950,7 @@ private fun minecraftVersionParts(version: String): List<Int> {
         .map { it.toIntOrNull() ?: 0 }
 }
 
-private fun injectNestedJars(archive: File, loader: String, modVersion: String, nestedJars: Set<File>) {
+private fun injectNestedJars(archive: File, loader: String, modVersion: String, nestedJars: Set<File>, compression: Int = Deflater.DEFAULT_COMPRESSION) {
     val jars = nestedJars
         .filter { it.isFile && it.extension == "jar" }
         .distinctBy { it.name }
@@ -948,6 +966,7 @@ private fun injectNestedJars(archive: File, loader: String, modVersion: String, 
     val injectedJars = jars - (outerRuntimeJars.toSet() + listOfNotNull(rebaseAccess))
     ZipInputStream(archive.inputStream().buffered()).use { input ->
         ZipOutputStream(temp.outputStream().buffered()).use { output ->
+            output.setLevel(compression)
             generateSequence { input.nextEntry }.forEach { entry ->
                 val name = entry.name
                 if (name.startsWith("$nestedRoot/") || name == "META-INF/jarjar/metadata.json" || isRemotelyMonoAsset(name)) {
@@ -971,7 +990,7 @@ private fun injectNestedJars(archive: File, loader: String, modVersion: String, 
             injectedJars.forEachIndexed { index, jar ->
                 val bytes = when (loader) {
                     "fabric" -> fabricNestedJarBytes(jar, index, modVersion)
-                    "neoforge" -> neoForgeNestedJarBytes(jar, rebaseAccess?.takeIf { jar.name == REBASE_JAR })
+                    "neoforge" -> neoForgeNestedJarBytes(jar, rebaseAccess?.takeIf { jar.name == REBASE_JAR }, compression)
                     else -> jar.readBytes()
                 }
                 writeZipEntry(output, ZipEntry("$nestedRoot/${jar.name}"), "$nestedRoot/${jar.name}", bytes, written)
@@ -1120,7 +1139,7 @@ private fun fabricNestedJarBytes(jar: File, index: Int, modVersion: String): Byt
     return outputBytes.toByteArray()
 }
 
-private fun neoForgeNestedJarBytes(jar: File, rebaseAccess: File?): ByteArray {
+private fun neoForgeNestedJarBytes(jar: File, rebaseAccess: File?, compression: Int): ByteArray {
     val outputBytes = ByteArrayOutputStream()
     val written = linkedSetOf<String>()
     val manifest = ZipFile(jar).use { zip ->
@@ -1132,6 +1151,7 @@ private fun neoForgeNestedJarBytes(jar: File, rebaseAccess: File?): ByteArray {
     manifest.mainAttributes.putValue("FMLModType", if (isReStudioNestedJar(jar)) "GAMELIBRARY" else "LIBRARY")
     ZipInputStream(jar.inputStream().buffered()).use { input ->
         ZipOutputStream(outputBytes.buffered()).use { output ->
+            output.setLevel(compression)
             generateSequence { input.nextEntry }.forEach { entry ->
                 if (entry.name == "META-INF/MANIFEST.MF" || isSignatureEntry(entry.name) || shouldDropNestedJarEntry(jar, entry.name)) {
                     input.closeEntry()
