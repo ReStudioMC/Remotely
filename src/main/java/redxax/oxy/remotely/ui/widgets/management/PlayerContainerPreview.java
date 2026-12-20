@@ -10,6 +10,7 @@ import redxax.restudio.Remodel.minecraft.MinecraftAssetReference;
 import redxax.restudio.Remodel.minecraft.MinecraftRenderItem;
 import restudio.rebase.minecraft.player.PlayerItem;
 import restudio.rescreen.game.MinecraftGameAssets;
+import restudio.rescreen.game.MinecraftRenderScope;
 import restudio.rescreen.game.tooltip.MinecraftTextComponent;
 import restudio.rescreen.game.tooltip.MinecraftTextComponents;
 import restudio.rescreen.game.tooltip.MinecraftTooltip;
@@ -60,6 +61,11 @@ public final class PlayerContainerPreview {
     private boolean languageReady;
     private Map<String, String> translations = Map.of();
     private List<RichText.Glyph> title = List.of();
+    private MinecraftTextComponent titleComponent;
+    private MinecraftRenderScope titleScope;
+    private long titleScopeRevision;
+    private boolean titleDirty;
+    private boolean titleHasPackTags;
     private List<TitleGlyph> titleLayout = List.of();
     private ITextRenderer titleRenderer;
     private long titleMetrics = Long.MIN_VALUE;
@@ -106,7 +112,11 @@ public final class PlayerContainerPreview {
         if (controlled == null) moves.admit(this.slots, animate && !changed);
         else if (changed || clicks == null) clicks = new PlayerContainerClicks(controlled, layout.menu(), value, this.slots);
         else clicks.update(value.revision(), this.slots);
-        if (titleChanged) updateTitle();
+        if (titleChanged) {
+            titleComponent = MinecraftTextComponents.fromJson(value.component());
+            titleDirty = true;
+            titleHasPackTags = hasPackTags(value.title()) || hasPackTags(value.component());
+        }
     }
 
     void control(InventoryWidget inventory) {
@@ -149,6 +159,8 @@ public final class PlayerContainerPreview {
         layout = null;
         slots = Map.of();
         title = List.of();
+        titleComponent = null;
+        titleScope = null;
         titleLayout = List.of();
         moves.clear();
         items.clear();
@@ -264,7 +276,7 @@ public final class PlayerContainerPreview {
 
     private void labels(IDrawContext context) {
         if (layout.menu().equals("player")) {
-            context.drawText("Crafting", 97, 8, 0xFF404040, false);
+            vanillaLabel(context, "container.crafting", "Crafting", 97, 8);
             return;
         }
         if (layout.menu().equals("beacon")) {
@@ -278,6 +290,7 @@ public final class PlayerContainerPreview {
             context.drawText(label, 148 - TextRenderer.tr.getWidth(label), 16, 0xFF000000, false);
             return;
         }
+        updateTitle();
         long metrics = TextRenderer.metricsRevision();
         ITextRenderer renderer = TextRenderer.getTr();
         if (titleMetrics != metrics || titleRenderer != renderer) {
@@ -298,8 +311,16 @@ public final class PlayerContainerPreview {
             glyph.glyph().drawAt(context, x, layout.titleY(), 0xFF404040, false, null, null);
             x += glyph.width();
         }
-        if (snapshot.slotCount() >= snapshot.topSize() + 36) context.drawText("Inventory", layout.inventoryX(), layout.inventoryY() - 12, 0xFF404040, false);
-        if (layout.menu().equals("merchant")) context.drawText("Trades", 53 - TextRenderer.tr.getWidth("Trades") / 2, 6, 0xFF404040, false);
+        if (snapshot.slotCount() >= snapshot.topSize() + 36) vanillaLabel(context, "container.inventory", "Inventory", layout.inventoryX(), layout.inventoryY() - 12);
+        if (layout.menu().equals("merchant")) {
+            String trades = translations.getOrDefault("merchant.trades", "Trades");
+            if (!trades.isEmpty()) context.drawText(trades, 53 - TextRenderer.tr.getWidth(trades) / 2, 6, 0xFF404040, false);
+        }
+    }
+
+    private void vanillaLabel(IDrawContext context, String key, String fallback, int x, int y) {
+        String label = translations.getOrDefault(key, fallback);
+        if (!label.isEmpty()) context.drawText(label, x, y, 0xFF404040, false);
     }
 
     private void properties(IDrawContext context) {
@@ -412,7 +433,7 @@ public final class PlayerContainerPreview {
             languageLoading = false;
             languageReady = false;
             languageRevision = Long.MIN_VALUE;
-            updateTitle();
+            titleDirty = true;
         }
         if (readinessRevision != readiness) {
             readinessRevision = readiness;
@@ -430,32 +451,48 @@ public final class PlayerContainerPreview {
             while (problem != null && problem.getCause() != null) problem = problem.getCause();
             languageReady = !(problem instanceof RenderPending);
             translations = failure == null && language != null ? language : Map.of();
-            updateTitle();
+            titleDirty = true;
             FrameSchedule.request();
         }));
     }
 
     private void updateTitle() {
         if (snapshot == null) return;
+        Screen screen = titleHasPackTags ? ScreenManager.getInstance().getRenderingScreen() : null;
+        MinecraftRenderScope scope = screen == null ? null : screen.minecraftRenderScope();
+        if (scope != null && !scope.active()) scope = null;
+        long revision = scope == null ? 0 : scope.revision();
+        if (!titleDirty && titleScope == scope && titleScopeRevision == revision) return;
         List<RichText.Glyph> title = new ArrayList<>();
-        component(MinecraftTextComponents.fromJson(snapshot.component()), RichStyle.EMPTY, title, 0);
-        if (title.isEmpty()) literal(translations.getOrDefault(snapshot.title(), snapshot.title()), RichStyle.EMPTY, title);
-        this.title = List.copyOf(title);
-        titleMetrics = Long.MIN_VALUE;
+        boolean translated = component(titleComponent, RichStyle.EMPTY, title, 0, scope);
+        if (title.isEmpty() && !translated) literal(translations.getOrDefault(snapshot.title(), snapshot.title()), RichStyle.EMPTY, title, scope);
+        if (!this.title.equals(title)) {
+            this.title = List.copyOf(title);
+            titleMetrics = Long.MIN_VALUE;
+        }
+        titleDirty = false;
+        titleScope = scope;
+        titleScopeRevision = revision;
     }
 
     private Map<String, String> language(MinecraftGameAssets source) {
+        Map<String, String> result = new HashMap<>();
+        loadLanguage(source, "en_us", result);
+        loadLanguage(source, "global", result);
+        return Map.copyOf(result);
+    }
+
+    private void loadLanguage(MinecraftGameAssets source, String language, Map<String, String> translations) {
         try {
-            String json = new String(source.readBytes(source.asset("minecraft", "lang/en_us.json")), StandardCharsets.UTF_8);
-            Map<String, String> result = new HashMap<>();
+            byte[] data = source.readBytes(source.asset("minecraft", "lang/" + language + ".json"));
+            if (data == null) return;
+            String json = new String(data, StandardCharsets.UTF_8);
             for (Map.Entry<String, Object> entry : new SimpleJsonParser(json).parse().entrySet()) {
-                if (entry.getValue() instanceof String text) result.put(entry.getKey(), text);
+                if (entry.getValue() instanceof String text) translations.put(entry.getKey(), text);
             }
-            return Map.copyOf(result);
         } catch (RenderPending pending) {
             throw pending;
         } catch (IOException | RuntimeException ignored) {
-            return Map.of();
         }
     }
 
@@ -527,37 +564,54 @@ public final class PlayerContainerPreview {
 
     private void put(Map<Integer, PlayerItemMoves.Point> points, int slot, int x, int y) { points.put(slot, new PlayerItemMoves.Point(x - 1, y - 1)); }
 
-    private void component(MinecraftTextComponent component, RichStyle inherited, List<RichText.Glyph> glyphs, int depth) {
-        if (component == null || depth > 64) return;
+    private boolean component(MinecraftTextComponent component, RichStyle inherited, List<RichText.Glyph> glyphs, int depth, MinecraftRenderScope scope) {
+        if (component == null || depth > 64) return false;
+        boolean translated = false;
         Integer shadow = component.raw().get("shadow_color") instanceof Number color ? color.intValue() : inherited.shadow();
         RichStyle style = new RichStyle(component.color() == null ? inherited.color() : component.color(), shadow,
                 component.bold() == null ? inherited.bold() : component.bold(), component.italic() == null ? inherited.italic() : component.italic(),
                 component.underlined() == null ? inherited.underlined() : component.underlined(), component.strikethrough() == null ? inherited.strikethrough() : component.strikethrough(),
                 component.obfuscated() == null ? inherited.obfuscated() : component.obfuscated(), null, null,
                 component.font() == null ? inherited.font() : component.font());
-        if (component.text() != null) literal(component.text(), style, glyphs);
+        if (component.text() != null) literal(component.text(), style, glyphs, scope);
         else if (component.translate() != null) {
+            translated = translations.containsKey(component.translate());
             String pattern = translations.getOrDefault(component.translate(), component.fallback() == null ? component.translate() : component.fallback());
             Matcher matcher = ARGUMENT.matcher(pattern);
             int start = 0;
             int argument = 0;
             while (matcher.find()) {
-                literal(pattern.substring(start, matcher.start()), style, glyphs);
-                if (matcher.group().equals("%%")) literal("%", style, glyphs);
+                literal(pattern.substring(start, matcher.start()), style, glyphs, scope);
+                if (matcher.group().equals("%%")) literal("%", style, glyphs, scope);
                 else {
                     int selected;
                     try { selected = matcher.group(1) == null ? argument++ : Integer.parseInt(matcher.group(1)) - 1; } catch (NumberFormatException ignored) { selected = -1; }
-                    if (selected >= 0 && selected < component.with().size()) component(component.with().get(selected), style, glyphs, depth + 1);
-                    else literal(matcher.group(), style, glyphs);
+                    if (selected >= 0 && selected < component.with().size()) component(component.with().get(selected), style, glyphs, depth + 1, scope);
+                    else literal(matcher.group(), style, glyphs, scope);
                 }
                 start = matcher.end();
             }
-            literal(pattern.substring(start), style, glyphs);
-        } else if (component.fallback() != null) literal(component.fallback(), style, glyphs);
-        for (MinecraftTextComponent child : component.extra()) component(child, style, glyphs, depth + 1);
+            literal(pattern.substring(start), style, glyphs, scope);
+        } else if (component.fallback() != null) literal(component.fallback(), style, glyphs, scope);
+        for (MinecraftTextComponent child : component.extra()) translated |= component(child, style, glyphs, depth + 1, scope);
+        return translated;
     }
 
-    private void literal(String text, RichStyle style, List<RichText.Glyph> glyphs) {
+    private static boolean hasPackTags(String text) {
+        return text.contains("<glyph:") || text.contains("<g:") || text.contains("<shift:") || text.contains("%nexo_");
+    }
+
+    private void literal(String text, RichStyle style, List<RichText.Glyph> glyphs, MinecraftRenderScope scope) {
+        if (scope != null && hasPackTags(text)) {
+            try {
+                String resolved = scope.text(text);
+                if (!resolved.equals(text)) {
+                    component(MinecraftTextComponents.fromMiniMessage(resolved), style, glyphs, 0, null);
+                    return;
+                }
+            } catch (RenderPending | IllegalArgumentException unavailable) {
+            }
+        }
         text.codePoints().forEach(code -> glyphs.add(new RichText.Glyph(new String(Character.toChars(code)), style, null)));
     }
 }
