@@ -28,6 +28,7 @@ final class RetraceProjection {
     private final ByteArrayOutputStream buffer = new ByteArrayOutputStream();
     private int part;
     private long tick, revision;
+    private Coverage coverage = Coverage.COMPLETE;
 
     RetraceProjection(RetraceClient client, Cut cut, Action action, int x, int y, int z, BooleanSupplier active) {
         this.client = client;
@@ -45,7 +46,7 @@ final class RetraceProjection {
             if (!active.getAsBoolean()) throw new IllegalStateException("History Access Changed");
             if (reply.status() != Status.OK) throw new IllegalStateException(projectionFailure(reply.coverage(), reply.message()));
             if (reply.entries().isEmpty()) {
-                if (reply.coverage() == Coverage.EMPTY && part == 0 && reply.next() == 0) return Async.completed(null);
+                if (part == 0 && reply.next() == 0 && absent(reply.coverage())) return Async.completed(null);
                 throw new IllegalStateException(projectionFailure(reply.coverage(), reply.message()));
             }
             if (reply.entries().size() != 1 || !(reply.entries().getFirst() instanceof Projection data)) {
@@ -54,7 +55,7 @@ final class RetraceProjection {
             if (data.part() != part || data.last() != (reply.next() == 0) || part > 0 && (data.tick() != tick || data.sequence() != revision)) {
                 throw new IllegalArgumentException("Invalid Historical Projection");
             }
-            if (data.coverage() == Coverage.EMPTY && part == 0 && data.last()) return Async.completed(null);
+            if (part == 0 && data.last() && absent(data.coverage())) return Async.completed(null);
             if (data.coverage() != Coverage.COMPLETE || reply.coverage() != Coverage.COMPLETE) {
                 throw new IllegalStateException(projectionFailure(data.coverage() != Coverage.COMPLETE ? data.coverage() : reply.coverage(), reply.message()));
             }
@@ -68,6 +69,14 @@ final class RetraceProjection {
         });
     }
 
+    private boolean absent(Coverage value) {
+        if (value != Coverage.EMPTY && !(action == Action.SURFACE && (value == Coverage.UNSEEN || value == Coverage.GAP))) return false;
+        coverage = value == Coverage.EMPTY ? Coverage.UNSEEN : value;
+        return true;
+    }
+
+    Coverage coverage() { return coverage; }
+
     private static String projectionFailure(Coverage coverage, String detail) {
         if (!detail.isBlank()) return detail;
         return switch (coverage) {
@@ -78,6 +87,8 @@ final class RetraceProjection {
             default -> "Historical Projection Unavailable";
         };
     }
+
+    long revision() { return revision; }
 
     Async<RetraceSection> section() {
         return fetch(0).thenApplyAsync(bytes -> bytes == null ? null : RetraceSection.decode(bytes));

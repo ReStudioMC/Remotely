@@ -15,22 +15,16 @@ final class RetraceMap extends WorldMapScreen {
     private final ReSyncFlowClient client;
     private final Cut initial, other;
     private final int x, z;
-    private final long moment;
     private AutoCloseable watch;
     private IconButton label;
     private String warning;
 
     RetraceMap(Screen parent, ReSyncFlowClient client, Cut cut, Cut other, int x, int z, BooleanSupplier admitted) {
-        this(parent, client, cut, other, x, z, admitted, 0);
+        this(parent, client, new RecordedMap(client, cut, admitted), cut, other, x, z);
     }
 
-    RetraceMap(Screen parent, ReSyncFlowClient client, Cut cut, Cut other, int x, int z, BooleanSupplier admitted, long moment) {
-        this(parent, client, new RecordedMap(client, cut, admitted), cut, other, x, z, moment);
-    }
-
-    private RetraceMap(Screen parent, ReSyncFlowClient client, RecordedMap source, Cut cut, Cut other, int x, int z, long moment) {
+    private RetraceMap(Screen parent, ReSyncFlowClient client, RecordedMap source, Cut cut, Cut other, int x, int z) {
         super(parent, source, cut.dimension());
-        this.moment = moment;
         this.source = source;
         this.client = client;
         initial = cut;
@@ -53,10 +47,6 @@ final class RetraceMap extends WorldMapScreen {
         label = new IconButton.Builder().imagePath("history.png").label(label()).size(18, 18).autoWidthOnTextChange(true)
             .hint(hint())
             .onClick(() -> {
-                if (other == null) {
-                    centerOn(x + .5, z + .5);
-                    return;
-                }
                 source.compare(alternative());
                 label.setMessage(label());
                 label.setActive(!source.comparing());
@@ -65,19 +55,29 @@ final class RetraceMap extends WorldMapScreen {
     }
 
     private String hint() {
-        String action = other == null ? "Center On " + x + ", " + z : "Switch Between Recorded Times";
-        return warning == null ? action : warning + "\n" + action;
+        String action = "Switch Between Recorded Times";
+        String details = "Each Chunk Uses Its Last Recorded Terrain And Lighting";
+        return (warning == null ? "" : warning + "\n") + details + "\n" + action;
+    }
+
+    @Override protected String mapHint(int x, int z) { return source.hint(x, z); }
+
+    private String visibleWarning() {
+        double halfWidth = width * .5, halfHeight = height * .5;
+        double centerX = halfWidth - panX, centerZ = halfHeight - panY;
+        double scale = verticalScale();
+        return source.warning((int) Math.floor(centerX - (halfWidth - getTotalLeftSidePanelWidth()) / zoomLevel) >> 4,
+            (int) Math.floor(centerZ - (halfHeight - mapTop()) / scale) >> 4,
+            (int) Math.floor(centerX + (halfWidth - getTotalRightSidePanelWidth() - 1) / zoomLevel) >> 4,
+            (int) Math.floor(centerZ + (halfHeight - getTotalBottomSidePanelHeight() - 1) / scale) >> 4);
     }
 
     private Cut alternative() { return source.cut.equals(initial) ? other : initial; }
 
     private String label() {
-        String time;
         if (source.comparing()) return "Loading " + (source.cut.sequence() > alternative().sequence() ? "Before" : "After");
-        if (moment > 0) time = RetraceScreen.when(moment);
-        else if (other != null) time = source.cut.sequence() > alternative().sequence() ? "After" : "Before";
-        else time = "Historical Map";
-        return warning == null ? time : time + " • Incomplete";
+        String time = source.cut.sequence() > alternative().sequence() ? "After" : "Before";
+        return warning == null ? time : time + " • " + warning;
     }
 
     @Override public void render(IDrawContext context, int mouseX, int mouseY, float delta) {
@@ -85,8 +85,9 @@ final class RetraceMap extends WorldMapScreen {
             close();
             return;
         }
-        if (!Objects.equals(warning, source.coverage)) {
-            warning = source.coverage;
+        String currentWarning = visibleWarning();
+        if (!Objects.equals(warning, currentWarning)) {
+            warning = currentWarning;
             label.setMessage(label());
             label.setHint(hint());
         }
