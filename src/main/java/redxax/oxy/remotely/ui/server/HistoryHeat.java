@@ -55,13 +55,13 @@ final class HistoryHeat {
     long next, total;
     boolean gap, hidden, complete, failed;
 
-    HistoryHeat(Grid grid, Action action, Dimension dimension, Filter filter, HistoryHeat previous) {
+    HistoryHeat(Grid grid, Action action, Dimension dimension, Filter filter, HistoryHeat previous, Bounds scope) {
         this.grid = grid;
         this.action = action;
         this.dimension = dimension;
         this.filter = filter;
-        bounds = grid.bounds(dimension.scope());
-        if (previous != null && previous.complete && grid.equals(previous.grid) && previous.compatible(dimension, filter, action)
+        bounds = scope;
+        if (previous != null && previous.bounds.equals(bounds) && previous.dimension.earliest() == dimension.earliest() && previous.complete && grid.equals(previous.grid) && previous.compatible(dimension, filter, action)
             && dimension.cut().sequence() > previous.dimension.cut().sequence()) {
             counts = previous.counts.clone();
             first = previous.dimension.cut().sequence() + 1;

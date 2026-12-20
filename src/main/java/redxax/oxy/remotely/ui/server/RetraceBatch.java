@@ -15,6 +15,7 @@ import restudio.resync.protocol.Retrace.Status;
 
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -25,7 +26,7 @@ import java.util.function.Consumer;
 
 final class RetraceBatch {
     private static final int PAGE_SIZE = 128;
-    private static final int MAX_PAGES = 20;
+    private static final int DETAIL_BUDGET = 16 << 20;
     private static final Comparator<Region> ORDER = Comparator.comparingInt(Region::x).thenComparingInt(Region::z).thenComparingInt(Region::y);
 
     record Region(int x, int y, int z) {
@@ -44,7 +45,10 @@ final class RetraceBatch {
     }
 
     record Edit(String before, String after) {}
-    record RegionChanges(Region region, Map<Integer, Edit> edits) {}
+    record RegionChanges(Region region, Map<Integer, Edit> edits, int count) {
+        RegionChanges(Region region, Map<Integer, Edit> edits) { this(region, edits, edits.size()); }
+        boolean deferred() { return count > edits.size(); }
+    }
     record Group(List<RegionChanges> regions) {
         boolean contains(Region region) {
             return regions.stream().anyMatch(changes -> changes.region.equals(region));
@@ -55,7 +59,33 @@ final class RetraceBatch {
         }
     }
     record Index(List<Group> groups, int changes, String warning) {}
-    private record Interval(Change first, Change last) {}
+    private record Interval(long first, long last, String before, String after) {
+        Interval include(Change value) {
+            return new Interval(Math.min(first, value.sequence()), Math.max(last, value.sequence()),
+                value.sequence() < first ? value.before() : before, value.sequence() > last ? value.after() : after);
+        }
+    }
+
+    private static final class Section {
+        final Map<Integer, Interval> values = new HashMap<>();
+        long size;
+        int count;
+        boolean deferred;
+
+        void add(int cell, Change change) {
+            if (deferred) {
+                count++;
+                return;
+            }
+            Interval old = values.get(cell);
+            var next = old == null ? new Interval(change.sequence(), change.sequence(), change.before(), change.after()) : old.include(change);
+            if (old != null) size -= 2L * (old.before.length() + old.after.length());
+            else size += 128;
+            size += 2L * (next.before.length() + next.after.length());
+            values.put(cell, next);
+            count++;
+        }
+    }
 
     private final RetraceClient client;
     private final Cut cut;
@@ -64,7 +94,9 @@ final class RetraceBatch {
     private final Retrace.Params params;
     private final BooleanSupplier active;
     private final boolean players;
-    private final Map<Cell, Interval> changes = new LinkedHashMap<>();
+    private final Map<Region, Section> changes = new LinkedHashMap<>();
+    private long bytes, cursor;
+    private boolean local;
     private boolean gaps;
     private boolean previewed;
     private String warning = "";
@@ -93,10 +125,34 @@ final class RetraceBatch {
     }
 
     Async<Index> load(Consumer<Index> preview) {
-        return page(0, 0, preview).thenApplyAsync(ignored -> index());
+        return Async.repeat(() -> page(preview), () -> true).thenApplyAsync(ignored -> {
+            var result = index();
+            changes.clear();
+            return result;
+        });
     }
 
-    private Async<Void> page(long cursor, int count, Consumer<Index> preview) {
+    Async<Group> details(Group group, BooleanSupplier current) {
+        if (group.regions.stream().noneMatch(RegionChanges::deferred)) return Async.completed(group);
+        var regions = group.regions.stream().map(RegionChanges::region).toList();
+        var bounds = new Bounds(Math.max(area.minX(), regions.stream().mapToInt(Region::x).min().orElseThrow()),
+            Math.max(area.minY(), regions.stream().mapToInt(Region::y).min().orElseThrow()),
+            Math.max(area.minZ(), regions.stream().mapToInt(Region::z).min().orElseThrow()),
+            Math.min(area.maxX(), regions.stream().mapToInt(Region::x).max().orElseThrow() + 15),
+            Math.min(area.maxY(), regions.stream().mapToInt(Region::y).max().orElseThrow() + 15),
+            Math.min(area.maxZ(), regions.stream().mapToInt(Region::z).max().orElseThrow() + 15));
+        Cut other = params instanceof Compare compare ? compare.other() : null;
+        Filter filter = params instanceof Filter selected ? selected : null;
+        var load = new RetraceBatch(client, cut, other, bounds, filter, players, current);
+        load.local = true;
+        load.previewed = true;
+        return load.load(ignored -> {}).thenApply(index -> {
+            if (!load.warning.isBlank()) throw new IllegalStateException(load.warning);
+            return new Group(index.groups.stream().flatMap(value -> value.regions.stream()).filter(value -> group.contains(value.region)).toList());
+        });
+    }
+
+    private Async<Boolean> page(Consumer<Index> preview) {
         if (!active.getAsBoolean()) return Async.failed(new IllegalStateException("History Access Changed"));
         Request request = new Request(action, cut, area, cursor, PAGE_SIZE, params);
         return client.retrace(request).handle((reply, failure) -> {
@@ -111,34 +167,46 @@ final class RetraceBatch {
                 if (!(entry instanceof Change change) || change.action() != Retrace.BLOCK_CHANGE || !area.contains(change.x(), change.y(), change.z())) continue;
                 if (players && (change.actorId() == null || change.actorId().equals(cut.authority()) || change.coverage() != Coverage.COMPLETE)) continue;
                 Cell cell = Cell.at(change.x(), change.y(), change.z());
-                changes.merge(cell, new Interval(change, change), (old, next) -> new Interval(
-                    old.first.sequence() <= next.first.sequence() ? old.first : next.first,
-                    old.last.sequence() >= next.last.sequence() ? old.last : next.last));
+                var section = changes.computeIfAbsent(cell.region, ignored -> new Section());
+                bytes -= section.size;
+                section.add(cell.index, change);
+                bytes += section.size;
+                if (!local && bytes > DETAIL_BUDGET) {
+                    bytes -= section.size;
+                    section.values.clear();
+                    section.size = 0;
+                    section.deferred = true;
+                }
             }
-            long next = reply.next();
-            if (next != 0 && (count + 1 >= MAX_PAGES || next <= cursor)) {
-                warning = "More Changes Beyond The Preview Limit";
-                return 0L;
-            }
-            return next;
+            if (reply.next() != 0 && reply.next() <= cursor) throw new IllegalStateException("History Cursor Did Not Advance");
+            return reply.next();
         }).thenCompose(next -> {
-            if (next == 0) return Async.completed(null);
-            if (previewed || changes.isEmpty()) return page(next, count + 1, preview);
-            previewed = true;
-            return Async.supplyAsync(this::index).thenCompose(first -> {
-                if (!active.getAsBoolean()) return Async.failed(new IllegalStateException("History Access Changed"));
-                if (!first.groups().isEmpty()) preview.accept(first);
-                return page(next, count + 1, preview);
+            cursor = next;
+            if (next == 0 || previewed || changes.isEmpty()) return Async.completed(next == 0);
+            return Async.supplyAsync(this::index).thenApply(first -> {
+                if (!active.getAsBoolean()) throw new IllegalStateException("History Access Changed");
+                if (!first.groups().isEmpty()) {
+                    previewed = true;
+                    preview.accept(first);
+                }
+                return false;
             });
         });
     }
 
     private Index index() {
-        var regions = new LinkedHashMap<Region, LinkedHashMap<Integer, Edit>>();
-        changes.forEach((cell, interval) -> {
-            if (action != Action.COMPARE && interval.first.before().equals(interval.last.after())) return;
-            regions.computeIfAbsent(cell.region, ignored -> new LinkedHashMap<>())
-                .put(cell.index, new Edit(interval.first.before(), interval.last.after()));
+        var regions = new LinkedHashMap<Region, RegionChanges>();
+        changes.forEach((region, section) -> {
+            if (section.deferred) {
+                regions.put(region, new RegionChanges(region, Map.of(), section.count));
+                return;
+            }
+            var edits = new LinkedHashMap<Integer, Edit>();
+            section.values.forEach((index, interval) -> {
+                if (action != Action.COMPARE && interval.before.equals(interval.after)) return;
+                edits.put(index, new Edit(interval.before, interval.after));
+            });
+            if (!edits.isEmpty()) regions.put(region, new RegionChanges(region, Map.copyOf(edits)));
         });
         var unassigned = new HashSet<>(regions.keySet());
         var groups = new ArrayList<Group>();
@@ -147,9 +215,9 @@ final class RetraceBatch {
             List<Region> neighbors = cluster(anchor, unassigned);
             unassigned.removeAll(neighbors);
             groups.add(new Group(neighbors.stream().sorted(ORDER)
-                .map(region -> new RegionChanges(region, Map.copyOf(regions.get(region)))).toList()));
+                .map(regions::get).toList()));
         }
-        int visible = regions.values().stream().mapToInt(Map::size).sum();
+        int visible = regions.values().stream().mapToInt(RegionChanges::count).sum();
         return new Index(List.copyOf(groups), visible, warning.isBlank() && gaps ? "This Selection Has Incomplete History" : warning);
     }
 
