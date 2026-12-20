@@ -16113,6 +16113,7 @@ public class ReSyncFlowClient implements RetraceClient {
         boolean sent = resumeData.isEmpty()
             ? sendFrame(4, buffer.array(), numericChannel("flow", FLOW_CHANNEL_ID), false, acquisition.generation)
             : sendSubscribe("flow", resumeData, acquisition.generation);
+        boolean retry;
         synchronized (catalogLifecycleLock) {
             if (!sent && catalogAcquisition == acquisition && currentCatalogAcquisitionLocked(acquisition)
                 && !acquisition.failed && !acquisition.settled && "waiting".equals(acquisition.phase)
@@ -16126,7 +16127,9 @@ public class ReSyncFlowClient implements RetraceClient {
                 return false;
             }
             acquisition.sendQueued = false;
+            retry = acquisition.pending && currentCatalogAcquisitionLocked(acquisition) && !acquisition.failed && !acquisition.settled;
         }
+        if (retry) queueCatalogAcquisitionDrain();
         if (sent) traceCatalogAcquisition(acquisition, "dispatched");
         return true;
     }
