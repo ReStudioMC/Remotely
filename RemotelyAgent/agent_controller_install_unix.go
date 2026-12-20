@@ -22,20 +22,24 @@ func controllerTrustedAncestors(path string) error {
 	current := "/"
 	for _, part := range strings.Split(strings.TrimPrefix(absolute, "/"), "/") {
 		if part == "" { continue }
-		if err := controllerTrustedFD(fd, true); err != nil { return fmt.Errorf("%w (%q)", err, current) }
+		if err := controllerTrustedFDAt(fd, true, current); err != nil { return fmt.Errorf("%w (%q)", err, current) }
 		next, err := unix.Openat(fd, part, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 		if err != nil { return err }
 		unix.Close(fd)
 		fd = next
 		current = filepath.Join(current, part)
 	}
-	if err := controllerTrustedFD(fd, true); err != nil {
+	if err := controllerTrustedFDAt(fd, true, current); err != nil {
 		return fmt.Errorf("%w (%q)", err, current)
 	}
 	return nil
 }
 
 func controllerTrustedFD(fd int, directory bool) error {
+	return controllerTrustedFDAt(fd, directory, "")
+}
+
+func controllerTrustedFDAt(fd int, directory bool, path string) error {
 	var info unix.Stat_t
 	if err := unix.Fstat(fd, &info); err != nil { return err }
 	kind := uint32(unix.S_IFREG)
@@ -44,7 +48,7 @@ func controllerTrustedFD(fd int, directory bool) error {
 	if mode&unix.S_IFMT != kind || info.Uid != 0 && info.Uid != uint32(os.Geteuid()) || !directory && info.Nlink != 1 {
 		return errors.New("Controller Storage Ownership Or File Type Is Untrusted")
 	}
-	if mode&0022 != 0 {
+	if mode&0002 != 0 || mode&0020 != 0 && (!directory || !controllerPrivateGroupDirectory(fd, path, info)) {
 		return errors.New("Remove Group Or Other Write Access From Controller Storage")
 	}
 	return controllerFileACL(fd)

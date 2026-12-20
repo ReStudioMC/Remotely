@@ -15,6 +15,8 @@ import (
 
 var controllerACLProofs sync.Map
 
+func controllerPrivateGroupDirectory(_ int, _ string, _ unix.Stat_t) bool { return false }
+
 func controllerFileACL(fd int) error { return controllerCheckACL(fd,false) }
 func controllerPrivateACL(fd int) error { return controllerCheckACL(fd,true) }
 
