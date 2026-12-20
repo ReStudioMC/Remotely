@@ -145,3 +145,10 @@ selectors = [
     "redxax.oxy.remotely.data.flow.ReSyncFlowClientResourceActivationTest",
     "redxax.oxy.remotely.flow.ui.DesktopReSyncInstallationTest",
 ]
+
+[tests.editor-drafts]
+profile = "rma"
+selectors = [
+    "redxax.oxy.remotely.flow.ui.VersionedEditorDraftTest",
+    "redxax.oxy.remotely.data.flow.CoreGraphEditorSessionTest",
+]
