@@ -113,6 +113,8 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
     private Container analytics;
     private Container extensions;
     private Container recordings;
+    private Container retrace;
+    private PlayerHistoryPanel historyPanel;
     private Container selectedTab;
     private TabsManager.Tab recordingsTab;
     private PlayerRecordingPanel recordingPanel;
@@ -224,6 +226,9 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
         analytics = content("player_analytics", analyticsSearch);
         extensions = content("player_extensions", null);
         recordings = content("player_recordings", null);
+        if (historyPanel != null) historyPanel.close();
+        retrace = content("player_retrace", null);
+        historyPanel = new PlayerHistoryPanel(this, retrace);
         if (recordingPanel != null) recordingPanel.close();
         recordingPanel = new PlayerRecordingPanel(this, recordings, controller, this::playerFace);
         dashboard = new PlayerDashboard(this, analytics);
@@ -233,6 +238,7 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
         tabs().addTab("Inventory", inventory, "armor.png");
         tabs().addTab("Analytics", analytics, "graph.png");
         tabs().addTab("Extensions", extensions, "manager.png");
+        tabs().addTab("Retrace", retrace, "history.png");
         recordingsTab = tabs().addTab("Recordings", recordings, "video.png");
         recordingsTab.setVisible(false);
         inventoryView = new ViewSwitcherWidget(this, inventory);
@@ -268,10 +274,10 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
         try { id = parts[0].equals("server") ? null : UUID.fromString(parts[0]); }
         catch (IllegalArgumentException invalid) { return false; }
         String tab = parts.length > 1 ? parts[1] : "overview";
-        if (!List.of("overview", "inventory", "analytics", "extensions", "recordings").contains(tab)) return false;
+        if (!List.of("overview", "inventory", "analytics", "extensions", "recordings", "retrace").contains(tab)) return false;
         if (parts.length > 2 && !List.of("0", "1").contains(parts[2])) return false;
         if (overview == null || inventoryView == null) { pendingRoute = state; return true; }
-        if (id == null) { selectServer("recordings".equals(tab) ? recordings : analytics); return true; }
+        if (id == null) { selectServer("recordings".equals(tab) ? recordings : "retrace".equals(tab) ? retrace : analytics); return true; }
         boolean resumeWatch = serverSelected && player.getUuid().equals(id);
         rosterReveal = id;
         rosterRevealOffset = roster.container().getScrollOffset();
@@ -286,7 +292,7 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
         expandedPlayer = id;
         renderRoster();
         if (parts.length > 2) inventoryView.setActiveIndex(Integer.parseInt(parts[2]));
-        activateTab(switch (tab) { case "inventory" -> inventory; case "analytics" -> analytics; case "extensions" -> extensions; case "recordings" -> recordings; default -> overview; });
+        activateTab(switch (tab) { case "inventory" -> inventory; case "analytics" -> analytics; case "extensions" -> extensions; case "recordings" -> recordings; case "retrace" -> retrace; default -> overview; });
         return true;
     }
 
@@ -294,7 +300,7 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
         ScreenRoute route = screenRoute();
         if (route == null) return;
         String tab = container == inventory ? "inventory" : container == analytics ? "analytics" : container == extensions ? "extensions"
-            : container == recordings ? "recordings" : "overview";
+            : container == recordings ? "recordings" : container == retrace ? "retrace" : "overview";
         String state = (serverSelected ? "server" : player.getUuid().toString()) + ":" + tab + (container == inventory ? ":" + inventoryIndex : "");
         if (!state.equals(route.state())) screenRoute(route.state(state));
     }
@@ -414,7 +420,7 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
 
     private void renderRoster() {
         if (roster == null || serverOverview == null) return;
-        serverOverview.setMessage(recordingsActive() ? "All Recordings" : controller.getServerName());
+        serverOverview.setMessage(recordingsActive() ? "All Recordings" : retraceActive() ? "Server Activity" : controller.getServerName());
         serverOverview.setGeneratedIcon(serverIcon);
         serverOverview.setSelected(serverSelected);
         List<AnimatedWidget> entries = new ArrayList<>(List.of(rosterSearch, serverOverview));
@@ -483,7 +489,7 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
     }
 
     private void selectServer() {
-        selectServer(recordingsActive() ? recordings : analytics);
+        selectServer(recordingsActive() ? recordings : retraceActive() ? retrace : analytics);
     }
 
     private void selectServer(Container target) {
@@ -497,7 +503,7 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
     }
 
     void selectPlayer(UUID id) {
-        if (!player.getUuid().equals(id) && WorldHistoryNavigation.focusPlayer(controller, id, recordingsActive() ? id + ":recordings" : null)) return;
+        if (!player.getUuid().equals(id) && WorldHistoryNavigation.focusPlayer(controller, id, recordingsActive() ? id + ":recordings" : retraceActive() ? id + ":retrace" : null)) return;
         rosterReveal = null;
         UnifiedPlayer selected = playersById.get(id);
         if (selected == null && !player.getUuid().equals(id)) return;
@@ -509,7 +515,7 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
             dashboard.selectionChanged();
             dashboard.playerData(snapshot);
             renderRoster();
-            Container target = wasServer && !recordingsActive() ? playerTabs.getOrDefault(id, overview) : tabs().getActiveTab().getContainer();
+            Container target = wasServer && !recordingsActive() && !retraceActive() ? playerTabs.getOrDefault(id, overview) : tabs().getActiveTab().getContainer();
             activateTab(target);
             return;
         }
@@ -543,7 +549,7 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
             updateTitle();
         }
         renderRoster();
-        if (changed) activateTab(recordingsActive() ? recordings : playerTabs.getOrDefault(player.getUuid(), analyticsTab() ? analytics : overview));
+        if (changed) activateTab(recordingsActive() ? recordings : retraceActive() ? retrace : playerTabs.getOrDefault(player.getUuid(), analyticsTab() ? analytics : overview));
     }
 
     private void activateTab(Container target) {
@@ -563,9 +569,9 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
             return;
         }
         selectedTab = tab.getContainer();
-        refreshButton.setHint(recordingsActive() ? "Refresh Recordings" : "Refresh Players");
-        serverOverview.setMessage(recordingsActive() ? "All Recordings" : controller.getServerName());
-        if (serverSelected && tab.getContainer() != analytics && tab.getContainer() != recordings) {
+        refreshButton.setHint(recordingsActive() ? "Refresh Recordings" : retraceActive() ? "Refresh History" : "Refresh Players");
+        serverOverview.setMessage(recordingsActive() ? "All Recordings" : retraceActive() ? "Server Activity" : controller.getServerName());
+        if (serverSelected && tab.getContainer() != analytics && tab.getContainer() != recordings && tab.getContainer() != retrace) {
             serverSelected = false;
             expandedPlayer = player.getUuid();
             dashboard.selectionChanged();
@@ -586,7 +592,7 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
             renderOverview();
         }
         if (extensionsTab()) renderExtensions();
-        updateRecordings();
+        updateActivity();
         if (uiActive && analyticsTab()) {
             restoreSearchText(dashboard.searchText());
             dashboard.refresh(false);
@@ -602,6 +608,7 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
     private boolean inventoryTab() { return tabs().getActiveTab() != null && tabs().getActiveTab().getContainer() == inventory; }
     private boolean analyticsTab() { return tabs().getActiveTab() != null && tabs().getActiveTab().getContainer() == analytics; }
     private boolean extensionsTab() { return tabs().getActiveTab() != null && tabs().getActiveTab().getContainer() == extensions; }
+    private boolean retraceActive() { return retrace != null && selectedTab == retrace; }
     private boolean recordingsActive() { return recordingsTab != null && tabs().getActiveTab() == recordingsTab; }
     private void activateInventory() { setActiveContainer(inventoryIndex == 0 ? inventory : enderChest); renderInventory(); }
 
@@ -639,7 +646,8 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
         preview.setVisualsActive(active, selected);
     }
 
-    private void updateRecordings() {
+    private void updateActivity() {
+        if (historyPanel != null) historyPanel.update(serverSelected ? null : player.getUuid(), uiActive && retraceActive());
         if (recordingPanel == null || recordingsTab == null) return;
         boolean available = recordingPanel.available(uiActive) || recordingsActive();
         if (recordingsTab.isVisible() != available) {
@@ -781,7 +789,7 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
         if (inventorySections != null) inventorySections.updateFeedback();
         if (profile != null && overviewActive()) profile.tick();
         updateConnectionStatus();
-        updateRecordings();
+        updateActivity();
     }
 
     private void refreshInventoryWhenDue() {
@@ -806,10 +814,10 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
                 .whenComplete((storage, failure) -> ScreenManager.getInstance().executeQuiet(() -> {
             if (disposed || !uiActive || source != controller.getHistoryProvider() || historySizeOwner != source) return;
             if (failure != null || storage == null || storage.bytes() < 0) {
-                updateTitleHint("History File Size Is Unavailable");
+                updateTitleHint("Presence History Size Is Unavailable");
                 return;
             }
-            updateTitleHint("History · " + (storage.complete() ? "" : "≥ ") + String.format(Locale.ROOT, "%.2f MB", storage.bytes() / 1_000_000d));
+            updateTitleHint("Presence History · " + (storage.complete() ? "" : "≥ ") + String.format(Locale.ROOT, "%.2f MB", storage.bytes() / 1_000_000d));
         }));
     }
 
@@ -841,7 +849,7 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
         if (active) {
             controller.addPlayerListener(rosterListener);
             bind();
-            updateRecordings();
+            updateActivity();
             syncMap();
             if (dashboard != null) {
                 boolean analyticsVisible = analyticsTab();
@@ -856,7 +864,7 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
             presentationScope = scope;
             schedulePresentation(scope);
         } else {
-            updateRecordings();
+            updateActivity();
             presentationScope = null;
             if (presentationTask != null) presentationTask.cancel();
             presentationTask = null;
@@ -988,6 +996,10 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
     }
 
     private void refresh() {
+        if (retraceActive()) {
+            historyPanel.refresh();
+            return;
+        }
         if (recordingsActive()) {
             recordingPanel.refresh();
             return;
@@ -1015,7 +1027,7 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
         int width = Math.max(100, this.width - left - 5);
         int context = inventoryTab() ? 43 : analyticsTab() ? 88 : 0;
         tabs().layoutBounds(5, 31, Math.max(80, this.width - 10 - context), 18);
-        for (Container container : List.of(overview, inventory, enderChest, analytics, extensions, recordings)) {
+        for (Container container : List.of(overview, inventory, enderChest, analytics, extensions, retrace, recordings)) {
             container.setPosition(left, 54);
             container.setSize(width, Math.max(80, height - 59));
             container.updateWidgetPositions();
@@ -1135,6 +1147,7 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
         if (profile != null) profile.close();
         profile = null;
         playerTabs.clear();
+        if (historyPanel != null) historyPanel.close();
         if (recordingPanel != null) recordingPanel.close();
         facets.clear();
         facetRows.clear();
