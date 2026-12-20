@@ -82,7 +82,7 @@ final class PlayerPreviewScene {
     private long releaseAt;
     private boolean firstPerson;
     private boolean worldView, arriving;
-    private boolean playback;
+    private PlayerReplay replay;
     private boolean controlled;
     private float controlYaw, controlPitch;
     private long sceneTick, sceneTime;
@@ -129,10 +129,11 @@ final class PlayerPreviewScene {
 
     String viewId() { return viewId; }
 
-    void replay(WorldMapSession session) {
+    void replay(PlayerReplay replay) {
         stop();
-        setSurface(session);
-        playback = firstPerson = wideView = true;
+        setSurface(replay.surface());
+        this.replay = replay;
+        firstPerson = wideView = true;
         viewId = "1";
     }
 
@@ -275,7 +276,7 @@ final class PlayerPreviewScene {
     boolean sounds() { return sounds; }
 
     void sounds(boolean enabled) {
-        if (sounds == enabled || playback || controlled) return;
+        if (sounds == enabled || replay != null || controlled) return;
         sounds = enabled;
         if (!enabled) media.stop();
         nextRequest = 0;
@@ -287,7 +288,8 @@ final class PlayerPreviewScene {
     }
 
     void stop() {
-        playback = controlled = firstPerson = false;
+        replay = null;
+        controlled = firstPerson = false;
         if (viewId == null) return;
         if (client != null) client.previewScene(playerId, viewId, sentYaw, sentPitch, sentDistance, sentAspect, sentFov, false);
         client = null;
@@ -352,8 +354,7 @@ final class PlayerPreviewScene {
     }
 
     void preview(PlayerSceneUpdate next, long time, long motionEpoch) {
-        if (!playback || epoch < 0 || motionEpoch != epoch || !next.world().equals(world)) return;
-        player.preview(next.x() - originX, next.y() - originY, next.z() - originZ, null, time);
+        if (replay == null || epoch < 0 || motionEpoch != epoch || !next.world().equals(world)) return;
         actors.preview(next.actors(), time);
     }
 
@@ -401,7 +402,7 @@ final class PlayerPreviewScene {
         });
         enclosureChanged |= enclosed != scene.enclosed();
         clearance = update.clearance();
-        player.move(update.x() - originX, update.y() - originY, update.z() - originZ, null, displayTime, reset);
+        if (replay == null) player.move(update.x() - originX, update.y() - originY, update.z() - originZ, null, displayTime, reset);
         if (update.blocks() != null) {
             pendingBlocks = update.blocks();
             double closest = Double.POSITIVE_INFINITY;
@@ -429,7 +430,7 @@ final class PlayerPreviewScene {
     }
 
     boolean draw(IDrawContext context, MinecraftRenderEntity entity, float x, float y, float width, float height, ReSyncFlowClient source, long motionEpoch) {
-        if (!playback && source == null) return false;
+        if (replay == null && source == null) return false;
         int w = Math.round(width), h = Math.round(height);
         if (w < 1 || h < 1) return false;
         long now = MinecraftPlayerAnimation.now();
@@ -452,7 +453,7 @@ final class PlayerPreviewScene {
         float yaw = wrap((worldView ? view.eyeYaw() + 180 : view.anchorYaw()) + yawOffset);
         float pitch = Math.clamp((worldView ? WORLD_PITCH : PlayerSceneView.PITCH + view.cameraPitch()) + pitchOffset,
                 PlayerSceneView.MIN_PITCH, PlayerSceneView.MAX_PITCH);
-        if (!playback && now >= nextRequest) request(source, now, yaw, pitch, aspect);
+        if (replay == null && now >= nextRequest) request(source, now, yaw, pitch, aspect);
         if (motionEpoch < 0 || epoch != motionEpoch) return false;
         if (arriving) resetCamera();
         while (!postures.isEmpty() && postures.getFirst().time <= now) apply(postures.removeFirst());
@@ -477,8 +478,12 @@ final class PlayerPreviewScene {
             if (pose != null && pose.dead()) lens /= 1 + 2 * (1 - 500 / (500 + pose.deathTime()));
             if (scene.eyeFluid() != MinecraftScene.Fluid.NONE) lens *= 6f / 7f;
         } else fovModifier = movementFov;
-        float oldX = player.x, oldZ = player.z;
-        boolean moved = player.advance(now, controlled || playback ? CONTROL_TICK : 2 * CONTROL_TICK, !playback);
+        float oldX = player.x, oldY = player.y, oldZ = player.z;
+        boolean moved;
+        if (replay != null) {
+            replay.camera(player, originX, originY, originZ);
+            moved = oldX != player.x || oldY != player.y || oldZ != player.z;
+        } else moved = player.advance(now, controlled ? CONTROL_TICK : 2 * CONTROL_TICK, true);
         float travel = 0;
         if (eyes && moved && seconds > 0) {
             float dx = player.x - oldX, dz = player.z - oldZ;
@@ -512,8 +517,9 @@ final class PlayerPreviewScene {
         double eyeX = cx, eyeZ = cz;
         float focus, fov;
         if (eyes) {
-            yaw = wrap((controlled ? controlYaw : view.eyeYaw()) + 180);
-            pitch = controlled ? controlPitch : view.eyePitch();
+            boolean recorded = replay != null && Float.isFinite(player.yaw);
+            yaw = wrap((recorded ? player.yaw : controlled ? controlYaw : view.eyeYaw()) + 180);
+            pitch = recorded ? player.pitch : controlled ? controlPitch : view.eyePitch();
             fov = Math.min(eyeFov * fovModifier * lens, wideView ? PlayerSceneView.MAX_VIEW_FOV : PlayerSceneView.EYE_FOV);
             focus = 0;
             cy = player.y + cameraEye;
@@ -550,7 +556,7 @@ final class PlayerPreviewScene {
             cz -= (float) (run * Math.cos(azimuth));
             focus = MIN_FOCUS;
         }
-        if (!playback && aspect > maxAspect) {
+        if (replay == null && aspect > maxAspect) {
             double slope = Math.tan(Math.toRadians(fov) * .5) * maxAspect / aspect;
             fov = (float) Math.toDegrees(2 * Math.atan(slope));
         }
@@ -572,7 +578,7 @@ final class PlayerPreviewScene {
             try {
                 blend.terrain(scene, snapshot == null ? blocks : snapshot, snapshot != null, originX, originY, originZ);
             } catch (RuntimeException | Error failure) {
-                if (snapshot == null || playback) throw failure;
+                if (snapshot == null || replay != null) throw failure;
                 source.rejectPlayerStreamDelivery(pendingGeneration);
                 return false;
             }

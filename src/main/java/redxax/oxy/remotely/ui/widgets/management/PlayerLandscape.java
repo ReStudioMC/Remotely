@@ -156,6 +156,7 @@ final class PlayerLandscape {
         long deadline = System.nanoTime() + FRAME_NANOS;
         finish();
         int built = building.size();
+        boolean foreground = renderer instanceof PlayerReplaySurface && camera.distance() == 0;
         pending = built != 0;
         tiles.clear();
         for (ChunkCoord pos : visible) {
@@ -180,7 +181,10 @@ final class PlayerLandscape {
                     } else {
                         var snapshot = colors.snapshot();
                         var mesh = new WorldMapTerrainMesh(source, snapshot, patch == null ? null : patch.base, biome, ox, oy, oz);
-                        var job = new Job(source, mesh, colors, snapshot, Async.supplyAsync(mesh::build));
+                        boolean immediate = foreground && patch != null && patch.source != source
+                                && Math.abs(dx) <= 14 && Math.abs(dz) <= 14 && System.nanoTime() < deadline;
+                        if (immediate) foreground = false;
+                        var job = new Job(source, mesh, colors, snapshot, immediate ? Async.completed(mesh.build()) : Async.supplyAsync(mesh::build));
                         built++;
                         if (job.result.isDone()) {
                             colors.accept(snapshot);

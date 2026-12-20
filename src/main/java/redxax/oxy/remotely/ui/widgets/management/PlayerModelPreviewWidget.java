@@ -272,6 +272,7 @@ public final class PlayerModelPreviewWidget extends AnimatedWidget implements Au
     private void releaseReplay() {
         if (replay == null) return;
         replayControls.reset();
+        if (replaying) scene.stop();
         replay.close();
         replay = null;
         replayControls = null;
@@ -301,7 +302,7 @@ public final class PlayerModelPreviewWidget extends AnimatedWidget implements Au
             detachVisuals();
         }
         clearPreview();
-        scene.replay(replay.surface());
+        scene.replay(replay);
     }
 
     private void playVisual(PlayerVisualEvent event) {
