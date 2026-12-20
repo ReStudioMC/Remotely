@@ -22,6 +22,7 @@ import restudio.rescreen.platform.Async;
 import restudio.rescreen.platform.lwjgl.MinecraftAssetSource;
 import restudio.rescreen.platform.desktop.StartupTiming;
 import restudio.rescreen.platform.desktop.DesktopStartup;
+import restudio.rescreen.platform.taskbar.DesktopApplication;
 import restudio.rescreen.ReStudioEntry;
 import restudio.rescreen.config.Config;
 import restudio.rescreen.text.EmojiManager;
@@ -106,6 +107,11 @@ public class RemotelyEntry extends ReStudioEntry {
     @Override
     public void prewarmStartup() {
         RemotelyInit.prewarmDesktopStartup();
+    }
+
+    @Override
+    public DesktopApplication desktopApplication() {
+        return new DesktopApplication("remotely", "Development;System;");
     }
 
     @Override
