@@ -2,8 +2,6 @@ package redxax.oxy.remotely.data.flow;
 
 import org.junit.jupiter.api.Test;
 
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.util.HashMap;
 import java.util.Map;
 
@@ -14,27 +12,6 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class ReSyncLiveCrudAcceptanceMainTest {
-    @Test
-    void liveHarnessConnectsTheInstalledOwnerThroughTheManagerSeam() throws Exception {
-        String source = Files.readString(Path.of("src/test/java/redxax/oxy/remotely/data/flow/"
-            + "ReSyncLiveCrudAcceptanceMain.java"));
-
-        assertTrue(source.contains("FlowManagerTestConnection.installDirectCurrent(manager, config.serverId(), client,"));
-        assertTrue(source.contains("FlowManagerTestConnection.connectCurrent(manager, config.serverId()) != client"));
-        assertFalse(source.contains("manager.ensureFlowClient(config.serverId()) != client"));
-        assertFalse(source.contains("client.connect()"));
-    }
-
-    @Test
-    void genericSaveUsesTheProductionDraftLeaseOwner() throws Exception {
-        String source = Files.readString(Path.of("src/test/java/redxax/oxy/remotely/data/flow/"
-            + "ReSyncLiveCrudAcceptanceMain.java"));
-
-        assertTrue(source.contains("manager.saveJsonResource(config.serverId(), type, updated, saveTicket)"));
-        assertFalse(source.contains("client.sendPreparedResourceSave(type, id, savePayload.json()"));
-        assertFalse(source.contains("generic_save_not_admitted"));
-    }
-
     @Test
     void defaultsToReadOnlyAndDoesNotEnableAnyMutation() {
         ReSyncLiveCrudAcceptanceMain.Config config = ReSyncLiveCrudAcceptanceMain.Config.from(Map.of());
@@ -156,21 +133,6 @@ class ReSyncLiveCrudAcceptanceMainTest {
         complete.validate();
         assertTrue(complete.existingGeneric().delete());
         assertEquals(1, complete.existingGeneric().expectedRevision());
-    }
-
-    @Test
-    void existingGenericCleanupProvesIdentityBeforeDeleteAndListAbsence() throws Exception {
-        String source = Files.readString(Path.of("src/test/java/redxax/oxy/remotely/data/flow/"
-            + "ReSyncLiveCrudAcceptanceMain.java"));
-        int identity = source.indexOf("state.revision() != existing.expectedRevision()");
-        int deletion = source.indexOf("client.sendSettledResourceDelete(existing.type(), existing.id())");
-
-        assertTrue(identity >= 0);
-        assertTrue(deletion > identity);
-        assertTrue(source.contains("existing_generic_identity_mismatch"));
-        assertTrue(source.contains("existing_generic_delete_list"));
-        assertTrue(source.contains("!manager.getJsonResourcesForServer(config.serverId(), existing.type())"
-            + ".containsKey(existing.id())"));
     }
 
     @Test

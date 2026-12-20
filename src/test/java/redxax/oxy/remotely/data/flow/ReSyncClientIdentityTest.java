@@ -3,8 +3,8 @@ package redxax.oxy.remotely.data.flow;
 import com.google.gson.JsonParser;
 import org.junit.jupiter.api.Test;
 import restudio.rebase.collaboration.CollaborationService;
+import restudio.rebase.platform.jvm.JvmTaskScheduler;
 import restudio.rescreen.platform.Clock;
-import restudio.rescreen.platform.TaskScheduler;
 
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
@@ -26,8 +26,9 @@ final class ReSyncClientIdentityTest {
                 return new CollaborationService.Identity("account-one", "Test User", "", "restudio-web");
             }
         };
+        JvmTaskScheduler scheduler = new JvmTaskScheduler();
         ReSyncFlowClient client = new ReSyncFlowClient("11111111-1111-4111-8111-111111111111", transport,
-            "bridge", ReSyncFlowClientContext.defaults(), TaskScheduler.direct(), Clock.system(), identity,
+            "bridge", ReSyncFlowClientContext.defaults(), scheduler, Clock.system(), identity,
             ReSyncCredentialProvider.apiKey());
         try {
             client.connect().join();
@@ -42,6 +43,7 @@ final class ReSyncClientIdentityTest {
             assertEquals("Test User", profile.get("displayName").getAsString());
         } finally {
             ReSyncFlowClientTestHarness.closeClient(client);
+            scheduler.close();
         }
     }
 

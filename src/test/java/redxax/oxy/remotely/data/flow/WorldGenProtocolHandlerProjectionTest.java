@@ -1,10 +1,17 @@
 package redxax.oxy.remotely.data.flow;
 
+import org.junit.jupiter.api.extension.ExtendWith;
+import redxax.oxy.remotely.TestScheduler;
 import com.google.gson.Gson;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import redxax.oxy.remotely.RemotelyClient;
+import redxax.oxy.remotely.RemotelyComposition;
+import redxax.oxy.remotely.host.ApplicationHost;
 import redxax.oxy.remotely.worldgen.WorldGenManager;
+import restudio.rescreen.game.MinecraftGameAssets;
+import restudio.rescreen.platform.TaskScheduler;
+import restudio.rescreen.ui.core.Screen;
 import redxax.oxy.remotely.worldgen.data.WorldGenProject;
 import redxax.oxy.remotely.worldgen.data.WorldGenSerializer;
 import restudio.resync.contract.cache.CatalogProjectionVersion;
@@ -22,6 +29,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+@ExtendWith(TestScheduler.class)
 class WorldGenProtocolHandlerProjectionTest {
     @Test
     void projectDataUsesValidatedOuterRevisionAndAuthorityEpoch(@TempDir Path temporaryDirectory) throws Exception {
@@ -117,9 +125,25 @@ class WorldGenProtocolHandlerProjectionTest {
         private final FlowManager manager;
 
         private FixtureProbe() {
-            super(null);
+            super(RemotelyComposition.browser(testHost()).scheduler(TaskScheduler.unavailable()).build());
             manager = new FlowManager(this, null);
             manager.install();
+        }
+
+        private static ApplicationHost testHost() {
+            return new ApplicationHost() {
+                @Override public void setScreen(Screen screen) {}
+                @Override public Screen getCurrentScreen() { return null; }
+                @Override public void ensureTextRenderer() {}
+                @Override public MinecraftGameAssets getGameAssets() { return null; }
+                @Override public Object getFontIdentifier(String namespace, String path) { return null; }
+                @Override public void openParentScreen(Screen current, Object parent) {}
+                @Override public void setClipboard(String text) {}
+                @Override public boolean shouldCloseRootScreen() { return false; }
+                @Override public String getGameVersion() { return ""; }
+                @Override public String getGameUserName() { return ""; }
+                @Override public String getGameUUID() { return ""; }
+            };
         }
 
         @Override

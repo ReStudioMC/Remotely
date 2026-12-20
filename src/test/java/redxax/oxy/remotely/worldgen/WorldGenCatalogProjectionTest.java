@@ -1,5 +1,7 @@
 package redxax.oxy.remotely.worldgen;
 
+import org.junit.jupiter.api.extension.ExtendWith;
+import redxax.oxy.remotely.TestScheduler;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import redxax.oxy.remotely.data.flow.ReSyncFlowClient;
@@ -37,6 +39,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+@ExtendWith(TestScheduler.class)
 class WorldGenCatalogProjectionTest {
     @TempDir
     Path temporaryDirectory;

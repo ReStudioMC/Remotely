@@ -112,12 +112,7 @@ class ReSyncLifecycleEvidenceTest {
             DiagnosticSink.Mode.RECOVERY, 64_000L, step -> {
                 if (!step.equals("normal-poll") || !intercepted.compareAndSet(false, true)) return;
                 polling.countDown();
-                try {
-                    if (!release.await(2L, TimeUnit.SECONDS)) throw new IOException("Timed out");
-                } catch (InterruptedException failure) {
-                    Thread.currentThread().interrupt();
-                    throw new IOException(failure);
-                }
+                awaitRelease(release);
             })) {
             try {
                 assertTrue(polling.await(2L, TimeUnit.SECONDS));
@@ -147,12 +142,7 @@ class ReSyncLifecycleEvidenceTest {
                 directory.resolve(failedStep), DiagnosticSink.Mode.RECOVERY, 64_000L, step -> {
                     if (step.equals("normal-poll") && intercepted.compareAndSet(false, true)) {
                         polling.countDown();
-                        try {
-                            if (!release.await(2L, TimeUnit.SECONDS)) throw new IOException("Timed out");
-                        } catch (InterruptedException failure) {
-                            Thread.currentThread().interrupt();
-                            throw new IOException(failure);
-                        }
+                        awaitRelease(release);
                         armed.set(true);
                     }
                     if (armed.get() && step.equals(failedStep)
@@ -172,6 +162,19 @@ class ReSyncLifecycleEvidenceTest {
                 assertEquals(DiagnosticSink.Flush.FAILED, sink.flush());
                 String expectedRange = failedStep.equals("flush") ? "lost=2-3" : "lost=1-3";
                 assertTrue(sink.status().reason().endsWith(expectedRange), sink.status().reason());
+            }
+        }
+    }
+
+    private static void awaitRelease(CountDownLatch release) throws IOException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2L);
+        while (true) {
+            long remaining = deadline - System.nanoTime();
+            if (remaining <= 0L) throw new IOException("Timed out");
+            try {
+                if (release.await(remaining, TimeUnit.NANOSECONDS)) return;
+                throw new IOException("Timed out");
+            } catch (InterruptedException ignored) {
             }
         }
     }

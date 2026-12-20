@@ -5,6 +5,9 @@ import org.junit.jupiter.api.io.TempDir;
 import redxax.oxy.remotely.flow.data.FlowGraph;
 import redxax.oxy.remotely.flow.ui.studio.StudioDocument;
 import redxax.oxy.remotely.flow.ui.studio.StudioViewportState;
+import redxax.oxy.remotely.util.TaskSchedulers;
+import restudio.rebase.platform.jvm.JvmTaskScheduler;
+import restudio.rescreen.platform.TaskScheduler;
 import restudio.resync.contract.cache.CatalogProjectionVersion;
 import restudio.resync.flow.cache.CatalogAuthoringPublication;
 import restudio.resync.flow.cache.CatalogCacheKey;
@@ -36,7 +39,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
@@ -72,7 +74,9 @@ final class FlowManagerCoreEditorLifecycleTest {
         assertSame(session, invokeNoArgs(retained, "session"));
         assertTrue((Boolean) invokeNoArgs(retained, "stale"));
         assertFalse(session.isDirty());
-        assertTrue(manager.isCoreGraphEditorSessionDirty(RESOURCE.serverId().canonicalText(), ReSyncResourceType.FLOW,
+        assertFalse(manager.isCoreGraphEditorSessionDirty(RESOURCE.serverId().canonicalText(), ReSyncResourceType.FLOW,
+            RESOURCE.id(), session));
+        assertTrue(manager.isCoreGraphEditorSessionStale(RESOURCE.serverId().canonicalText(), ReSyncResourceType.FLOW,
             RESOURCE.id(), session));
     }
 
@@ -129,9 +133,12 @@ final class FlowManagerCoreEditorLifecycleTest {
     void retainedDirtySessionRebasesOntoThePublishedCoreBaseline(@TempDir Path tempDirectory) throws Exception {
         CatalogCachePublication initial = publication(BINDING, 1L);
         CatalogCachePublication replacement = publication(NEXT_BINDING, 2L);
+        TaskScheduler previousScheduler = TaskSchedulers.current();
+        JvmTaskScheduler scheduler = new JvmTaskScheduler();
+        TaskSchedulers.configure(scheduler);
         FlowManager manager = new FlowManager(null, null);
         try (ReSyncFlowClientTestHarness harness = ReSyncFlowClientTestHarness.connect(SERVER, null, manager,
-            new ReSyncCatalogPublicationCache(redxax.oxy.remotely.data.flow.DesktopReSyncStorage.fromKey(tempDirectory.resolve("catalog.json"))), initial)) {
+            new ReSyncCatalogPublicationCache(DesktopReSyncStorage.fromKey(tempDirectory.resolve("catalog.json"))), initial)) {
             ReSyncFlowClient client = harness.client();
             FlowManager.ServerConnectionToken token = manager.captureServerConnectionToken(SERVER.canonicalText(), client);
             GraphDocument original = graph(1L, BINDING, OpaqueData.empty());
@@ -158,6 +165,8 @@ final class FlowManagerCoreEditorLifecycleTest {
             assertTrue(session.isDirty());
         } finally {
             manager.shutdown();
+            TaskSchedulers.configure(previousScheduler);
+            scheduler.close();
         }
     }
 
@@ -288,7 +297,7 @@ final class FlowManagerCoreEditorLifecycleTest {
     private static Map<Object, Object> sessions(FlowManager manager) throws Exception {
         Field field = FlowManager.class.getDeclaredField("coreGraphEditorSessions");
         field.setAccessible(true);
-        return (ConcurrentHashMap<Object, Object>) field.get(manager);
+        return (Map<Object, Object>) field.get(manager);
     }
 
     private static Object sessionKey(String serverId, ReSyncResourceType type, String id) throws Exception {

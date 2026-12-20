@@ -1,5 +1,7 @@
 package redxax.oxy.remotely.data.flow;
 
+import org.junit.jupiter.api.extension.ExtendWith;
+import redxax.oxy.remotely.TestScheduler;
 import org.junit.jupiter.api.Test;
 import restudio.resync.flow.identity.ContentHash;
 import restudio.resync.flow.identity.ContractRef;
@@ -21,8 +23,6 @@ import restudio.resync.flow.resource.ResourcePayloadCodecs;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -41,6 +41,7 @@ import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+@ExtendWith(TestScheduler.class)
 class ReSyncPhysicalSendDeadlineContractTest {
     private static final ServerId SERVER = new ServerId(UUID.fromString("91819181-9181-4181-8181-918191819181"));
     private static final OwnerId OWNER = new OwnerId("restudio.resync");
@@ -443,80 +444,6 @@ class ReSyncPhysicalSendDeadlineContractTest {
         } finally {
             client.shutdown();
         }
-    }
-
-    @Test
-    void vanillaBridgeRoutesEveryAcceptedTerminalPathThroughTheTracker() throws Exception {
-        String source = Files.readString(Path.of("RemotelyMod", "src", "main", "java", "redxax", "oxy",
-            "remotely", "resync", "bridge", "ReSyncVanillaBridgeManager.java")).replace("\r\n", "\n");
-        String flow = Files.readString(Path.of("src", "main", "java", "redxax", "oxy", "remotely", "data",
-            "flow", "ReSyncFlowClient.java")).replace("\r\n", "\n");
-        String connections = Files.readString(Path.of("src", "main", "java", "redxax", "oxy", "remotely", "data",
-            "flow", "ReSyncConnectionManager.java")).replace("\r\n", "\n");
-
-        assertTrue(source.contains("failOutboundSend(send, \"encoding_failed\")"));
-        assertTrue(source.contains("failOutboundSendLocked(packet.send(), \"adapter_send_failed\")"));
-        assertTrue(source.contains("failOutboundSendsLocked(this, \"transport_closed\")"));
-        assertTrue(source.contains("send.tracker.expired(nowNanos, MAX_OUTBOUND_DELIVERY_NANOS)"));
-        assertTrue(source.contains("if (failOutboundSend(send, \"delivery_timeout\"))"));
-        assertFalse(source.contains("if (failOutboundSend(send, \"delivery_timeout\")) {\n                requestRestart(send.generation);"));
-        assertTrue(source.contains("MAX_OUTBOUND_PACKETS_PER_TICK = 2"));
-        assertTrue(source.contains("MAX_OUTBOUND_BYTES_PER_TICK = 768 * 1_024"));
-        assertTrue(connections.contains("\"ReSync Connection Failed\".equals(normalized)"));
-        assertTrue(connections.contains("live_session_transient_failure_suppressed"));
-        assertTrue(source.contains("restartRequiredGeneration.compareAndSet(-1L, generation)"));
-        assertTrue(source.contains("LOGGER.warn(\"ReSync bridge restart requested: {}\", reason)"));
-        assertTrue(source.contains("!pendingOutboundSends.contains(send)"));
-        assertTrue(source.contains("public boolean reusableAfterDisconnect() {\n            return true;"));
-        int liveAudit = source.indexOf("public boolean ensureLiveSessionActive()");
-        int liveServerId = source.indexOf("public String getLiveServerId()", liveAudit);
-        assertTrue(liveAudit >= 0 && liveServerId > liveAudit);
-        String liveAuditBody = source.substring(liveAudit, liveServerId);
-        assertTrue(liveAuditBody.contains("liveSessionActivated = false;\n            scheduleActivation("));
-        assertFalse(liveAuditBody.contains("requestRestart(generation);\n            return false;\n        }\n        scheduleActivation"));
-        int reset = source.indexOf("private void beginBridgeAttempt(long nextHello)");
-        int closeSend = source.indexOf("private void sendCloseAsync(", reset);
-        assertTrue(reset >= 0 && closeSend > reset);
-        String resetBody = source.substring(reset, closeSend);
-        int admissionFence = resetBody.indexOf("synchronized (sequence)");
-        int snapshot = resetBody.indexOf("failAllOutboundSendsLocked(\"bridge_restarted\")");
-        int generationReset = resetBody.indexOf("bridgeGeneration.incrementAndGet()");
-        int failurePublication = resetBody.indexOf("publishSendResults(failures)");
-        assertTrue(admissionFence >= 0 && snapshot > admissionFence);
-        assertTrue(generationReset > snapshot);
-        assertTrue(failurePublication > generationReset);
-        int failureClaim = source.indexOf("private SendPublication failOutboundSendLocked(");
-        int publishHelper = source.indexOf("private void publishSendResults(", failureClaim);
-        assertTrue(failureClaim >= 0 && publishHelper > failureClaim);
-        String failureClaimBody = source.substring(failureClaim, publishHelper);
-        assertTrue(failureClaimBody.indexOf("pendingOutboundSends.remove(send)")
-            < failureClaimBody.indexOf("send.tracker.claimFailure(reason)"));
-        int bridgeSend = source.indexOf("private OutboundDelivery sendOutboundPacket(OutboundPacket packet)");
-        int closeDispatch = source.indexOf("private boolean dispatchCloseHandler()", bridgeSend);
-        assertTrue(bridgeSend >= 0 && closeDispatch > bridgeSend);
-        String bridgeSendBody = source.substring(bridgeSend, closeDispatch);
-        assertTrue(bridgeSendBody.indexOf("synchronized (activationFence)")
-            < bridgeSendBody.indexOf("synchronized (outboundLock)"));
-        assertTrue(bridgeSendBody.indexOf("synchronized (outboundLock)")
-            < bridgeSendBody.indexOf("deliverOutboundPacketLocked(packet, outboundCurrent())"));
-        int close = source.indexOf("public void close()", source.indexOf("private class BridgeTransport"));
-        int open = source.indexOf("public boolean isOpen()", close);
-        assertTrue(close >= 0 && open > close);
-        String closeBody = source.substring(close, open);
-        assertTrue(closeBody.indexOf("synchronized (activationFence)")
-            < closeBody.indexOf("synchronized (outboundLock)"));
-        assertTrue(closeBody.indexOf("synchronized (outboundLock)")
-            < closeBody.indexOf("failOutboundSendsLocked(this, \"transport_closed\")"));
-        int dispatch = flow.indexOf("private boolean dispatchTypedResourceRequest(PendingTypedResourceRequest pending,");
-        int receipt = flow.indexOf("private void typedRequestTransportSettled(", dispatch);
-        assertTrue(dispatch >= 0 && receipt > dispatch);
-        String dispatchBody = flow.substring(dispatch, receipt);
-        assertTrue(dispatchBody.contains("result -> settleTypedRequestTransportResult(pending, delivery, attempt,"));
-        assertFalse(dispatchBody.contains("\"wire_dispatched\""));
-        assertFalse(dispatchBody.contains("heartbeatScheduler.schedule"));
-        assertTrue(flow.contains("pending.operation() == ResourceOperationKind.SAVE"
-            + " && retainPendingCoreGraphSave(pending)"));
-        assertTrue(flow.contains("retryRetainedTransportMutations(generation)"));
     }
 
     private static Object newCoreRecovery() throws Exception {

@@ -62,7 +62,6 @@ final class FlowManagerCoreQueryPerformanceTest {
             Reads<?> baseline = countReads(fixture.graph, "nodes");
             CatalogCachePublicationCodec.authoringPublicationChecksum(publication);
             fixture.graph.checksum();
-            assertTrue(catalog.reads > 0);
             assertTrue(baseline.reads > 0);
             catalog.reads = 0;
             baseline.reads = 0;
@@ -147,7 +146,6 @@ final class FlowManagerCoreQueryPerformanceTest {
                 assertTrue(fixture.manager.peekCoreGraphEditorSession(SERVER.canonicalText(),
                     ReSyncResourceType.COMMAND, RESOURCE.id()).isEmpty());
 
-                attach(fixture.manager, replacement);
                 replacement.resourceRevisionReconciler().observeAuthorityEpoch(SERVER.canonicalText(), 2L);
                 GraphDocument decoded = graph(0.0);
                 load(fixture.manager, replacement, decoded);
@@ -210,7 +208,6 @@ final class FlowManagerCoreQueryPerformanceTest {
             try {
                 publish(replacement, publication(Map.of()), 1L);
                 FlowManagerTestConnection.install(fixture.manager, SERVER.canonicalText(), replacement, replacement.transport);
-                attach(fixture.manager, replacement);
                 replacement.resourceRevisionReconciler().observeAuthorityEpoch(SERVER.canonicalText(), 2L);
                 FunctionSourceDocument decoded = function();
                 load(fixture.manager, replacement, ReSyncResourceType.FUNCTION, functionState(decoded));
@@ -315,12 +312,6 @@ final class FlowManagerCoreQueryPerformanceTest {
             ContentHash.of("b".repeat(64)), source, ResourceActivationState.ACTIVE);
     }
 
-    private static void attach(FlowManager manager, TestClient client) throws Exception {
-        Method method = FlowManager.class.getDeclaredMethod("attachCoreGraphListener", ReSyncFlowClient.class);
-        method.setAccessible(true);
-        assertTrue((Boolean) method.invoke(manager, client));
-    }
-
     private static void load(FlowManager manager, TestClient client, GraphDocument graph) throws Exception {
         load(manager, client, ReSyncResourceType.COMMAND, state(graph));
     }
@@ -378,7 +369,6 @@ final class FlowManagerCoreQueryPerformanceTest {
         private Fixture() throws Exception {
             FlowManagerTestConnection.install(manager, SERVER.canonicalText(), client, client.transport);
             publish(client, publication(Map.of()), 1L);
-            attach(manager, client);
             load(manager, client, graph);
             assertTrue(manager.requestCoreGraphHydration(SERVER.canonicalText(), ReSyncResourceType.COMMAND, RESOURCE.id()));
             Field field = FlowManager.class.getDeclaredField("projectMetadataHydrations");

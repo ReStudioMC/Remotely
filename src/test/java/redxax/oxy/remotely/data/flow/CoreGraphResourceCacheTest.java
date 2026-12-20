@@ -6,9 +6,7 @@ import restudio.resync.flow.cache.GraphDraft;
 import restudio.resync.flow.cache.GraphResourceCache;
 import restudio.resync.flow.cache.GraphResourceState;
 import restudio.resync.flow.catalog.CatalogVersion;
-import restudio.resync.flow.canonical.CanonicalJson;
 import restudio.resync.flow.graph.GraphDocument;
-import restudio.resync.flow.graph.GraphDocumentCodec;
 import restudio.resync.flow.graph.OpaqueData;
 import restudio.resync.flow.identity.CatalogBinding;
 import restudio.resync.flow.identity.CapabilityId;
@@ -26,6 +24,7 @@ import restudio.resync.flow.protocol.ResourceDocument;
 import restudio.resync.flow.protocol.ResourceOperationKind;
 import restudio.resync.flow.protocol.ResourcePage;
 import restudio.resync.flow.resource.ResourcePayloadCodecs;
+import restudio.resync.flow.storage.CoreGraphAssetCodec;
 
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -52,6 +51,7 @@ class CoreGraphResourceCacheTest {
     private static final UUID TRACE = UUID.fromString("55555555-5555-4555-8555-555555555555");
     private static final UUID FIRST_MUTATION = UUID.fromString("66666666-6666-4666-8666-666666666666");
     private static final UUID SECOND_MUTATION = UUID.fromString("77777777-7777-4777-8777-777777777777");
+    private static final CoreGraphAssetCodec ASSET_CODEC = new CoreGraphAssetCodec();
 
     @Test
     void adaptsCompleteProjectionWithoutLosingCoreStateOrUnknownData() {
@@ -230,33 +230,15 @@ class CoreGraphResourceCacheTest {
                                                                     Map<String, Object> unknownEnvelope,
                                                                     Map<String, Object> unknownBody,
                                                                     Set<String> supportedCapabilities) {
-        Map<String, Object> payload = assetPayload(GraphDocumentCodec.INSTANCE.encode(graph),
-            graph.resource().resourceType().value(), activationState, revision, mutation);
+        JsonValue.JsonObject encoded = ASSET_CODEC.encodeValue(graph,
+            new CoreGraphAssetCodec.Metadata(graph.resource().resourceType().value(), revision,
+                mutation.toString(), activationState));
+        @SuppressWarnings("unchecked")
+        Map<String, Object> payload = new LinkedHashMap<>((Map<String, Object>) encoded.toJava());
         ResourceDocument<Map<String, Object>> document = ResourceDocument.live(graph.resource(), revision, mutation,
             ResourcePayloadCodecs.json().canonicalize(payload), activationState, "server");
         return CoreGraphResourceProjection.project(envelope(graph.resource(), document, ResourceOperationKind.LOAD,
             unknownEnvelope, unknownBody), supportedCapabilities);
-    }
-
-    private static Map<String, Object> assetPayload(JsonValue.JsonObject core, String resourceType,
-                                                    ResourceActivationState activationState, long revision,
-                                                    UUID mutation) {
-        LinkedHashMap<String, Object> fields = new LinkedHashMap<>();
-        fields.put(CoreGraphResourceProjection.RESOURCE_TYPE, resourceType);
-        fields.put(CoreGraphResourceProjection.ASSET_FORMAT_VERSION, CoreGraphResourceProjection.CURRENT_ASSET_FORMAT_VERSION);
-        fields.put(CoreGraphResourceProjection.ASSET_REVISION, revision);
-        fields.put(CoreGraphResourceProjection.ASSET_MUTATION_ID, mutation.toString());
-        fields.put(CoreGraphResourceProjection.ASSET_ACTIVATION_STATE, activationState.wireName());
-        fields.put(CoreGraphResourceProjection.CORE_PAYLOAD_KIND, CoreGraphResourceProjection.GRAPH_DOCUMENT_KIND);
-        fields.put(CoreGraphResourceProjection.CORE_PAYLOAD_VERSION, CoreGraphResourceProjection.CURRENT_CORE_PAYLOAD_VERSION);
-        @SuppressWarnings("unchecked")
-        Map<String, Object> coreFields = (Map<String, Object>) core.toJava();
-        fields.putAll(coreFields);
-        ContentHash hash = new ContentHash(CanonicalJson.sha256(CoreGraphResourceProjection.ASSET_HASH_DOMAIN, fields));
-        fields.put(CoreGraphResourceProjection.ASSET_HASH, hash.canonicalText());
-        @SuppressWarnings("unchecked")
-        Map<String, Object> result = (Map<String, Object>) JsonValue.fromJava(fields).toJava();
-        return new LinkedHashMap<>(result);
     }
 
     private static ProtocolEnvelope<Map<String, Object>> envelope(ServerResourceLocator resource,

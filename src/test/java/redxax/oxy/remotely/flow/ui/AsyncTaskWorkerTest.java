@@ -7,7 +7,6 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
 import java.util.List;
-import java.util.concurrent.RejectedExecutionException;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -29,7 +28,7 @@ class AsyncTaskWorkerTest {
             worker.execute(() -> completed.add(3));
 
             assertEquals(1, scheduled.size());
-            assertThrows(RejectedExecutionException.class, () -> worker.execute(() -> completed.add(4)));
+            assertThrows(IllegalStateException.class, () -> worker.execute(() -> completed.add(4)));
             while (!scheduled.isEmpty()) scheduled.removeFirst().run();
             assertEquals(List.of(1, 2, 3), completed);
         } finally {
@@ -54,7 +53,7 @@ class AsyncTaskWorkerTest {
 
             assertTrue(worker.isClosed());
             assertTrue(completed.isEmpty());
-            assertThrows(RejectedExecutionException.class, () -> worker.execute(() -> completed.add(3)));
+            assertThrows(IllegalStateException.class, () -> worker.execute(() -> completed.add(3)));
         } finally {
             Async.restore(platform);
         }

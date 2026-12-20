@@ -29,8 +29,6 @@ import java.util.Map;
 import java.util.ArrayList;
 import java.util.Optional;
 import java.util.Set;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -51,7 +49,7 @@ final class StudioCoreCloseTest {
     }
 
     @Test
-    void staleCoreDocumentCannotBeDiscardedForClose() throws Exception {
+    void closingCleanStaleDocumentKeepsTheRecoverySession() throws Exception {
         FlowManager manager = new FlowManager(null, null);
         manager.install();
         CoreGraphEditorSession session = new CoreGraphEditorSession(graph());
@@ -67,7 +65,7 @@ final class StudioCoreCloseTest {
         TabsManager.Tab tab = new TabsManager.Tab("Close", new Container("close", 0, 0, 1, 1));
         tab.setData(document.key());
 
-        assertFalse(screen.requestClose(tab));
+        assertTrue(screen.requestClose(tab));
         assertSame(session, invokeNoArgs(sessions(manager).get(key), "session"));
     }
 
@@ -189,7 +187,7 @@ final class StudioCoreCloseTest {
     private static Map<Object, Object> sessions(FlowManager manager) throws Exception {
         Field field = FlowManager.class.getDeclaredField("coreGraphEditorSessions");
         field.setAccessible(true);
-        return (ConcurrentHashMap<Object, Object>) field.get(manager);
+        return (Map<Object, Object>) field.get(manager);
     }
 
     private static Object sessionKey(String serverId, ReSyncResourceType type, String id) throws Exception {

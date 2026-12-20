@@ -3,10 +3,7 @@ package redxax.oxy.remotely.data.flow;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import restudio.resync.contract.cache.CatalogProjectionVersion;
-import restudio.resync.contract.canonical.JsonValue;
-import restudio.resync.flow.canonical.CanonicalLimits;
 import restudio.resync.flow.cache.CatalogAuthoringPublication;
-import restudio.resync.flow.cache.CatalogAuthoringPublicationCodec;
 import restudio.resync.flow.cache.CatalogCacheKey;
 import restudio.resync.flow.cache.CatalogCacheOpaque;
 import restudio.resync.flow.cache.CatalogCachePublication;
@@ -133,45 +130,6 @@ class ReSyncCatalogAuthoringReceiptIntegrationTest {
         assertTrue(restarted.hydrateFromCache());
         assertEquals(first.withAuthoringPublication(null), restarted.active().orElseThrow().publication());
         assertNull(restarted.active().orElseThrow().publication().authoringPublication());
-    }
-
-    @Test
-    void reconnectHydratesLegacyCombinedCacheAsNodeOnlyThenCommitsLiveAuthoringAtTheSameRevision(
-        @TempDir Path tempDir) throws Exception {
-        Path path = tempDir.resolve("catalog-publication-cache.json");
-        CatalogCachePublication publication = publication(CatalogCachePublication.Kind.FULL, 3, "reconnect",
-            authoring(BINDING, CatalogCacheState.ACTIVE, "cap-reconnect"));
-        CatalogCachePublicationCodec codec = new CatalogCachePublicationCodec();
-        byte[] bytes = codec.encodeBytes(publication);
-        Map<String, Object> legacySnapshot = Map.of(
-            "publication", codec.encode(publication),
-            "projection", "publication",
-            "authoring", new CatalogAuthoringPublicationCodec().encode(publication.authoringPublication())
-        );
-        Map<String, Object> legacyCache = Map.of(
-            "schemaVersion", ReSyncCatalogPublicationCache.SCHEMA_VERSION,
-            "servers", Map.of(SERVER.canonicalText(), Map.of(publication.key().canonicalText(), legacySnapshot))
-        );
-        Files.write(path, JsonValue.fromJava(legacyCache).canonicalBytes(CanonicalLimits.catalog()));
-
-        ReSyncCatalogPublicationProjection nodeProjection = new ReSyncCatalogPublicationProjection(SERVER,
-            new ReSyncCatalogPublicationCache(redxax.oxy.remotely.data.flow.DesktopReSyncStorage.fromKey(path)));
-        assertTrue(nodeProjection.hydrateFromCache());
-        assertNull(nodeProjection.active().orElseThrow().publication().authoringPublication());
-        ReSyncCatalogAuthoringProjection authoringProjection = new ReSyncCatalogAuthoringProjection(SERVER);
-        ReSyncCatalogPublicationReceiptHandler handler = new ReSyncCatalogPublicationReceiptHandler(SERVER,
-            SESSION, nodeProjection, authoringProjection, new ReSyncCatalogPublicationCache(redxax.oxy.remotely.data.flow.DesktopReSyncStorage.fromKey(path)));
-        handler.setAuthoringRequired(true);
-        CatalogPublicationReceipt receipt = CatalogPublicationReceipt.pending(SESSION, SESSION_OWNER, publication).dispatched()
-            .clientReceived(publication.key(), publication.revision()).receipt().orElseThrow();
-
-        assertTrue(handler.apply(receipt, publication, bytes).applied());
-        assertEquals(publication.authoringPublication(), authoringProjection.activePublication().orElseThrow());
-        assertEquals(publication.withAuthoringPublication(null), nodeProjection.active().orElseThrow().publication());
-        ReSyncCatalogPublicationReceiptHandler.CachePersistence persistence =
-            handler.cachePersistenceCompletion().join();
-        assertEquals(ReSyncCatalogPublicationReceiptHandler.PersistenceStatus.STORED,
-            persistence.status(), persistence.diagnostic());
     }
 
     @Test

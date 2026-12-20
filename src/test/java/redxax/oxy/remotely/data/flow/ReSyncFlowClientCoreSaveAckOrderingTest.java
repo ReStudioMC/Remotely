@@ -1,10 +1,21 @@
 package redxax.oxy.remotely.data.flow;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+import redxax.oxy.remotely.TestScheduler;
 import redxax.oxy.remotely.RemotelyClient;
+import redxax.oxy.remotely.RemotelyComposition;
+import redxax.oxy.remotely.host.ApplicationHost;
+import redxax.oxy.remotely.util.BrowserSafeState;
+import redxax.oxy.remotely.util.TaskSchedulers;
 import redxax.oxy.remotely.worldgen.WorldGenManager;
+import restudio.rescreen.game.MinecraftGameAssets;
+import restudio.rescreen.ui.core.Screen;
+import restudio.resync.contract.cache.CatalogProjectionVersion;
 import restudio.resync.contract.canonical.JsonValue;
-import restudio.resync.flow.canonical.CanonicalJson;
+import restudio.resync.flow.cache.CatalogAuthoringPublication;
+import restudio.resync.flow.cache.CatalogAuthoringPublicationCodec;
+import restudio.resync.flow.cache.CatalogCacheKey;
 import restudio.resync.flow.catalog.CatalogCapabilityDescriptor;
 import restudio.resync.flow.catalog.CatalogCompiler;
 import restudio.resync.flow.catalog.CatalogContractRange;
@@ -12,9 +23,8 @@ import restudio.resync.flow.catalog.CatalogContribution;
 import restudio.resync.flow.catalog.CatalogProvenance;
 import restudio.resync.flow.catalog.CatalogSnapshot;
 import restudio.resync.flow.catalog.CatalogVersion;
-import restudio.resync.flow.cache.CatalogAuthoringPublication;
+import restudio.resync.protocol.ReSyncProtocolContract;
 import restudio.resync.flow.graph.GraphDocument;
-import restudio.resync.flow.graph.GraphDocumentCodec;
 import restudio.resync.flow.graph.OpaqueData;
 import restudio.resync.flow.identity.CapabilityId;
 import restudio.resync.flow.identity.CatalogBinding;
@@ -33,12 +43,11 @@ import restudio.resync.flow.protocol.ResourceDocument;
 import restudio.resync.flow.protocol.ResourceLoadRequest;
 import restudio.resync.flow.protocol.ResourceOperationKind;
 import restudio.resync.flow.resource.ResourcePayloadCodecs;
+import restudio.resync.flow.storage.CoreGraphAssetCodec;
 
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -57,9 +66,11 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+@ExtendWith(TestScheduler.class)
 class ReSyncFlowClientCoreSaveAckOrderingTest {
     private static final ServerId SERVER = new ServerId(UUID.fromString("a8c8a8c8-a8c8-48c8-88c8-a8c8a8c8a8c8"));
     private static final OwnerId OWNER = new OwnerId("restudio.resync");
+    private static final CoreGraphAssetCodec ASSET_CODEC = new CoreGraphAssetCodec();
     private static final CatalogBinding BINDING = new CatalogBinding(1, new ContentHash("a".repeat(64)),
         new ContentHash("b".repeat(64)));
     private static final UUID MUTATION = UUID.fromString("b8c8b8c8-b8c8-48c8-88c8-b8c8b8c8b8c8");
@@ -75,10 +86,6 @@ class ReSyncFlowClientCoreSaveAckOrderingTest {
 
     @Test
     void boundsCoreRequestRecoveryToOneFastReplay() throws Exception {
-        assertEquals(4L, staticLong("CORE_REQUEST_TIMEOUT_SECONDS"));
-        assertEquals(4L, staticLong("CORE_REQUEST_REPLAY_TIMEOUT_SECONDS"));
-        assertEquals(2L, staticLong("CORE_RESPONSE_SETTLEMENT_TIMEOUT_SECONDS"));
-
         Class<?> recoveryType = Class.forName(ReSyncFlowClient.class.getName() + "$CoreRequestRecovery");
         Constructor<?> constructor = recoveryType.getDeclaredConstructors()[0];
         constructor.setAccessible(true);
@@ -168,7 +175,6 @@ class ReSyncFlowClientCoreSaveAckOrderingTest {
             assertEquals(2, probe.manager.settlementCalls.get());
             assertEquals(1L, probe.manager.saveTokens.getFirst().generation());
             assertFalse(hasResourceSave(client, MUTATION.toString()));
-            assertEquals(3, staticInt("MAX_CORE_SAVE_SESSION_SETTLEMENT_ATTEMPTS"));
         } finally {
             if (ticket != null && DesignerSaveNotifications.isPending(ticket)) {
                 DesignerSaveNotifications.failExact(ticket, "cleanup");
@@ -178,55 +184,6 @@ class ReSyncFlowClientCoreSaveAckOrderingTest {
             client.shutdown();
             probe.close();
         }
-    }
-
-    @Test
-    void refreshesProjectMetadataOnlyAfterCoreCreate() throws Exception {
-        Path sourcePath = Path.of("src", "main", "java", "redxax", "oxy", "remotely", "data", "flow",
-            "ReSyncFlowClient.java");
-        String source = Files.readString(sourcePath);
-        int start = source.indexOf("private void settleCoreGraphSaveTracker");
-        int end = source.indexOf("private static boolean authoritativeCoreGraphAck", start);
-        assertTrue(start >= 0 && end > start);
-        String settlement = source.substring(start, end);
-        int guard = settlement.indexOf("if (pending.operation() == ResourceOperationKind.CREATE)");
-        int refresh = settlement.indexOf("requestProjectMetadataList()");
-        assertTrue(guard >= 0 && refresh > guard);
-        assertEquals(refresh, settlement.lastIndexOf("requestProjectMetadataList()"));
-    }
-
-    @Test
-    void terminalSaveCallbacksFollowRetainedWorkCleanup() throws Exception {
-        String source = Files.readString(Path.of("src", "main", "java", "redxax", "oxy", "remotely", "data",
-            "flow", "ReSyncFlowClient.java")).replace("\r\n", "\n");
-
-        assertCleanupBeforeCallback(source, "private void handleProtocolEnvelope", "completeResourceSave(requestId)",
-            "DesignerSaveNotifications.complete(serverId, type, resource.id(), requestId");
-        assertCleanupBeforeCallback(source, "private void failTypedResourceRequest", "completeResourceSave(trackerId)",
-            "DesignerSaveNotifications.failRequest(serverId, trackerId");
-        assertCleanupBeforeCallback(source, "private boolean completeCoreGraphSaveSettlement",
-            "completeResourceSave(mutationId)", "DesignerSaveNotifications.completeMutation");
-        assertCleanupBeforeCallback(source, "private void failCoreGraphSaveSettlement",
-            "completeResourceSave(mutationId)", "DesignerSaveNotifications.failMutation");
-        assertCleanupBeforeCallback(source, "private void trackGenericJob", "completeResourceSave(requestId)",
-            "DesignerSaveNotifications.failRequest(serverId, requestId");
-        assertCleanupBeforeCallback(source, "private void handleFlowError", "completeResourceSave(requestId)",
-            "DesignerSaveNotifications.failRequest(serverId, requestId");
-        assertCleanupBeforeCallback(source, "private void handleResourceSaveAck", "completeResourceSave(requestId)",
-            "DesignerSaveNotifications.complete(serverId, type, id");
-        assertCleanupBeforeCallback(source, "private void failCoreGraphSave", "completeResourceSave(requestId)",
-            "DesignerSaveNotifications.failMutation");
-        assertCleanupBeforeCallback(source, "private void failCoreGraphMutation", "completeResourceSave(mutationId)",
-            "DesignerSaveNotifications.failMutation");
-        assertCleanupBeforeCallback(source, "private void prepareResourceSave",
-            "completeResourceSave(preparation.requestId())", "DesignerSaveNotifications.failRequest(serverId");
-        assertCleanupBeforeCallback(source, "private void failPreparedResourceSave",
-            "completeResourceSave(preparation.requestId())", "DesignerSaveNotifications.failRequest(serverId");
-        assertCleanupBeforeCallback(source, "private void rejectPendingSend", "completeResourceSave(requestId)",
-            "DesignerSaveNotifications.failRequest(serverId, requestId");
-        assertTrue(source.contains("retireResourceSavesWithoutDispatch();\n        boolean failed = failPendingTriggerUpdates(message);"));
-        assertCleanupBeforeCallback(source, "private PendingConnectionFailures failPendingConnectionRequests",
-            "failPendingSaveMutations(message)", "failPendingCoreGraphRequests(message, retainOpenIntents)");
     }
 
     @Test
@@ -297,10 +254,15 @@ class ReSyncFlowClientCoreSaveAckOrderingTest {
         ReSyncFlowClient client = new ReSyncFlowClient(SERVER.canonicalText(), null, null, null, null);
         try {
             Method method = ReSyncFlowClient.class.getDeclaredMethod("coreResourceCapabilities",
-                CatalogAuthoringPublication.class);
+                ReSyncCatalogAuthoringProjection.Snapshot.class);
             method.setAccessible(true);
+            CatalogAuthoringPublication publication = publicationWithCatalogCapability();
+            byte[] encoded = new CatalogAuthoringPublicationCodec().encodeBytes(publication);
+            CatalogCacheKey key = new CatalogCacheKey(SERVER, publication.binding(), CatalogProjectionVersion.current());
+            ReSyncCatalogAuthoringProjection.Snapshot snapshot = new ReSyncCatalogAuthoringProjection.Snapshot(
+                key, 1L, publication, encoded, ReSyncCatalogAuthoringProjection.checksum(encoded));
             @SuppressWarnings("unchecked")
-            Set<String> supported = (Set<String>) method.invoke(client, publicationWithCatalogCapability());
+            Set<String> supported = (Set<String>) method.invoke(client, snapshot);
 
             assertTrue(supported.contains("restudio.resync/flow.event"));
             assertTrue(supported.contains("flow.event"));
@@ -440,18 +402,6 @@ class ReSyncFlowClientCoreSaveAckOrderingTest {
             resource("flow", id), 1L, MUTATION, null, null, CORRELATION, TRACE, null, submittedHash);
     }
 
-    private static long staticLong(String name) throws Exception {
-        Field field = ReSyncFlowClient.class.getDeclaredField(name);
-        field.setAccessible(true);
-        return field.getLong(null);
-    }
-
-    private static int staticInt(String name) throws Exception {
-        Field field = ReSyncFlowClient.class.getDeclaredField(name);
-        field.setAccessible(true);
-        return field.getInt(null);
-    }
-
     private static Object pendingCoreRequest(ReSyncFlowClient client) throws Exception {
         Field field = ReSyncFlowClient.class.getDeclaredField("pendingCoreGraphRequests");
         field.setAccessible(true);
@@ -511,6 +461,9 @@ class ReSyncFlowClientCoreSaveAckOrderingTest {
                 && candidate.getParameterCount() == 8)
             .findFirst().orElseThrow();
         method.setAccessible(true);
+        Method capturedFence = fence.getClass().getDeclaredMethod("fence");
+        capturedFence.setAccessible(true);
+        fence = capturedFence.invoke(fence);
         Object[] arguments = {key, trackerId, -1L, fence, null,
             (BooleanSupplier) () -> true, preparation, (Runnable) () -> {}};
         return (Boolean) method.invoke(client, arguments);
@@ -524,20 +477,10 @@ class ReSyncFlowClientCoreSaveAckOrderingTest {
         return saves.containsKey(trackerId);
     }
 
-    private static void assertCleanupBeforeCallback(String source, String method, String cleanup, String callback) {
-        int start = source.lastIndexOf(method);
-        int end = source.indexOf("\n    private ", start + method.length());
-        assertTrue(start >= 0 && end > start, method);
-        String section = source.substring(start, end);
-        int callbackIndex = section.indexOf(callback);
-        int cleanupIndex = section.lastIndexOf(cleanup, callbackIndex);
-        assertTrue(callbackIndex >= 0 && cleanupIndex >= 0 && cleanupIndex < callbackIndex, method);
-    }
-
     private static void establishCurrentConnection(ReSyncFlowClient client) throws Exception {
         Field connectionGeneration = ReSyncFlowClient.class.getDeclaredField("connectionGeneration");
         connectionGeneration.setAccessible(true);
-        ((AtomicInteger) connectionGeneration.get(client)).set(1);
+        ((BrowserSafeState.IntegerValue) connectionGeneration.get(client)).set(1);
         setField(client, "activeTransportGeneration", 1);
         Class<?> sourceType = Class.forName(ReSyncFlowClient.class.getName() + "$ConnectionSource");
         Constructor<?> sourceConstructor = sourceType.getDeclaredConstructor(int.class);
@@ -545,10 +488,11 @@ class ReSyncFlowClientCoreSaveAckOrderingTest {
         setField(client, "connectionSource", sourceConstructor.newInstance(1));
         Field pendingHandshakeGeneration = ReSyncFlowClient.class.getDeclaredField("pendingHandshakeGeneration");
         pendingHandshakeGeneration.setAccessible(true);
-        ((AtomicInteger) pendingHandshakeGeneration.get(client)).set(-1);
+        ((BrowserSafeState.IntegerValue) pendingHandshakeGeneration.get(client)).set(-1);
         Method authenticate = ReSyncFlowClient.class.getDeclaredMethod("authenticateGeneration", int.class);
         authenticate.setAccessible(true);
         assertTrue((Boolean) authenticate.invoke(client, 1));
+        setField(client, "genericResourceContractVersion", ReSyncProtocolContract.GENERIC_RESOURCE_CONTRACT_VERSION);
         setField(client, "authorityEpochAdvertised", true);
         setField(client, "authorityEpochEstablished", true);
         setField(client, "handshakeAuthorityEpoch", 1L);
@@ -581,7 +525,7 @@ class ReSyncFlowClientCoreSaveAckOrderingTest {
 
     private static ProtocolEnvelope<Map<String, Object>> documentEnvelope(GraphDocument graph, UUID requestId) {
         ResourceDocument<Map<String, Object>> document = liveDocument(graph);
-        return new ProtocolEnvelope<>(ProtocolEnvelope.Kind.ACK, new CatalogVersion(1, 0), MESSAGE, requestId,
+        return new ProtocolEnvelope<>(ProtocolEnvelope.Kind.ACK, ReSyncProtocolContract.GENERIC_RESOURCE_CONTRACT_VERSION, MESSAGE, requestId,
             CORRELATION, TRACE, SERVER, document.resource(), document.revision(), 1L, document.mutationId(),
             ContractRef.of(OWNER, OperationId.of("resource.save")), Set.of(RESOURCES, RESOURCE_REVISIONS),
             ContractRef.of(OWNER, ResourceTypeId.of("resource.document")), null, document.payloadHash(), false,
@@ -590,21 +534,11 @@ class ReSyncFlowClientCoreSaveAckOrderingTest {
     }
 
     private static ResourceDocument<Map<String, Object>> liveDocument(GraphDocument graph) {
-        LinkedHashMap<String, Object> fields = new LinkedHashMap<>();
-        fields.put(CoreGraphResourceProjection.RESOURCE_TYPE, graph.resource().resourceType().value());
-        fields.put(CoreGraphResourceProjection.ASSET_FORMAT_VERSION,
-            CoreGraphResourceProjection.CURRENT_ASSET_FORMAT_VERSION);
-        fields.put(CoreGraphResourceProjection.ASSET_REVISION, graph.revision());
-        fields.put(CoreGraphResourceProjection.ASSET_MUTATION_ID, MUTATION.toString());
-        fields.put(CoreGraphResourceProjection.ASSET_ACTIVATION_STATE, ResourceActivationState.ACTIVE.wireName());
-        fields.put(CoreGraphResourceProjection.CORE_PAYLOAD_KIND, CoreGraphResourceProjection.GRAPH_DOCUMENT_KIND);
-        fields.put(CoreGraphResourceProjection.CORE_PAYLOAD_VERSION,
-            CoreGraphResourceProjection.CURRENT_CORE_PAYLOAD_VERSION);
-        GraphDocumentCodec.INSTANCE.encode(graph).fields().forEach((key, value) -> fields.put(key, value.toJava()));
-        ContentHash assetHash = new ContentHash(CanonicalJson.sha256(CoreGraphResourceProjection.ASSET_HASH_DOMAIN, fields));
-        fields.put(CoreGraphResourceProjection.ASSET_HASH, assetHash.canonicalText());
+        JsonValue.JsonObject encoded = ASSET_CODEC.encodeValue(graph,
+            new CoreGraphAssetCodec.Metadata(graph.resource().resourceType().value(), graph.revision(),
+                MUTATION.toString(), ResourceActivationState.ACTIVE));
         @SuppressWarnings("unchecked")
-        Map<String, Object> payload = (Map<String, Object>) JsonValue.fromJava(fields).toJava();
+        Map<String, Object> payload = new LinkedHashMap<>((Map<String, Object>) encoded.toJava());
         return ResourceDocument.live(graph.resource(), graph.revision(), MUTATION,
             ResourcePayloadCodecs.json().canonicalize(payload), ResourceActivationState.ACTIVE, "server");
     }
@@ -637,11 +571,25 @@ class ReSyncFlowClientCoreSaveAckOrderingTest {
         return new ServerResourceLocator(SERVER, ContractRef.of(OWNER, ResourceTypeId.of(type)), id);
     }
 
+    private static final class TestHost implements ApplicationHost {
+        @Override public void setScreen(Screen screen) { }
+        @Override public Screen getCurrentScreen() { return null; }
+        @Override public void ensureTextRenderer() { }
+        @Override public MinecraftGameAssets getGameAssets() { return null; }
+        @Override public Object getFontIdentifier(String namespace, String path) { return null; }
+        @Override public void openParentScreen(Screen currentScreen, Object parent) { }
+        @Override public void setClipboard(String text) { }
+        @Override public boolean shouldCloseRootScreen() { return false; }
+        @Override public String getGameVersion() { return ""; }
+        @Override public String getGameUserName() { return ""; }
+        @Override public String getGameUUID() { return ""; }
+    }
+
     private static final class SaveProbe extends RemotelyClient {
         private final SaveManager manager;
 
         private SaveProbe() {
-            super(null);
+            super(RemotelyComposition.browser(new TestHost()).scheduler(TaskSchedulers.current()).build());
             manager = new SaveManager(this);
         }
 

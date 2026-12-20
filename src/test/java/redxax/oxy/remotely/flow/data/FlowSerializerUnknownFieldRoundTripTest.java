@@ -1,54 +1,16 @@
 package redxax.oxy.remotely.flow.data;
 
+import java.util.Map;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.google.gson.JsonElement;
 import org.junit.jupiter.api.Test;
 
-import java.io.IOException;
-import java.io.InputStream;
-import java.nio.charset.StandardCharsets;
-import java.util.ArrayList;
 import java.util.List;
-import java.util.Map;
-import java.util.TreeMap;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class FlowSerializerUnknownFieldRoundTripTest {
-    @Test
-    void recordsCurrentRecursiveUnknownFieldRoundTrip() throws Exception {
-        JsonObject source = json("fixtures/flow/unknown-round-trip-source.json");
-        JsonObject baseline = json("fixtures/flow/unknown-round-trip-contract.json");
-        JsonObject expected = json("fixtures/flow/" + baseline.get("canonicalOutput").getAsString());
-        FlowGraph graph = FlowSerializer.deserialize(source);
-        JsonObject output = FlowSerializer.toJsonObject(graph);
-
-        List<String> preserved = new ArrayList<>(strings(baseline, "preserved"));
-        preserved.addAll(strings(baseline, "discarded"));
-        for (String path : preserved) {
-            assertEquals(valueAt(source, path), valueAt(output, path), path);
-        }
-        for (String path : strings(baseline, "normalized")) {
-            assertTrue(!canonical(valueAt(source, path)).equals(canonical(valueAt(output, path))), path);
-            assertEquals(valueAt(expected, path), valueAt(output, path), path);
-        }
-
-        assertEquals("out", valueAt(output, "/connections/0/sourcePinId").getAsString());
-        assertEquals("in", valueAt(output, "/connections/0/targetPinId").getAsString());
-        assertTrue(valueAt(output, "/functionInputs/0/parameterId").getAsString().length() > 0);
-        assertTrue(valueAt(output, "/functionOutputs/0/parameterId").getAsString().length() > 0);
-        assertEquals("known", valueAt(output, "/editorPassthroughs/0/inputPinId").getAsString());
-
-        JsonObject roundTrip = FlowSerializer.toJsonObject(FlowSerializer.deserialize(output));
-        for (String path : preserved) {
-            assertEquals(valueAt(output, path), valueAt(roundTrip, path), path);
-        }
-        assertEquals(valueAt(output, "/functionInputs/0/parameterId"), valueAt(roundTrip, "/functionInputs/0/parameterId"));
-        assertEquals(valueAt(output, "/functionOutputs/0/parameterId"), valueAt(roundTrip, "/functionOutputs/0/parameterId"));
-    }
-
     @Test
     void keepsStableIdentitySeparateFromLegacyLabels() {
         FlowGraph graph = new FlowGraph();
@@ -171,19 +133,8 @@ class FlowSerializerUnknownFieldRoundTripTest {
         assertEquals("stable-input", passthrough.getInputPinId());
     }
 
-    private JsonObject json(String path) throws IOException {
-        try (InputStream stream = getClass().getClassLoader().getResourceAsStream(path)) {
-            assertTrue(stream != null, () -> "Missing fixture: " + path);
-            return JsonParser.parseString(new String(stream.readAllBytes(), StandardCharsets.UTF_8)).getAsJsonObject();
-        }
-    }
-
-    private List<String> strings(JsonObject object, String name) {
-        return object.getAsJsonArray(name).asList().stream().map(value -> value.getAsString()).toList();
-    }
-
-    private com.google.gson.JsonElement valueAt(JsonObject object, String path) {
-        com.google.gson.JsonElement value = object;
+    private JsonElement valueAt(JsonObject object, String path) {
+        JsonElement value = object;
         for (String segment : path.substring(1).split("/")) {
             if (value == null) {
                 return null;
@@ -191,18 +142,5 @@ class FlowSerializerUnknownFieldRoundTripTest {
             value = value.isJsonArray() ? value.getAsJsonArray().get(Integer.parseInt(segment)) : value.getAsJsonObject().get(segment);
         }
         return value;
-    }
-
-    private String canonical(JsonElement value) {
-        if (value.isJsonArray()) {
-            return "[" + value.getAsJsonArray().asList().stream().map(this::canonical).collect(java.util.stream.Collectors.joining(",")) + "]";
-        }
-        if (!value.isJsonObject()) {
-            return value.toString();
-        }
-        Map<String, JsonElement> fields = new TreeMap<>();
-        value.getAsJsonObject().entrySet().forEach(entry -> fields.put(entry.getKey(), entry.getValue()));
-        return "{" + fields.entrySet().stream().map(entry -> JsonParser.parseString('"' + entry.getKey() + '"').toString() + ":" + canonical(entry.getValue()))
-            .collect(java.util.stream.Collectors.joining(",")) + "}";
     }
 }

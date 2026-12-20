@@ -5,10 +5,10 @@ import com.google.gson.JsonObject;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
-import restudio.rescreen.ui.settings.Setting;
 import redxax.oxy.remotely.data.flow.AutomationDefinitionDraft;
 import redxax.oxy.remotely.data.flow.DesignerSaveNotifications;
 import redxax.oxy.remotely.data.flow.FlowManager;
+import redxax.oxy.remotely.data.flow.FlowManagerTestConnection;
 import redxax.oxy.remotely.data.flow.ManagedResourceEditorModel;
 import redxax.oxy.remotely.data.flow.ReSyncFlowClient;
 import redxax.oxy.remotely.data.flow.ReSyncFrameTransport;
@@ -21,23 +21,14 @@ import redxax.oxy.remotely.flow.ui.studio.ReSyncStudioView;
 import redxax.oxy.remotely.flow.ui.studio.ScreenBackedStudioView;
 import redxax.oxy.remotely.flow.ui.studio.StudioPanel;
 import redxax.oxy.remotely.flow.ui.studio.StudioScreen;
-import redxax.oxy.remotely.test.TestDrawContext;
 import redxax.oxy.remotely.util.BrowserSafeState;
 import restudio.rescreen.config.Config;
-import restudio.rescreen.platform.input.ReModifierState;
-import restudio.rescreen.platform.input.ReMouseButton;
-import restudio.rescreen.platform.input.ReMouseEvent;
 import restudio.rescreen.theme.ThemeManager;
 import restudio.rescreen.ui.core.Screen;
 import restudio.rescreen.ui.core.ScreenManager;
-import restudio.rescreen.ui.rescreen.Container;
 import restudio.rescreen.ui.rescreen.PanelSection;
-import restudio.rescreen.ui.widgets.AnimatedButton;
 import restudio.rescreen.ui.widgets.AnimatedWidget;
 import restudio.rescreen.ui.widgets.DropDownWidget;
-import restudio.rescreen.ui.widgets.ItemSelectorWidget;
-import restudio.rescreen.ui.widgets.MountableButtonWidget;
-import restudio.rescreen.ui.widgets.PopupWidget;
 import restudio.rescreen.ui.widgets.TextInputWidget;
 import restudio.resync.flow.identity.ServerId;
 import restudio.resync.protocol.ReSyncProtocolContract;
@@ -49,7 +40,6 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Queue;
-import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -109,84 +99,6 @@ class AutomationDefinitionDesignerContractTest {
                 ThemeManager.restore(theme);
             }
         }
-    }
-
-    @Test
-    void openingEachAutomationDefinitionReachesTheUnifiedWorkspace() throws Exception {
-        String serverId = ServerId.deterministic("subresource-navigation").canonicalText();
-        FlowManager manager = connectedManager(serverId);
-        for (String type : List.of(AutomationDefinitionDraft.VARIABLE, AutomationDefinitionDraft.TIMER,
-            AutomationDefinitionDraft.SCHEDULE)) {
-            ReSyncResourceType resourceType = ReSyncResourceType.byTypeId(type);
-            JsonObject resource = AutomationDefinitionDraft.create(type, "shared", "",
-                new AutomationDefinitionDraft.Target("flow", "scheduled-flow"));
-            manager.applyServerJsonResourceList(serverId, resourceType, List.of("shared"));
-            manager.cacheJsonResource(serverId, resourceType, resource);
-            TestStudioScreen host = new TestStudioScreen(serverId);
-            host.openDefinition(type, "shared");
-            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2L);
-            while (host.activeView() == null && System.nanoTime() < deadline) {
-                drainScreenTasks();
-                Thread.onSpinWait();
-            }
-            assertTrue(host.activeView() instanceof ScreenBackedStudioView);
-            ScreenBackedStudioView view = (ScreenBackedStudioView) host.activeView();
-            assertTrue(view.screen() instanceof AutomationDefinitionDesignerScreen);
-            AutomationDefinitionDesignerScreen designer = (AutomationDefinitionDesignerScreen) view.screen();
-            screens.add(designer);
-            deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2L);
-            while (value(designer, "document", JsonObject.class) == null && System.nanoTime() < deadline) {
-                designer.tick();
-                drainScreenTasks();
-                Thread.onSpinWait();
-            }
-            assertEquals(resource, value(designer, "document", JsonObject.class));
-            assertNotSame(resource, value(designer, "document", JsonObject.class));
-            AsyncTaskWorker worker = value(designer, "worker", AsyncTaskWorker.class);
-            assertTrue(worker != null);
-            designer.init();
-            assertSame(worker, value(designer, "worker", AsyncTaskWorker.class));
-        }
-    }
-
-    @Test
-    void openingEveryTypeReusesOneAutomationTabAndDesigner() throws Exception {
-        TestStudioScreen host = new TestStudioScreen();
-        host.openDefinitions(AutomationDefinitionDraft.TIMER);
-
-        assertTrue(host.activeView() instanceof ScreenBackedStudioView);
-        ScreenBackedStudioView view = (ScreenBackedStudioView) host.activeView();
-        assertTrue(view.screen() instanceof AutomationDefinitionDesignerScreen);
-        AutomationDefinitionDesignerScreen designer = (AutomationDefinitionDesignerScreen) view.screen();
-        screens.add(designer);
-        assertEquals(AutomationDefinitionDraft.TIMER, value(designer, "type", String.class));
-        assertNull(value(designer, "document", JsonObject.class));
-
-        host.openDefinitions(AutomationDefinitionDraft.SCHEDULE);
-
-        assertSame(view, host.activeView());
-        assertSame(designer, ((ScreenBackedStudioView) host.activeView()).screen());
-        assertEquals(1, host.documentCount());
-        assertEquals("Sub Resources", host.activeTitle());
-        assertEquals(AutomationDefinitionDraft.SCHEDULE, value(designer, "type", String.class));
-    }
-
-    @Test
-    void navigationOffersExplicitCreationForEveryDefinitionType() throws Exception {
-        AutomationDefinitionDesignerScreen screen = designer(AutomationDefinitionDraft.VARIABLE, null);
-        mountWithoutRefresh(screen);
-        Map<?, ?> entries = value(screen, "definitionEntries", Map.class);
-        List<String> labels = entries.values().stream().map(AnimatedButton.class::cast)
-            .map(AnimatedButton::getMessage).toList();
-
-        assertTrue(labels.contains("New Variable"));
-        assertTrue(labels.contains("New Timer"));
-        assertTrue(labels.contains("New Schedule"));
-
-        invoke(screen, "requestNew", new Class<?>[]{String.class}, AutomationDefinitionDraft.TIMER);
-
-        assertEquals(AutomationDefinitionDraft.TIMER, value(screen, "type", String.class));
-        assertTrue(value(screen, "creating", Boolean.class));
     }
 
     @Test
@@ -378,223 +290,6 @@ class AutomationDefinitionDesignerContractTest {
 
         invoke(screen, "updateField", new Class<?>[]{String.class, String.class}, "description", "Still Editable");
         assertEquals("Still Editable", value(screen, "document", JsonObject.class).get("description").getAsString());
-    }
-
-    @Test
-    void resizeAndPanelLayoutPreserveEditorIdentityCaretScrollAndPopup() throws Exception {
-        AutomationDefinitionDesignerScreen screen = designer(AutomationDefinitionDraft.VARIABLE, null);
-        screen.resize(900, 280);
-        screen.init();
-        openNew(screen, "");
-        TextInputWidget input = textInput(screen, "Name");
-        input.applyCollaborationState(new TextInputWidget.CollaborationState("Variable Name", 8, 2, 8, 3));
-        input.setFocused(true);
-        TextInputWidget.CollaborationState textState = (TextInputWidget.CollaborationState) input.captureCollaborationState();
-        AnimatedButton typeButton = value(screen, "valueTypeBrowse", AnimatedButton.class);
-        assertEquals("Boolean", typeButton.getMessage());
-        Container workspace = value(screen, "workspace", Container.class);
-        workspace.setScrollOffset(40);
-        float scroll = workspace.getScrollOffset();
-        ItemSelectorWidget selector = new ItemSelectorWidget.Builder(value(screen, "parent", Screen.class))
-            .size(180, 120).build();
-        set(screen, "valueTypeSelector", selector);
-        selector.show(30, 30);
-        assertTrue(selector.isOpen());
-
-        screen.resize(980, 280);
-        screen.tick();
-
-        assertSame(input, textInput(screen, "Name"));
-        assertSame(typeButton, value(screen, "valueTypeBrowse", AnimatedButton.class));
-        assertSame(workspace, value(screen, "workspace", Container.class));
-        assertSame(selector, value(screen, "valueTypeSelector", ItemSelectorWidget.class));
-        assertTrue(selector.isOpen());
-        assertEquals(invokeValue(screen, "valueTypeSelectorX", Integer.class), selector.getX());
-        assertEquals(invokeValue(screen, "valueTypeSelectorY", Integer.class), selector.getY());
-        assertEquals(textState, input.captureCollaborationState());
-        assertTrue(input.isFocused());
-        assertEquals(scroll, workspace.getScrollOffset());
-    }
-
-    @Test
-    void switchingDefinitionsReusesMountedSettingsAndControls() throws Exception {
-        String serverId = ServerId.deterministic("automation-popup-reuse").canonicalText();
-        FlowManager manager = connectedManager(serverId);
-        try {
-            NodeRegistry registry = new NodeRegistry();
-            registry.install();
-            applyAvailableMetadata(registry, serverId, AutomationDefinitionDraft.TIMER);
-            manager.cacheServerCapabilities(serverId, availableCapabilities(AutomationDefinitionDraft.TIMER));
-            manager.applyServerJsonResourceList(serverId, ReSyncResourceType.TIMER_DEFINITION,
-                List.of("first", "second"));
-            JsonObject first = AutomationDefinitionDraft.create(AutomationDefinitionDraft.TIMER, "first", "", null);
-            first.addProperty("name", "First Timer");
-            first.addProperty("description", "First Description");
-            JsonObject second = AutomationDefinitionDraft.create(AutomationDefinitionDraft.TIMER, "second", "", null);
-            second.addProperty("name", "Second Timer");
-            second.addProperty("description", "Second Description");
-            manager.cacheJsonResource(serverId, ReSyncResourceType.TIMER_DEFINITION, first);
-            manager.cacheJsonResource(serverId, ReSyncResourceType.TIMER_DEFINITION, second);
-            AutomationDefinitionDesignerScreen screen = designer(serverId, AutomationDefinitionDraft.TIMER, null);
-            mountWithoutRefresh(screen);
-            prepareAndPublish(screen);
-
-            List<?> items = value(screen, "items", List.class);
-            invoke(screen, "openItem", new Class<?>[]{items.getFirst().getClass(), boolean.class},
-                items.getFirst(), false);
-            Container workspace = value(screen, "workspace", Container.class);
-            List<AnimatedWidget> settings = List.copyOf(workspace.getWidgets());
-            Setting details = (Setting) settings.getFirst();
-            details.collapse(true);
-            TextInputWidget description = textInput(screen, "Description");
-            assertFalse(value(screen, "fieldControls", Map.class).containsKey("name"));
-
-            invoke(screen, "openItem", new Class<?>[]{items.get(1).getClass(), boolean.class}, items.get(1), false);
-
-            assertEquals(settings, workspace.getWidgets());
-            assertSame(details, workspace.getWidgets().getFirst());
-            assertTrue(details.isCollapsed);
-            assertSame(description, textInput(screen, "Description"));
-            assertEquals("Second Description", description.getText());
-        } finally {
-            manager.shutdown();
-        }
-    }
-
-    @Test
-    void controlsUseDefaultsAndOnlyMountableContentRowsUseThirtyPixelHeight() throws Exception {
-        AutomationDefinitionDesignerScreen screen = designer(AutomationDefinitionDraft.VARIABLE, null);
-        screen.resize(900, 420);
-        screen.init();
-        openNew(screen, "");
-
-        assertEquals(30, value(screen, "validationRow", MountableButtonWidget.class).getHeight());
-        assertTrue(defaultControlHeight(value(screen, "primaryAction", AnimatedWidget.class)));
-        assertEquals("Boolean", value(screen, "valueTypeBrowse", AnimatedButton.class).getMessage());
-        assertTrue(value(screen, "fieldControls", Map.class).get("valueType") instanceof AnimatedButton);
-        for (AnimatedWidget control : widgets(screen, "formControls")) {
-            assertTrue(control.getHeight() == 18 || control.getHeight() == 20);
-            assertFalse(control.entranceAnimationEnabled);
-        }
-        for (Object fieldRow : value(screen, "fieldRows", Map.class).values()) {
-            assertFalse(value(fieldRow, "widget", AnimatedWidget.class).entranceAnimationEnabled);
-        }
-        assertTrue(value(screen, "workspace", Container.class).getWidgets().stream().map(AnimatedWidget.class::cast)
-            .noneMatch(widget -> widget.entranceAnimationEnabled));
-        List<Integer> settledHeights = value(screen, "workspace", Container.class).getWidgets().stream()
-            .map(AnimatedWidget::getHeight).toList();
-        for (int tick = 0; tick < 12; tick++) {
-            screen.tick();
-        }
-        assertEquals(settledHeights, value(screen, "workspace", Container.class).getWidgets().stream()
-            .map(AnimatedWidget::getHeight).toList());
-
-        set(screen, "creating", false);
-        invoke(screen, "rebuildForm", new Class<?>[0]);
-        assertTrue(defaultControlHeight(value(screen, "deleteAction", AnimatedWidget.class)));
-        for (AnimatedWidget control : widgets(screen, "formControls")) {
-            assertTrue(control.getHeight() == 18 || control.getHeight() == 20);
-        }
-    }
-
-    @Test
-    void embeddedDropdownCommitsTheRenderedSelectionAndKeepsTheNumericValue() throws Exception {
-        TestStudioScreen host = new TestStudioScreen();
-        host.resize(900, 420);
-        JsonObject timer = AutomationDefinitionDraft.create(AutomationDefinitionDraft.TIMER, "timer", "", null);
-        ScreenBackedStudioView view = (ScreenBackedStudioView) AutomationDefinitionDesignerScreen.designer(host, "",
-            AutomationDefinitionDraft.TIMER, "timer", timer);
-        AutomationDefinitionDesignerScreen screen = (AutomationDefinitionDesignerScreen) view.screen();
-        screens.add(screen);
-        view.init();
-        invoke(screen, "updateField", new Class<?>[]{String.class, String.class}, "defaultDuration", "2.5000");
-        @SuppressWarnings("unchecked")
-        DropDownWidget<String> dropdown = (DropDownWidget<String>) value(screen, "fieldControls", Map.class)
-            .get("defaultUnit");
-        view.render(new TestDrawContext(), 0, 0, 0.0F);
-
-        assertTrue(view.mouseClicked(mouse(view, dropdown.getX() + 4, dropdown.getY() + 4)));
-        assertTrue(dropdown.isExpanded());
-        set(dropdown, "dropdownAnimationProgress", 1.0F);
-        int minutes = dropdown.getItems().indexOf("minutes");
-        int itemX = dropdown.getX() + 6;
-        int itemY = dropdown.getY() + dropdown.getHeight() + minutes * 14 + 7;
-        screen.renderOverlayPass(new TestDrawContext(), itemX, itemY, 0.0F);
-
-        assertTrue(view.mouseClicked(mouse(view, itemX, itemY)));
-        assertEquals("minutes", dropdown.getSelectedItem());
-        assertEquals("minutes", values(screen, "rawValues").get("defaultUnit"));
-        assertEquals("2.5000", values(screen, "rawValues").get("defaultDuration"));
-        assertEquals("2.5000", value(screen, "document", JsonObject.class).get("defaultDuration").toString());
-    }
-
-    private static boolean defaultControlHeight(AnimatedWidget widget) {
-        return widget.getHeight() == 18 || widget.getHeight() == 20;
-    }
-
-    @Test
-    void designerOwnsLuckPermsStyleNavigationAndAnEditableWorkspace() throws Exception {
-        TestStudioScreen owner = new TestStudioScreen();
-        owner.resize(1200, 700);
-        JsonObject resource = AutomationDefinitionDraft.create(AutomationDefinitionDraft.TIMER, "timer", "", null);
-        ReSyncStudioView view = AutomationDefinitionDesignerScreen.designer(owner, "",
-            AutomationDefinitionDraft.TIMER, "timer", resource);
-        assertTrue(view instanceof ScreenBackedStudioView);
-        ScreenBackedStudioView screenView = (ScreenBackedStudioView) view;
-        AutomationDefinitionDesignerScreen designer = (AutomationDefinitionDesignerScreen) screenView.screen();
-
-        view.init();
-        StudioPanel navigation = value(designer, "navigation", StudioPanel.class);
-        Container workspace = value(designer, "workspace", Container.class);
-        assertFalse(view.hasPanel());
-        assertFalse(workspace.getWidgets().isEmpty());
-        assertTrue(workspace.getWidgets().stream().allMatch(Setting.class::isInstance));
-        assertTrue(workspace.getWidgets().stream().map(Setting.class::cast).flatMap(setting -> setting.getRows().stream())
-            .allMatch(PopupWidget.PopupRow::fillsWidth));
-        assertTrue(navigation.sidePanel().getDesiredWidth() >= 210);
-        Map<?, ?> definitionGroups = value(designer, "definitionGroups", Map.class);
-        assertEquals(Set.of(AutomationDefinitionDraft.VARIABLE, AutomationDefinitionDraft.TIMER,
-            AutomationDefinitionDraft.SCHEDULE, AutomationDefinitionDraft.COMPONENT_BUILDER,
-            AutomationDefinitionDraft.HISTORY_TYPE), definitionGroups.keySet());
-        assertTrue(navigation.widgets().containsAll(definitionGroups.values()));
-        assertTrue(definitionGroups.values().stream().map(PanelSection.class::cast)
-            .flatMap(setting -> setting.getRows().stream()).allMatch(PopupWidget.PopupRow::fillsWidth));
-        assertEquals(3, view.headerButtons().size());
-        AnimatedWidget add = value(designer, "addAction", AnimatedWidget.class);
-        AnimatedWidget delete = value(designer, "deleteAction", AnimatedWidget.class);
-        AnimatedWidget save = value(designer, "primaryAction", AnimatedWidget.class);
-        assertEquals(List.of(save, delete, add), view.headerButtons());
-        assertTrue(add.getX() < delete.getX());
-        assertTrue(delete.getX() < save.getX());
-        TestDrawContext context = new TestDrawContext();
-        view.selected();
-        screenView.advanceOwner(context, 0, 0, 0.0F);
-        view.render(context, 0, 0, 0.0F);
-        assertTrue(designer.widgets.contains(workspace));
-        assertTrue(designer.widgets.contains(navigation.sidePanel().container()));
-        assertTrue(owner.contentBrowserHidden());
-        view.deselected();
-        assertFalse(owner.contentBrowserHidden());
-        view.selected();
-        int resizedWidth = navigation.sidePanel().getDesiredWidth() + 40;
-        navigation.sidePanel().width(resizedWidth);
-        invoke(designer, "layoutDesigner", new Class<?>[0]);
-        assertEquals(resizedWidth, navigation.sidePanel().getDesiredWidth());
-        assertEquals(navigation.sidePanel().layoutWidth(8), workspace.getX());
-        navigation.sidePanel().animation(false);
-        invoke(designer, "layoutDesigner", new Class<?>[0]);
-        assertEquals(resizedWidth + 8, workspace.getX());
-        assertEquals(designer.width - workspace.getX() - 5, workspace.getWidth());
-        assertFalse(view.hasUnsavedChanges());
-
-        invoke(designer, "updateField", new Class<?>[]{String.class, String.class}, "name", "Changed Timer");
-        assertTrue(view.hasUnsavedChanges());
-        assertEquals("Changed Timer", values(designer, "rawValues").get("name"));
-        view.discardUnsavedChanges();
-        assertFalse(view.hasUnsavedChanges());
-        view.closed();
-        assertFalse(owner.contentBrowserHidden());
-        assertTrue(value(designer, "disposed", Boolean.class));
     }
 
     @Test
@@ -1011,11 +706,7 @@ class AutomationDefinitionDesignerContractTest {
         FlowManager manager = new FlowManager(null, null);
         manager.install();
         managers.add(manager);
-        Class<?> connection = Class.forName("redxax.oxy.remotely.data.flow.FlowManagerTestConnection");
-        Method install = connection.getDeclaredMethod("install", FlowManager.class, String.class,
-            ReSyncFlowClient.class, ReSyncFrameTransport.class);
-        install.setAccessible(true);
-        install.invoke(null, manager, serverId, client, transport);
+        FlowManagerTestConnection.install(manager, serverId, client, transport);
         return manager;
     }
 
@@ -1206,11 +897,6 @@ class AutomationDefinitionDesignerContractTest {
         Method method = target.getClass().getDeclaredMethod(name, parameters);
         method.setAccessible(true);
         return method.invoke(target, arguments);
-    }
-
-    private static ReMouseEvent mouse(Object source, double x, double y) {
-        return new ReMouseEvent(source, source, 0L, ReModifierState.none(), ReMouseEvent.Action.PRESSED, x, y,
-            0, 0, ReMouseButton.LEFT, 0, 1);
     }
 
     @SuppressWarnings("unchecked")

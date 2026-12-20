@@ -100,7 +100,7 @@ class NodeRegistryTombstoneCacheTest {
         NodeRegistryTombstoneCache cache = new NodeRegistryTombstoneCache(redxax.oxy.remotely.data.flow.DesktopReSyncStorage.fromKey(path));
         assertTrue(cache.replace("server-a", "registry-a", new NodeRegistry.SnapshotAuthority("server-a", 4L, "catalog-a"),
             "projection-a", List.of(payload())));
-        Files.createDirectory(path.resolveSibling("failed-invalidation-tombstones.json.tmp"));
+        Files.createDirectory(path.resolveSibling("." + path.getFileName() + ".publication"));
 
         assertFalse(cache.invalidateServer("server-a", "publication failed"));
         assertTrue(cache.isQuarantined("server-a"));

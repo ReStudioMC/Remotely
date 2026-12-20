@@ -4,9 +4,9 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
+import restudio.rebase.backend.BackendConfig;
 import restudio.rebase.backend.ExecutionProvider;
 import restudio.rebase.backend.ServerBackend;
-import restudio.rebase.backend.feature.ServerScheduleFeature;
 import restudio.rebase.instance.Instance;
 import restudio.rebase.instance.InstanceManager;
 import restudio.rebase.platform.jvm.JvmPersistedServerScheduleFeature;
@@ -17,6 +17,7 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Proxy;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -52,6 +53,7 @@ class DesktopServerSchedulesTest {
                 });
         Instance instance = new Instance("Server", "1", temporary.resolve("server").toString()) {
             private ServerBackend backend;
+            @Override public BackendConfig getBackendConfig() { return new BackendConfig("SSH", Map.of()); }
             @Override public synchronized ServerBackend getBackend() {
                 if (backend == null) {
                     var feature = new JvmPersistedServerScheduleFeature(this, () -> execution, () -> null);

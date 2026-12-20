@@ -1,10 +1,13 @@
 package redxax.oxy.remotely.data.flow;
 
+import org.junit.jupiter.api.extension.ExtendWith;
+import redxax.oxy.remotely.TestScheduler;
 import restudio.rebase.resync.ReSyncFrameCodec;
 
 import com.google.gson.JsonObject;
 import org.junit.jupiter.api.Test;
 import redxax.oxy.remotely.flow.sync.NodeRegistrySnapshot;
+import redxax.oxy.remotely.util.BrowserSafeState;
 import restudio.resync.flow.identity.ContractRef;
 import restudio.resync.flow.identity.OperationId;
 import restudio.resync.flow.identity.OwnerId;
@@ -27,7 +30,6 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 
@@ -35,6 +37,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+@ExtendWith(TestScheduler.class)
 class ReSyncFlowClientHandshakeIdentityTest {
     private static final String SERVER_ID = "abcdefab-cdef-4abc-8def-abcdefabcdef";
     private static final String OTHER_SERVER_ID = "12345678-1234-4234-8234-123456789abc";
@@ -147,7 +150,7 @@ class ReSyncFlowClientHandshakeIdentityTest {
             new ReSyncCatalogPublicationCache());
         Field authenticated = ReSyncFlowClient.class.getDeclaredField("authenticated");
         authenticated.setAccessible(true);
-        ((AtomicBoolean) authenticated.get(client)).set(true);
+        ((BrowserSafeState.BooleanValue) authenticated.get(client)).set(true);
         Method compatible = ReSyncFlowClient.class.getDeclaredMethod("compatibleRegistrySnapshot",
             NodeRegistrySnapshot.class);
         compatible.setAccessible(true);
@@ -277,6 +280,11 @@ class ReSyncFlowClientHandshakeIdentityTest {
         @Override
         public boolean isOpen() {
             return true;
+        }
+
+        @Override
+        public boolean reconnectable() {
+            return false;
         }
 
         @Override

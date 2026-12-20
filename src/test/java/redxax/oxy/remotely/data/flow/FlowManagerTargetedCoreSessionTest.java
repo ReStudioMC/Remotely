@@ -1,6 +1,7 @@
 package redxax.oxy.remotely.data.flow;
 
 import org.junit.jupiter.api.Test;
+import restudio.rescreen.platform.Async;
 import restudio.resync.contract.cache.CatalogProjectionVersion;
 import restudio.resync.flow.cache.CatalogAuthoringPublication;
 import restudio.resync.flow.cache.CatalogCacheKey;
@@ -33,7 +34,8 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -161,16 +163,12 @@ final class FlowManagerTargetedCoreSessionTest {
     private static final class Fixture implements AutoCloseable {
         private final FlowManager manager = new FlowManager(null, null);
         private final TestClient client = new TestClient(new ScriptedReSyncTransport());
-        private final ThreadPoolExecutor worker;
+        private final Async.Snapshot previous = Async.snapshot();
+        private final ExecutorService worker = Executors.newSingleThreadExecutor();
 
         private Fixture() throws Exception {
             FlowManagerTestConnection.install(manager, SERVER.canonicalText(), client, client.transport);
-            Method attach = FlowManager.class.getDeclaredMethod("attachCoreGraphListener", ReSyncFlowClient.class);
-            attach.setAccessible(true);
-            assertTrue((Boolean) attach.invoke(manager, client));
-            Field field = FlowManager.class.getDeclaredField("projectMetadataHydrations");
-            field.setAccessible(true);
-            worker = (ThreadPoolExecutor) field.get(manager);
+            Async.installExecutor(worker::execute, ignored -> Thread.currentThread().interrupt());
             drain();
         }
 
@@ -220,6 +218,8 @@ final class FlowManagerTargetedCoreSessionTest {
 
         @Override
         public void close() {
+            Async.restore(previous);
+            worker.shutdownNow();
             manager.shutdown();
             client.shutdown();
         }

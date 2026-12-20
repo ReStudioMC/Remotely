@@ -1,6 +1,8 @@
 package redxax.oxy.remotely.packcontent;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledOnOs;
+import org.junit.jupiter.api.condition.OS;
 
 import java.nio.file.Path;
 
@@ -8,6 +10,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 
 class RemotelyPackContentIntegrationTest {
     @Test
+    @EnabledOnOs(OS.WINDOWS)
     void resolvesWorkspaceRelativeEditorPathBeforeFindingNexoRoot() {
         Path workspace = Path.of("C:\\servers\\example");
 
@@ -18,6 +21,7 @@ class RemotelyPackContentIntegrationTest {
     }
 
     @Test
+    @EnabledOnOs(OS.WINDOWS)
     void preservesAbsoluteEditorPath() {
         Path workspace = Path.of("C:\\servers\\example");
         Path file = Path.of("D:\\shared\\plugins\\Nexo\\glyphs\\icons.yml");

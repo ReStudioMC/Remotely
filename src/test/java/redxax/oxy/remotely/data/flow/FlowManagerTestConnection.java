@@ -8,11 +8,11 @@ import java.lang.reflect.Method;
 import java.util.Map;
 import java.util.function.Consumer;
 
-final class FlowManagerTestConnection {
+public final class FlowManagerTestConnection {
     private FlowManagerTestConnection() {
     }
 
-    static void install(FlowManager manager, String serverId, ReSyncFlowClient client,
+    public static void install(FlowManager manager, String serverId, ReSyncFlowClient client,
                         ReSyncFrameTransport transport) throws Exception {
         int activeGeneration = 1;
         Field authenticated = ReSyncFlowClient.class.getDeclaredField("authenticated");

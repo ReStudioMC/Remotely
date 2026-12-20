@@ -545,6 +545,12 @@ class ReSyncFlowClientCoreReceiveTest {
         @SuppressWarnings("unchecked")
         Map<Object, UUID> correlations = (Map<Object, UUID>) field.get(client);
         correlations.put(key, CORRELATION);
+        Field baselinesField = ReSyncFlowClient.class.getDeclaredField("coreListBaselines");
+        baselinesField.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        Map<UUID, CoreGraphResourceCache.Snapshot> baselines =
+            (Map<UUID, CoreGraphResourceCache.Snapshot>) baselinesField.get(client);
+        baselines.put(CORRELATION, client.coreGraphResourceCache().snapshot());
     }
 
     private static void drainConnectionCallbacks(ReSyncFlowClient client) throws Exception {
@@ -615,8 +621,8 @@ class ReSyncFlowClientCoreReceiveTest {
                                                                         ResourceActivationState activationState,
                                                                         UUID mutationId) {
         Map<String, Object> payload = assetPayload(GraphDocumentCodec.INSTANCE.encode(graph),
-            graph.resource().resourceType().value(), CoreGraphResourceProjection.GRAPH_DOCUMENT_KIND,
-            activationState, graph.revision(), mutationId);
+            graph.resource().id(), graph.resource().resourceType().value(),
+            CoreGraphResourceProjection.GRAPH_DOCUMENT_KIND, activationState, graph.revision(), mutationId);
         return ResourceDocument.live(graph.resource(), graph.revision(), mutationId,
             ResourcePayloadCodecs.json().canonicalize(payload), activationState, "server");
     }
@@ -626,16 +632,17 @@ class ReSyncFlowClientCoreReceiveTest {
                                                                         UUID mutationId) {
         GraphDocument graph = function.graph();
         Map<String, Object> payload = assetPayload(FunctionSourceDocumentCodec.INSTANCE.encode(function),
-            graph.resource().resourceType().value(), CoreGraphResourceProjection.FUNCTION_SOURCE_KIND,
-            activationState, graph.revision(), mutationId);
+            graph.resource().id(), graph.resource().resourceType().value(),
+            CoreGraphResourceProjection.FUNCTION_SOURCE_KIND, activationState, graph.revision(), mutationId);
         return ResourceDocument.live(graph.resource(), graph.revision(), mutationId,
             ResourcePayloadCodecs.json().canonicalize(payload), activationState, "server");
     }
 
-    private static Map<String, Object> assetPayload(JsonValue.JsonObject core, String resourceType, String kind,
-                                                    ResourceActivationState activationState, long revision,
+    private static Map<String, Object> assetPayload(JsonValue.JsonObject core, String assetId, String resourceType,
+                                                    String kind, ResourceActivationState activationState, long revision,
                                                     UUID mutationId) {
         LinkedHashMap<String, Object> fields = new LinkedHashMap<>();
+        fields.put(CoreGraphResourceProjection.ASSET_ID, assetId);
         fields.put(CoreGraphResourceProjection.RESOURCE_TYPE, resourceType);
         fields.put(CoreGraphResourceProjection.ASSET_FORMAT_VERSION,
             CoreGraphResourceProjection.CURRENT_ASSET_FORMAT_VERSION);

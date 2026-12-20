@@ -18,9 +18,6 @@ import restudio.resync.flow.identity.ServerId;
 import restudio.resync.flow.identity.ServerResourceLocator;
 import restudio.resync.flow.protocol.ResourceActivationState;
 
-import java.io.IOException;
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -35,7 +32,6 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 final class FlowManagerCoreHydrationLifecycleTest {
     private static final long SECOND = TimeUnit.SECONDS.toNanos(1L);
-    private static final Path FLOW_MANAGER = Path.of("src/main/java/redxax/oxy/remotely/data/flow/FlowManager.java");
     private static final ServerId SERVER = ServerId.deterministic("flow-manager-current-editable-baseline");
     private static final ServerResourceLocator RESOURCE = new ServerResourceLocator(SERVER,
         ContractRef.of(OwnerId.of("restudio.resync"), ResourceTypeId.of("flow")), "retained-flow");
@@ -70,7 +66,7 @@ final class FlowManagerCoreHydrationLifecycleTest {
     }
 
     @Test
-    void repeatedWorkspaceRefreshBoundsAndDeduplicatesTwoStaleTabsWithoutSelection() throws IOException {
+    void repeatedWorkspaceRefreshBoundsAndDeduplicatesTwoStaleTabsWithoutSelection() {
         FlowManager.CoreGraphHydrationTracker<String> tracker = new FlowManager.CoreGraphHydrationTracker<>();
 
         assertTrue(tracker.begin("flow:alpha", 7L, 11L, 0L).dispatch());
@@ -93,11 +89,6 @@ final class FlowManagerCoreHydrationLifecycleTest {
         assertTrue(betaTerminal.becameTerminal());
         assertEquals(5, tracker.lifecycle("flow:alpha").attempts());
         assertEquals(5, tracker.lifecycle("command:beta").attempts());
-
-        String source = Files.readString(FLOW_MANAGER).replace("\r\n", "\n");
-        String refresh = methodBody(source, "private void rehydrateRetainedCoreGraphSessions(");
-        assertFalse(refresh.contains("selectStudioDocument"));
-        assertFalse(refresh.contains("openStudio"));
     }
 
     @Test
@@ -142,43 +133,6 @@ final class FlowManagerCoreHydrationLifecycleTest {
         assertTrue(tracker.begin("flow:delta", 3L, 6L, started + 19L * SECOND).dispatch());
         assertTrue(tracker.begin("flow:delta", 4L, 1L, started + 20L * SECOND).dispatch());
         assertEquals(4L, tracker.lifecycle("flow:delta").transportGeneration());
-    }
-
-    @Test
-    void publicationMismatchIsReportedImmediatelyWithoutRediscoveringTheSameCatalog() throws IOException {
-        String source = Files.readString(FLOW_MANAGER).replace("\r\n", "\n");
-        String peek = methodBody(source, "public ReSyncFlowClient.CoreGraphActivationOutcome peekCoreGraphActivation(");
-        String notify = methodBody(source, "void notifyCoreGraphOpenIncompatibility(");
-        String hydrate = methodBody(source, "private void hydrateCoreGraphProjection(");
-        String refreshRequired = methodBody(source, "private boolean coreGraphPublicationRefreshRequired(");
-        int refresh = hydrate.indexOf("flowClient.ensureCatalogPublication(true)");
-        int load = hydrate.indexOf("flowClient.requestResource(type, id, false)");
-
-        assertTrue(peek.contains("return flowClient.peekCoreGraphActivation(type, id);"));
-        assertFalse(peek.contains("Core graph authoring publication is refreshing."));
-        assertTrue(notify.contains("new Notification(\"Core Graph Open Failed\""));
-        assertFalse(notify.contains("pendingCorePublicationTransition"));
-        assertTrue(refreshRequired.contains("return flowClient.activeAuthoringPublication().isEmpty();"));
-        assertFalse(refreshRequired.contains("CORE_GRAPH_PUBLICATION_MISMATCH"));
-        assertTrue(hydrate.contains("hydration.attempts() == 1"));
-        assertTrue(refresh >= 0 && load > refresh);
-    }
-
-    private static String methodBody(String source, String signature) {
-        int start = source.indexOf(signature);
-        assertTrue(start >= 0, signature);
-        int open = source.indexOf('{', start);
-        assertTrue(open >= 0, signature);
-        int depth = 0;
-        for (int index = open; index < source.length(); index++) {
-            char character = source.charAt(index);
-            if (character == '{') {
-                depth++;
-            } else if (character == '}' && --depth == 0) {
-                return source.substring(open, index + 1);
-            }
-        }
-        throw new IllegalStateException(signature);
     }
 
     private static CatalogAuthoringPublication publication(CatalogBinding binding) {

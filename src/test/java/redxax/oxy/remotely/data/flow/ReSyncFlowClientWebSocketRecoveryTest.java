@@ -105,6 +105,7 @@ class ReSyncFlowClientWebSocketRecoveryTest {
             assertEquals(0, errors.get());
 
             scheduler.run(Duration.ofMillis(250L));
+            await(() -> transport.state() == ReSyncFrameTransport.State.CONNECTING);
             transport.open();
             await(() -> transport.handshakeRequests() == 2);
             transport.receive(handshakeFrame());
@@ -139,6 +140,7 @@ class ReSyncFlowClientWebSocketRecoveryTest {
                 Duration.ofSeconds(3L), Duration.ofSeconds(5L))) {
                 await(() -> scheduler.has(delay));
                 scheduler.run(delay);
+                await(() -> transport.state() == ReSyncFrameTransport.State.CONNECTING);
                 transport.failOpening();
             }
             await(() -> scheduler.has(Duration.ofSeconds(5L)));
@@ -147,6 +149,7 @@ class ReSyncFlowClientWebSocketRecoveryTest {
             assertEquals(0, errors.get());
 
             scheduler.run(Duration.ofSeconds(5L));
+            await(() -> transport.state() == ReSyncFrameTransport.State.CONNECTING);
             transport.open();
             await(() -> transport.handshakeRequests() == 2);
             transport.receive(handshakeFrame());

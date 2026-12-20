@@ -41,7 +41,7 @@ class NexoGlyphCatalogTest {
             assertEquals(-4f, advance);
             assertEquals(0f, font.glyph("test:ui", 0xA410).top());
             assertEquals(8f, font.glyph("test:ui", 0xA410).height());
-            assertEquals(0xFFFFFF, RichText.parse(resolved).glyphs().getLast().style().color());
+            assertEquals(0xFFFFFFFF, RichText.parse(resolved).glyphs().getLast().style().color());
         } finally { font.close(); }
     }
 

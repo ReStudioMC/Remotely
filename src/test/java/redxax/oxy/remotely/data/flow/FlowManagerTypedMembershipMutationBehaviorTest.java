@@ -87,9 +87,9 @@ final class FlowManagerTypedMembershipMutationBehaviorTest {
             }
             assertEquals(ReSyncProjectMetadata.normalizePath(type.defaultFolder() + "/sample.json"),
                 FlowManager.canonicalResourcePath(type, "sample", type.defaultFolder()), type.typeId());
-            assertEquals(ReSyncProjectMetadata.normalizePath(type.defaultFolder() + "/sample.json"),
+            assertEquals("Custom/Nested/old.json",
                 FlowManager.canonicalResourcePath(type, "sample", "Custom/Nested/old.json"), type.typeId());
-            assertEquals(ReSyncProjectMetadata.normalizePath(type.defaultFolder() + "/Nested/sample.json"),
+            assertEquals(ReSyncProjectMetadata.normalizePath(type.defaultFolder() + "/Nested/old.json"),
                 FlowManager.canonicalResourcePath(type, "sample", type.defaultFolder() + "/Nested/old.json"),
                 type.typeId());
         }

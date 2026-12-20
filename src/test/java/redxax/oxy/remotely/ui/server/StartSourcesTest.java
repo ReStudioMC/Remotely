@@ -9,6 +9,7 @@ import restudio.rescreen.platform.TaskScheduler;
 import restudio.rescreen.ui.core.Screen;
 import restudio.rescreen.ui.core.ScreenManager;
 import restudio.rescreen.ui.desktop.StartCatalog;
+import restudio.rescreen.ui.desktop.StartMenuWidget;
 
 import java.util.List;
 
@@ -23,6 +24,8 @@ class StartSourcesTest {
         RemotelyClient client = new RemotelyClient(RemotelyComposition.browser(host).scheduler(TaskScheduler.unavailable()).build());
         StartCatalog catalog = new StartCatalog();
         try (StartSources sources = new StartSources(client, catalog)) {
+            sources.query(new StartMenuWidget.Search("", List.of(), null, null, true, List.of()));
+            drain();
             sources.refresh();
             drain();
             StartCatalog.Snapshot initial = catalog.snapshot();

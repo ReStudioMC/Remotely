@@ -4,6 +4,10 @@ import org.junit.jupiter.api.Test;
 import restudio.rebase.resource.marketplace.HostedModpackSelection;
 import restudio.rebase.restudio.api.ReStudioApiClient;
 import restudio.rebase.restudio.api.models.ServerModels;
+import restudio.rescreen.platform.Async;
+import restudio.rescreen.platform.http.HttpRequest;
+import restudio.rescreen.platform.http.HttpResponse;
+import restudio.rescreen.platform.http.HttpTransport;
 
 import java.io.IOException;
 import java.util.ArrayDeque;
@@ -76,6 +80,20 @@ class DesktopHostedModpackJobTest {
     }
 
     private static final class FakeClient extends ReStudioApiClient {
+        private FakeClient() {
+            super(new HttpTransport() {
+                @Override
+                public <T> Async<HttpResponse<T>> sendAsync(HttpRequest request, HttpResponse.BodyHandler<T> bodyHandler) {
+                    throw new AssertionError("Unexpected HTTP Request");
+                }
+
+                @Override
+                public Async<HttpResponse<Void>> sendStreaming(HttpRequest request, HttpResponse.ChunkConsumer consumer) {
+                    throw new AssertionError("Unexpected Streaming Request");
+                }
+            });
+        }
+
         private final Queue<CompletableFuture<ServerModels.HostedModpackJob>> submissions = new ArrayDeque<>();
         private final Queue<CompletableFuture<ServerModels.HostedModpackJob>> observations = new ArrayDeque<>();
         private final List<ServerModels.ModpackJobRequest> requests = new ArrayList<>();

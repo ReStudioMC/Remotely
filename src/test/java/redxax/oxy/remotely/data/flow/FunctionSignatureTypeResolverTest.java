@@ -1,5 +1,7 @@
 package redxax.oxy.remotely.data.flow;
 
+import org.junit.jupiter.api.extension.ExtendWith;
+import redxax.oxy.remotely.TestScheduler;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import redxax.oxy.remotely.flow.data.FlowConnection;
@@ -30,6 +32,7 @@ import java.util.UUID;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 
+@ExtendWith(TestScheduler.class)
 class FunctionSignatureTypeResolverTest {
     private static final String INPUT_ID = "11111111-1111-4111-8111-111111111111";
     private static final String OUTPUT_ID = "22222222-2222-4222-8222-222222222222";

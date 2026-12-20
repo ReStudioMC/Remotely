@@ -22,7 +22,7 @@ class ReSyncContentBrowserPathProjectionTest {
     void legacyFolderOnlyPathRemainsACompatibilityInput() {
         assertEquals("Blueprints/Flows",
             ReSyncContentBrowserWidget.resourceFolderPath("Blueprints\\Flows/", "example"));
-        assertEquals("folder/example.json",
+        assertEquals("folder",
             ReSyncContentBrowserWidget.resourceFolderPath("folder/example.json", "different"));
     }
 

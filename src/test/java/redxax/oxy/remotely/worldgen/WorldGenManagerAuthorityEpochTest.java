@@ -1,17 +1,19 @@
 package redxax.oxy.remotely.worldgen;
 
+import org.junit.jupiter.api.extension.ExtendWith;
+import redxax.oxy.remotely.TestScheduler;
 import org.junit.jupiter.api.Test;
 import redxax.oxy.remotely.data.flow.FlowManager;
 import redxax.oxy.remotely.data.flow.ReSyncFrameTransport;
 import redxax.oxy.remotely.data.flow.ReSyncFlowClient;
 import redxax.oxy.remotely.data.flow.ReSyncLiveServerSession;
 import redxax.oxy.remotely.flow.data.FlowGraph;
+import redxax.oxy.remotely.util.BrowserSafeState;
 import redxax.oxy.remotely.worldgen.data.WorldGenProject;
 import redxax.oxy.remotely.worldgen.data.WorldGenStage;
 
 import java.lang.reflect.Field;
 import java.util.UUID;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
@@ -20,6 +22,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+@ExtendWith(TestScheduler.class)
 class WorldGenManagerAuthorityEpochTest {
     @Test
     void capturedSaveAdmissionCannotCrossAuthorityReset() throws Exception {
@@ -163,7 +166,7 @@ class WorldGenManagerAuthorityEpochTest {
         assertTrue(generation > 0);
         Field field = ReSyncFlowClient.class.getDeclaredField("authenticated");
         field.setAccessible(true);
-        ((AtomicBoolean) field.get(client)).set(true);
+        ((BrowserSafeState.BooleanValue) field.get(client)).set(true);
         Field startup = ReSyncFlowClient.class.getDeclaredField("completedStartupGeneration");
         startup.setAccessible(true);
         startup.setInt(client, generation);

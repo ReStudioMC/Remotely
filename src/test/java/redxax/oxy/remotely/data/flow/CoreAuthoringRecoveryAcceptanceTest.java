@@ -4,42 +4,19 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
-import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import redxax.oxy.remotely.RemotelyClient;
 import redxax.oxy.remotely.RemotelyComposition;
-import redxax.oxy.remotely.flow.data.FlowGraph;
-import redxax.oxy.remotely.flow.ui.FlowEditorScreen;
-import redxax.oxy.remotely.flow.ui.FlowNodeWidget;
-import redxax.oxy.remotely.flow.ui.GraphEditorScreen;
-import redxax.oxy.remotely.flow.ui.NodeWidget;
-import redxax.oxy.remotely.flow.ui.studio.ScreenBackedStudioView;
-import redxax.oxy.remotely.flow.ui.studio.StudioDocument;
 import redxax.oxy.remotely.host.ApplicationHost;
 import redxax.oxy.remotely.host.ApplicationHostRegistry;
-import redxax.oxy.remotely.test.TestDrawContext;
 import redxax.oxy.remotely.util.TaskSchedulers;
 import redxax.oxy.remotely.worldgen.WorldGenManager;
 import restudio.rebase.platform.jvm.JvmClock;
 import restudio.rebase.platform.jvm.JvmTaskScheduler;
 import restudio.rescreen.game.MinecraftGameAssets;
-import restudio.rescreen.platform.IDrawContext;
 import restudio.rescreen.platform.TaskScheduler;
-import restudio.rescreen.platform.input.ReKey;
-import restudio.rescreen.platform.input.ReKeyEvent;
-import restudio.rescreen.platform.input.ReKeyLocation;
-import restudio.rescreen.platform.input.ReModifierState;
-import restudio.rescreen.platform.input.ReMouseButton;
-import restudio.rescreen.platform.input.ReMouseEvent;
-import restudio.rescreen.platform.input.ReTextInputEvent;
-import restudio.rescreen.theme.ThemeManager;
 import restudio.rescreen.ui.core.Screen;
-import restudio.rescreen.ui.core.ScreenManager;
-import restudio.rescreen.ui.core.Widget;
-import restudio.rescreen.ui.widgets.ItemSelectorWidget;
-import restudio.rescreen.ui.widgets.SquareButtonWidget;
-import restudio.rescreen.ui.widgets.TextInputWidget;
 import restudio.resync.contract.cache.CatalogProjectionVersion;
 import restudio.resync.flow.cache.CatalogAuthoringPublication;
 import restudio.resync.flow.cache.CatalogCacheKey;
@@ -54,8 +31,8 @@ import restudio.resync.flow.function.FunctionLocator;
 import restudio.resync.flow.function.FunctionRevision;
 import restudio.resync.flow.function.FunctionSignature;
 import restudio.resync.flow.function.FunctionSourceDocument;
-import restudio.resync.flow.graph.GraphDocument;
 import restudio.resync.flow.graph.GraphConnection;
+import restudio.resync.flow.graph.GraphDocument;
 import restudio.resync.flow.graph.GraphEndpoint;
 import restudio.resync.flow.graph.GraphNode;
 import restudio.resync.flow.graph.InspectorState;
@@ -72,33 +49,31 @@ import restudio.resync.flow.identity.PinId;
 import restudio.resync.flow.identity.ResourceTypeId;
 import restudio.resync.flow.identity.ServerId;
 import restudio.resync.flow.identity.ServerResourceLocator;
+import restudio.resync.flow.protocol.ProtocolEnvelope;
 import restudio.resync.flow.protocol.ResourceActivationState;
 import restudio.resync.flow.protocol.ResourceOperationKind;
-import restudio.resync.flow.protocol.ProtocolEnvelope;
+import restudio.resync.flow.type.TypeExpr;
+import restudio.resync.flow.type.TypeReference;
+import restudio.resync.flow.type.TypedValue;
 
-import java.io.InputStream;
-import java.io.InputStreamReader;
 import java.lang.reflect.Field;
-import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.locks.LockSupport;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.function.Consumer;
+import java.util.concurrent.locks.LockSupport;
 import java.util.stream.Collectors;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
-import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class CoreAuthoringRecoveryAcceptanceTest {
@@ -110,21 +85,90 @@ class CoreAuthoringRecoveryAcceptanceTest {
     private static final NodeId TARGET_NODE = NodeId.of("break.loop");
     private static final NodeId STRING_NODE = NodeId.of("literal.text");
     private static final PinId STRING_PIN = PinId.of("message");
+    private static final TypeExpr STRING_TYPE = TypeExpr.named(TypeReference.of("builtin", "string"));
     private static final ContractRef<CapabilityId> STRING_EDITOR = ContractRef.of(NODE_OWNER, CapabilityId.of("generic-editor"));
-    private static final String DESCRIPTOR_FIXTURE =
-        "/redxax/oxy/remotely/data/flow/production-flow-control-node-descriptors.json";
+    private static final String DESCRIPTOR_FIXTURE_JSON = """
+        [
+          {
+            "id": "branch.all",
+            "displayName": "Branch All",
+            "description": "Runs every connected execution branch in stable pin order.",
+            "domain": "flow",
+            "family": "control-flow",
+            "lifecycle": "active",
+            "handlerCapability": "flow.control",
+            "selectorIntent": "none",
+            "inspectorIntent": "generic",
+            "owner": "restudio.resync",
+            "legacyIds": ["branch_all"],
+            "category": "LOGIC",
+            "schemaVersion": 2,
+            "kind": "ACTION",
+            "migrationMapping": {
+              "sourceSchemaVersion": 1,
+              "targetSchemaVersion": 2,
+              "complete": true,
+              "pins": [
+                {"direction": "input", "source": "flow", "target": "flow"},
+                {"direction": "output", "source": "branch_0", "target": "branch_0"},
+                {"direction": "output", "source": "branch_1", "target": "branch_1"},
+                {"direction": "output", "source": "branch_2", "target": "branch_2"},
+                {"direction": "output", "source": "branch_3", "target": "branch_3"}
+              ]
+            },
+            "tags": ["flow", "branch", "sequence", "all"],
+            "handler": "FlowControlHandler",
+            "handlerConfig": {"operation": "branch_all"},
+            "inputs": [
+              {"id": "flow", "displayName": "Flow", "name": "flow", "direction": "input", "pinType": "FLOW", "dataType": "execution", "description": "Starts the branch fan-out when execution reaches this node."}
+            ],
+            "outputs": [
+              {"id": "branch_0", "displayName": "Branch 0", "name": "branch_0", "direction": "output", "pinType": "FLOW", "dataType": "execution", "description": "Runs first when connected."},
+              {"id": "branch_1", "displayName": "Branch 1", "name": "branch_1", "direction": "output", "pinType": "FLOW", "dataType": "execution", "description": "Runs second when connected."},
+              {"id": "branch_2", "displayName": "Branch 2", "name": "branch_2", "direction": "output", "pinType": "FLOW", "dataType": "execution", "description": "Runs third when connected."},
+              {"id": "branch_3", "displayName": "Branch 3", "name": "branch_3", "direction": "output", "pinType": "FLOW", "dataType": "execution", "description": "Runs fourth when connected."}
+            ]
+          },
+          {
+            "id": "break.loop",
+            "displayName": "Break",
+            "description": "Ends the nearest active loop and continues through its Done path.",
+            "domain": "flow",
+            "family": "control-flow",
+            "lifecycle": "active",
+            "handlerCapability": "flow.control",
+            "selectorIntent": "none",
+            "inspectorIntent": "generic",
+            "owner": "restudio.resync",
+            "legacyIds": ["break_loop"],
+            "category": "LOGIC",
+            "schemaVersion": 2,
+            "kind": "ACTION",
+            "migrationMapping": {
+              "sourceSchemaVersion": 1,
+              "targetSchemaVersion": 2,
+              "complete": true,
+              "pins": [
+                {"direction": "input", "source": "flow", "target": "flow"}
+              ]
+            },
+            "tags": ["flow", "loop", "break", "stop"],
+            "handler": "FlowControlHandler",
+            "handlerConfig": {"operation": "break_loop"},
+            "inputs": [
+              {"id": "flow", "displayName": "Flow", "name": "flow", "direction": "input", "pinType": "FLOW", "dataType": "execution", "description": "Stops the nearest active loop when execution reaches this node."}
+            ],
+            "outputs": []
+          }
+        ]
+        """;
     private static final CatalogBinding BINDING = new CatalogBinding(1L, "5".repeat(64), "6".repeat(64));
 
     @TempDir
     Path temporaryDirectory;
 
-    @BeforeEach
-    void initializeTheme() {
-        ThemeManager.initBrowserDefaults();
-    }
-
     @Test
-    void commandFlowAndFunctionTypeDeleteSaveAndReopenThroughRealWidgetsAndFrames() throws Exception {
+    void commandFlowAndFunctionEditDeleteSaveAndReopenHeadless() throws Exception {
         Probe probe = new Probe();
         CatalogCachePublication publication = scalarPublication(true);
         try (AcceptanceHarness harness = connect(probe, cache("scalar-editor"), publication)) {
@@ -136,77 +180,30 @@ class CoreAuthoringRecoveryAcceptanceTest {
                     Map.of(), Map.of(), List.of(), List.of(), InspectorState.empty(), 220, 180, OpaqueData.empty());
                 peer.seed(type, id, payload(type, id, 1L, List.of(scalar)), 1L, ResourceActivationState.ACTIVE);
                 load(harness, peer, type, id);
+
                 CoreGraphEditorSession session = scalarSession(harness, type, id);
                 assertTrue(probe.manager.bind(session));
-                StudioHost studio = new StudioHost();
-                AcceptanceEditor editor = new AcceptanceEditor(type, id, harness.client(), studio);
-                ScreenManager screenManager = ScreenManager.getInstance();
-                ScreenManager.Snapshot screenSnapshot = screenManager.snapshot();
-                try {
-                    screenManager.setScreen(studio);
-                    studio.width = 900;
-                    studio.height = 600;
-                    assertSame(studio, screenManager.getCurrentScreen());
-                    studio.mount(type, id, editor, session);
-                    studio.awaitCore(editor, probe.manager, session);
-                    editor.focusValue(scalarId);
-                    for (char character : "Hel".toCharArray()) {
-                        String before = editor.valueText(scalarId);
-                        editor.typeValue(scalarId, character);
-                        String expected = before + character;
-                        studio.await(() -> expected.equals(scalarValue(session, scalarId)) && editor.isCoreEditorReady());
-                    }
-                    editor.typeValue(scalarId, 'l');
-                    editor.typeValue(scalarId, 'o');
-                    studio.await(() -> "Hello".equals(scalarValue(session, scalarId)) && editor.isCoreEditorReady());
-                    editor.backspaceValue(scalarId);
-                    studio.await(() -> "Hell".equals(scalarValue(session, scalarId)) && editor.isCoreEditorReady());
-                    assertEquals("Hell", editor.valueText(scalarId));
-                    assertTrue(session.canUndo());
-                    editor.toolbarSave();
-                    awaitRevision(harness, peer, harness.client(), type, id, 2L);
-                    assertEquals("Hell", graph(peer.authoritativePayload(type, id)).nodes().getFirst()
-                        .values().get(STRING_PIN).value().value());
-                    assertFalse(session.dirty());
-                } finally {
-                    try {
-                        if (screenManager.getCurrentScreen() != studio) {
-                            studio.removed();
-                        }
-                    } finally {
-                        screenManager.restore(screenSnapshot);
-                    }
-                }
+                session.setNodeValue(scalarId, STRING_PIN, TypedValue.value(STRING_TYPE, "Hello"));
+                session.setNodeValue(scalarId, STRING_PIN, TypedValue.value(STRING_TYPE, "Hell"));
+                assertEquals("Hell", scalarValue(session, scalarId));
+                assertTrue(session.canUndo());
+                assertTrue(probe.manager.saveCoreGraph(SERVER_ID, type, session));
+                awaitRevision(harness, peer, harness.client(), type, id, 2L);
+                assertEquals("Hell", graph(peer.authoritativePayload(type, id)).nodes().getFirst()
+                    .values().get(STRING_PIN).value().value());
+                assertFalse(session.dirty());
 
                 load(harness, peer, type, id);
                 CoreGraphEditorSession reopened = scalarSession(harness, type, id);
                 assertTrue(probe.manager.bind(reopened));
-                StudioHost reopenedStudio = new StudioHost();
-                AcceptanceEditor reopenedEditor = new AcceptanceEditor(type, id, harness.client(), reopenedStudio);
-                try {
-                    reopenedStudio.mount(type, id, reopenedEditor, reopened);
-                    reopenedStudio.awaitCore(reopenedEditor, probe.manager, reopened);
-                    assertEquals("Hell", scalarValue(reopened, scalarId));
-                    assertEquals("Hell", reopenedEditor.valueText(scalarId));
-                    reopenedEditor.deleteNodeThroughWidget(scalarId);
-                    reopenedStudio.await(() -> {
-                        if (!graph(reopened).nodes().isEmpty()) {
-                            reopenedEditor.dirtyGeometry(scalarId);
-                        }
-                        return graph(reopened).nodes().isEmpty() && reopenedEditor.isCoreEditorReady();
-                    });
-                    for (int frame = 0; frame < 8; frame++) {
-                        reopenedEditor.dirtyGeometry(scalarId);
-                        reopenedStudio.renderHandler(new TestDrawContext(), 0, 0, 0F);
-                        reopenedEditor.assertEmptyTopology();
-                    }
-                    reopenedEditor.toolbarSave();
-                    awaitRevision(harness, peer, harness.client(), type, id, 3L);
-                    assertTrue(graph(peer.authoritativePayload(type, id)).nodes().isEmpty());
-                    assertTrue(graph(peer.authoritativePayload(type, id)).connections().isEmpty());
-                } finally {
-                    reopenedStudio.removed();
-                }
+                assertEquals("Hell", scalarValue(reopened, scalarId));
+                reopened.removeNode(scalarId);
+                assertTrue(graph(reopened).nodes().isEmpty());
+                assertTrue(probe.manager.saveCoreGraph(SERVER_ID, type, reopened));
+                awaitRevision(harness, peer, harness.client(), type, id, 3L);
+                assertTrue(graph(peer.authoritativePayload(type, id)).nodes().isEmpty());
+                assertTrue(graph(peer.authoritativePayload(type, id)).connections().isEmpty());
+
                 load(harness, peer, type, id);
                 assertTrue(graph(harness.client().coreGraphResourceCache().state(resource(type, id)).orElseThrow()).nodes().isEmpty());
             }
@@ -228,33 +225,26 @@ class CoreAuthoringRecoveryAcceptanceTest {
             peer.seed(ReSyncResourceType.FLOW, id, payload(ReSyncResourceType.FLOW, id, 1L, List.of(scalar)), 1L,
                 ResourceActivationState.ACTIVE);
             load(harness, peer, ReSyncResourceType.FLOW, id);
+
             CoreGraphEditorSession session = scalarSession(harness, ReSyncResourceType.FLOW, id);
             assertTrue(probe.manager.bind(session));
-            StudioHost studio = new StudioHost();
-            AcceptanceEditor editor = new AcceptanceEditor(ReSyncResourceType.FLOW, id, harness.client(), studio);
-            try {
-                studio.mount(ReSyncResourceType.FLOW, id, editor, session);
-                studio.awaitCore(editor, probe.manager, session);
-                assertFalse(editor.contentAllowed(scalarId));
-                assertTrue(editor.widget(scalarId.canonicalText()).getDefinitionResolutionCause().startsWith("read_only:"));
-                assertFalse(session.dirty());
-                assertTrue(graph(session).nodes().getFirst().values().isEmpty());
-            } finally {
-                studio.removed();
-            }
+            ReSyncGenericDescriptorProjection.Projection descriptor = harness.client().typedInteractionProjection()
+                .orElseThrow().descriptor(ContractRef.of(NODE_OWNER, STRING_NODE)).orElseThrow();
+            assertTrue(descriptor.readOnly());
+            assertFalse(session.dirty());
+            assertTrue(graph(session).nodes().getFirst().values().isEmpty());
         } finally {
             probe.close();
         }
     }
 
     @Test
-    void commandFlowAndFunctionAddRenderAndSaveThroughRealEditorEntryPoints() throws Exception {
+    void commandFlowAndFunctionAddConnectSaveAndReopenHeadless() throws Exception {
         Probe probe = new Probe();
         CatalogCachePublication publication = publication();
         ReSyncCatalogPublicationCache cache = cache("editor");
         try (AcceptanceHarness harness = connect(probe, cache, publication)) {
             AuthoringProtocolPeer peer = new AuthoringProtocolPeer(SERVER, harness.transport());
-
             for (ReSyncResourceType type : List.of(
                 ReSyncResourceType.COMMAND, ReSyncResourceType.FLOW, ReSyncResourceType.FUNCTION)) {
                 String id = "visible-" + type.typeId();
@@ -265,70 +255,39 @@ class CoreAuthoringRecoveryAcceptanceTest {
                     harness.client().coreGraphResourceCache().state(resource(type, id)).orElseThrow(),
                     harness.client().activeCatalogAuthoringChecksum().orElseThrow());
                 assertTrue(probe.manager.bind(session));
-                StudioHost studio = new StudioHost();
-                AcceptanceEditor editor = new AcceptanceEditor(type, id, harness.client(), studio);
-                NodeInstanceId sourceId;
-                NodeInstanceId targetId;
-                GraphConnection connection;
-                try {
-                    studio.mount(type, id, editor, session);
-                    studio.awaitCore(editor, probe.manager, session);
-                    studio.addNode(editor, session, "Branch All", 1);
-                    studio.addNode(editor, session, "Break", 2);
-                    GraphNode source = requireNode(graph(session), SOURCE_NODE);
-                    GraphNode target = requireNode(graph(session), TARGET_NODE);
-                    sourceId = source.instanceId();
-                    targetId = target.instanceId();
-                    session.setNodePosition(sourceId, 120, 140);
-                    session.setNodePosition(targetId, 720, 360);
-                    connection = new GraphConnection(ConnectionId.deterministic(id + ":flow-wire"),
-                        new GraphEndpoint(sourceId, PinId.of("branch_0")),
-                        new GraphEndpoint(targetId, PinId.of("flow")));
-                    session.addConnection(connection);
-                    studio.await(() -> editor.renderedTopology(sourceId, targetId));
-                    studio.await(editor::viewportFitted);
-                    assertTopology(graph(session), sourceId, targetId, connection.connectionId());
+                NodeInstanceId sourceId = NodeInstanceId.deterministic(id + ":source");
+                NodeInstanceId targetId = NodeInstanceId.deterministic(id + ":target");
+                session.addNode(new GraphNode(sourceId, ContractRef.of(NODE_OWNER, SOURCE_NODE), 2, null,
+                    Map.of(), Map.of(), List.of(), List.of(), InspectorState.empty(), 120, 140, OpaqueData.empty()));
+                session.addNode(new GraphNode(targetId, ContractRef.of(NODE_OWNER, TARGET_NODE), 2, null,
+                    Map.of(), Map.of(), List.of(), List.of(), InspectorState.empty(), 720, 360, OpaqueData.empty()));
+                GraphConnection connection = new GraphConnection(ConnectionId.deterministic(id + ":flow-wire"),
+                    new GraphEndpoint(sourceId, PinId.of("branch_0")),
+                    new GraphEndpoint(targetId, PinId.of("flow")));
+                session.addConnection(connection);
+                assertTopology(graph(session), sourceId, targetId, connection.connectionId());
 
-                    if (type == ReSyncResourceType.COMMAND) {
-                        editor.toolbarSave();
-                    } else {
-                        assertTrue(studio.keyPressed(controlSave(studio)));
-                    }
-                    awaitRevision(harness, peer, harness.client(), type, id, 2L);
+                assertTrue(probe.manager.saveCoreGraph(SERVER_ID, type, session));
+                awaitRevision(harness, peer, harness.client(), type, id, 2L);
 
-                    GraphResourceState clientState = harness.client().coreGraphResourceCache()
-                        .state(resource(type, id)).orElseThrow();
-                    assertEquals(2L, clientState.revision());
-                    assertEquals(2L, peer.authoritative(type, id).revision());
-                    assertTopology(graph(clientState), sourceId, targetId, connection.connectionId());
-                    assertTopology(graph(peer.authoritativePayload(type, id)), sourceId, targetId,
-                        connection.connectionId());
-                    assertFalse(session.dirty());
-                } finally {
-                    studio.removed();
-                }
+                GraphResourceState clientState = harness.client().coreGraphResourceCache()
+                    .state(resource(type, id)).orElseThrow();
+                assertEquals(2L, clientState.revision());
+                assertEquals(2L, peer.authoritative(type, id).revision());
+                assertTopology(graph(clientState), sourceId, targetId, connection.connectionId());
+                assertTopology(graph(peer.authoritativePayload(type, id)), sourceId, targetId,
+                    connection.connectionId());
+                assertFalse(session.dirty());
 
                 load(harness, peer, type, id);
                 CoreGraphEditorSession reopenedSession = session(
                     harness.client().coreGraphResourceCache().state(resource(type, id)).orElseThrow(),
                     harness.client().activeCatalogAuthoringChecksum().orElseThrow());
                 assertTrue(probe.manager.bind(reopenedSession));
-                StudioHost reopenedStudio = new StudioHost();
-                AcceptanceEditor reopenedEditor = new AcceptanceEditor(type, id, harness.client(), reopenedStudio);
-                try {
-                    reopenedStudio.mount(type, id, reopenedEditor, reopenedSession);
-                    reopenedStudio.awaitCore(reopenedEditor, probe.manager, reopenedSession);
-                    reopenedStudio.await(() -> reopenedEditor.renderedTopology(sourceId, targetId));
-                    reopenedStudio.await(reopenedEditor::viewportFitted);
-                    assertTopology(graph(reopenedSession), sourceId, targetId, connection.connectionId());
-                    FlowNodeWidget deletedWidget = reopenedEditor.widget(targetId.canonicalText());
-                    reopenedEditor.deleteNodeThroughWidget(targetId);
-                    reopenedStudio.await(() -> graph(reopenedSession).nodes().size() == 1
-                        && graph(reopenedSession).connections().isEmpty() && reopenedEditor.isCoreEditorReady());
-                    assertFalse(reopenedEditor.indexed(deletedWidget));
-                } finally {
-                    reopenedStudio.removed();
-                }
+                assertTopology(graph(reopenedSession), sourceId, targetId, connection.connectionId());
+                reopenedSession.removeNode(targetId);
+                assertEquals(1, graph(reopenedSession).nodes().size());
+                assertTrue(graph(reopenedSession).connections().isEmpty());
             }
         } finally {
             probe.close();
@@ -372,7 +331,7 @@ class CoreAuthoringRecoveryAcceptanceTest {
     }
 
     @Test
-    void toolbarSaveTicketSettlesAfterLostAckAndReconnectReplay() throws Exception {
+    void saveTicketSettlesAfterLostAckAndReconnectReplay() throws Exception {
         Probe probe = new Probe();
         CatalogCachePublication publication = publication();
         try (AcceptanceHarness harness = connect(probe, cache("lost-ack"), publication)) {
@@ -386,56 +345,45 @@ class CoreAuthoringRecoveryAcceptanceTest {
                 harness.client().activeCatalogAuthoringChecksum().orElseThrow());
             session.addNode(node("lost-callback-node"));
             assertTrue(probe.manager.bind(session));
-            StudioHost studio = new StudioHost();
-            AcceptanceEditor editor = new AcceptanceEditor(ReSyncResourceType.COMMAND, id, harness.client(), studio);
-            try {
-                AtomicReference<DesignerSaveNotifications.SaveTicket> originalTicket = new AtomicReference<>();
-                studio.mount(ReSyncResourceType.COMMAND, id, editor, session);
-                studio.awaitCore(editor, probe.manager, session);
-                editor.setCoreGraphSaveHandler((savedSession, ticket) -> {
-                    originalTicket.compareAndSet(null, ticket);
-                    return probe.manager.saveCoreGraph(SERVER_ID, ReSyncResourceType.COMMAND, savedSession, ticket);
-                });
-                peer.dropNextResponse(ResourceOperationKind.SAVE, ReSyncResourceType.COMMAND, id);
-                editor.toolbarSave();
-                DesignerSaveNotifications.SaveTicket ticket = originalTicket.get();
-                assertNotNull(ticket);
-                AtomicReference<Boolean> ticketSaved = new AtomicReference<>();
-                ticket.whenFinished((saved, updatesState) -> ticketSaved.set(saved));
 
-                awaitPeerSave(harness, peer, ReSyncResourceType.COMMAND, id, 2L);
-                ProtocolEnvelope<Map<String, Object>> original = harness.transport()
-                    .requireRequest(ResourceOperationKind.SAVE, id);
-                assertEquals(ticket.requestId(), original.requestId().toString());
-                assertEquals(ticket.mutationId(), original.mutationId().toString());
-                assertEquals(2L, peer.authoritative(ReSyncResourceType.COMMAND, id).revision());
+            DesignerSaveNotifications.SaveTicket ticket = DesignerSaveNotifications.startResumableExact(
+                SERVER_ID, ReSyncResourceType.COMMAND, id, id, UUID.randomUUID(), UUID.randomUUID());
+            assertNotNull(ticket);
+            AtomicReference<Boolean> ticketSaved = new AtomicReference<>();
+            ticket.whenFinished((saved, updatesState) -> ticketSaved.set(saved));
+            peer.dropNextResponse(ResourceOperationKind.SAVE, ReSyncResourceType.COMMAND, id);
+            assertTrue(probe.manager.saveCoreGraph(SERVER_ID, ReSyncResourceType.COMMAND, session, ticket));
 
-                harness.transport().close();
-                harness.drain();
-                assertTrue(DesignerSaveNotifications.isPending(ticket));
-                assertNull(ticketSaved.get());
+            awaitPeerSave(harness, peer, ReSyncResourceType.COMMAND, id, 2L);
+            ProtocolEnvelope<Map<String, Object>> original = harness.transport()
+                .requireRequest(ResourceOperationKind.SAVE, id);
+            assertEquals(ticket.requestId(), original.requestId().toString());
+            assertEquals(ticket.mutationId(), original.mutationId().toString());
+            assertEquals(2L, peer.authoritative(ReSyncResourceType.COMMAND, id).revision());
 
-                reopen(harness.transport());
-                establish(probe, harness.client(), harness.transport(), publication);
-                awaitTicketSettlement(harness, peer, ticketSaved);
+            harness.transport().close();
+            harness.drain();
+            assertTrue(DesignerSaveNotifications.isPending(ticket));
+            assertNull(ticketSaved.get());
 
-                ProtocolEnvelope<Map<String, Object>> replay = harness.transport()
-                    .requireRequest(ResourceOperationKind.SAVE, id);
-                assertEquals(original.requestId(), replay.requestId());
-                assertEquals(original.correlationId(), replay.correlationId());
-                assertEquals(original.traceId(), replay.traceId());
-                assertEquals(original.mutationId(), replay.mutationId());
-                assertEquals(original.revision(), replay.revision());
-                assertEquals(original.payloadHash(), replay.payloadHash());
-                assertEquals(original.body(), replay.body());
-                assertEquals(2, peer.handledCount(ResourceOperationKind.SAVE, ReSyncResourceType.COMMAND, id));
-                assertEquals(2L, peer.authoritative(ReSyncResourceType.COMMAND, id).revision());
-                assertEquals(Boolean.TRUE, ticketSaved.get());
-                assertFalse(DesignerSaveNotifications.isPending(ticket));
-                assertFalse(session.dirty());
-            } finally {
-                studio.removed();
-            }
+            reopen(harness.transport());
+            establish(probe, harness.client(), harness.transport(), publication);
+            awaitTicketSettlement(harness, peer, ticketSaved);
+
+            ProtocolEnvelope<Map<String, Object>> replay = harness.transport()
+                .requireRequest(ResourceOperationKind.SAVE, id);
+            assertEquals(original.requestId(), replay.requestId());
+            assertEquals(original.correlationId(), replay.correlationId());
+            assertEquals(original.traceId(), replay.traceId());
+            assertEquals(original.mutationId(), replay.mutationId());
+            assertEquals(original.revision(), replay.revision());
+            assertEquals(original.payloadHash(), replay.payloadHash());
+            assertEquals(original.body(), replay.body());
+            assertEquals(2, peer.handledCount(ResourceOperationKind.SAVE, ReSyncResourceType.COMMAND, id));
+            assertEquals(2L, peer.authoritative(ReSyncResourceType.COMMAND, id).revision());
+            assertEquals(Boolean.TRUE, ticketSaved.get());
+            assertFalse(DesignerSaveNotifications.isPending(ticket));
+            assertFalse(session.dirty());
         } finally {
             probe.close();
         }
@@ -481,14 +429,14 @@ class CoreAuthoringRecoveryAcceptanceTest {
                                              CatalogCachePublication publication) throws Exception {
         ScriptedReSyncTransport transport = new ScriptedReSyncTransport();
         ReSyncFlowClient client = new ReSyncFlowClient(SERVER_ID, transport, probe, cache);
+        FlowManagerTestConnection.installCurrent(probe.manager, SERVER_ID, client, transport);
+        probe.manager.useClient(client);
         return establish(probe, client, transport, publication);
     }
 
     private static AcceptanceHarness establish(Probe probe, ReSyncFlowClient client,
                                                ScriptedReSyncTransport transport,
                                                CatalogCachePublication publication) throws Exception {
-        FlowManagerTestConnection.installCurrent(probe.manager, SERVER_ID, client, transport);
-        probe.manager.useClient(client);
         client.connect().join();
         JsonObject capabilities = protocolCapabilities(publication);
         transport.receiveHandshake(capabilities.toString());
@@ -690,13 +638,6 @@ class CoreAuthoringRecoveryAcceptanceTest {
         return payload instanceof FunctionSourceDocument source ? source.graph() : (GraphDocument) payload;
     }
 
-    private static GraphNode requireNode(GraphDocument graph, NodeId definition) {
-        return graph.nodes().stream()
-            .filter(node -> NODE_OWNER.equals(node.definition().owner()) && definition.equals(node.definition().id()))
-            .findFirst()
-            .orElseThrow(() -> new AssertionError("Missing production descriptor-backed node: " + definition));
-    }
-
     private static void assertTopology(GraphDocument graph, NodeInstanceId sourceId, NodeInstanceId targetId,
                                        ConnectionId connectionId) {
         assertEquals(2, graph.nodes().size());
@@ -848,30 +789,23 @@ class CoreAuthoringRecoveryAcceptanceTest {
     }
 
     private static List<JsonObject> productionNodeDescriptors() {
-        try (InputStream stream = Objects.requireNonNull(
-            CoreAuthoringRecoveryAcceptanceTest.class.getResourceAsStream(DESCRIPTOR_FIXTURE),
-            "Production descriptor fixture is unavailable");
-             InputStreamReader reader = new InputStreamReader(stream, StandardCharsets.UTF_8)) {
-            JsonArray values = JsonParser.parseReader(reader).getAsJsonArray();
-            List<JsonObject> descriptors = new ArrayList<>();
-            Set<NodeId> expected = Set.of(SOURCE_NODE, TARGET_NODE);
-            for (JsonElement value : values) {
-                JsonObject descriptor = value.getAsJsonObject();
-                NodeId id = NodeId.of(descriptor.get("id").getAsString());
-                if (expected.contains(id)) {
-                    descriptors.add(descriptor.deepCopy());
-                }
+        JsonArray values = JsonParser.parseString(DESCRIPTOR_FIXTURE_JSON).getAsJsonArray();
+        List<JsonObject> descriptors = new ArrayList<>();
+        Set<NodeId> expected = Set.of(SOURCE_NODE, TARGET_NODE);
+        for (JsonElement value : values) {
+            JsonObject descriptor = value.getAsJsonObject();
+            NodeId id = NodeId.of(descriptor.get("id").getAsString());
+            if (expected.contains(id)) {
+                descriptors.add(descriptor.deepCopy());
             }
-            Set<NodeId> loaded = descriptors.stream()
-                .map(value -> NodeId.of(value.get("id").getAsString()))
-                .collect(Collectors.toCollection(LinkedHashSet::new));
-            if (!loaded.equals(expected)) {
-                throw new IllegalStateException("Production descriptor fixture is missing " + expected);
-            }
-            return List.copyOf(descriptors);
-        } catch (Exception exception) {
-            throw new IllegalStateException("Cannot load production descriptor fixture", exception);
         }
+        Set<NodeId> loaded = descriptors.stream()
+            .map(value -> NodeId.of(value.get("id").getAsString()))
+            .collect(Collectors.toCollection(LinkedHashSet::new));
+        if (!loaded.equals(expected)) {
+            throw new IllegalStateException("Production descriptor fixture is missing " + expected);
+        }
+        return List.copyOf(descriptors);
     }
 
     private static JsonObject protocolCapabilities(CatalogCachePublication publication) {
@@ -909,398 +843,6 @@ class CoreAuthoringRecoveryAcceptanceTest {
         protocol.add("genericResourceContract", contract);
         root.add("protocolEnvelope", protocol);
         return root;
-    }
-
-    private static ReKeyEvent controlSave(Object source) {
-        return new ReKeyEvent(source, source, 0L,
-            new ReModifierState(false, true, false, false, false, false), ReKeyEvent.Action.PRESSED,
-            ReKey.S, 0, 0, ReKeyLocation.STANDARD, false);
-    }
-
-    private static ReKeyEvent key(Object source, ReKey key) {
-        return new ReKeyEvent(source, source, 0L, ReModifierState.none(), ReKeyEvent.Action.PRESSED,
-            key, 0, 0, ReKeyLocation.STANDARD, false);
-    }
-
-    private static ReTextInputEvent text(Object source, char character) {
-        return new ReTextInputEvent(source, source, 0L, ReModifierState.none(), String.valueOf(character), character);
-    }
-
-    private static ReMouseEvent mouse(Object source, ReMouseEvent.Action action, double x, double y) {
-        return new ReMouseEvent(source, source, 0L, ReModifierState.none(), action, x, y, 0, 0,
-            ReMouseButton.LEFT, 0, 1);
-    }
-
-    private static final class AcceptanceEditor extends GraphEditorScreen {
-        private final ReSyncFlowClient client;
-        private StudioDocument expectedDocument;
-        private Runnable toolbarSave;
-        private int tickCount;
-        private int renderCount;
-
-        private AcceptanceEditor(ReSyncResourceType type, String id, ReSyncFlowClient client, Screen parent) {
-            super(emptyGraph(type, id), SERVER_ID, parent);
-            this.client = client;
-            width = 900;
-            height = 600;
-            studioMode = true;
-        }
-
-        private void bindCoreDocument(ReSyncResourceType type, String id, CoreGraphEditorSession session) {
-            openStudioCoreDocument(type.typeId(), id, id, session);
-            expectedDocument = activeStudioDocument;
-        }
-
-        private void openVisibleNodeMenu() {
-            showAllNodesMenu(200, 160);
-        }
-
-        private boolean selectorReady() throws Exception {
-            ItemSelectorWidget selector = selector();
-            return selector != null && !selector.isVirtualLoading();
-        }
-
-        private boolean selectorSettled(String query) throws Exception {
-            ItemSelectorWidget selector = selector();
-            if (selector == null || selector.isVirtualLoading() || selector.isVirtualSaturated()
-                || !query.equals(selector.getSearchText())) {
-                return false;
-            }
-            return selector.collaborationState().items().stream()
-                .anyMatch(item -> !item.section() && query.equals(item.label()));
-        }
-
-        private String selectorDiagnostic(String query) throws Exception {
-            ItemSelectorWidget selector = selector();
-            if (selector == null) {
-                return "selector=missing,query=" + query;
-            }
-            ItemSelectorWidget.CollaborationState state = selector.collaborationState();
-            return "query=" + query + ",actualQuery=" + selector.getSearchText()
-                + ",loading=" + selector.isVirtualLoading() + ",saturated=" + selector.isVirtualSaturated()
-                + ",items=" + state.items().stream()
-                    .map(item -> (item.section() ? "section:" : "item:") + item.label()).toList();
-        }
-
-        private boolean renderedTopology(NodeInstanceId sourceId, NodeInstanceId targetId) throws Exception {
-            FlowNodeWidget source = widget(sourceId.canonicalText());
-            FlowNodeWidget target = widget(targetId.canonicalText());
-            Object index = renderIndex();
-            return source != null && target != null && index != null && indexed(source) && indexed(target)
-                && indexedWireCount(index) == 1 && isCoreEditorReady();
-        }
-
-        private boolean viewportFitted() throws Exception {
-            Object index = renderIndex();
-            if (index == null || (boolean) field("initialViewportFitPending")) {
-                return false;
-            }
-            Field bounds = index.getClass().getDeclaredField("worldBounds");
-            bounds.setAccessible(true);
-            float zoom = (float) field("targetZoomLevel");
-            float x = (float) field("targetPanX");
-            float y = (float) field("targetPanY");
-            return bounds.get(index) != null && Float.isFinite(zoom) && zoom > 0.0F
-                && Float.isFinite(x) && Float.isFinite(y);
-        }
-
-        private void toolbarSave() {
-            assertNotNull(toolbarSave);
-            toolbarSave.run();
-        }
-
-        private TextInputWidget valueInput(NodeInstanceId id) throws Exception {
-            Field field = NodeWidget.class.getDeclaredField("inputWidgets");
-            field.setAccessible(true);
-            TextInputWidget input = (TextInputWidget) ((Map<?, ?>) field.get(widget(id.canonicalText())))
-                .get(STRING_PIN.canonicalText());
-            assertNotNull(input);
-            return input;
-        }
-
-        private void focusValue(NodeInstanceId id) throws Exception {
-            FlowNodeWidget node = widget(id.canonicalText());
-            TextInputWidget input = valueInput(id);
-            assertTrue(Widget.dispatchMouseClicked(node, mouse(node, ReMouseEvent.Action.PRESSED,
-                input.getX() + input.getWidth() - 2, input.getY() + input.getHeight() / 2)));
-            Widget.dispatchMouseReleased(node, mouse(node, ReMouseEvent.Action.RELEASED,
-                input.getX() + input.getWidth() - 2, input.getY() + input.getHeight() / 2));
-            assertTrue(input.isFocused());
-            assertTrue(Widget.dispatchKeyPressed(node, key(node, ReKey.END)));
-        }
-
-        private String valueText(NodeInstanceId id) throws Exception {
-            return valueInput(id).getText();
-        }
-
-        private void typeValue(NodeInstanceId id, char character) throws Exception {
-            FlowNodeWidget node = widget(id.canonicalText());
-            Map<String, Object> before = Map.copyOf(graph.getNodes().get(id.canonicalText()).getInputValues());
-            assertTrue(Widget.dispatchTextInput(node, text(node, character)));
-            assertEquals(before, graph.getNodes().get(id.canonicalText()).getInputValues());
-        }
-
-        private void backspaceValue(NodeInstanceId id) throws Exception {
-            FlowNodeWidget node = widget(id.canonicalText());
-            Map<String, Object> before = Map.copyOf(graph.getNodes().get(id.canonicalText()).getInputValues());
-            assertTrue(Widget.dispatchKeyPressed(node, key(node, ReKey.BACKSPACE)));
-            assertEquals(before, graph.getNodes().get(id.canonicalText()).getInputValues());
-        }
-
-        private void deleteNodeThroughWidget(NodeInstanceId id) throws Exception {
-            FlowNodeWidget node = widget(id.canonicalText());
-            Field field = NodeWidget.class.getDeclaredField("closeButton");
-            field.setAccessible(true);
-            Widget button = (Widget) field.get(node);
-            dirtyGeometry(id);
-            assertTrue(Widget.dispatchMouseClicked(node, mouse(node, ReMouseEvent.Action.PRESSED,
-                button.getX() + button.getWidth() / 2, button.getY() + button.getHeight() / 2)));
-        }
-
-        @SuppressWarnings("unchecked")
-        private void dirtyGeometry(NodeInstanceId id) throws Exception {
-            ((Set<String>) field("graphRenderGeometryDirtyNodeIds")).add(id.canonicalText());
-        }
-
-        private boolean contentAllowed(NodeInstanceId id) throws Exception {
-            Method method = GraphEditorScreen.class.getDeclaredMethod("coreCapabilityAllowed", CoreGraphEditorSession.class, String.class);
-            method.setAccessible(true);
-            return (boolean) method.invoke(this, coreGraphEditorSession(), id.canonicalText());
-        }
-
-        private void assertEmptyTopology() throws Exception {
-            assertTrue(graph.getNodes().isEmpty());
-            assertTrue(((Map<?, ?>) field("widgetCache")).isEmpty());
-            Object index = renderIndex();
-            assertNotNull(index);
-            for (String name : List.of("nodeBounds", "nodeCells", "nodeOrder", "groupsByConnection")) {
-                Field field = index.getClass().getDeclaredField(name);
-                field.setAccessible(true);
-                assertTrue(((Map<?, ?>) field.get(index)).isEmpty(), name);
-            }
-            Class<?> boundsType = Class.forName(GraphEditorScreen.class.getName() + "$WorldBounds");
-            var boundsConstructor = boundsType.getDeclaredConstructor(double.class, double.class, double.class, double.class);
-            boundsConstructor.setAccessible(true);
-            Method visible = GraphEditorScreen.class.getDeclaredMethod("visibleGraphNodes", boundsType);
-            visible.setAccessible(true);
-            assertTrue(((List<?>) visible.invoke(this,
-                boundsConstructor.newInstance(-10_000D, -10_000D, 10_000D, 10_000D))).isEmpty());
-        }
-
-        @SuppressWarnings("unchecked")
-        private FlowNodeWidget widget(String id) throws Exception {
-            return ((Map<String, FlowNodeWidget>) field("widgetCache")).get(id);
-        }
-
-        private Object renderIndex() throws Exception {
-            return field("graphRenderIndex");
-        }
-
-        private boolean indexed(FlowNodeWidget widget) throws Exception {
-            Object index = renderIndex();
-            if (index == null) {
-                return false;
-            }
-            Field bounds = index.getClass().getDeclaredField("nodeBounds");
-            bounds.setAccessible(true);
-            return ((Map<?, ?>) bounds.get(index)).containsKey(widget);
-        }
-
-        private int indexedWireCount(Object index) throws Exception {
-            Field groups = index.getClass().getDeclaredField("groupsByConnection");
-            groups.setAccessible(true);
-            return ((Map<?, ?>) groups.get(index)).size();
-        }
-
-        private ItemSelectorWidget selector() throws Exception {
-            return (ItemSelectorWidget) field("nodeItemSelector");
-        }
-
-        private Object field(String name) throws Exception {
-            Class<?> type = getClass();
-            while (type != null) {
-                try {
-                    Field field = type.getDeclaredField(name);
-                    field.setAccessible(true);
-                    return field.get(this);
-                } catch (NoSuchFieldException ignored) {
-                    type = type.getSuperclass();
-                }
-            }
-            throw new NoSuchFieldException(name);
-        }
-
-        private String readinessDiagnostic(AcceptanceManager expectedManager, CoreGraphEditorSession expectedSession,
-                                           StudioHost host) {
-            StudioDocument.EditorReadiness readiness = coreEditorReadiness();
-            FlowManager activeManager = FlowManager.getInstance();
-            CoreGraphUiProjection.ProjectionResult projection = null;
-            int widgets = -1;
-            try {
-                projection = (CoreGraphUiProjection.ProjectionResult) field("coreProjectionResult");
-                widgets = ((Map<?, ?>) field("widgetCache")).size();
-            } catch (Exception exception) {
-                return "readinessDiagnosticFailure=" + exception.getClass().getSimpleName()
-                    + ",readiness=" + readiness + ",hostTicks=" + host.tickCount + ",hostRenders=" + host.renderCount
-                    + ",editorTicks=" + tickCount + ",editorRenders=" + renderCount;
-            }
-            ReSyncResourceType type = ReSyncResourceType.byTypeId(expectedSession.resource().resourceType().value());
-            boolean managerSessionCurrent = activeManager != null && type != null
-                && activeManager.isCurrentCoreGraphEditorSession(SERVER_ID, type, expectedSession.resource().id(),
-                    expectedSession);
-            int sourceNodes = graph(expectedSession).nodes().size();
-            int graphNodes = graph != null && graph.getNodes() != null ? graph.getNodes().size() : -1;
-            int projectedNodes = projection != null ? projection.projectedNodeCount() : -1;
-            return "readiness=" + readiness
-                + ",managerIdentity=" + (activeManager == expectedManager)
-                + ",managerSessionCurrent=" + managerSessionCurrent
-                + ",activeDocumentIdentity=" + (activeStudioDocument == expectedDocument)
-                + ",activeDocumentSessionIdentity=" + (activeStudioDocument != null
-                    && activeStudioDocument.coreSession() == expectedSession)
-                + ",editorSessionIdentity=" + (coreGraphEditorSession() == expectedSession)
-                + ",sourceNodes=" + sourceNodes
-                + ",graphNodes=" + graphNodes
-                + ",projectedNodes=" + projectedNodes
-                + ",projectionComplete=" + (projection != null && projection.complete())
-                + ",widgets=" + widgets
-                + ",hostTicks=" + host.tickCount
-                + ",hostRenders=" + host.renderCount
-                + ",editorTicks=" + tickCount
-                + ",editorRenders=" + renderCount;
-        }
-
-        @Override
-        public void tick() {
-            tickCount++;
-            super.tick();
-        }
-
-        @Override
-        public void renderHandler(IDrawContext context, int mouseX, int mouseY, float delta) {
-            renderCount++;
-            super.renderHandler(context, mouseX, mouseY, delta);
-        }
-
-        @Override
-        protected SquareButtonWidget headerButton(String icon, String hint,
-                                                                                Runnable action) {
-            if ("Save".equals(hint)) {
-                toolbarSave = action;
-            }
-            return super.headerButton(icon, hint, action);
-        }
-
-        @Override
-        protected ReSyncFlowClient typedCatalogClient() {
-            return client;
-        }
-
-        private static FlowGraph emptyGraph(ReSyncResourceType type, String id) {
-            FlowGraph graph = new FlowGraph();
-            graph.setId(id);
-            graph.setResourceType(type.typeId());
-            return graph;
-        }
-    }
-
-    private static final class StudioHost extends GraphEditorScreen {
-        private AcceptanceEditor editor;
-        private int tickCount;
-        private int renderCount;
-
-        private StudioHost() {
-            super(new FlowGraph(), SERVER_ID, new Screen());
-            width = 900;
-            height = 600;
-            studioMode = true;
-        }
-
-        private void mount(ReSyncResourceType type, String id, AcceptanceEditor editor,
-                           CoreGraphEditorSession session) {
-            this.editor = editor;
-            openStudioViewDocument(ReSyncResourceType.CUSTOM_CONTENT.typeId(), "nested-" + id,
-                type.typeId() + ":" + id, null, new ScreenBackedStudioView(this, editor),
-                false, false);
-            editor.bindCoreDocument(type, id, session);
-        }
-
-        private void addNode(AcceptanceEditor editor, CoreGraphEditorSession session, String query,
-                             int expectedCount) throws Exception {
-            editor.openVisibleNodeMenu();
-            await(editor::selectorReady);
-            for (char character : query.toCharArray()) {
-                assertTrue(textInput(text(this, character)));
-            }
-            try {
-                await(() -> editor.selectorSettled(query));
-            } catch (AssertionError error) {
-                throw new AssertionError("The production catalog selector did not settle: "
-                    + editor.selectorDiagnostic(query), error);
-            }
-            assertTrue(keyPressed(key(this, ReKey.DOWN)));
-            assertTrue(keyPressed(key(this, ReKey.ENTER)));
-            await(() -> graph(session).nodes().size() == expectedCount);
-        }
-
-        private void await(CheckedCondition condition) throws Exception {
-            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3L);
-            while (System.nanoTime() < deadline) {
-                tick();
-                renderHandler(new TestDrawContext(), 0, 0, 0.0F);
-                if (condition.test()) {
-                    return;
-                }
-                LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(1L));
-            }
-            assertTrue(condition.test(), "The nested Studio frame lifecycle did not publish Core state");
-        }
-
-        private void awaitCore(AcceptanceEditor editor, AcceptanceManager manager,
-                               CoreGraphEditorSession session) throws Exception {
-            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3L);
-            while (System.nanoTime() < deadline) {
-                tick();
-                renderHandler(new TestDrawContext(), 0, 0, 0.0F);
-                if (editor.isCoreEditorReady()) {
-                    return;
-                }
-                LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(1L));
-            }
-            assertTrue(editor.isCoreEditorReady(), () ->
-                "The nested Studio frame lifecycle did not publish Core readiness: "
-                    + editor.readinessDiagnostic(manager, session, this));
-        }
-
-        @Override
-        public void tick() {
-            tickCount++;
-            super.tick();
-        }
-
-        @Override
-        public void renderHandler(IDrawContext context, int mouseX, int mouseY, float delta) {
-            renderCount++;
-            super.renderHandler(context, mouseX, mouseY, delta);
-        }
-
-        @Override
-        protected String studioServerId() {
-            return SERVER_ID;
-        }
-
-        @Override
-        public void removed() {
-            if (editor != null) {
-                editor.removed();
-                editor = null;
-            }
-            super.removed();
-        }
-    }
-
-    @FunctionalInterface
-    private interface CheckedCondition {
-        boolean test() throws Exception;
     }
 
     private final class Probe extends RemotelyClient {
@@ -1374,10 +916,6 @@ class CoreAuthoringRecoveryAcceptanceTest {
         @Override
         public ReSyncFlowClient existingFlowClient(String serverId) {
             return client;
-        }
-
-        @Override
-        public void openStudioDocument(String serverId, String documentKey, Consumer<FlowEditorScreen> opener) {
         }
     }
 

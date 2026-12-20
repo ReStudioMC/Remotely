@@ -53,7 +53,6 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.nio.file.Path;
 import java.util.ArrayList;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -311,7 +310,7 @@ class FlowManagerCustomContentSaveRegressionTest {
             assertTrue(probe.manager.saveCustomContent(SERVER_ID, content(authoritative.getId(), "Edited"), ticket,
                 probe.manager.customContentAuthority(SERVER_ID, authoritative.getId())));
             ProtocolEnvelope<Map<String, Object>> first = awaitTypedSaveRequest(harness);
-            harness.peer.handled.add(first.messageId());
+            harness.peer.handledFrames = harness.transport.sentFrames().size();
             harness.peer.saveRequests.add(first);
 
             Field pendingField = ReSyncFlowClient.class.getDeclaredField("pendingTypedResourceRequests");
@@ -556,7 +555,7 @@ class FlowManagerCustomContentSaveRegressionTest {
 
         private final ServerId server;
         private final ScriptedReSyncTransport transport;
-        private final Set<UUID> handled = new LinkedHashSet<>();
+        private int handledFrames;
         private ServerResourceLocator resource;
         private ResourceDocument<Map<String, Object>> current;
         private ProtocolEnvelope<Map<String, Object>> lastSaveRequest;
@@ -579,13 +578,15 @@ class FlowManagerCustomContentSaveRegressionTest {
 
         private int pump() {
             int handledNow = 0;
-            for (ReSyncDecodedFrame frame : transport.sentFrames()) {
+            List<ReSyncDecodedFrame> frames = transport.sentFrames();
+            for (int index = handledFrames; index < frames.size(); index++) {
+                ReSyncDecodedFrame frame = frames.get(index);
+                handledFrames = index + 1;
                 if (frame.messageType() != ReSyncProtocolContract.MESSAGE_PROTOCOL_ENVELOPE) {
                     continue;
                 }
                 ProtocolEnvelope<Map<String, Object>> request = ENVELOPES.decodeBytes(frame.payload());
-                if (!(request.body() instanceof ProtocolBody.ResourceRequest body)
-                    || !handled.add(request.messageId())) {
+                if (!(request.body() instanceof ProtocolBody.ResourceRequest body)) {
                     continue;
                 }
                 if (!(body.operation() instanceof ResourceSaveRequest<?> untyped)

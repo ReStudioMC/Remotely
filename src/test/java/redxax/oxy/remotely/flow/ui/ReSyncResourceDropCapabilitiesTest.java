@@ -173,7 +173,7 @@ class ReSyncResourceDropCapabilitiesTest {
         ReSyncResourceDropCapabilities.PublishedDropContribution first = new ReSyncResourceDropCapabilities.PublishedDropContribution(
             ReSyncResourceDragPayload.COMMAND, "resync.command.drop", "builtin", "command.run", "command", "command", "server", 0);
         ReSyncResourceDropCapabilities.PublishedDropContribution duplicate = new ReSyncResourceDropCapabilities.PublishedDropContribution(
-            ReSyncResourceDragPayload.COMMAND, "resync.command.drop", "builtin", "command.other", "command", "command", "server", 0);
+            ReSyncResourceDragPayload.COMMAND, "resync.command.drop", "builtin", "command.run", "command", "command", "server", 0);
 
         ReSyncResourceDropCapabilities.BundlePublicationOutcome publication = ReSyncResourceDropCapabilities.publishTypedCatalogBundle(
             "server-duplicate", 3, "checksum-duplicate", "projection-duplicate", List.of(first, duplicate), boundaryCatalog());

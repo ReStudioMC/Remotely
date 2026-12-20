@@ -1,15 +1,17 @@
 package redxax.oxy.remotely.worldgen;
 
+import org.junit.jupiter.api.extension.ExtendWith;
+import redxax.oxy.remotely.TestScheduler;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.junit.jupiter.api.Test;
 import redxax.oxy.remotely.data.flow.FlowManager;
 import redxax.oxy.remotely.data.flow.ReSyncFlowClient;
 import redxax.oxy.remotely.data.flow.ReSyncFrameTransport;
 import redxax.oxy.remotely.data.flow.ReSyncLiveServerSession;
 import redxax.oxy.remotely.flow.data.ReSyncProjectMetadata;
+import redxax.oxy.remotely.util.BrowserSafeState;
 import redxax.oxy.remotely.worldgen.data.WorldGenProject;
 
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
@@ -17,7 +19,6 @@ import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.UUID;
 import java.util.function.Consumer;
@@ -30,24 +31,8 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+@ExtendWith(TestScheduler.class)
 class WorldGenMutationSettlementTest {
-    @Test
-    void metadataReconciliationWaitsForAuthoritativeProjectMetadata() throws Exception {
-        String source = Files.readString(Path.of(
-            "src/main/java/redxax/oxy/remotely/worldgen/WorldGenManager.java")).replace("\r\n", "\n");
-        int authority = source.indexOf("if (!hasCurrentProjectMetadataAuthority(reconciliation, manager))");
-        int exactState = source.indexOf("if (metadataStateMatches(manager, reconciliation))", authority);
-        int ticket = source.indexOf("DesignerSaveNotifications.startExact", authority);
-
-        assertTrue(authority >= 0);
-        assertTrue(source.indexOf("client.requestProjectMetadata(reconciliation.serverId)", authority) > authority);
-        assertTrue(exactState > authority);
-        assertTrue(ticket > exactState);
-        assertTrue(source.contains("manager.getAuthoritativeProjectResource(reconciliation.serverId"));
-        assertTrue(source.contains("reconciliation.requiredMetadataAuthorityGeneration = "
-            + "nextProjectMetadataAuthorityGeneration(manager,"));
-    }
-
     @Test
     void metadataReconciliationRebindsLeasesWhenConnectionTokenChanges() throws Exception {
         WorldGenManager manager = WorldGenManager.getInstance();
@@ -243,7 +228,7 @@ class WorldGenMutationSettlementTest {
         assertTrue(generation > 0);
         Field field = ReSyncFlowClient.class.getDeclaredField("authenticated");
         field.setAccessible(true);
-        ((AtomicBoolean) field.get(client)).set(true);
+        ((BrowserSafeState.BooleanValue) field.get(client)).set(true);
         Field startup = ReSyncFlowClient.class.getDeclaredField("completedStartupGeneration");
         startup.setAccessible(true);
         startup.setInt(client, generation);

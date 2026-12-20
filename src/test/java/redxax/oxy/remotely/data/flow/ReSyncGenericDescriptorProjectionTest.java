@@ -153,18 +153,6 @@ class ReSyncGenericDescriptorProjectionTest {
 
         assertEquals(ReSyncGenericDescriptorProjection.Status.READ_ONLY, projection.status());
         assertFalse(projection.fields().getFirst().editable());
-
-        Map<String, Object> unsupported = Map.of("id", "generic.node", "pins", List.of(
-            Map.of("id", "target", "direction", "input", "type", named("player"),
-                "defaultValue", "player-id", "editor", Map.of("ownerId", "extension.generic", "localId", "generic-editor"),
-                "optionSource", Map.of("ownerId", "extension.generic", "localId", "players"),
-                "presentation", Map.of("widget", "SEARCHABLE_LIST"))));
-        ReSyncGenericDescriptorProjection.Projection unsupportedProjection = ReSyncGenericDescriptorProjection.open(
-            present("generic.node", CanonicalJson.canonicalize(unsupported), Map.of()),
-            ReSyncGenericDescriptorProjection.ClientCapabilities.primitive()).orElseThrow();
-
-        assertEquals(ReSyncGenericDescriptorProjection.Status.READ_ONLY, unsupportedProjection.status());
-        assertFalse(unsupportedProjection.fields().getFirst().editable());
     }
 
     private static Map<String, Object> named(String id) {

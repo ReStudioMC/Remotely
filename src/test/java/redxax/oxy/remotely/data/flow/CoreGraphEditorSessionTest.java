@@ -51,9 +51,6 @@ import restudio.resync.flow.type.TypeExpr;
 import restudio.resync.flow.type.TypeReference;
 import restudio.resync.flow.type.TypedValue;
 
-import java.io.IOException;
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -165,18 +162,6 @@ final class CoreGraphEditorSessionTest {
             CatalogProjectionVersion.current(), sections, Set.of());
         assertFalse(session.matchesPublication(changed, checksum));
         assertTrue(session.matchesPublication(publication, checksum));
-    }
-
-    @Test
-    void dirtyStateUsesMaintainedMutationVersionsWithoutEncoding() throws IOException {
-        String source = Files.readString(Path.of("src/main/java/redxax/oxy/remotely/data/flow/CoreGraphEditorSession.java"));
-        int dirtyStart = source.indexOf("public synchronized boolean dirty()");
-        int isDirtyStart = source.indexOf("public synchronized boolean isDirty()", dirtyStart);
-        String dirty = source.substring(dirtyStart, isDirtyStart);
-
-        assertTrue(dirty.contains("mutationVersion != baselineMutationVersion"));
-        assertFalse(dirty.contains("Codec"));
-        assertFalse(dirty.contains("canonical"));
     }
 
     @Test

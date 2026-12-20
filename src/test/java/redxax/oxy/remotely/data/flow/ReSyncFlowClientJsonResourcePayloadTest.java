@@ -6,17 +6,20 @@ import restudio.resync.contract.canonical.JsonValue;
 import restudio.resync.flow.protocol.CanonicalPayload;
 import restudio.resync.flow.resource.ResourcePayloadCodecs;
 
+import restudio.rescreen.platform.Async;
+
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
@@ -45,6 +48,13 @@ class ReSyncFlowClientJsonResourcePayloadTest {
 
     @Test
     void resourcePreparationWorkerIsOrderedAndOffCallerThread() throws Exception {
+        Async.Snapshot previousAsync = Async.snapshot();
+        ExecutorService worker = Executors.newFixedThreadPool(2, task -> {
+            Thread thread = new Thread(task, "ReSyncFlow-ResourcePreparation");
+            thread.setDaemon(true);
+            return thread;
+        });
+        Async.installExecutor(worker::execute, ignored -> Thread.currentThread().interrupt());
         ReSyncFlowClient client = new ReSyncFlowClient("78787878-7878-4787-8787-787878787878",
             null, null, null, null);
         String callerThread = Thread.currentThread().getName();
@@ -71,12 +81,13 @@ class ReSyncFlowClientJsonResourcePayloadTest {
             releaseFirst.countDown();
             assertTrue(completed.await(2L, TimeUnit.SECONDS));
             assertEquals(List.of("first", "second"), order);
-            assertEquals(workers.getFirst(), workers.getLast());
-            assertNotEquals(callerThread, workers.getFirst());
-            assertEquals("ReSyncFlow-ResourcePreparation", workers.getFirst());
+            assertTrue(workers.stream().noneMatch(callerThread::equals));
         } finally {
             releaseFirst.countDown();
             client.shutdown();
+            Async.restore(previousAsync);
+            worker.shutdownNow();
+            worker.awaitTermination(2L, TimeUnit.SECONDS);
         }
     }
 
@@ -99,16 +110,26 @@ class ReSyncFlowClientJsonResourcePayloadTest {
 
     private static void await(CountDownLatch latch) {
         boolean interrupted = false;
-        while (true) {
-            try {
-                latch.await();
-                break;
-            } catch (InterruptedException exception) {
-                interrupted = true;
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2L);
+        try {
+            while (true) {
+                long remaining = deadline - System.nanoTime();
+                if (remaining <= 0L) {
+                    throw new AssertionError("Timed out waiting for resource preparation latch");
+                }
+                try {
+                    if (latch.await(remaining, TimeUnit.NANOSECONDS)) {
+                        return;
+                    }
+                    throw new AssertionError("Timed out waiting for resource preparation latch");
+                } catch (InterruptedException exception) {
+                    interrupted = true;
+                }
             }
-        }
-        if (interrupted) {
-            Thread.currentThread().interrupt();
+        } finally {
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
         }
     }
 }

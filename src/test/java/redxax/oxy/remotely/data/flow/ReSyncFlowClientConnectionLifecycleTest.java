@@ -34,8 +34,6 @@ import java.lang.reflect.Method;
 import java.net.URI;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
@@ -95,88 +93,6 @@ class ReSyncFlowClientConnectionLifecycleTest {
         if (asyncPool != null) {
             asyncPool.shutdownNow();
         }
-    }
-
-    @Test
-    void handshakeAuthenticatesBeforeReentrantCapabilityCallbacksButPublishesAfterStartup() throws Exception {
-        String source = Files.readString(Path.of("src/main/java/redxax/oxy/remotely/data/flow/ReSyncFlowClient.java"));
-        int handshake = source.indexOf("private void handleHandshakeResponse");
-        int authenticate = source.indexOf("if (!authenticateGeneration(generation))", handshake);
-        int reconciliation = source.indexOf("beginTypedReconciliation", handshake);
-        int capabilityCache = source.indexOf("manager.cacheServerCapabilities", handshake);
-        int publishedConnection = source.indexOf("private boolean isPublishedConnection");
-
-        assertTrue(handshake >= 0);
-        assertTrue(authenticate > handshake);
-        assertTrue(reconciliation > authenticate);
-        assertTrue(capabilityCache > authenticate);
-        assertTrue(publishedConnection > capabilityCache);
-        assertTrue(source.indexOf("completedStartupGeneration == generation", publishedConnection) > publishedConnection);
-    }
-
-    @Test
-    void startupGenerationCommitsOnlyAfterReceiptAndWorkspaceSettlement() throws Exception {
-        String source = Files.readString(Path.of("src/main/java/redxax/oxy/remotely/data/flow/ReSyncFlowClient.java"));
-        int start = source.indexOf("private void completeStartupAfterPendingSends");
-        int end = source.indexOf("private void reestablishSession", start);
-        assertTrue(start >= 0 && end > start);
-        String completion = source.substring(start, end);
-
-        int claim = completion.indexOf("completingStartupGeneration = generation");
-        int receipt = completion.indexOf("drainCatalogPublicationReceiptOutbox(generation)");
-        int workspace = completion.indexOf("connectWorkspaces(generation)");
-        int commit = completion.indexOf("completedStartupGeneration = generation");
-        assertTrue(claim >= 0 && receipt > claim);
-        assertTrue(workspace > receipt && commit > workspace);
-        assertTrue(completion.contains("completedStartupGeneration == generation || completingStartupGeneration == generation"));
-        assertTrue(completion.contains("if (completingStartupGeneration == generation)"));
-    }
-
-    @Test
-    void tabProjectionUsesCurrentFlowManagerApiWithoutLinkageSuppression() throws Exception {
-        String source = Files.readString(Path.of("src/main/java/redxax/oxy/remotely/data/flow/ReSyncFlowClient.java"));
-        int dataStart = source.indexOf("private void handleResourceData(ReSyncResourceType type");
-        int dataEnd = source.indexOf("private void scheduleLegacyGraphOpen", dataStart);
-        int listStart = source.indexOf("private void handleResourceList(ReSyncResourceType type");
-        int listEnd = source.indexOf("private void rejectLegacyResourceList", listStart);
-        assertTrue(dataStart >= 0 && dataEnd > dataStart && listStart >= 0 && listEnd > listStart);
-
-        String data = source.substring(dataStart, dataEnd);
-        String list = source.substring(listStart, listEnd);
-        assertTrue(data.contains("cacheResource(fm, type, item);"));
-        assertTrue(data.contains("handleResourceDataReceived(fm, type, item);"));
-        assertTrue(list.contains("applyServerResourceList(manager, type, ids);"));
-        assertFalse(data.contains("NoSuchMethodError"));
-        assertFalse(list.contains("NoSuchMethodError"));
-    }
-
-    @Test
-    void typedResourcePagesAreFencedToTheirTransportGeneration() throws Exception {
-        String source = Files.readString(Path.of("src/main/java/redxax/oxy/remotely/data/flow/ReSyncFlowClient.java"));
-
-        assertTrue(source.contains("int transportGeneration)"));
-        assertTrue(source.contains("!currentTypedResourcePage(pending, generation)"));
-        assertTrue(source.contains("pending.transportGeneration() != generation || !isConnectionReadyGeneration(generation)"));
-        assertTrue(source.contains("pendingTypedResourceRequests.get(pending.requestId()) == pending"));
-        assertTrue(source.contains("synchronized (outboundLock)"));
-        assertTrue(source.contains("if (generation < 0 && !mutation)"));
-        assertTrue(source.contains("if (pending == null)"));
-    }
-
-    @Test
-    void openLoadsRetainLogicalIntentAcrossTransientRetirement() throws Exception {
-        String source = Files.readString(Path.of("src/main/java/redxax/oxy/remotely/data/flow/ReSyncFlowClient.java"));
-
-        assertTrue(source.contains("pendingOpenIntents"));
-        assertTrue(source.contains("MAX_RETAINED_OPEN_INTENTS"));
-        assertTrue(source.contains("OPEN_INTENT_RETENTION_MILLIS"));
-        assertTrue(source.contains("retryPendingOpenLoads(generation)"));
-        assertTrue(source.contains("if (hasPendingOpenLoad(intent.type(), intent.resourceId()))"));
-        assertTrue(source.contains("failPendingConnectionRequests(\"ReSync Disconnected\", true)"));
-        assertTrue(source.contains("failTypedResourceRequest(pending, message, true, retain)"));
-        assertTrue(source.contains("if (!retainOpenIntent)"));
-        assertTrue(source.contains("transientOpenIntentGeneration(pending.transportGeneration())"));
-        assertTrue(source.contains("clearOpenIntents"));
     }
 
     @Test

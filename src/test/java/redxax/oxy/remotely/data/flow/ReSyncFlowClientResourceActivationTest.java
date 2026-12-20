@@ -1,5 +1,7 @@
 package redxax.oxy.remotely.data.flow;
 
+import org.junit.jupiter.api.extension.ExtendWith;
+import redxax.oxy.remotely.TestScheduler;
 import restudio.rebase.resync.ReSyncDecodedFrame;
 
 import restudio.rebase.resync.ReSyncFrameCodec;
@@ -10,13 +12,17 @@ import com.google.gson.JsonParser;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import redxax.oxy.remotely.RemotelyClient;
+import redxax.oxy.remotely.RemotelyComposition;
+import redxax.oxy.remotely.host.ApplicationHost;
+import redxax.oxy.remotely.util.TaskSchedulers;
+import restudio.rescreen.game.MinecraftGameAssets;
+import restudio.rescreen.ui.core.Screen;
 import restudio.resync.contract.canonical.JsonValue;
+import restudio.resync.protocol.ReSyncProtocolContract;
 import restudio.resync.flow.cache.CatalogCacheState;
 import restudio.resync.flow.cache.CatalogAuthoringPublication;
-import restudio.resync.flow.canonical.CanonicalJson;
 import restudio.resync.flow.catalog.CatalogVersion;
 import restudio.resync.flow.graph.GraphDocument;
-import restudio.resync.flow.graph.GraphDocumentCodec;
 import restudio.resync.flow.graph.OpaqueData;
 import restudio.resync.flow.identity.CapabilityId;
 import restudio.resync.flow.identity.CatalogBinding;
@@ -38,6 +44,7 @@ import restudio.resync.flow.protocol.ResourceActivationState;
 import restudio.resync.flow.protocol.ResourceDocument;
 import restudio.resync.flow.protocol.ResourceOperationKind;
 import restudio.resync.flow.resource.ResourcePayloadCodecs;
+import restudio.resync.flow.storage.CoreGraphAssetCodec;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
@@ -56,8 +63,10 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+@ExtendWith(TestScheduler.class)
 class ReSyncFlowClientResourceActivationTest {
     private static final ServerId SERVER = new ServerId(UUID.fromString("98989898-9898-4989-8989-989898989898"));
+    private static final CoreGraphAssetCodec ASSET_CODEC = new CoreGraphAssetCodec();
     private static final String SERVER_ID = SERVER.canonicalText();
     private static final ContentHash CATALOG_HASH = new ContentHash("a".repeat(64));
     private static final ContentHash MANIFEST_HASH = new ContentHash("b".repeat(64));
@@ -81,8 +90,8 @@ class ReSyncFlowClientResourceActivationTest {
             ReSyncDecodedFrame frame = transport.lastProtocolEnvelope();
             ProtocolEnvelope<Map<String, Object>> envelope = CODEC.decodeBytes(frame.payload());
             ProtocolBody.ResourceRequest body = (ProtocolBody.ResourceRequest) envelope.body();
-            restudio.resync.flow.protocol.ResourceActivateRequest request =
-                (restudio.resync.flow.protocol.ResourceActivateRequest) body.operation();
+            ResourceActivateRequest request =
+                (ResourceActivateRequest) body.operation();
 
             assertEquals(ReSyncProtocolContract.MESSAGE_PROTOCOL_ENVELOPE, frame.messageType());
             assertEquals(ReSyncProtocolContract.CHANNEL_CONTROL_ID, frame.channel());
@@ -90,7 +99,7 @@ class ReSyncFlowClientResourceActivationTest {
             assertEquals(7L, request.expectedRevision());
             assertEquals(ResourceActivationState.INACTIVE, request.targetState());
             assertNotEquals(envelope.requestId(), request.mutationId());
-            assertEquals(restudio.resync.protocol.ReSyncProtocolContract.GENERIC_RESOURCE_CONTRACT_VERSION,
+            assertEquals(ReSyncProtocolContract.GENERIC_RESOURCE_CONTRACT_VERSION,
                 envelope.contractVersion());
         } finally {
             probe.close();
@@ -122,8 +131,8 @@ class ReSyncFlowClientResourceActivationTest {
                 .getAsJsonObject("version").addProperty("minor", 0);
             probe.manager.cacheServerCapabilities(SERVER_ID, versionedLegacy);
             client.requestResource(ReSyncResourceType.GUI, "gui-legacy", false);
-            assertFalse(CODEC.decodeBytes(transport.lastProtocolEnvelope().payload()).capabilities()
-                .contains(restudio.resync.protocol.ReSyncProtocolContract.RESOURCE_ACTIVATION_CAPABILITY));
+            assertTrue(CODEC.decodeBytes(transport.lastProtocolEnvelope().payload()).capabilities()
+                .contains(ReSyncProtocolContract.RESOURCE_ACTIVATION_CAPABILITY));
         } finally {
             probe.close();
         }
@@ -211,7 +220,7 @@ class ReSyncFlowClientResourceActivationTest {
             probe.manager.cacheServerCapabilities(SERVER_ID, activationCapabilitySnapshot());
             client.sendResourceActivation(ReSyncResourceType.FLOW, "flow-a", false, "activation:legacy");
             ProtocolEnvelope<Map<String, Object>> request = CODEC.decodeBytes(transport.lastProtocolEnvelope().payload());
-            var resource = new restudio.resync.flow.identity.ServerResourceLocator(SERVER,
+            var resource = new ServerResourceLocator(SERVER,
                 ContractRef.of(new OwnerId("restudio.resync"), ResourceTypeId.of("flow")), "flow-a");
             ResourceDocument<Map<String, Object>> inactive = activationDocument(resource, 8L, false, UUID.randomUUID());
             assertNotEquals(request.mutationId(), inactive.mutationId());
@@ -417,14 +426,15 @@ class ReSyncFlowClientResourceActivationTest {
     }
 
     private static ResourceDocument<Map<String, Object>> activationDocument(
-        restudio.resync.flow.identity.ServerResourceLocator resource, long revision, boolean enabled, UUID mutationId) {
+        ServerResourceLocator resource, long revision, boolean enabled, UUID mutationId) {
         ReSyncResourceType type = ReSyncResourceType.byTypeId(resource.resourceType().value());
-        GraphDocument graph = graph(type, resource.id(), revision);
-        Map<String, Object> payload = assetPayload(GraphDocumentCodec.INSTANCE.encode(graph), type.typeId(),
-            enabled ? ResourceActivationState.ACTIVE : ResourceActivationState.INACTIVE, revision, mutationId);
+        ResourceActivationState activationState = enabled
+            ? ResourceActivationState.ACTIVE : ResourceActivationState.INACTIVE;
+        Map<String, Object> payload = type.isGraph()
+            ? graphAssetPayload(graph(type, resource.id(), revision), activationState, revision, mutationId)
+            : Map.of("id", resource.id());
         var canonical = ResourcePayloadCodecs.json().canonicalize(payload);
-        return ResourceDocument.live(resource, revision, mutationId, canonical,
-            enabled ? ResourceActivationState.ACTIVE : ResourceActivationState.INACTIVE, "server");
+        return ResourceDocument.live(resource, revision, mutationId, canonical, activationState, "server");
     }
 
     private static ProtocolEnvelope<Map<String, Object>> activationResponse(ProtocolEnvelope.Kind kind,
@@ -432,13 +442,13 @@ class ReSyncFlowClientResourceActivationTest {
                                                                              UUID requestId,
                                                                              UUID correlationId,
                                                                              UUID traceId,
-                                                                             restudio.resync.flow.identity.ServerResourceLocator resource,
+                                                                             ServerResourceLocator resource,
                                                                             ResourceDocument<Map<String, Object>> document,
                                                                             boolean conflict) {
         ProtocolBody body = conflict
             ? new ProtocolBody.ConflictResponse(resource, document)
             : new ProtocolBody.ResourceDocumentResponse(ResourceOperationKind.ACTIVATE, document);
-        return new ProtocolEnvelope<>(kind, restudio.resync.protocol.ReSyncProtocolContract.GENERIC_RESOURCE_CONTRACT_VERSION,
+        return new ProtocolEnvelope<>(kind, ReSyncProtocolContract.GENERIC_RESOURCE_CONTRACT_VERSION,
             UUID.randomUUID(), requestId, correlationId != null ? correlationId : UUID.randomUUID(),
             traceId != null ? traceId : UUID.randomUUID(), SERVER, resource, document.revision(),
             1L, document.mutationId(), ContractRef.of(new OwnerId("restudio.resync"), OperationId.of("resource.activate")),
@@ -458,7 +468,7 @@ class ReSyncFlowClientResourceActivationTest {
         ProtocolBody body = conflict
             ? new ProtocolBody.ConflictResponse(resource, document)
             : new ProtocolBody.ResourceDocumentResponse(ResourceOperationKind.ACTIVATE, document);
-        return new ProtocolEnvelope<>(kind, restudio.resync.protocol.ReSyncProtocolContract.GENERIC_RESOURCE_CONTRACT_VERSION,
+        return new ProtocolEnvelope<>(kind, ReSyncProtocolContract.GENERIC_RESOURCE_CONTRACT_VERSION,
             UUID.randomUUID(), requestId, correlationId, traceId, SERVER, resource, revision, 1L, document.mutationId(),
             ContractRef.of(new OwnerId("restudio.resync"), OperationId.of("resource.activate")), activationCapabilities(),
             ContractRef.of(new OwnerId("restudio.resync"), ResourceTypeId.of("resource.document")), null,
@@ -473,7 +483,8 @@ class ReSyncFlowClientResourceActivationTest {
         return constructor.newInstance(requestId, correlationId, traceId, mutationId, ResourceOperationKind.ACTIVATE,
             resource, expectedRevision, ReSyncResourceType.GUI, null,
             new ResourceActivateRequest(resource, expectedRevision, ResourceActivationState.INACTIVE, mutationId),
-            true, false, null, null, "activation:gui", false, 1);
+            true, false, null, null, "activation:gui", false,
+            ReSyncProtocolContract.GENERIC_RESOURCE_CONTRACT_VERSION, 1, null, false);
     }
 
     private static boolean pendingTypedMatches(Object pending, ProtocolEnvelope<Map<String, Object>> envelope,
@@ -515,8 +526,12 @@ class ReSyncFlowClientResourceActivationTest {
             new CatalogVersion(1, 0), CatalogProjectionVersion.current(), sections, Set.of());
         CatalogCachePublication publication = new CatalogCachePublication(CatalogCachePublication.Kind.FULL,
             key, BINDING, 1L, List.of(), authoring, Map.of());
-        return ReSyncFlowClientTestHarness.connect(SERVER, probe, probe.manager,
-            new ReSyncCatalogPublicationCache(DesktopReSyncStorage.fromKey(temporaryDirectory.resolve(UUID.randomUUID().toString() + ".json"))), publication);
+        ReSyncCatalogPublicationCache cache = new ReSyncCatalogPublicationCache(
+            DesktopReSyncStorage.fromKey(temporaryDirectory.resolve(UUID.randomUUID().toString() + ".json")));
+        ScriptedReSyncTransport transport = new ScriptedReSyncTransport();
+        ReSyncFlowClient client = new ReSyncFlowClient(SERVER.canonicalText(), transport, probe, cache);
+        FlowManagerTestConnection.installCurrent(probe.manager, SERVER.canonicalText(), client, transport);
+        return ReSyncFlowClientTestHarness.establish(client, transport, publication, activationCapabilitySnapshot());
     }
 
     private static byte[] mismatchedEnvelopeMutation(ProtocolEnvelope<Map<String, Object>> envelope, UUID mutationId) {
@@ -525,8 +540,8 @@ class ReSyncFlowClientResourceActivationTest {
         return encoded.toString().getBytes(StandardCharsets.UTF_8);
     }
 
-    private static restudio.resync.flow.identity.ServerResourceLocator resource(ReSyncResourceType type, String id) {
-        return new restudio.resync.flow.identity.ServerResourceLocator(SERVER,
+    private static ServerResourceLocator resource(ReSyncResourceType type, String id) {
+        return new ServerResourceLocator(SERVER,
             ContractRef.of(new OwnerId("restudio.resync"), ResourceTypeId.of(type.typeId())), id);
     }
 
@@ -560,24 +575,14 @@ class ReSyncFlowClientResourceActivationTest {
             List.of(), List.of(), List.of(), List.of(), OpaqueData.empty());
     }
 
-    private static Map<String, Object> assetPayload(JsonValue.JsonObject core, String type,
-                                                     ResourceActivationState activationState, long revision,
-                                                     UUID mutationId) {
-        LinkedHashMap<String, Object> fields = new LinkedHashMap<>();
-        fields.put(CoreGraphResourceProjection.RESOURCE_TYPE, type);
-        fields.put(CoreGraphResourceProjection.ASSET_FORMAT_VERSION,
-            CoreGraphResourceProjection.CURRENT_ASSET_FORMAT_VERSION);
-        fields.put(CoreGraphResourceProjection.ASSET_REVISION, revision);
-        fields.put(CoreGraphResourceProjection.ASSET_MUTATION_ID, mutationId.toString());
-        fields.put(CoreGraphResourceProjection.ASSET_ACTIVATION_STATE, activationState.wireName());
-        fields.put(CoreGraphResourceProjection.CORE_PAYLOAD_KIND, CoreGraphResourceProjection.GRAPH_DOCUMENT_KIND);
-        fields.put(CoreGraphResourceProjection.CORE_PAYLOAD_VERSION,
-            CoreGraphResourceProjection.CURRENT_CORE_PAYLOAD_VERSION);
-        core.fields().forEach((key, value) -> fields.put(key, value.toJava()));
-        fields.put(CoreGraphResourceProjection.ASSET_HASH,
-            new ContentHash(CanonicalJson.sha256(CoreGraphResourceProjection.ASSET_HASH_DOMAIN, fields)).canonicalText());
+    private static Map<String, Object> graphAssetPayload(GraphDocument graph,
+                                                          ResourceActivationState activationState,
+                                                          long revision, UUID mutationId) {
+        JsonValue.JsonObject encoded = ASSET_CODEC.encodeValue(graph,
+            new CoreGraphAssetCodec.Metadata(graph.resource().resourceType().value(), revision,
+                mutationId.toString(), activationState));
         @SuppressWarnings("unchecked")
-        Map<String, Object> result = (Map<String, Object>) JsonValue.fromJava(fields).toJava();
+        Map<String, Object> result = (Map<String, Object>) encoded.toJava();
         return new LinkedHashMap<>(result);
     }
 
@@ -587,7 +592,7 @@ class ReSyncFlowClientResourceActivationTest {
         ResourceDocument<Map<String, Object>> document = activationDocument(resource, revision, enabled,
             UUID.randomUUID());
         ProtocolEnvelope<Map<String, Object>> event = new ProtocolEnvelope<>(ProtocolEnvelope.Kind.EVENT,
-            restudio.resync.protocol.ReSyncProtocolContract.GENERIC_RESOURCE_CONTRACT_VERSION, UUID.randomUUID(), null,
+            ReSyncProtocolContract.GENERIC_RESOURCE_CONTRACT_VERSION, UUID.randomUUID(), null,
             UUID.randomUUID(), UUID.randomUUID(), SERVER, resource, revision, 1L, document.mutationId(),
             ContractRef.of(new OwnerId("restudio.resync"), OperationId.of("resource.load")), activationCapabilities(),
             ContractRef.of(new OwnerId("restudio.resync"), ResourceTypeId.of("resource.document")), null,
@@ -621,7 +626,7 @@ class ReSyncFlowClientResourceActivationTest {
         JsonObject contract = new JsonObject();
         JsonObject version = new JsonObject();
         version.addProperty("generation", 1);
-        version.addProperty("minor", 1);
+        version.addProperty("minor", ReSyncProtocolContract.GENERIC_RESOURCE_CONTRACT_VERSION.minor());
         contract.add("version", version);
         JsonArray capabilities = new JsonArray();
         capabilities.add("restudio.resync/resource_activation");
@@ -634,14 +639,28 @@ class ReSyncFlowClientResourceActivationTest {
     private static Set<ContractRef<CapabilityId>> activationCapabilities() {
         return Set.of(
             ContractRef.of(new OwnerId("restudio.resync"), CapabilityId.of("resources")),
-            restudio.resync.protocol.ReSyncProtocolContract.RESOURCE_ACTIVATION_CAPABILITY);
+            ReSyncProtocolContract.RESOURCE_ACTIVATION_CAPABILITY);
+    }
+
+    private static final class TestHost implements ApplicationHost {
+        @Override public void setScreen(Screen screen) { }
+        @Override public Screen getCurrentScreen() { return null; }
+        @Override public void ensureTextRenderer() { }
+        @Override public MinecraftGameAssets getGameAssets() { return null; }
+        @Override public Object getFontIdentifier(String namespace, String path) { return null; }
+        @Override public void openParentScreen(Screen currentScreen, Object parent) { }
+        @Override public void setClipboard(String text) { }
+        @Override public boolean shouldCloseRootScreen() { return false; }
+        @Override public String getGameVersion() { return ""; }
+        @Override public String getGameUserName() { return ""; }
+        @Override public String getGameUUID() { return ""; }
     }
 
     private static final class Probe extends RemotelyClient {
         private final FlowManager manager;
 
         private Probe() {
-            super(null);
+            super(RemotelyComposition.browser(new TestHost()).scheduler(TaskSchedulers.current()).build());
             manager = new FlowManager(this, null);
         }
 

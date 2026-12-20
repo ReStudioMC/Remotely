@@ -4,13 +4,14 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.io.TempDir;
-import redxax.oxy.remotely.data.flow.FlowManager;
+import redxax.oxy.remotely.TestScheduler;
 import redxax.oxy.remotely.data.flow.DesktopReSyncStorage;
+import redxax.oxy.remotely.data.flow.FlowManager;
 import redxax.oxy.remotely.data.flow.ReSyncCatalogPublicationCache;
-import restudio.rebase.resync.ReSyncDecodedFrame;
 import redxax.oxy.remotely.data.flow.ReSyncFlowClient;
-import restudio.rebase.resync.ReSyncFrameCodec;
+import redxax.oxy.remotely.data.flow.ReSyncFlowClientTestHarness;
 import redxax.oxy.remotely.data.flow.ReSyncFrameTransport;
 import redxax.oxy.remotely.data.flow.ReSyncLiveServerSession;
 import redxax.oxy.remotely.data.flow.ReSyncProtocolContract;
@@ -20,6 +21,8 @@ import redxax.oxy.remotely.flow.data.FlowNode;
 import redxax.oxy.remotely.worldgen.data.WorldGenGraph;
 import redxax.oxy.remotely.worldgen.data.WorldGenProject;
 import redxax.oxy.remotely.worldgen.data.WorldGenSerializer;
+import restudio.rebase.resync.ReSyncDecodedFrame;
+import restudio.rebase.resync.ReSyncFrameCodec;
 import restudio.resync.flow.cache.CatalogCacheKey;
 import restudio.resync.flow.cache.CatalogCachePublication;
 import restudio.resync.flow.cache.CatalogCachePublicationCodec;
@@ -36,7 +39,6 @@ import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.UUID;
 import java.util.function.Consumer;
 
@@ -45,6 +47,7 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
+@ExtendWith(TestScheduler.class)
 class WorldGenReSyncPublicationFixtureTest {
     @TempDir
     Path temporaryDirectory;
@@ -63,17 +66,8 @@ class WorldGenReSyncPublicationFixtureTest {
         Path publicationPath = sourcePath.resolve("build/cross-repo/worldgen/publication.packet");
         assertTrue(Files.isRegularFile(publicationPath), publicationPath.toString());
 
-        byte[] publicationFrame = Files.readAllBytes(publicationPath);
-        ReSyncFrameCodec frameCodec = new ReSyncFrameCodec();
-        ReSyncDecodedFrame decodedPublication = frameCodec.decode(publicationFrame,
-            Set.of(ReSyncProtocolContract.CHANNEL_FLOW_ID));
-        assertEquals(ReSyncProtocolContract.MESSAGE_DATA, decodedPublication.messageType());
-        assertEquals(ReSyncProtocolContract.CHANNEL_FLOW_ID, decodedPublication.channel());
-        ByteBuffer publicationPayload = ByteBuffer.wrap(decodedPublication.payload());
-        assertEquals(ReSyncProtocolContract.FLOW_PACKET_CATALOG_PUBLICATION, publicationPayload.get());
-        byte[] canonicalPublication = new byte[publicationPayload.remaining()];
-        publicationPayload.get(canonicalPublication);
-        CatalogCachePublication publication = new CatalogCachePublicationCodec().decodeBytes(canonicalPublication);
+        ByteBuffer packet = ByteBuffer.wrap(Files.readAllBytes(publicationPath));
+        CatalogCachePublication publication = new CatalogCachePublicationCodec().decodeBytes(readRecord(packet));
         ServerId server = publication.serverId();
 
         ProductionWireTransport transport = new ProductionWireTransport(publication.key());
@@ -85,11 +79,13 @@ class WorldGenReSyncPublicationFixtureTest {
         assertNotNull(client);
         WorldGenManager manager = WorldGenManager.getInstance();
         try {
+            ReSyncFlowClientTestHarness.drain(client);
             assertEquals(ReSyncFlowClient.ConnectionState.CONNECTED, client.connectionState());
-            transport.receive(publicationFrame);
+            while (packet.hasRemaining()) transport.receive(readRecord(packet));
+            ReSyncFlowClientTestHarness.drain(client);
             assertEquals(ReSyncFlowClient.CatalogAuthority.TYPED_PUBLICATION, client.catalogAuthority());
             assertTrue(client.acknowledgeCatalogPublicationKey(publication.key()));
-            assertEquals(publication, client.catalogPublicationProjection().active().orElseThrow().publication());
+            assertEquals(publication.withAuthoringPublication(null), client.catalogPublicationProjection().active().orElseThrow().publication());
 
             WorldGenCatalogProjection.Snapshot projection = WorldGenCatalogProjection.from(
                 WorldGenCatalogProjection.scopedServerId(server.canonicalText()), client);
@@ -169,6 +165,14 @@ class WorldGenReSyncPublicationFixtureTest {
             manager.clearCache(server.canonicalText());
             flowManager.shutdown();
         }
+    }
+
+    private static byte[] readRecord(ByteBuffer packet) {
+        int length = packet.getInt();
+        assertTrue(length > 0 && length <= packet.remaining(), "Invalid WorldGen publication fixture");
+        byte[] bytes = new byte[length];
+        packet.get(bytes);
+        return bytes;
     }
 
     private static byte[] handshakeResponse(CatalogCacheKey key) {

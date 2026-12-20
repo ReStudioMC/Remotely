@@ -118,7 +118,7 @@ class NodeRegistryCacheTest {
         Path path = tempDir.resolve("failed-invalidation-cache.json");
         NodeRegistryCache cache = new NodeRegistryCache(redxax.oxy.remotely.data.flow.DesktopReSyncStorage.fromKey(path));
         assertTrue(cache.applySnapshot("server-a", snapshot("server-a", ReSyncProtocolContract.FLOW_CONTRACT.version(), "registry-a")));
-        Files.createDirectory(path.resolveSibling("failed-invalidation-cache.json.tmp"));
+        Files.createDirectory(path.resolveSibling("." + path.getFileName() + ".publication"));
 
         assertFalse(cache.invalidateServer("server-a", "publication failed"));
         assertTrue(cache.isQuarantined("server-a"));

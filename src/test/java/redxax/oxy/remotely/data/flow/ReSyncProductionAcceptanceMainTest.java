@@ -1,5 +1,7 @@
 package redxax.oxy.remotely.data.flow;
 
+import org.junit.jupiter.api.extension.ExtendWith;
+import redxax.oxy.remotely.TestScheduler;
 import restudio.rebase.resync.ReSyncDecodedFrame;
 
 import restudio.rebase.resync.ReSyncFrameCodec;
@@ -10,7 +12,12 @@ import com.google.gson.JsonParser;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import redxax.oxy.remotely.RemotelyClient;
+import redxax.oxy.remotely.RemotelyComposition;
+import redxax.oxy.remotely.host.ApplicationHost;
+import redxax.oxy.remotely.util.TaskSchedulers;
 import redxax.oxy.remotely.flow.data.FlowGraph;
+import restudio.rescreen.game.MinecraftGameAssets;
+import restudio.rescreen.ui.core.Screen;
 import restudio.resync.contract.canonical.JsonValue;
 import restudio.resync.contract.cache.CatalogProjectionVersion;
 import restudio.resync.flow.cache.CatalogCacheKey;
@@ -19,9 +26,7 @@ import restudio.resync.flow.cache.CatalogCacheOpaque;
 import restudio.resync.flow.cache.CatalogCachePublication;
 import restudio.resync.flow.cache.CatalogCachePublicationCodec;
 import restudio.resync.flow.cache.CatalogCacheState;
-import restudio.resync.flow.canonical.CanonicalJson;
 import restudio.resync.flow.graph.GraphDocument;
-import restudio.resync.flow.graph.GraphDocumentCodec;
 import restudio.resync.flow.graph.OpaqueData;
 import restudio.resync.flow.identity.ContentHash;
 import restudio.resync.flow.identity.ContractRef;
@@ -37,6 +42,7 @@ import restudio.resync.flow.protocol.ResourceActivationState;
 import restudio.resync.flow.protocol.ResourceDocument;
 import restudio.resync.flow.protocol.ResourceOperationKind;
 import restudio.resync.flow.resource.ResourcePayloadCodecs;
+import restudio.resync.flow.storage.CoreGraphAssetCodec;
 import restudio.resync.flow.catalog.CatalogVersion;
 
 import java.nio.ByteBuffer;
@@ -63,7 +69,9 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+@ExtendWith(TestScheduler.class)
 class ReSyncProductionAcceptanceMainTest {
+    private static final CoreGraphAssetCodec ASSET_CODEC = new CoreGraphAssetCodec();
 
     @Test
     void directWebSocketOwnerIsRetainedWithoutNullFrameTransportIdentity() throws Exception {
@@ -183,6 +191,7 @@ class ReSyncProductionAcceptanceMainTest {
             client.connect().join();
             transport.receiveHandshake(capabilities(publication.key()));
             transport.receivePublication(new CatalogCachePublicationCodec().encodeBytes(publication));
+            ReSyncFlowClientTestHarness.drain(client);
             transport.receiveError();
             ReSyncFlowClientTestHarness.drain(client);
             transport.closeTransport();
@@ -490,21 +499,11 @@ class ReSyncProductionAcceptanceMainTest {
     }
 
     private static Map<String, Object> graphAssetPayload(GraphDocument graph, UUID mutationId) {
-        LinkedHashMap<String, Object> fields = new LinkedHashMap<>();
-        fields.put(CoreGraphResourceProjection.RESOURCE_TYPE, graph.resource().resourceType().value());
-        fields.put(CoreGraphResourceProjection.ASSET_FORMAT_VERSION,
-            CoreGraphResourceProjection.CURRENT_ASSET_FORMAT_VERSION);
-        fields.put(CoreGraphResourceProjection.ASSET_REVISION, graph.revision());
-        fields.put(CoreGraphResourceProjection.ASSET_MUTATION_ID, mutationId.toString());
-        fields.put(CoreGraphResourceProjection.ASSET_ACTIVATION_STATE, ResourceActivationState.ACTIVE.wireName());
-        fields.put(CoreGraphResourceProjection.CORE_PAYLOAD_KIND, CoreGraphResourceProjection.GRAPH_DOCUMENT_KIND);
-        fields.put(CoreGraphResourceProjection.CORE_PAYLOAD_VERSION,
-            CoreGraphResourceProjection.CURRENT_CORE_PAYLOAD_VERSION);
-        GraphDocumentCodec.INSTANCE.encode(graph).fields().forEach((name, value) -> fields.put(name, value.toJava()));
-        fields.put(CoreGraphResourceProjection.ASSET_HASH,
-            new ContentHash(CanonicalJson.sha256(CoreGraphResourceProjection.ASSET_HASH_DOMAIN, fields)).canonicalText());
+        JsonValue.JsonObject encoded = ASSET_CODEC.encodeValue(graph,
+            new CoreGraphAssetCodec.Metadata(graph.resource().resourceType().value(), graph.revision(),
+                mutationId.toString(), ResourceActivationState.ACTIVE));
         @SuppressWarnings("unchecked")
-        Map<String, Object> result = (Map<String, Object>) JsonValue.fromJava(fields).toJava();
+        Map<String, Object> result = (Map<String, Object>) encoded.toJava();
         return new LinkedHashMap<>(result);
     }
 
@@ -684,6 +683,11 @@ class ReSyncProductionAcceptanceMainTest {
             open = true;
         }
 
+        @Override
+        public boolean reconnectable() {
+            return false;
+        }
+
         private ReSyncDecodedFrame lastFunctionTestRequest() {
             for (int index = sentFrames.size() - 1; index >= 0; index--) {
                 ReSyncDecodedFrame frame = sentFrames.get(index);
@@ -730,11 +734,25 @@ class ReSyncProductionAcceptanceMainTest {
         }
     }
 
+    private static final class TestHost implements ApplicationHost {
+        @Override public void setScreen(Screen screen) { }
+        @Override public Screen getCurrentScreen() { return null; }
+        @Override public void ensureTextRenderer() { }
+        @Override public MinecraftGameAssets getGameAssets() { return null; }
+        @Override public Object getFontIdentifier(String namespace, String path) { return null; }
+        @Override public void openParentScreen(Screen currentScreen, Object parent) { }
+        @Override public void setClipboard(String text) { }
+        @Override public boolean shouldCloseRootScreen() { return false; }
+        @Override public String getGameVersion() { return ""; }
+        @Override public String getGameUserName() { return ""; }
+        @Override public String getGameUUID() { return ""; }
+    }
+
     private static final class FixtureProbe extends RemotelyClient {
         private final FlowManager flowManager;
 
         private FixtureProbe() {
-            super(null);
+            super(RemotelyComposition.browser(new TestHost()).scheduler(TaskSchedulers.current()).build());
             flowManager = new FlowManager(this, null);
         }
 

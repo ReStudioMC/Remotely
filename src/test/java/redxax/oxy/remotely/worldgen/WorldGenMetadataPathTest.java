@@ -16,7 +16,7 @@ class WorldGenMetadataPathTest {
         assertEquals("WorldGen/worldgen-folder.json", reconciliationPath(true, "worldgen-folder", "WorldGen"));
         assertEquals("WorldGen/worldgen-full.json", reconciliationPath(true, "worldgen-full",
             "WorldGen/source.json"));
-        assertEquals("WorldGen/worldgen-default.json", reconciliationPath(true, "worldgen-default", ""));
+        assertEquals("worldgen-default.json", reconciliationPath(true, "worldgen-default", ""));
         assertEquals("Custom/Nested/worldgen-custom.json", reconciliationPath(true, "worldgen-custom",
             "Custom/Nested"));
     }

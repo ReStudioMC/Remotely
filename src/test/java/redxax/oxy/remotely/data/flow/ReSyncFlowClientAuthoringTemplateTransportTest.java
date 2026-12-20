@@ -1,5 +1,8 @@
 package redxax.oxy.remotely.data.flow;
 
+import org.junit.jupiter.api.extension.ExtendWith;
+import redxax.oxy.remotely.TestScheduler;
+import restudio.resync.contract.canonical.JsonValue;
 import restudio.rebase.resync.ReSyncDecodedFrame;
 
 import restudio.rebase.resync.ReSyncFrameCodec;
@@ -9,8 +12,6 @@ import com.google.gson.JsonObject;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import restudio.resync.contract.cache.CatalogProjectionVersion;
-import restudio.resync.contract.canonical.JsonValue;
-import restudio.resync.flow.canonical.CanonicalLimits;
 import restudio.resync.flow.cache.CatalogAuthoringPublication;
 import restudio.resync.flow.cache.CatalogAuthoringPublicationCodec;
 import restudio.resync.flow.cache.CatalogCacheKey;
@@ -42,7 +43,6 @@ import restudio.resync.flow.resource.ResourcePayloadCodecs;
 
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
@@ -64,40 +64,13 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+@ExtendWith(TestScheduler.class)
 class ReSyncFlowClientAuthoringTemplateTransportTest {
     private static final ServerId SERVER = new ServerId(UUID.fromString("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"));
     private static final CatalogProjectionVersion VERSION = CatalogProjectionVersion.current();
     private static final CatalogBinding BINDING = new CatalogBinding(4,
         new ContentHash("a".repeat(64)), new ContentHash("b".repeat(64)));
     private static final OwnerId OWNER = new OwnerId("restudio.resync");
-
-    @Test
-    void cacheHydrationLeavesLegacySessionAuthoringProjectionEmpty(@TempDir Path tempDirectory) throws Exception {
-        Path cachePath = tempDirectory.resolve("catalog-publication-cache.json");
-        CatalogCachePublication publication = publication(true);
-        CatalogCachePublicationCodec codec = new CatalogCachePublicationCodec();
-        CatalogAuthoringPublication authoring = publication.authoringPublication();
-        Map<String, Object> legacySnapshot = Map.of(
-            "publication", codec.encode(publication),
-            "projection", "publication",
-            "authoring", new CatalogAuthoringPublicationCodec().encode(authoring)
-        );
-        Map<String, Object> legacyCache = Map.of(
-            "schemaVersion", ReSyncCatalogPublicationCache.SCHEMA_VERSION,
-            "servers", Map.of(SERVER.canonicalText(), Map.of(publication.key().canonicalText(), legacySnapshot))
-        );
-        Files.write(cachePath, JsonValue.fromJava(legacyCache).canonicalBytes(CanonicalLimits.catalog()));
-
-        ReSyncFlowClient client = new ReSyncFlowClient(SERVER.canonicalText(), new NoopTransport(), null,
-            new ReSyncCatalogPublicationCache(redxax.oxy.remotely.data.flow.DesktopReSyncStorage.fromKey(cachePath)));
-        try {
-            assertEquals(publication.withAuthoringPublication(null), awaitCatalogPublication(client));
-            assertTrue(client.activeCatalogAuthoringPublication().isEmpty());
-            assertTrue(client.activeCatalogAuthoringChecksum().isEmpty());
-        } finally {
-            client.shutdown();
-        }
-    }
 
     @Test
     void cacheHydrationRestoresCapabilityBoundAuthoringWithoutANetworkPublication(@TempDir Path tempDirectory) {

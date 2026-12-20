@@ -98,8 +98,10 @@ class ReSyncResourceIdentityTest {
             assertNull(manager.getGraph(serverId, ReSyncResourceType.FLOW, "test"));
             assertNull(manager.getGraph(serverId, ReSyncResourceType.COMMAND, "test"));
             assertNull(manager.getGraphType(serverId, "test"));
-            assertTrue(ReSyncResourceCreator.exists(manager, serverId, ReSyncResourceDragPayload.FLOW, "test", "Other"));
-            assertTrue(ReSyncResourceCreator.exists(manager, serverId, ReSyncResourceDragPayload.COMMAND, "test", "Other"));
+            assertTrue(ReSyncResourceCreator.exists(manager, serverId, ReSyncResourceDragPayload.FLOW, "test"));
+            assertTrue(ReSyncResourceCreator.exists(manager, serverId, ReSyncResourceDragPayload.COMMAND, "test"));
+            assertFalse(ReSyncResourceCreator.exists(manager, serverId, ReSyncResourceDragPayload.FLOW, "test", "Other"));
+            assertFalse(ReSyncResourceCreator.exists(manager, serverId, ReSyncResourceDragPayload.COMMAND, "test", "Other"));
         } finally {
             manager.shutdown();
         }

@@ -3,15 +3,11 @@ package redxax.oxy.remotely.data.flow;
 import restudio.rebase.resync.ReSyncDecodedFrame;
 
 import restudio.resync.contract.canonical.JsonValue;
-import restudio.resync.flow.canonical.CanonicalJson;
 import restudio.resync.flow.function.FunctionRevision;
 import restudio.resync.flow.function.FunctionSignature;
 import restudio.resync.flow.function.FunctionSourceDocument;
-import restudio.resync.flow.function.FunctionSourceDocumentCodec;
 import restudio.resync.flow.graph.GraphDocument;
-import restudio.resync.flow.graph.GraphDocumentCodec;
 import restudio.resync.flow.identity.CapabilityId;
-import restudio.resync.flow.identity.ContentHash;
 import restudio.resync.flow.identity.ContractRef;
 import restudio.resync.flow.identity.OperationId;
 import restudio.resync.flow.identity.OwnerId;
@@ -34,11 +30,11 @@ import restudio.resync.flow.protocol.ResourcePage;
 import restudio.resync.flow.protocol.ResourceQueryRequest;
 import restudio.resync.flow.protocol.ResourceSaveRequest;
 import restudio.resync.flow.resource.ResourcePayloadCodecs;
+import restudio.resync.flow.storage.CoreGraphAssetCodec;
 import restudio.resync.protocol.ReSyncProtocolContract;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -51,12 +47,13 @@ final class AuthoringProtocolPeer {
         RESOURCES, ReSyncProtocolContract.RESOURCE_ACTIVATION_CAPABILITY);
     private static final ProtocolEnvelopeCodec<Map<String, Object>> ENVELOPES =
         new ProtocolEnvelopeCodec<>(ResourcePayloadCodecs.json());
+    private static final CoreGraphAssetCodec ASSET_CODEC = new CoreGraphAssetCodec();
 
     private final ServerId server;
     private final Map<ServerResourceLocator, Stored> resources = new LinkedHashMap<>();
     private final Map<ServerResourceLocator, ResourceDocument<Map<String, Object>>> genericResources = new LinkedHashMap<>();
     private final Map<UUID, ProtocolEnvelope<Map<String, Object>>> committedMutations = new LinkedHashMap<>();
-    private final Set<UUID> handledRequests = new LinkedHashSet<>();
+    private int handledFrames;
     private final Map<OperationTarget, Integer> handledOperations = new LinkedHashMap<>();
     private ScriptedReSyncTransport transport;
     private int sequence = 20;
@@ -70,6 +67,7 @@ final class AuthoringProtocolPeer {
 
     void attach(ScriptedReSyncTransport transport) {
         this.transport = transport;
+        this.handledFrames = 0;
     }
 
     void seed(ReSyncResourceType type, String id, Object payload, long revision, ResourceActivationState activation) {
@@ -135,13 +133,15 @@ final class AuthoringProtocolPeer {
             throw new IllegalStateException("Peer transport is not attached");
         }
         int handled = 0;
-        for (ReSyncDecodedFrame frame : transport.sentFrames()) {
+        List<ReSyncDecodedFrame> frames = transport.sentFrames();
+        for (int index = handledFrames; index < frames.size(); index++) {
+            ReSyncDecodedFrame frame = frames.get(index);
+            handledFrames = index + 1;
             if (frame.messageType() != ReSyncProtocolContract.MESSAGE_PROTOCOL_ENVELOPE) {
                 continue;
             }
             ProtocolEnvelope<Map<String, Object>> request = ENVELOPES.decodeBytes(frame.payload());
-            if (!(request.body() instanceof ProtocolBody.ResourceRequest body)
-                || !handledRequests.add(request.messageId())) {
+            if (!(request.body() instanceof ProtocolBody.ResourceRequest body)) {
                 continue;
             }
             ResourceOperation operation = body.operation();
@@ -368,7 +368,7 @@ final class AuthoringProtocolPeer {
         ProtocolBody body = conflict
             ? new ProtocolBody.ConflictResponse(document.resource(), document)
             : new ProtocolBody.ResourceDocumentResponse(operation, document);
-        return new ProtocolEnvelope<>(kind, ReSyncProtocolContract.GENERIC_RESOURCE_CONTRACT_VERSION,
+        return new ProtocolEnvelope<>(kind, request.contractVersion(),
             UUID.randomUUID(), request.requestId(), request.correlationId(), request.traceId(), server,
             document.resource(), document.revision(), 1L, document.mutationId(),
             ContractRef.of(OWNER, OperationId.of("resource." + operation.name().toLowerCase())), CAPABILITIES,
@@ -407,35 +407,22 @@ final class AuthoringProtocolPeer {
 
     private Map<String, Object> asset(Object payload, long revision, UUID mutationId,
                                       ResourceActivationState activation) {
-        JsonValue.JsonObject core;
-        String kind;
-        String resourceType;
+        JsonValue.JsonObject encoded;
         if (payload instanceof GraphDocument graph) {
-            core = GraphDocumentCodec.INSTANCE.encode(withRevision(graph, revision));
-            kind = CoreGraphResourceProjection.GRAPH_DOCUMENT_KIND;
-            resourceType = graph.resource().resourceType().value();
+            GraphDocument revised = withRevision(graph, revision);
+            encoded = ASSET_CODEC.encodeValue(revised,
+                new CoreGraphAssetCodec.Metadata(revised.resource().resourceType().value(), revision,
+                    mutationId.toString(), activation));
         } else if (payload instanceof FunctionSourceDocument source) {
-            core = FunctionSourceDocumentCodec.INSTANCE.encode(withRevision(source, revision));
-            kind = CoreGraphResourceProjection.FUNCTION_SOURCE_KIND;
-            resourceType = source.graph().resource().resourceType().value();
+            FunctionSourceDocument revised = withRevision(source, revision);
+            encoded = ASSET_CODEC.encodeValue(revised,
+                new CoreGraphAssetCodec.Metadata(revised.graph().resource().resourceType().value(), revision,
+                    mutationId.toString(), activation));
         } else {
             throw new IllegalArgumentException("Unsupported Core payload " + payload);
         }
-        LinkedHashMap<String, Object> fields = new LinkedHashMap<>();
-        fields.put(CoreGraphResourceProjection.RESOURCE_TYPE, resourceType);
-        fields.put(CoreGraphResourceProjection.ASSET_FORMAT_VERSION,
-            CoreGraphResourceProjection.CURRENT_ASSET_FORMAT_VERSION);
-        fields.put(CoreGraphResourceProjection.ASSET_REVISION, revision);
-        fields.put(CoreGraphResourceProjection.ASSET_MUTATION_ID, mutationId.toString());
-        fields.put(CoreGraphResourceProjection.ASSET_ACTIVATION_STATE, activation.wireName());
-        fields.put(CoreGraphResourceProjection.CORE_PAYLOAD_KIND, kind);
-        fields.put(CoreGraphResourceProjection.CORE_PAYLOAD_VERSION,
-            CoreGraphResourceProjection.CURRENT_CORE_PAYLOAD_VERSION);
-        core.fields().forEach((key, value) -> fields.put(key, value.toJava()));
-        ContentHash hash = new ContentHash(CanonicalJson.sha256(CoreGraphResourceProjection.ASSET_HASH_DOMAIN, fields));
-        fields.put(CoreGraphResourceProjection.ASSET_HASH, hash.canonicalText());
         @SuppressWarnings("unchecked")
-        Map<String, Object> result = (Map<String, Object>) JsonValue.fromJava(fields).toJava();
+        Map<String, Object> result = (Map<String, Object>) encoded.toJava();
         return new LinkedHashMap<>(result);
     }
 

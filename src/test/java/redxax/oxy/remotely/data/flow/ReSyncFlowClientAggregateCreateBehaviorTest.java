@@ -25,6 +25,7 @@ import restudio.resync.flow.graph.GraphDocument;
 import restudio.resync.flow.graph.OpaqueData;
 import restudio.resync.flow.identity.CatalogBinding;
 import restudio.resync.flow.identity.CapabilityId;
+import restudio.resync.flow.identity.ContentHash;
 import restudio.resync.flow.identity.ContractRef;
 import restudio.resync.flow.identity.OperationId;
 import restudio.resync.flow.identity.OwnerId;
@@ -260,6 +261,7 @@ final class ReSyncFlowClientAggregateCreateBehaviorTest {
                 "Blueprints/Functions/instant-function.json", "", 0, false);
             Object transaction = creationTransaction(ReSyncResourceType.FUNCTION, function, null, UUID.randomUUID(),
                 UUID.randomUUID(), metadata);
+            triggerCreationJournalLoad(probe.manager);
             assertTrue(await(() -> creationJournalLoaded(probe.manager)));
             putCreationTransaction(probe.manager, transaction);
 
@@ -367,6 +369,8 @@ final class ReSyncFlowClientAggregateCreateBehaviorTest {
             invokeTypedRequest(client, ReSyncResourceType.TAB, operation, operation.resource(), 0L, mutationId,
                 canonical.checksum(), true, false, null, ReSyncResourceType.TAB.serialize(tab), requestId.toString(),
                 false, requestId, correlationId, traceId);
+            registerTypedSaveDraft(client, requestId, mutationId, operation.resource(), ReSyncResourceType.TAB,
+                canonical.checksum());
             CountDownLatch settled = new CountDownLatch(1);
             AtomicInteger callbacks = new AtomicInteger();
             ticket.whenFinished((saved, currentAtFinish) -> {
@@ -535,6 +539,7 @@ final class ReSyncFlowClientAggregateCreateBehaviorTest {
         };
         Object transaction = creationTransaction(stale, observer);
         try {
+            triggerCreationJournalLoad(probe.manager);
             assertTrue(await(() -> creationJournalLoaded(probe.manager)));
             putCreationTransaction(probe.manager, transaction);
             invokeCompleteCreation(probe.manager, transaction);
@@ -588,6 +593,7 @@ final class ReSyncFlowClientAggregateCreateBehaviorTest {
         try {
             establishCurrentConnection(client, probe.manager, transport);
             client.resourceRevisionReconciler().observeAuthorityEpoch(SERVER.canonicalText(), 1L);
+            triggerCreationJournalLoad(probe.manager);
             assertTrue(await(() -> creationJournalLoaded(probe.manager)));
             putCreationTransaction(probe.manager, transaction);
             Method captureFence = ReSyncFlowClient.class.getDeclaredMethod("captureResourceSaveFence");
@@ -602,6 +608,8 @@ final class ReSyncFlowClientAggregateCreateBehaviorTest {
             invokeTypedRequest(client, ReSyncResourceType.TAB, operation, operation.resource(), 0L, MUTATION,
                 ResourcePayloadCodecs.json().canonicalize(payload).checksum(), true, false, null,
                 ReSyncResourceType.TAB.serialize(created), REQUEST.toString(), false, REQUEST, CORRELATION, TRACE);
+            registerTypedSaveDraft(client, REQUEST, MUTATION, operation.resource(), ReSyncResourceType.TAB,
+                ResourcePayloadCodecs.json().canonicalize(payload).checksum());
             pendingCreatePresentations(client).put(MUTATION, presentation);
 
             assertFalse(probe.manager.settleAggregateCreation(SERVER.canonicalText(), ReSyncResourceType.TAB,
@@ -649,6 +657,8 @@ final class ReSyncFlowClientAggregateCreateBehaviorTest {
         invokeTypedRequest(client, ReSyncResourceType.TAB, operation, operation.resource(), 0L, MUTATION,
             ResourcePayloadCodecs.json().canonicalize(payload).checksum(), true, false, null,
             ReSyncResourceType.TAB.serialize(tab), REQUEST.toString(), false, REQUEST, CORRELATION, TRACE);
+        registerTypedSaveDraft(client, REQUEST, MUTATION, operation.resource(), ReSyncResourceType.TAB,
+            ResourcePayloadCodecs.json().canonicalize(payload).checksum());
         pendingCreatePresentations(client).put(MUTATION, presentation);
         return ticket;
     }
@@ -884,6 +894,25 @@ final class ReSyncFlowClientAggregateCreateBehaviorTest {
         } catch (ReflectiveOperationException exception) {
             return exception.toString();
         }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void registerTypedSaveDraft(ReSyncFlowClient client, UUID requestId, UUID mutationId,
+                                               ServerResourceLocator resource, ReSyncResourceType type,
+                                               ContentHash payloadHash) throws Exception {
+        Class<?> draftType = Class.forName(ReSyncFlowClient.class.getName() + "$TypedSaveDraft");
+        Constructor<?> constructor = draftType.getDeclaredConstructors()[0];
+        constructor.setAccessible(true);
+        Object draft = constructor.newInstance(requestId, mutationId, resource, type, null, 1L, payloadHash);
+        Field field = ReSyncFlowClient.class.getDeclaredField("typedSaveDrafts");
+        field.setAccessible(true);
+        ((Map<UUID, Object>) field.get(client)).put(mutationId, draft);
+    }
+
+    private static void triggerCreationJournalLoad(FlowManager manager) throws Exception {
+        Method load = FlowManager.class.getDeclaredMethod("loadCreationJournal");
+        load.setAccessible(true);
+        load.invoke(manager);
     }
 
     private static boolean creationJournalLoaded(FlowManager manager) {
