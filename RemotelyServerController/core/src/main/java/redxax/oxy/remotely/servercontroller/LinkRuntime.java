@@ -9,6 +9,8 @@ import restudio.rebase.platform.jvm.JvmHttpClients;
 import restudio.rebase.platform.jvm.JvmTaskScheduler;
 import restudio.rebase.process.ManagedControllerJournal;
 import restudio.rebase.util.HostCredentialStore;
+import restudio.rescreen.logging.LogSettings;
+import restudio.rescreen.logging.ReLog;
 import restudio.rescreen.platform.Clock;
 
 import java.io.IOException;
@@ -60,6 +62,7 @@ public final class LinkRuntime implements LinkService {
     private CompletableFuture<String> pairing;
     private CompletableFuture<?> enrollmentRequest;
     private volatile HostingSession hosting;
+    private boolean ownsLog;
     private boolean polling;
     private String previousDiagnostic = "";
 
@@ -110,6 +113,10 @@ public final class LinkRuntime implements LinkService {
             lockFile = FileChannel.open(directory.resolve("controller.lock"), StandardOpenOption.CREATE, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS);
             lock = lockFile.tryLock();
             if (lock == null) throw new IOException("RemotelyLink Storage Is Already In Use");
+            if (!ReLog.isInitialized()) {
+                ReLog.initializeEmbedded(LogSettings.standard("RemotelyLink", directory.resolve("logs")));
+                ownsLog = true;
+            }
             String installation = UUID.nameUUIDFromBytes((origin + "\n" + root + "\n" + directory).getBytes(StandardCharsets.UTF_8)).toString();
             String name = metadata(host.name(), 255, "Minecraft Server");
             String loader = metadata(host.loader(), 24, "");
@@ -322,6 +329,7 @@ public final class LinkRuntime implements LinkService {
             scheduler.close();
             worker.shutdownNow();
             deviceWorker.shutdownNow();
+            if (ownsLog) ReLog.shutdown();
         } catch (IOException | RuntimeException | LinkageError error) {
             if (failure == null) failure = error;
             else failure.addSuppressed(error);
