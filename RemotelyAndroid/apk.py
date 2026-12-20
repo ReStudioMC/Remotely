@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -71,8 +72,13 @@ def unpack(tmp, ctx, sdk):
     source = XML.parse(MAIN / "AndroidManifest.xml").getroot()
     source.set("package", PACKAGE)
     ns = "{" + build.ANDROID + "}"
-    source.set(ns + "versionCode", "44")
-    source.set(ns + "versionName", "0.1-canonical27")
+    code, name = "44", "0.1-canonical27"
+    if personal := os.getenv("RESTUDIO_ANDROID_TEST_VERSION"):
+        if not re.fullmatch("[0-9][0-9A-Za-z.+-]{0,95}", personal):
+            raise ValueError("Invalid Android test version")
+        name = personal
+    source.set(ns + "versionCode", code)
+    source.set(ns + "versionName", name)
     initial = tmp / "source.xml"
     initial.write_bytes(XML.tostring(source, encoding="utf-8").replace(b"${diagnosticCaptures}", flag("CAPTURE").encode()))
     manifest = tmp / "AndroidManifest.xml"
