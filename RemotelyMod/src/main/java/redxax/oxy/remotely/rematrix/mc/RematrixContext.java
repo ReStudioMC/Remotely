@@ -383,9 +383,11 @@ public final class RematrixContext implements ReContext {
         var window = Minecraft.getInstance().getWindow();
         ClipRect clip = new ClipRect(0, 0, window.getGuiScaledWidth(), window.getGuiScaledHeight());
         ClipEntry entry = ((McScissorStack) scissors).clip;
-        float[] scissor = entry == null ? null : entry.bounds;
-        if (scissor != null) clip = clip.intersect(new ClipRect(scissor[0] * scissorScale, scissor[1] * scissorScale,
-                (scissor[0] + scissor[2]) * scissorScale, (scissor[1] + scissor[3]) * scissorScale));
+        if (entry != null) {
+            ClipRect bounds = entry.bounds;
+            clip = clip.intersect(new ClipRect(bounds.left() * scissorScale, bounds.top() * scissorScale,
+                bounds.right() * scissorScale, bounds.bottom() * scissorScale));
+        }
         //#if MC >= 1.21.6
         var pose = graphics.pose();
         return clip.inverseTransform(pose.m00(), pose.m01(), pose.m10(), pose.m11(), pose.m20(), pose.m21());
@@ -399,13 +401,7 @@ public final class RematrixContext implements ReContext {
     //#if MC >= 1.21.6
     private ScreenRectangle guiClip() {
         ClipEntry entry = ((McScissorStack) scissors).clip;
-        if (entry == null) return null;
-        float[] scissor = entry.bounds;
-        int left = (int) Math.floor(alignedScissorEdge(scissor[0] * scissorScale));
-        int top = (int) Math.floor(alignedScissorEdge(scissor[1] * scissorScale));
-        int right = (int) Math.ceil(alignedScissorEdge((scissor[0] + scissor[2]) * scissorScale));
-        int bottom = (int) Math.ceil(alignedScissorEdge((scissor[1] + scissor[3]) * scissorScale));
-        return new ScreenRectangle(left, top, Math.max(0, right - left), Math.max(0, bottom - top));
+        return entry == null ? null : new ScreenRectangle(entry.left, entry.top, entry.right - entry.left, entry.bottom - entry.top);
     }
     //#endif
 
@@ -2534,19 +2530,25 @@ public final class RematrixContext implements ReContext {
     }
 
     private static final class ClipEntry {
-        final float[] bounds;
+        final ClipRect bounds;
         final ClipEntry parent;
         final int depth;
+        final int left, top, right, bottom;
         private ReScissorStack.ScissorBox box;
 
-        ClipEntry(float[] bounds, ClipEntry parent) {
+        ClipEntry(ClipRect bounds, ClipEntry parent, float scale) {
             this.bounds = bounds;
             this.parent = parent;
             this.depth = parent == null ? 1 : parent.depth + 1;
+            left = (int) Math.floor(alignedScissorEdge(bounds.left() * scale));
+            top = (int) Math.floor(alignedScissorEdge(bounds.top() * scale));
+            right = (int) Math.ceil(alignedScissorEdge(bounds.right() * scale));
+            bottom = (int) Math.ceil(alignedScissorEdge(bounds.bottom() * scale));
         }
 
         ReScissorStack.ScissorBox box() {
-            if (box == null) box = new ReScissorStack.ScissorBox((int) bounds[0], (int) bounds[1], (int) bounds[2], (int) bounds[3]);
+            if (box == null) box = new ReScissorStack.ScissorBox((int) bounds.left(), (int) bounds.top(),
+                (int) (bounds.right() - bounds.left()), (int) (bounds.bottom() - bounds.top()));
             return box;
         }
     }
@@ -2586,7 +2588,7 @@ public final class RematrixContext implements ReContext {
                 while (!restoreStack.isEmpty()) {
                     ClipEntry entry = restoreStack.pop();
                     clip = entry;
-                    if (applyScissor(entry.bounds)) nativeScissorDepth++;
+                    if (applyScissor(entry)) nativeScissorDepth++;
                 }
             } finally {
                 restoreStack.clear();
@@ -2604,34 +2606,12 @@ public final class RematrixContext implements ReContext {
 
         @Override
         public void enable(float x1, float y1, float x2, float y2) {
-            float reqX = x1;
-            float reqY = y1;
-            float reqW = x2 - x1;
-            float reqH = y2 - y1;
-
-            if (clip != null) {
-                float[] parent = clip.bounds;
-                float parentX = parent[0];
-                float parentY = parent[1];
-                float parentW = parent[2];
-                float parentH = parent[3];
-
-                float intersectX1 = Math.max(reqX, parentX);
-                float intersectY1 = Math.max(reqY, parentY);
-                float intersectX2 = Math.min(reqX + reqW, parentX + parentW);
-                float intersectY2 = Math.min(reqY + reqH, parentY + parentH);
-
-                reqX = intersectX1;
-                reqY = intersectY1;
-                reqW = Math.max(0, intersectX2 - intersectX1);
-                reqH = Math.max(0, intersectY2 - intersectY1);
-            }
-
-            float[] entry = new float[]{reqX, reqY, reqW, reqH};
-            clip = new ClipEntry(entry, clip);
-            if (applyScissor(entry)) {
-                nativeScissorDepth++;
-            }
+            ClipRect limit = clip == null ? viewportBounds() : clip.bounds;
+            ClipRect bounds = new ClipRect(x1, y1, x2, y2);
+            if (limit != null) bounds = bounds.intersect(limit);
+            if (bounds.isEmpty()) bounds = new ClipRect(0, 0, 0, 0);
+            clip = new ClipEntry(bounds, clip, scissorScale);
+            if (applyScissor(clip)) nativeScissorDepth++;
         }
 
         @Override
@@ -2647,8 +2627,8 @@ public final class RematrixContext implements ReContext {
         @Override
         public boolean contains(int x, int y) {
             if (clip == null) return true;
-            float[] entry = clip.bounds;
-            return x >= entry[0] && x < entry[0] + entry[2] && y >= entry[1] && y < entry[1] + entry[3];
+            ClipRect bounds = clip.bounds;
+            return x >= bounds.left() && x < bounds.right() && y >= bounds.top() && y < bounds.bottom();
         }
 
         @Override
@@ -2958,22 +2938,14 @@ public final class RematrixContext implements ReContext {
         if (!beginLayer()) matrices.translate(0, 0, 1000.0f);
     }
 
-    private boolean applyScissor(float[] scissor) {
+    private boolean applyScissor(ClipEntry entry) {
         //#if MC >= 1.20.1
-        double x1 = alignedScissorEdge(scissor[0] * (double) scissorScale);
-        double y1 = alignedScissorEdge(scissor[1] * (double) scissorScale);
-        double x2 = alignedScissorEdge((scissor[0] + scissor[2]) * (double) scissorScale);
-        double y2 = alignedScissorEdge((scissor[1] + scissor[3]) * (double) scissorScale);
-        int ix = (int) Math.floor(x1);
-        int iy = (int) Math.floor(y1);
-        int iw = Math.max(0, (int) Math.ceil(x2) - ix);
-        int ih = Math.max(0, (int) Math.ceil(y2) - iy);
         //#if MC >= 1.21.6 || MC >= 26.1
         var pose = graphics.pose();
         matrices.push();
         restoreAfter(() -> {
             pose.identity();
-            graphics.enableScissor(ix, iy, ix + iw, iy + ih);
+            graphics.enableScissor(entry.left, entry.top, entry.right, entry.bottom);
         }, matrices::pop);
         //#endif
         //#if MC < 1.21.6 && MC < 26.1
@@ -2981,7 +2953,7 @@ public final class RematrixContext implements ReContext {
         //$$ pose.pushPose();
         //$$ restoreAfter(() -> {
         //$$     pose.last().pose().identity();
-        //$$     graphics.enableScissor(ix, iy, ix + iw, iy + ih);
+        //$$     graphics.enableScissor(entry.left, entry.top, entry.right, entry.bottom);
         //$$ }, pose::popPose);
         //#endif
         return true;
