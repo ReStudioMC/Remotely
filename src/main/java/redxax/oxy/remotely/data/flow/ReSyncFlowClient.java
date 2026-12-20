@@ -634,8 +634,11 @@ public class ReSyncFlowClient implements RetraceClient {
     private final BrowserSafeState.IntegerValue playerControlSequence = new BrowserSafeState.IntegerValue();
     private final Map<String, Async<JsonObject>> pendingPlayerControlRequests = BrowserSafeState.map();
     private volatile PlayerControlSnapshot playerControlCapabilities;
+    private final Map<String, Long> searchProgress = BrowserSafeState.map();
     private record PlayerControlSnapshot(ConnectionSource source, JsonObject document, boolean operationsKnown,
-                                         Set<String> operations, Set<Retrace.Action> retrace) {
+                                         Set<String> operations, Set<Retrace.Action> retrace, RetraceQueries history) {
+        boolean search() { return history.revision() >= 0; }
+
         private static PlayerControlSnapshot read(ConnectionSource source, JsonObject document) {
             boolean known = document.has("operations") && document.get("operations").isJsonArray();
             Set<String> operations = new HashSet<>();
@@ -655,7 +658,8 @@ public class ReSyncFlowClient implements RetraceClient {
                     } catch (IllegalArgumentException ignored) {}
                 }
             }
-            return new PlayerControlSnapshot(source, document, known, Set.copyOf(operations), Set.copyOf(actions));
+            return new PlayerControlSnapshot(source, document, known, Set.copyOf(operations), Set.copyOf(actions),
+                new RetraceQueries(FlowJson.integer(document, "retraceSearch", 0) == Retrace.SEARCH_VERSION));
         }
     }
     private volatile PlayerStreamState playerStream = new PlayerStreamState(-1, PlayerStreamStatus.EMPTY);
@@ -1360,6 +1364,9 @@ public class ReSyncFlowClient implements RetraceClient {
                 subscribeChannel("player_tracking", "{\"mode\":\"scoped\",\"streamVersion\":1,\"batchVersion\":1,\"liveVersion\":1,\"diagnosticsVersion\":1,\"roster\":false}");
             }, () -> {
                 playerTrackingActive = false;
+                synchronized (outboundLock) {
+                    playerControlCapabilities = null;
+                }
                 unsubscribeChannel("player_tracking");
             });
     }
@@ -11764,7 +11771,11 @@ public class ReSyncFlowClient implements RetraceClient {
                 synchronized (outboundLock) {
                     if (shutdownRequested || source == null || connectionSource != source
                         || !source.accepts(activeTransportGeneration)) return;
-                    playerControlCapabilities = capabilities;
+                    var previous = playerControlCapabilities;
+                    playerControlCapabilities = previous != null && previous.source() == source && previous.retrace().equals(capabilities.retrace())
+                        && previous.search() == capabilities.search()
+                        ? new PlayerControlSnapshot(source, envelope, capabilities.operationsKnown(), capabilities.operations(), capabilities.retrace(), previous.history())
+                        : capabilities;
                 }
                 FrameSchedule.request();
                 touchPlayerStream(serverTick, -1, null);
@@ -11821,6 +11832,20 @@ public class ReSyncFlowClient implements RetraceClient {
                         if (playerHistoryWatches.get(id) != watch || connectionSource(source.generation()) != source) return;
                     }
                     watch.listener().accept(update);
+                }
+            });
+            return;
+        }
+        if ("retrace_progress".equals(type) || "retrace_changed".equals(type)) {
+            ConnectionSource source = inboundSource.get();
+            if ("retrace_progress".equals(type)) {
+                if (source != null && source == connectionSource) searchProgress.replace(FlowJson.string(envelope, "requestId", ""), System.nanoTime());
+            } else callbacks.add(() -> {
+                PlayerControlSnapshot current = playerControlCapabilities;
+                if (current != null && source != null && source == current.source() && source == connectionSource
+                        && current.retrace().contains(Retrace.Action.INSPECT)) {
+                    current.history().update(envelope);
+                    FrameSchedule.request();
                 }
             });
             return;
@@ -19207,12 +19232,37 @@ public class ReSyncFlowClient implements RetraceClient {
             ? snapshot.retrace() : Set.of();
     }
 
-    @Override public Async<Retrace.Reply> retrace(Retrace.Request request) {
+    @Override public long retraceGeneration() { return currentConnectionGeneration(); }
+
+    @Override public long retraceRevision() {
+        var current = playerControlCapabilities;
+        return current == null || current.source() != connectionSource(currentConnectionGeneration()) ? -1 : current.history().revision();
+    }
+
+    @Override public Map<UUID, String> retraceNames() {
+        var current = playerControlCapabilities;
+        return current == null || !retraceActions().contains(Retrace.Action.INSPECT) || current != playerControlCapabilities
+            ? Map.of() : current.history().names();
+    }
+
+    @Override public String retraceName(UUID id, long time) {
+        var current = playerControlCapabilities;
+        return current == null || !retraceActions().contains(Retrace.Action.INSPECT) || current != playerControlCapabilities
+            ? "" : current.history().name(id, time);
+    }
+
+    @Override public Async<Retrace.Reply> retrace(Retrace.Request request) { return retrace(request, ""); }
+
+    @Override public Async<Retrace.Reply> retrace(Retrace.Request request, String text) {
         PlayerControlSnapshot snapshot = playerControlCapabilities;
         if (snapshot == null || !snapshot.retrace().contains(request.action()) || !isPlayerTrackingConnected()
                 || snapshot.source() != connectionSource(currentConnectionGeneration())) {
             return Async.completed(Retrace.refuse(request, Retrace.Status.UNSUPPORTED, "History Is Unavailable"));
         }
+        return snapshot.history().read(request, text, (query, filter) -> sendRetrace(snapshot, query, filter));
+    }
+
+    private Async<Retrace.Reply> sendRetrace(PlayerControlSnapshot snapshot, Retrace.Request request, String text) {
         String id = request.params() instanceof Retrace.Repair repair && request.action() != Retrace.Action.RECEIPT
             ? repair.mutationId().toString() : UUID.randomUUID().toString();
         return Async.supplyAsync(() -> {
@@ -19221,6 +19271,8 @@ public class ReSyncFlowClient implements RetraceClient {
             envelope.addProperty("requestId", id);
             envelope.addProperty("action", request.action().name());
             envelope.addProperty("data", Retrace.encode(request));
+            if (snapshot.search() && request.action().readOnly()) envelope.addProperty("search", Retrace.SEARCH_VERSION);
+            if (!text.isEmpty()) envelope.addProperty("query", text);
             return envelope;
         }).thenCompose(envelope -> requestPlayerControl(envelope, snapshot,
             request.action() == Retrace.Action.RESTORE && request.params() instanceof Retrace.Bundle part && part.last() ? 150 : 5)).thenApplyAsync(reply -> {
@@ -19230,7 +19282,8 @@ public class ReSyncFlowClient implements RetraceClient {
             }
             if (!FlowJson.bool(reply, "success", false)) throw new IllegalStateException(FlowJson.string(reply, "error", "History Request Failed"));
             Retrace.Reply page = Retrace.decodeReply(FlowJson.string(reply, "data", "")).checked(request);
-            if (snapshot.source() != connectionSource(currentConnectionGeneration()) || !retraceActions().contains(request.action())) {
+            if (snapshot.source() != connectionSource(currentConnectionGeneration()) || !retraceActions().contains(request.action())
+                    || playerControlCapabilities == null || snapshot.history() != playerControlCapabilities.history()) {
                 return Retrace.refuse(request, Retrace.Status.STALE, "History Access Changed");
             }
             return page;
@@ -19255,7 +19308,7 @@ public class ReSyncFlowClient implements RetraceClient {
                     shutdownRequested ? "ReSync client is shut down" : "ReSync Unavailable"));
             }
             generation = activeTransportGeneration;
-            if (scope != null && (scope != playerControlCapabilities || scope.source() != connectionSource(generation))) {
+            if (scope != null && (playerControlCapabilities == null || scope.history() != playerControlCapabilities.history() || scope.source() != connectionSource(generation))) {
                 return Async.failed(new IllegalStateException("History Access Changed"));
             }
             synchronized (pendingPlayerControlRequests) {
@@ -19271,23 +19324,26 @@ public class ReSyncFlowClient implements RetraceClient {
             result.fail(failure);
             return result;
         }
+        boolean search = scope != null && request.has("search") && Retrace.Action.valueOf(action).search();
+        if (search) searchProgress.put(requestId, System.nanoTime());
         result.whenComplete((response, failure) -> {
             synchronized (outboundLock) {
                 pendingPlayerControlRequests.remove(requestId, result);
             }
+            if (search) {
+                searchProgress.remove(requestId);
+                if (failure != null || result.isCancelled()) {
+                    JsonObject cancel = new JsonObject();
+                    cancel.addProperty("type", "retrace");
+                    cancel.addProperty("requestId", requestId);
+                    cancel.addProperty("action", "cancel");
+                    sendPlayerInput(cancel, generation);
+                }
+            }
             closeSubscription(channel);
         });
         try {
-            heartbeatScheduler.schedule(() -> {
-                Async<JsonObject> pending = pendingPlayerControlRequests.get(requestId);
-                if (pending == result) {
-                    submitConnectionCallback(null,
-                        () -> settlePlayerControlRequest(requestId, pending, null,
-                            new IllegalStateException("ReSync Player Request Timed Out")), true, true,
-                        () -> settlePlayerControlRequest(requestId, pending, null,
-                            new IllegalStateException("The ReSync player request could not be settled.")));
-                }
-            }, Duration.ofSeconds(timeout));
+            schedulePlayerTimeout(requestId, result, Duration.ofSeconds(timeout));
             byte[] bytes = gson.toJson(request).getBytes(StandardCharsets.UTF_8);
             boolean admitted;
             synchronized (outboundLock) {
@@ -19309,6 +19365,23 @@ public class ReSyncFlowClient implements RetraceClient {
             result.fail(exception);
         }
         return result;
+    }
+
+    private void schedulePlayerTimeout(String id, Async<JsonObject> result, Duration delay) {
+        heartbeatScheduler.schedule(() -> {
+            if (pendingPlayerControlRequests.get(id) != result) return;
+            Long last = searchProgress.get(id);
+            if (last != null) {
+                long remaining = 5_000_000_000L - (System.nanoTime() - last);
+                if (remaining > 0) {
+                    schedulePlayerTimeout(id, result, Duration.ofMillis(1 + remaining / 1_000_000L));
+                    return;
+                }
+            }
+            submitConnectionCallback(null,
+                () -> settlePlayerControlRequest(id, result, null, new IllegalStateException("ReSync Player Request Timed Out")), true, true,
+                () -> settlePlayerControlRequest(id, result, null, new IllegalStateException("The ReSync player request could not be settled.")));
+        }, delay);
     }
 
     private void settlePlayerControlRequest(String requestId, Async<JsonObject> pending,
