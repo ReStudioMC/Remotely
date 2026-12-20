@@ -29,6 +29,7 @@ import restudio.rescreen.ui.rescreen.ReScreen;
 import restudio.rescreen.ui.widgets.IconButton;
 import restudio.rescreen.ui.widgets.SquareButtonWidget;
 import restudio.rescreen.ui.widgets.TabSwitchWidget;
+import restudio.rescreen.util.Notification;
 import restudio.resync.protocol.Retrace;
 import restudio.resync.protocol.Retrace.Action;
 import restudio.resync.protocol.Retrace.Bounds;
@@ -60,15 +61,22 @@ final class RetraceScene extends ReScreen {
     private final ReSyncFlowClient source;
     private final BooleanSupplier admitted;
     private final Cut initial, other;
-    private final Change change;
-    private final Cell focus;
+    private Change change;
+    private Cell focus;
+    private Request transferQuery;
+    private String transferSearch;
+    private final List<Long> newerTransfers = new ArrayList<>();
+    private Async<Retrace.Reply> moving;
+    private String from, to;
     private final Bounds area;
     private final Filter filter;
     private final boolean players;
-    private final long moment;
+    private long moment;
     private final Map<Group, View> views = new LinkedHashMap<>(4, .75f, true);
     private RetraceDiffModel.Archive archive = new RetraceDiffModel.Archive();
     private Async<Index> batch;
+    private RetraceBatch selection;
+    private int overviewStart, overviewEnd;
     private Group viewGroup;
     private Async<?> pending;
     private Progress loading;
@@ -187,12 +195,70 @@ final class RetraceScene extends ReScreen {
         else updateHeader();
     }
 
+    RetraceScene transfers(Request query, String search) {
+        transferQuery = query;
+        transferSearch = search;
+        return this;
+    }
+
+    private void transferFocus() {
+        var at = Cell.at(change.x(), change.y(), change.z());
+        var endpoint = mode == Mode.CHANGES ? null : RetraceScreen.endpoint(change, initial, mode == Mode.BEFORE);
+        focus = endpoint == null ? at : endpoint;
+        from = RetraceScreen.transferLocation(change, initial, true, id -> parent instanceof HistoryMap map ? map.knownName(id) : "");
+        to = RetraceScreen.transferLocation(change, initial, false, id -> parent instanceof HistoryMap map ? map.knownName(id) : "");
+        if (parent instanceof HistoryMap map && map.session() != null) map.session().select(new InvestigationSession.Evidence(initial, change));
+    }
+
+    private void transferStep(int direction) {
+        if (moving != null || !admitted.getAsBoolean()) return;
+        boolean players = transferQuery.action() == Action.PLAYER_ACTIVITY;
+        Action action = players ? Action.PLAYER_ACTIVITY : direction > 0 ? Action.TRANSFERS : Action.ACTIVITY;
+        if (!source.retraceActions().contains(action) || players && direction < 0 && newerTransfers.isEmpty()) return;
+        long cursor = players && direction < 0 ? initial.sequence() - newerTransfers.getLast()
+            : action == Action.TRANSFERS ? change.sequence() : initial.sequence() - change.sequence() + 1;
+        var filter = (Filter) transferQuery.params();
+        var match = new Filter(filter.first(), filter.from(), filter.until(), filter.actor(), Retrace.ITEM_TRANSFER, filter.cause(), filter.transfer(), filter.actorId());
+        var query = new Request(action, initial, transferQuery.bounds(), cursor, 1, match);
+        var task = source.retrace(query, transferSearch);
+        moving = task;
+        task.whenComplete((reply, failure) -> ScreenManager.getInstance().execute(() -> {
+            if (moving != task || !admitted.getAsBoolean()) return;
+            moving = null;
+            if (failure != null || reply == null || reply.status() != Status.OK) {
+                new Notification(InvestigationSession.failure(reply), Notification.Type.ERROR);
+                return;
+            }
+            if (reply.entries().isEmpty()) {
+                new Notification(direction > 0 ? "Last Recorded Transfer" : "First Recorded Transfer", Notification.Type.INFO);
+                return;
+            }
+            var event = (Change) reply.entries().getFirst();
+            if (event.item() == null) {
+                new Notification("Missing Transfer Details", Notification.Type.WARN);
+                return;
+            }
+            if (players) {
+                if (direction > 0) newerTransfers.add(change.sequence());
+                else newerTransfers.removeLast();
+            }
+            change = event;
+            moment = event.time();
+            load();
+        }));
+    }
+
     private boolean transfer() {
         return change != null && change.item() != null;
     }
 
     private void setMode(int index) {
         mode = Mode.values()[index];
+        if (transfer()) {
+            Cell previous = focus;
+            transferFocus();
+            if (!previous.equals(focus)) load();
+        }
         markers = null;
         invalidateScene();
     }
@@ -227,7 +293,7 @@ final class RetraceScene extends ReScreen {
         markers = null;
         views.clear();
         viewGroup = null;
-        archive = new RetraceDiffModel.Archive();
+        if (!transfer()) archive = new RetraceDiffModel.Archive();
         index = null;
         selected = null;
         problem = "";
@@ -236,13 +302,15 @@ final class RetraceScene extends ReScreen {
         indexed = area == null;
         updateHeader();
         if (area == null) {
+            if (transfer()) transferFocus();
             Map<Integer, Edit> evidence = change == null ? Map.of() : Map.of(focus.index(), new Edit(change.before(), change.after()));
             index = new Index(List.of(new Group(List.of(new RegionChanges(focus.region(), evidence)))), evidence.size(), "");
             loadGroup(0, null);
             return;
         }
         long token = batchGeneration;
-        batch = new RetraceBatch(source, later(), earlier(), area, filter, players, () -> currentBatch(token)).load(result ->
+        selection = new RetraceBatch(source, later(), earlier(), area, filter, players, () -> currentBatch(token));
+        batch = selection.load(result ->
             ScreenManager.getInstance().execute(() -> {
                 if (currentBatch(token) && index == null) applyIndex(result);
             }));
@@ -324,6 +392,7 @@ final class RetraceScene extends ReScreen {
         View previewView = viewGroup != null && viewGroup.overlaps(regions) ? view : null;
         cancelScene();
         group = selectedGroup;
+        if (group < overviewStart || group >= overviewEnd) layoutOverview();
         viewGroup = regions;
         selected = cell;
         markers = null;
@@ -348,8 +417,12 @@ final class RetraceScene extends ReScreen {
             updateHeader();
         });
         RetraceDiffModel.Archive retained = archive;
+        Async<Group> details = area == null ? Async.completed(regions) : selection.details(regions, current);
         Async<View> load = change == null
-            ? RetraceDiffModel.load(source, retained, later(), earlier(), regions, area, filter != null, false, current, preview, progress)
+            ? details.thenCompose(group -> {
+                if (group.regions().isEmpty()) return Async.failed(new IllegalStateException("No Net Differences In This Area"));
+                return RetraceDiffModel.load(source, retained, later(), earlier(), group, area, filter != null, false, current, preview, progress);
+            })
             : resolve(current).thenCompose(cut -> RetraceDiffModel.load(source, retained, cut, null, regions, null, true,
                 change.action() != Retrace.BLOCK_CHANGE, current, preview, progress));
         pending = load;
@@ -404,8 +477,14 @@ final class RetraceScene extends ReScreen {
     }
 
     private void step(int direction) {
+        if (transferQuery != null) {
+            transferStep(direction);
+            return;
+        }
         if (overview) {
-            stepGroup(direction);
+            int target = direction > 0 ? overviewEnd : overviewStart - 1;
+            if (overviewStart > 0 || overviewEnd < index.groups().size()) loadGroup(Math.floorMod(target, index.groups().size()), null);
+            else stepGroup(direction);
             return;
         }
         if (view == null || view.changes().isEmpty()) {
@@ -482,11 +561,12 @@ final class RetraceScene extends ReScreen {
         label.setMessage(title);
         label.setHint(title + "\nFrame Scene");
         boolean multiple = index != null && index.groups().size() > 1;
-        boolean canNavigate = multiple || view != null && view.changes().size() > 1;
+        boolean canNavigate = transferQuery != null || multiple || view != null && view.changes().size() > 1;
         overviewButton.setVisible(multiple);
         overviewButton.setMessage(overview ? "Scene" : "Areas");
         if (modes != null) modes.setVisible(!overview);
-        previous.setVisible(canNavigate);
+        previous.setVisible(canNavigate && (transferQuery == null || (transferQuery.action() == Action.PLAYER_ACTIVITY
+            ? !newerTransfers.isEmpty() : source.retraceActions().contains(Action.ACTIVITY))));
         next.setVisible(canNavigate);
         requestLayoutUpdate();
         invalidateScene();
@@ -504,7 +584,10 @@ final class RetraceScene extends ReScreen {
         }
         var entries = new ArrayList<OverviewTile>();
         int minX = Integer.MAX_VALUE, minZ = minX, maxX = Integer.MIN_VALUE, maxZ = maxX;
-        for (Group groups : index.groups()) {
+        int window = Math.clamp(width * height / 512, 64, 512);
+        overviewStart = Math.min(group, index.groups().size() - 1) / window * window;
+        overviewEnd = Math.min(index.groups().size(), overviewStart + window);
+        for (Group groups : index.groups().subList(overviewStart, overviewEnd)) {
             for (RegionChanges entry : groups.regions()) {
                 Region region = entry.region();
                 minX = Math.min(minX, region.x()); minZ = Math.min(minZ, region.z());
@@ -517,7 +600,7 @@ final class RetraceScene extends ReScreen {
         int size = Math.max(3, (int) Math.floor(scale) - 2);
         double startX = (width - columns * scale) * .5, startY = 62 + Math.max(0, (height - 85 - rows * scale) * .5);
         var layers = new LinkedHashMap<Long, Integer>();
-        for (int i = 0; i < index.groups().size(); i++) {
+        for (int i = overviewStart; i < overviewEnd; i++) {
             for (RegionChanges entry : index.groups().get(i).regions()) {
                 Region region = entry.region();
                 long key = ((long) region.x() << 32) | (region.z() & 0xffffffffL);
@@ -554,6 +637,12 @@ final class RetraceScene extends ReScreen {
         if (mode == Mode.CHANGES && comparing() && side == view.before() && view.after().scene() == null) {
             title += " • Before View";
         }
+        if (transfer()) title += " • " + switch (mode) {
+            case BEFORE -> from;
+            case CHANGES -> from + " → " + to;
+            case AFTER -> to;
+        };
+        if (transfer() && mode != Mode.CHANGES && RetraceScreen.endpoint(change, initial, mode == Mode.BEFORE) == null) title += " • At Recorded Transfer Location";
         if (moment > 0) title += "  •  " + RetraceScreen.when(moment);
         drawPane(context, side, title, mouseX, mouseY);
         drawFooter(context);
@@ -609,7 +698,7 @@ final class RetraceScene extends ReScreen {
     }
 
     private String cellLabel(Cell cell) {
-        if (transfer()) return cell.coords();
+        if (transfer()) return cell.coords() + " • " + from + " → " + to;
         Kind kind = view.kinds().getOrDefault(cell, Kind.RECORDED);
         String before = view.before().details().get(cell);
         String after = view.after() == null ? null : view.after().details().get(cell);
@@ -626,13 +715,13 @@ final class RetraceScene extends ReScreen {
         int background = ThemeManager.getColor(ThemeColor.innerBackground);
         int text = ThemeManager.getColor(ThemeColor.text);
         context.fill(8, 35, width - 8, height - 8, background);
-        String title = index.changes() + " Edited Blocks • " + tiles.size() + " Sections";
+        String title = index.changes() + " Changes • Areas " + (overviewStart + 1) + " To " + overviewEnd + " Of " + index.groups().size();
         if (!index.warning().isBlank()) title += " • " + index.warning();
         text(context, title, 14, 43, width - 28, text, background);
         OverviewTile hovered = overviewTile(mouseX, mouseY);
         for (OverviewTile tile : tiles) {
             Rect r = tile.bounds();
-            int alpha = Math.min(220, 95 + tile.changes().edits().size() * 4);
+            int alpha = Math.min(220, 95 + tile.changes().count() * 4);
             int color = tile.group() == group ? ADDED : (alpha << 24) | (text & 0xffffff);
             context.fill(r.x(), r.y(), r.x() + r.width(), r.y() + r.height(), color);
             if (tile == hovered) context.fillBorder(r.x() - 1, r.y() - 1, r.x() + r.width() + 1, r.y() + r.height() + 1, 1, text);
@@ -640,7 +729,7 @@ final class RetraceScene extends ReScreen {
         if (hovered != null) {
             Region region = hovered.changes().region();
             tooltip(context, mouseX, mouseY, List.of("Section " + region.x() + ", " + region.y() + ", " + region.z(),
-                hovered.changes().edits().size() + " Changed Blocks"));
+                hovered.changes().count() + " Changes"));
         }
     }
 
@@ -795,8 +884,8 @@ final class RetraceScene extends ReScreen {
         String before = view.before().details().get(cell);
         String after = view.after() == null ? null : view.after().details().get(cell);
         if (change != null && change.item() != null) {
-            before = RetraceScreen.transferLocation(change, initial, true, id -> parent instanceof HistoryMap map ? map.knownName(id) : "");
-            after = RetraceScreen.transferLocation(change, initial, false, id -> parent instanceof HistoryMap map ? map.knownName(id) : "");
+            before = from;
+            after = to;
         }
         var lines = new ArrayList<String>();
         lines.add(cell.coords());
@@ -936,6 +1025,11 @@ final class RetraceScene extends ReScreen {
 
     private void cancel() {
         batchGeneration++;
+        if (moving != null) {
+            var task = moving;
+            moving = null;
+            source.cancelRetrace(task);
+        }
         if (batch != null) batch.cancel();
         batch = null;
         cancelScene();
