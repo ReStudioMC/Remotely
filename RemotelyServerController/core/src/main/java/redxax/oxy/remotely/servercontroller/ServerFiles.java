@@ -169,7 +169,7 @@ final class ServerFiles implements RootedFileSystem, FileCapabilities, AutoClose
     private synchronized RootedBinaryFiles.MountBoundary mountProof() throws IOException {
         if (mounts == null) throw new IOException("RemotelyLink Cannot Verify The Server Mounts");
         try { mounts.requireCurrent(); }
-        catch (RootedBinaryFiles.MountTopologyChanged changed) {
+        catch (RootedBinaryFiles.MountTopologyChanged | RootedBinaryFiles.MountObservationFailed changed) {
             var previous = mounts;
             var replacement = RootedBinaryFiles.embeddedMountBoundary(root);
             try {
