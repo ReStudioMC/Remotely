@@ -861,7 +861,7 @@ public class ReSyncFlowClient implements RetraceClient {
     private final BoundedTransportExecutor connectionCallbacks = new BoundedTransportExecutor("ReSyncFlow-Callbacks",
         MAX_CONNECTION_CALLBACK_COUNT, MAX_CONNECTION_CALLBACK_BYTES, this::currentConnectionGeneration);
     private final BrowserWork.Executor shutdownCompletions = BrowserWork.executor();
-    private final BrowserWork.Executor resourcePreparations = BrowserWork.executor();
+    private final BrowserWork.Executor resourcePreparations = BrowserWork.serialExecutor();
     private final BrowserWork.Executor triggerUpdatePreparations = BrowserWork.executor();
     private final Object resourceSaveQueueLock = new Object();
     private final Map<ResourceSaveKey, ArrayDeque<ResourceSaveWork>> resourceSaveQueues = new HashMap<>();
