@@ -59,7 +59,7 @@ import restudio.rebase.controller.ControllerFeature;
 import restudio.rebase.controller.ControllerProducts;
 import restudio.rebase.controller.ControllerProjection;
 import restudio.rebase.controller.ControllerWorkspace;
-import restudio.rebase.ui.controller.ControllerRecoveryReview.DesktopServer;
+import restudio.rebase.ui.controller.ControllerRecoveryReview.RecoveryServer;
 import restudio.rebase.controller.ControllerLocalWorkspace;
 import restudio.rebase.controller.ControllerBinding;
 import restudio.rebase.controller.ControllerClients;
@@ -1181,7 +1181,6 @@ public final class DesktopServerHost implements ServerScreenHost {
             consentText(builder, "Account Service: " + consent.accountService(), 450);
             consentText(builder, "Access: " + consent.access(), 450);
             consentText(builder, "Expires: " + DateTimeFormatter.ofPattern("dd MMM uuuu, HH:mm z").withZone(ZoneId.systemDefault()).format(consent.expires()), 450);
-            if (collaboration) consentText(builder, "You Choose Who Can Join And What They Can Access In ReCollab.", 450);
             builder.addTitleAction("Approve", () -> { result.complete(true); popup[0].hide(); }, PopupWidget.TitleActionRole.PRIMARY);
             builder.addTitleAction("Cancel", () -> { result.complete(false); popup[0].hide(); }, PopupWidget.TitleActionRole.SECONDARY);
             popup[0] = builder.build();
@@ -2590,7 +2589,7 @@ public final class DesktopServerHost implements ServerScreenHost {
     }
 
     @Override
-    public List<DesktopServer> desktopRecovery(HostView host, ControllerProjection projection, ControllerWorkspace[] workspaces) {
+    public List<RecoveryServer> desktopRecovery(HostView host, ControllerProjection projection, ControllerWorkspace[] workspaces) {
         if (host == null || closed || impersonating() || !(Rebase.get() instanceof RemotelyManager manager)) return List.of();
         RemoteHost remote = findHost(host);
         DesktopSshController connected = remote == null ? null : manager.boundSshController(remote.hostId);
