@@ -56,11 +56,16 @@ def archives = targets.collectEntries { name ->
 }
 def bootstrapProjects = loaders.collectEntries { loader -> [loader, project(":${versions[loader].first()}-${loader}")] }
 def bootstrapFolders = bootstrapProjects.collectEntries { loader, target -> [loader, target.layout.buildDirectory.dir('classes/java/universal')] }
+def bootstrapOverride = providers.gradleProperty('remotely.bootstrap').orNull
+def distribution = files(bootstrapOverride ?: '../../Rebase/distribution/build/libs/restudio-distribution.jar')
+if (!bootstrapOverride) distribution.builtBy(gradle.includedBuild('Rebase').task(':distribution:jar'))
+def variantBundle = layout.buildDirectory.file("intermediates/universal/Remotely-${version}.jar")
+def shellClasses = layout.buildDirectory.dir('classes/java/shell')
 bootstrapProjects.each { loader, target ->
     target.plugins.withId('java') {
         target.tasks.register('compileUniversalBootstrap', JavaCompile) {
             source rootProject.file("src/universal/${loader}/java")
-            classpath = target.configurations.named('compileClasspath').get()
+            classpath = target.configurations.named('compileClasspath').get() + distribution
             if (loader == 'fabric') {
                 source rootProject.file('src/universal/common/java')
             } else {
@@ -74,7 +79,68 @@ bootstrapProjects.each { loader, target ->
     }
 }
 
-tasks.register('universalProof') {
+bootstrapProjects.fabric.plugins.withId('java') {
+    bootstrapProjects.fabric.tasks.register('compileUniversalShell', JavaCompile) {
+        source rootProject.file('src/shell/java')
+        classpath = distribution + rootProject.files {
+            bootstrapProjects.values().collect { it.configurations.getByName('compileClasspath') }
+        }
+        options.release = 21
+        options.compilerArgs.add('-proc:none')
+        destinationDirectory = shellClasses
+    }
+}
+
+def application = files('../build/libs/Remotely-App.jar').builtBy(gradle.includedBuild('RemotelyApp').task(':jar'))
+def network = files("../NetworkCore/build/libs/NetworkCore-${version}.jar").builtBy(gradle.includedBuild('RemotelyApp').task(':NetworkCore:jar'))
+def pins = providers.gradleProperty('remotely.distributionKeys').orNull
+def channel = providers.gradleProperty('remotely.devBuild').orElse('false').map { it.toBoolean() ? 'dev' : 'stable' }
+def packaging = file('scripts/package-runtime.py')
+def checker = file('scripts/VariantCheck.java')
+def asm = new File(ClassReader.protectionDomain.codeSource.location.toURI())
+def runtime = layout.buildDirectory.file('runtime/Remotely-App.jar')
+def universal = layout.buildDirectory.file("universal/Remotely-${version}.jar")
+
+tasks.register('universalProof', Exec) {
+    group = 'build'
+    description = 'Packages the universal Minecraft host and its independently publishable application.'
+    dependsOn 'assembleUniversalVariants', "${bootstrapProjects.fabric.path}:compileUniversalShell"
+    inputs.files(variantBundle, shellClasses, application, network, distribution, packaging, checker, asm)
+    inputs.property('channel', channel)
+    if (pins) inputs.file(file(pins))
+    outputs.files(universal, runtime, runtime.map { it.asFile.path + '.json' })
+    doFirst {
+        def launcher = bootstrapProjects.fabric.tasks.named('compileUniversalShell').get().javaCompiler.get().metadata.installationPath
+        commandLine 'python3', packaging, '--universal', variantBundle.get().asFile, '--application', application.singleFile,
+                '--network', network.singleFile, '--bootstrap', distribution.singleFile, '--classes', shellClasses.get().asFile,
+                '--java', launcher.file('bin/java').asFile, '--asm', asm, '--channel', channel.get(),
+                '--runtime', runtime.get().asFile, '--output', universal.get().asFile
+        if (pins) args '--keys', file(pins)
+    }
+}
+
+tasks.register('packageMinecraftRuntime', Exec) {
+    group = 'build'
+    description = 'Packages only the application against an existing universal Minecraft host.'
+    def host = providers.gradleProperty('remotely.runtimeHost')
+    def digest = providers.gradleProperty('remotely.runtimeHostSha256')
+    def normalized = bootstrapProjects.neoforge.layout.buildDirectory.file('runtime/dependencies.jar')
+    def candidate = layout.buildDirectory.file('runtime-only/Remotely-App.jar')
+    dependsOn "${bootstrapProjects.neoforge.path}:stageMinecraftDependencies"
+    inputs.file(host).withPathSensitivity(PathSensitivity.NONE)
+    inputs.property('hostSha256', digest)
+    inputs.property('version', version)
+    inputs.files(normalized, application, network, packaging, checker, asm)
+    outputs.files(candidate, candidate.map { it.asFile.path + '.json' })
+    doFirst {
+        def launcher = bootstrapProjects.neoforge.tasks.named('compileJava', JavaCompile).get().javaCompiler.get().metadata.installationPath
+        commandLine 'python3', packaging, '--host', file(host.get()), '--host-sha256', digest.get(), '--version', version,
+                '--dependencies', normalized.get().asFile, '--application', application.singleFile, '--network', network.singleFile,
+                '--java', launcher.file('bin/java').asFile, '--asm', asm, '--runtime', candidate.get().asFile
+    }
+}
+
+tasks.register('assembleUniversalVariants') {
     group = 'build'
     description = 'Builds one RemotelyMod JAR for the configured Fabric and NeoForge versions.'
     dependsOn targetVersions.collect { target, parts ->
@@ -85,7 +151,7 @@ tasks.register('universalProof') {
     inputs.files(archives.values(), bootstrapFolders.values())
     def sources = fileTree('src/main/java') { include '**/*.java' }
     inputs.files(sources).withPathSensitivity(PathSensitivity.RELATIVE)
-    def output = layout.buildDirectory.file("universal/Remotely-${version}.jar")
+    def output = variantBundle
     outputs.file(output)
 
     doLast {

@@ -8,6 +8,7 @@ on:
         required: true
         type: choice
         options:
+          - universalProof
           - buildAllVersions
           - publishAllVersions
           - publishAllVersionsToModrinth
@@ -161,7 +162,9 @@ jobs:
           if [[ "$goal" == publish* ]]; then
             publish_task="$goal"
           fi
-          if [[ -n "$publish_task" ]]; then
+          if [[ "$goal" == universalProof ]]; then
+            flock /var/lock/restudio-release-build.lock ./gradlew -Premotely.universalProof=true universalProof --no-daemon --stacktrace
+          elif [[ -n "$publish_task" ]]; then
             echo "Building all versions, then $publish_task (separate Gradle runs)."
             flock /var/lock/restudio-release-build.lock ./gradlew buildAllVersions --no-daemon --stacktrace
             flock /var/lock/restudio-release-build.lock ./gradlew "$publish_task" --no-daemon --stacktrace
@@ -169,7 +172,19 @@ jobs:
             flock /var/lock/restudio-release-build.lock ./gradlew "$goal" --no-daemon --stacktrace
           fi
 
+      - name: Upload Universal Host And Runtime
+        if: inputs.goal == 'universalProof'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: remotelymod-universal
+          path: |
+            Remotely/RemotelyMod/build/universal/*.jar
+            Remotely/RemotelyMod/build/runtime/Remotely-App.jar
+            Remotely/RemotelyMod/build/runtime/Remotely-App.jar.json
+          if-no-files-found: error
+
       - name: Upload mod jars
+        if: inputs.goal != 'universalProof'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: remotelymod-versions
