@@ -14,15 +14,13 @@ WORKSPACE = Path(os.environ["REBUILT_WORKSPACE"])
 sys.path.insert(0, str(WORKSPACE / "ReScreen/android"))
 import build
 from host import run_java, tool
-from resolve import REPOSITORIES, jdk
+from resolve import jdk
 
 ROOT = Path(__file__).resolve().parent
 MAIN = ROOT / "src/main"
 PACKAGE = "redxax.oxy.remotely.android"
-PLATFORM = "https://dl.google.com/dl/android/maven2"
 DESUGAR = "com.android.tools:desugar_jdk_libs:2.1.5"
 CONFIG = "com.android.tools:desugar_jdk_libs_configuration:2.1.5"
-REPOSITORIES.update({"androidx": PLATFORM, "com.android.tools": PLATFORM})
 
 
 def flag(name):
@@ -77,6 +75,16 @@ def unpack(tmp, ctx, sdk):
         if not re.fullmatch("[0-9][0-9A-Za-z.+-]{0,95}", personal):
             raise ValueError("Invalid Android test version")
         name = personal
+    if sys.argv[1:] == ["--direct"]:
+        code = os.getenv("RESTUDIO_ANDROID_VERSION_CODE", "")
+        name = os.getenv("RESTUDIO_ANDROID_VERSION_NAME", "")
+        if not re.fullmatch("[1-9][0-9]{0,9}", code) or not 44 < int(code) <= 2100000000:
+            raise ValueError("RESTUDIO_ANDROID_VERSION_CODE must increase beyond 44 and be at most 2100000000")
+        if not re.fullmatch("[0-9][0-9A-Za-z.+-]{0,95}", name):
+            raise ValueError("RESTUDIO_ANDROID_VERSION_NAME is required")
+        direct = XML.parse(ROOT / "src/direct/AndroidManifest.xml").getroot()
+        source.insert(0, direct.find("uses-permission"))
+        source.find("application").extend(direct.find("application"))
     source.set(ns + "versionCode", code)
     source.set(ns + "versionName", name)
     initial = tmp / "source.xml"
@@ -111,6 +119,8 @@ def run_dex(command):
 
 def dex(tmp, ctx, sdk, groups):
     d8 = sdk / "cmdline-tools/latest/lib/r8.jar"
+    if not d8.is_file():
+        d8 = d8.with_name("r8-classpath.jar")
     platform = sdk / "platforms/android-36/android.jar"
     tools = [tool(jdk(ctx, 21), "java"), "-Xmx4g", "-XX:ActiveProcessorCount=4", "-cp", d8]
     config = tmp / "desugar.json"
