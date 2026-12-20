@@ -310,10 +310,7 @@ final class PlayerMapPreview extends AnimatedWidget implements WidgetCleanup, Wi
     }
 
     private void toggleTerrain() {
-        if (viewport != null) {
-            rememberZoom();
-            viewport.cancelClick();
-        }
+        if (viewport != null) rememberZoom();
         features.terrain3d = !features.terrain3d;
         if (viewport != null) restoreZoom();
         FrameSchedule.request();
@@ -347,7 +344,6 @@ final class PlayerMapPreview extends AnimatedWidget implements WidgetCleanup, Wi
         if (camera.active()) return viewport.camera().mouseScrolled(event);
         double factor = event.isPinch() ? event.scaleFactor() : Math.pow(1.15, Math.clamp(event.verticalAmount(), -12, 12));
         if (!Double.isFinite(factor) || factor <= 0) return false;
-        viewport.cancelClick();
         viewport.zoomTo((float) (viewport.targetZoom() * factor));
         return event.finish(true);
     }
@@ -375,6 +371,7 @@ final class PlayerMapPreview extends AnimatedWidget implements WidgetCleanup, Wi
         }
         viewport.render(context, getX(), getY(), getWidth(), getHeight(), mouseX, mouseY, deltaTime);
         if (camera.active()) return;
+        if (containers != null) containers.place(viewport);
         if (getHeight() >= 24) {
             long x = Math.round(viewport.centerX()), z = Math.round(viewport.centerZ());
             if (coordinates == null || x != labelX || z != labelZ) {
@@ -389,7 +386,6 @@ final class PlayerMapPreview extends AnimatedWidget implements WidgetCleanup, Wi
     @Override public boolean mouseClicked(ReMouseEvent event) {
         if (closed || !activeMap || !isMouseOver(event.x(), event.y())) return false;
         if (frame.isMouseOver(event.x(), event.y())) {
-            if (viewport != null) viewport.cancelClick();
             for (IconButton button : toolbar) if (dispatchMouseClicked(button, event)) return true;
             return event.finish(true);
         }
@@ -398,9 +394,8 @@ final class PlayerMapPreview extends AnimatedWidget implements WidgetCleanup, Wi
         if (event.button() != ReMouseButton.LEFT) return false;
         MinecraftPlayerLocation selected = viewport.playerAt(event.x(), event.y());
         if (selected != null && selected.uuid() != null) {
-            viewport.cancelClick();
             if (!selected.uuid().equals(player)) screen.selectNearbyPlayer(selected);
-        } else if (viewport.inspectClick(event.x(), event.y(), event.timestampNanos())) {
+        } else {
             var block = viewport.blockAt(event.x(), event.y());
             if (block != null && MapContainerInspection.supported(block.state())) {
                 if (!block.exact()) MapContainerInspection.notice("Zoom In To Select A Single Block");

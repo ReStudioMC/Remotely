@@ -7,27 +7,29 @@ import redxax.oxy.remotely.data.player.management.PlayerContainerSnapshot;
 import redxax.oxy.remotely.flow.data.FlowJson;
 import redxax.oxy.remotely.host.ApplicationHostRegistry;
 import redxax.oxy.remotely.ui.widgets.management.PlayerContainerPreview;
+import restudio.rebase.ui.worldmap.WorldMapViewport;
 import restudio.rescreen.platform.Async;
 import restudio.rescreen.platform.IDrawContext;
 import restudio.rescreen.render.FrameSchedule;
 import restudio.rescreen.ui.core.Screen;
 import restudio.rescreen.ui.core.ScreenManager;
 import restudio.rescreen.ui.widgets.AnimatedWidget;
-import restudio.rescreen.ui.widgets.PopupWidget;
 import restudio.rescreen.util.Notification;
 
 import java.util.Map;
 import java.util.function.BooleanSupplier;
 
 final class MapContainerInspection {
-    private record Target(String world, int x, int y, int z, long deadline) {}
+    private record Target(String world, int x, int y, int z, long requestedAt) {}
 
     private final Screen owner;
     private final FlowManager manager;
     private final String serverId;
     private Target waiting;
     private Async<JsonObject> pending;
-    private PopupWidget popup;
+    private MapCard card;
+    private Target displayed;
+    private Contents contents;
     private BooleanSupplier admitted;
     private long ticket;
 
@@ -42,8 +44,12 @@ final class MapContainerInspection {
     }
 
     void inspect(String world, int x, int y, int z) {
-        dismiss();
-        waiting = new Target(world, x, y, z, System.currentTimeMillis() + 8000);
+        Target last = displayed == null ? waiting : displayed;
+        boolean same = last != null && last.world().equals(world) && last.x() == x && last.y() == y && last.z() == z;
+        long now = System.currentTimeMillis();
+        if (same && (waiting != null || pending != null || now < last.requestedAt() + 500)) return;
+        if (!same) dismiss();
+        waiting = new Target(world, x, y, z, now);
         ReSyncFlowClient flow = manager.existingFlowClient(serverId);
         if (flow == null || !flow.isPlayerTrackingConnected()) manager.ensureFlowClient(serverId, false);
         else if (flow.getPlayerControlCapabilities() == null) flow.requestPlayerControlCapabilities();
@@ -66,16 +72,17 @@ final class MapContainerInspection {
             return;
         }
         long now = System.currentTimeMillis();
-        if (now >= waiting.deadline()) {
+        if (now >= waiting.requestedAt() + 8000) {
             waiting = null;
             notice(flow == null || !flow.isPlayerTrackingConnected()
                 ? "Connect To The Running ReSync Server To View Its Contents" : "ReSync Did Not Return Live Container Access");
         } else {
-            FrameSchedule.deadline(Math.min(waiting.deadline(), now + 100));
+            FrameSchedule.deadline(Math.min(waiting.requestedAt() + 8000, now + 100));
         }
     }
 
     private void request(ReSyncFlowClient flow, Target target) {
+        displayed = target;
         int generation = flow.collaborationGeneration();
         BooleanSupplier current = () -> manager.existingFlowClient(serverId) == flow && generation == flow.collaborationGeneration()
             && FlowJson.integer(flow.getPlayerControlCapabilities(), "blockContainerInspectionVersion", 0) == 1;
@@ -92,11 +99,13 @@ final class MapContainerInspection {
                 return;
             }
             if (failure != null) {
-                admitted = null;
+                dismiss();
                 notice("The Server Did Not Return The Container Contents");
                 return;
             }
-            switch (FlowJson.string(reply, "status", "unavailable")) {
+            String status = FlowJson.string(reply, "status", "unavailable");
+            if (!status.equals("ok")) dismiss();
+            switch (status) {
                 case "not_container" -> notice("This Block No Longer Holds A Live Container");
                 case "unloaded" -> notice("Load The Container In Minecraft First");
                 case "invalid" -> notice("This Block Is Unavailable In The Live World");
@@ -107,39 +116,48 @@ final class MapContainerInspection {
                 case "ok" -> showSnapshot(reply, target.x(), target.y(), target.z());
                 default -> notice("The Container Contents Are Unavailable");
             }
-            if (popup == null) admitted = null;
         }));
     }
 
     private void showSnapshot(JsonObject reply, int x, int y, int z) {
         try {
             PlayerContainerSnapshot snapshot = PlayerContainerSnapshot.read(reply.getAsJsonObject("data"), false).snapshot();
-            Contents contents = new Contents(snapshot, serverId);
-            int width = Math.max(1, Math.min(owner.getWidth() - 12, 226));
-            contents.setHeight(contents.preview.preferredHeight(width - 16));
-            popup = new PopupWidget.Builder("Live Container · " + x + ", " + y + ", " + z).width(width).padding(8)
-                .setAntiOutOfBound(true).setResizable(false).addRow("", contents).onClose(() -> {
-                    popup = null;
-                    admitted = null;
-                }).build();
-            popup.setOwnerScreen(owner).centerOnOwner().show();
+            if (contents != null) {
+                contents.preview.update(snapshot, true);
+                contents.setHeight(contents.preview.contentHeight());
+                FrameSchedule.request();
+                return;
+            }
+            contents = new Contents(snapshot, serverId);
+            int width = contents.preview.contentWidth() + 10;
+            var panel = MapCard.panel("Live • " + x + ", " + y + ", " + z, width, this::dismiss).addRow("", contents).build();
+            card = new MapCard(owner, panel);
         } catch (RuntimeException unavailable) {
+            dismiss();
             notice("The Container Contents Are Unavailable");
         }
     }
 
+    void place(WorldMapViewport viewport) {
+        if (card == null) return;
+        double[] point = viewport.mapScreen(displayed.x() + .5, displayed.y() + 1.0, displayed.z() + .5);
+        card.place(point, 8 + Math.round(viewport.zoom() * .5f));
+    }
+
     boolean dismiss() {
         ++ticket;
-        boolean open = pending != null || waiting != null || popup != null;
+        boolean open = pending != null || waiting != null || card != null;
         waiting = null;
         admitted = null;
         if (pending != null) {
             pending.cancel(false);
             pending = null;
         }
-        PopupWidget previous = popup;
-        popup = null;
-        if (previous != null) previous.hideImmediately();
+        displayed = null;
+        if (contents != null) contents.preview.clear();
+        contents = null;
+        if (card != null) card.close();
+        card = null;
         return open;
     }
 

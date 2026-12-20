@@ -32,8 +32,10 @@ public final class PlayerHudWidget extends AnimatedWidget implements WidgetClean
     private static final int WIDTH = 182;
     private static final int HEIGHT = 49;
     private static final int OFFHAND = 9;
+    private static final int HOTBAR_HEIGHT = 22;
     private static final int FULL_WIDTH = WIDTH + 2 * 29;
     private static final int MAX_HEARTS = 1024;
+    private final boolean statusOnly;
     private final PaintFragment hudPaint = new PaintFragment();
     private final PaintFragment crosshairPaint = new PaintFragment();
     private final MinecraftRenderItem[] hudItems = new MinecraftRenderItem[OFFHAND + 1];
@@ -82,7 +84,12 @@ public final class PlayerHudWidget extends AnimatedWidget implements WidgetClean
     }
 
     public PlayerHudWidget(String serverId, Supplier<MinecraftGameAssets> assets) {
-        super(0, 0, WIDTH, HEIGHT, "");
+        this(serverId, assets, false);
+    }
+
+    PlayerHudWidget(String serverId, Supplier<MinecraftGameAssets> assets, boolean statusOnly) {
+        super(0, 0, WIDTH, statusOnly ? HEIGHT - HOTBAR_HEIGHT : HEIGHT, "");
+        this.statusOnly = statusOnly;
         this.serverId = serverId;
         assetSource = Objects.requireNonNull(assets);
         animateElevation = false;
@@ -97,7 +104,7 @@ public final class PlayerHudWidget extends AnimatedWidget implements WidgetClean
     }
 
     public int preferredHeight() {
-        return HEIGHT + (heartRows - 1) * rowSpacing;
+        return HEIGHT + (heartRows - 1) * rowSpacing - (statusOnly ? HOTBAR_HEIGHT : 0);
     }
 
     @Override protected boolean livePaint() { return false; }
@@ -163,7 +170,7 @@ public final class PlayerHudWidget extends AnimatedWidget implements WidgetClean
         PlayerData previous = data;
         clearHovered();
         data = value;
-        if (previous == null || value == null || previous.inventory() != value.inventory() || previous.offhand() != value.offhand()) updateItems();
+        if (!statusOnly && (previous == null || value == null || previous.inventory() != value.inventory() || previous.offhand() != value.offhand())) updateItems();
         boolean modeChanged = previous == null || value == null || !Objects.equals(previous.gameMode(), value.gameMode());
         if (modeChanged) {
             creative = value != null && "creative".equalsIgnoreCase(value.gameMode());
@@ -236,7 +243,7 @@ public final class PlayerHudWidget extends AnimatedWidget implements WidgetClean
     protected void preparePaintData() {
         super.preparePaintData();
         refreshAssets();
-        refreshItems();
+        if (!statusOnly) refreshItems();
         publishHud(false);
     }
 
@@ -269,6 +276,7 @@ public final class PlayerHudWidget extends AnimatedWidget implements WidgetClean
 
     private void drawHud(IDrawContext paint, int x, int bottom) {
         if (!expanded || !creative) drawStatus(paint, x, bottom);
+        if (statusOnly) return;
         draw(paint, "hotbar", x, bottom - 22);
         if (data.selectedSlot() >= 0 && data.selectedSlot() < OFFHAND) draw(paint, "selection", x - 1 + data.selectedSlot() * 20, bottom - 23);
         for (int slot = 0; slot < (expanded ? renderedItems.length : OFFHAND); slot++) {
@@ -288,11 +296,13 @@ public final class PlayerHudWidget extends AnimatedWidget implements WidgetClean
     }
 
     private void drawStatus(IDrawContext paint, int x, int bottom) {
+        int armorY = bottom - preferredHeight();
+        if (statusOnly) bottom += HOTBAR_HEIGHT;
         int heartY = bottom - 39;
         if (armor > 0) {
             for (int index = 0; index < 10; index++) {
                 String sprite = armor > index * 2 + 1 ? "armor_full" : armor == index * 2 + 1 ? "armor_half" : "armor_empty";
-                draw(paint, sprite, x + index * 8, bottom - preferredHeight());
+                draw(paint, sprite, x + index * 8, armorY);
             }
         }
         if (Double.isFinite(data.health()) && data.health() >= 0) {
