@@ -2412,6 +2412,7 @@ public class NetworkOverviewScreen extends ReScreen {
 
         private PathSyncRow(String id) {
             super("", "", "", List.of(), null);
+            entrySurface = true;
             enabled = new ToggleWidget.Builder().onChange(value -> setPathSyncEnabled(id, value)).build();
             addMountedWidget(enabled);
             setOnClick(() -> pathSyncs.stream().filter(candidate -> candidate.id().equals(id)).findFirst().ifPresent(NetworkOverviewScreen.this::openPathSync));

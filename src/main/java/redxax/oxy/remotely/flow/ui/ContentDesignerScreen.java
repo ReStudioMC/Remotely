@@ -1390,6 +1390,7 @@ public class ContentDesignerScreen extends GraphEditorScreen implements StudioSe
 
         EventRow(String pin, int width) {
             super(eventTitle(pin), "", "", List.of(), null);
+            entrySurface = true;
             this.pin = pin;
             enabledToggle = new ToggleWidget.Builder().size(34, 18).entranceAnimation(false)
                 .onChange(enabled -> setBranchEnabled(pin, enabled)).build();

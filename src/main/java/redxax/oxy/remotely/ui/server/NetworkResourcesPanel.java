@@ -491,6 +491,7 @@ final class NetworkResourcesPanel {
 
         private ProjectRow(Project project, List<Copy> copies) {
             super(copies.getFirst().file().getName(), "", "", new ArrayList<>(), null);
+            entrySurface = true;
             this.copies = copies;
             plugins = project.type() == ResourceType.PLUGIN ? copies.stream().filter(copy -> !copy.server().view().proxy() && !isReSync(copy.file())).toList() : List.of();
             Copy cover = copies.stream().filter(copy -> copy.file().getIconAsset() != null || copy.file().getIconUrl() != null || copy.file().hasMarketplaceProject()).findFirst().orElse(copies.getFirst());

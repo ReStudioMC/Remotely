@@ -574,6 +574,7 @@ public final class ReProxyServerSettingsController {
 
         private PluginRow(ResourceContainerItem resource, ReProxyIntegrations.Integration integration) {
             super(integration.name(), "", "Share This Plugin With Players Through ReProxy", new ArrayList<>(), null);
+            entrySurface = true;
             this.resource = resource;
             toggle = new IconButton.Builder().imagePath("reverse.png").hint("Share Plugin").size(18, 18).onClick(this::toggle).build();
             addMountedWidget(toggle);

@@ -306,6 +306,7 @@ final class AgentThreads implements AutoCloseable {
 
         private ThreadButton(Entry entry) {
             super("", null, null, new ArrayList<>(), entry::select);
+            entrySurface = true;
             this.entry = entry;
             delete = AgentPane.icon("delete.png", "Delete Conversation", entry::delete);
             addMountedWidget(delete);

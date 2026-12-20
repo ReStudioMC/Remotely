@@ -361,6 +361,7 @@ public final class BrowserRemotelyConfigStore implements RemotelyConfigStore, Re
 
     public void applyBrowserAppearance() {
         ThemeManager.setControlStyle(getControlStyle());
+        ThemeManager.setUnifiedEntries(getUnifiedEntries());
         Config.windowOpening = desktopWindowOpening();
         Config.shadow = getShadow();
         Config.globalExpandSpeed = getGlobalExpandSpeed();

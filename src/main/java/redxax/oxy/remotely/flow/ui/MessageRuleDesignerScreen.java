@@ -333,6 +333,7 @@ public class MessageRuleDesignerScreen extends FocusedJsonResourceDesignerScreen
 
         protected MessageLogEntryWidget(JsonObject entry, int width, int height) {
             super(0, 0, width, height, "");
+            entrySurface = true;
             this.entry = entry;
             setCursorHoverReactive(entry != null);
             entranceAnimationEnabled = false;
@@ -340,8 +341,10 @@ public class MessageRuleDesignerScreen extends FocusedJsonResourceDesignerScreen
 
         @Override
         protected void drawContent(IDrawContext context, int mouseX, int mouseY) {
-            int bg = isMouseOver(mouseX, mouseY) && entry != null ? ThemeManager.getColor(ThemeColor.elementHoverBackground) : ThemeManager.getColor(ThemeColor.elementBackground);
-            context.fill(getX(), getY(), getX() + getWidth(), getY() + getHeight(), bg);
+            if (!usesHighlightSurface()) {
+                int bg = isMouseOver(mouseX, mouseY) && entry != null ? ThemeManager.getColor(ThemeColor.elementHoverBackground) : ThemeManager.getColor(ThemeColor.elementBackground);
+                context.fill(getX(), getY(), getX() + getWidth(), getY() + getHeight(), bg);
+            }
             if (entry == null) {
                 context.drawText("No Messages", getX() + 6, getY() + 6, ThemeManager.getColor(ThemeColor.textDark), false);
                 return;

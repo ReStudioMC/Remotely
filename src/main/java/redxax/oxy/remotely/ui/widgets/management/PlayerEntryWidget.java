@@ -38,6 +38,7 @@ public class PlayerEntryWidget extends PlayerHeadButton {
 
     public PlayerEntryWidget(UnifiedPlayer player, PlayerManagerController controller, Supplier<Screen> host) {
         super(player.getName(), List.of(), null);
+        entrySurface = true;
         setRichText(true);
         setCursorHoverReactive(true);
         this.player = player;

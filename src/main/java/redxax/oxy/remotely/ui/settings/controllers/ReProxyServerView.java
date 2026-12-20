@@ -274,6 +274,7 @@ final class ReProxyServerView {
 
         private PortRow(Endpoint endpoint, String address) {
             super(endpoint.name(), "", (address.isBlank() ? "Waiting For A Public Port" : address) + " · " + endpoint.protocol() + " To Local Port " + endpoint.target().port(), new ArrayList<>(), null);
+            entrySurface = true;
             this.endpoint = endpoint;
             IconButton copyPort = button("clipboard.png", "Copy Address", () -> actions.copy(address));
             copyPort.setVisible(!address.isBlank());

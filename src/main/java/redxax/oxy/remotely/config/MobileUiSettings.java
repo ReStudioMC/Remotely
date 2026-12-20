@@ -221,7 +221,7 @@ public final class MobileUiSettings<S> {
         return switch (key) {
             case "ui.theme" -> ThemeManager.getTheme(value) != null && ThemeManager.getTheme(value).isBuiltIn();
             case "ui.controlStyle" -> value.equals("THEME") || value.equals("RAISED") || value.equals("FLAT");
-            case "ui.shadow", "ui.animationsEnabled" -> value.equals("true") || value.equals("false");
+            case "ui.shadow", "ui.unifiedEntries", "ui.animationsEnabled" -> value.equals("true") || value.equals("false");
             case "ui.guiScale" -> range(value, 4, true);
             case "ui.globalExpandSpeed" -> range(value, 30, false);
             case "ui.animScaleFactor" -> range(value, 10, false);
