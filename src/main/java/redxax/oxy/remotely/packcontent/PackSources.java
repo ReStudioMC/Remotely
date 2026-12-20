@@ -7,6 +7,7 @@ import redxax.restudio.Remodel.minecraft.MinecraftFont;
 
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 
@@ -28,6 +29,7 @@ public final class PackSources {
     @FunctionalInterface
     public interface Provider {
         Async<Source> discover(Files files, RemotePath workspace);
+        default Async<List<Source>> fallback(Files files, RemotePath workspace) { return Async.completed(List.of()); }
         default Async<Text> text(Files files, RemotePath workspace) { return Async.completed(null); }
     }
 
@@ -42,8 +44,12 @@ public final class PackSources {
             if (folders.stream().anyMatch(path -> !path.startsWith(workspace)) || archives.stream().anyMatch(path -> !path.startsWith(workspace))) {
                 throw new IllegalArgumentException("Pack Source Is Outside The Server Folder");
             }
-            return new Source(folders.stream().distinct().toList(), archives.stream().filter(path -> path.fileName().endsWith(".zip")).distinct().toList());
+            return new Source(folders.stream().distinct().toList(), archives.stream().filter(PackSources::isArchive).distinct().toList());
         }
+    }
+
+    static boolean isArchive(RemotePath path) {
+        return path.fileName().toLowerCase(Locale.ROOT).endsWith(".zip");
     }
 
     public record Entry(String id, Provider provider, long registration) {}

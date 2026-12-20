@@ -414,8 +414,23 @@ public final class ServerPackContent implements MinecraftRenderScope {
                     PackSources.Source source = value.within(workspace);
                     long retained = found.stream().filter(part -> part.archive() != null).mapToLong(part -> part.archive().size()).sum();
                     int budget = (int) Math.max(0, PackArchive.MAX_BYTES - retained);
-                    return archive(entry.id(), source.archives(), ticket, 0, budget).thenAccept(pack -> {
-                        if (!source.folders().isEmpty() || pack != null) found.add(new Source(entry.id(), source.folders(), pack));
+                    return archive(entry.id(), source.archives(), ticket, 0, budget).thenCompose(pack -> {
+                        if (!current(ticket)) return Async.completed(null);
+                        if (pack != null) {
+                            found.addFirst(new Source(entry.id(), List.of(), pack));
+                            return Async.completed(null);
+                        }
+                        if (source.folders().isEmpty() && source.archives().isEmpty()) return Async.completed(null);
+                        List<Source> fallback = new ArrayList<>();
+                        if (!source.folders().isEmpty()) fallback.add(new Source(entry.id(), source.folders(), null));
+                        return Async.supply(() -> entry.provider().fallback(access, workspace))
+                            .thenCompose(this::timed)
+                            .thenCompose(candidates -> loadFallback(entry.id(), candidates, fallback, ticket, budget))
+                            .<Void>handle((ignoredFallback, failure) -> {
+                                found.addAll(0, fallback);
+                                if (failure != null) diagnose(ticket, entry.id(), workspace.asString(), failure);
+                                return null;
+                            });
                     });
                 }).exceptionally(problem -> {
                     diagnose(ticket, entry.id(), workspace.asString(), problem);
@@ -424,7 +439,6 @@ public final class ServerPackContent implements MinecraftRenderScope {
             });
         }
         scan.whenComplete((ignored, failure) -> {
-            Collections.reverse(found);
             synchronized (this) {
                 if (closed || generation != ticket) return;
                 sources = List.copyOf(found);
@@ -455,6 +469,25 @@ public final class ServerPackContent implements MinecraftRenderScope {
         });
     }
 
+    private Async<Void> loadFallback(String provider, List<PackSources.Source> candidates, List<Source> found, long ticket, int budget) {
+        Async<Integer> remaining = Async.completed(budget);
+        for (PackSources.Source candidate : candidates) {
+            remaining = remaining.thenCompose(available -> {
+                if (!current(ticket)) return Async.completed(available);
+                PackSources.Source source = candidate.within(workspace);
+                return archive(provider, source.archives(), ticket, 0, available).thenApply(pack -> {
+                    if (pack != null) {
+                        found.add(new Source(provider, List.of(), pack));
+                        return available - pack.size();
+                    }
+                    if (!source.folders().isEmpty()) found.add(new Source(provider, source.folders(), null));
+                    return available;
+                });
+            });
+        }
+        return remaining.thenApply(ignored -> null);
+    }
+
     private record ArchiveIdentity(RemotePath path, Map<String, String> metadata, String size) {}
 
     private Async<PackArchive> archive(String provider, List<RemotePath> candidates, long ticket, int index, int budget) {
@@ -468,7 +501,10 @@ public final class ServerPackContent implements MinecraftRenderScope {
                 Async<PackArchive> result = Async.pending();
                 dispatch(() -> {
                     if (!current(ticket)) { result.complete(null); return; }
-                    try { result.complete(PackArchive.read(bytes, assets.getMinecraftVersion())); }
+                    try {
+                        PackArchive pack = PackArchive.read(bytes, assets.getMinecraftVersion());
+                        result.complete(pack.paths().isEmpty() ? null : pack);
+                    }
                     catch (IOException invalid) { result.completeExceptionally(invalid); }
                 }, result::completeExceptionally);
                 return result;
