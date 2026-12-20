@@ -333,6 +333,8 @@ final class ReProxyAccountSettings {
                         return;
                     }
                     loading = false;
+                    Throwable loadFailure = accountRead.failure() != null ? accountRead.failure() : catalogRead.failure();
+                    if (loadFailure != null && catalogRead.failure() != null && catalogRead.failure() != loadFailure) loadFailure.addSuppressed(catalogRead.failure());
                     try {
                         if (targetsRead.failure() == null && targetsRead.value() != null) {
                             Map<String, String> names = new LinkedHashMap<>();
@@ -347,17 +349,22 @@ final class ReProxyAccountSettings {
                         if (accountRead.failure() != null) error = failure(accountRead.failure());
                         if (catalogRead.failure() != null) error = (error.isBlank() ? "" : error + " | ") + failure(catalogRead.failure());
                     } catch (RuntimeException problem) {
+                        if (loadFailure != null && loadFailure != problem) problem.addSuppressed(loadFailure);
+                        loadFailure = problem;
                         error = failure(problem);
+                    }
+                    if (loadFailure == null && summary == null) {
+                        error = "ReStudio Returned No ReProxy Account Data. Try Again";
+                        loadFailure = new IllegalStateException(error);
                     }
                     updateStatus();
                     render();
                     refresh.run();
-                    settleWaiters(!error.isBlank() ? new IllegalStateException(error)
-                            : summary == null ? new IllegalStateException("ReStudio Returned No ReProxy Account Data. Try Again") : null);
+                    settleWaiters(loadFailure);
                     Runnable action = loadedAction;
                     loadedAction = null;
-                    if (error.isBlank() && action != null) action.run();
-                    else if (!error.isBlank()) completeControl(new IllegalStateException(error));
+                    if (loadFailure != null) completeControl(loadFailure);
+                    else if (action != null) action.run();
                 }));
     }
 
@@ -771,7 +778,8 @@ final class ReProxyAccountSettings {
     private Async<Operation> settled(Async<Operation> request) {
         return request.thenCompose(operation -> capability.client().settle(operation, Duration.ofSeconds(90), Clock.system(), TaskSchedulers.current()).result())
                 .thenCompose(operation -> operation != null && operation.succeeded() ? Async.completed(operation)
-                        : Async.<Operation>failed(new IllegalStateException(operation == null || operation.error() == null ? "Could Not Complete This Change" : structured(operation.error()))));
+                        : Async.<Operation>failed(operation == null || operation.error() == null
+                                ? new IllegalStateException("Could Not Complete This Change") : new ReProxyClient.Failure(operation.error())));
     }
 
     private Async<Void> mutate(Supplier<Async<Operation>> command, Consumer<Operation> onSettled) {
@@ -865,7 +873,7 @@ final class ReProxyAccountSettings {
             if (!valid(epoch, identity) || !operation.id().equals(current.pendingOperationId())) return Async.completed(null);
             return capability.client().stop(current.id(), current.revision(), key);
         })).whenComplete((stopping, rollbackFailure) -> ui(() -> {
-            if (rollbackFailure != null) failure.addSuppressed(rollbackFailure);
+            if (rollbackFailure != null && rollbackFailure != failure) failure.addSuppressed(rollbackFailure);
             finish(null, failure, epoch, identity);
         }));
     }
@@ -907,10 +915,12 @@ final class ReProxyAccountSettings {
             }
             if (!quiet) {
                 error = message;
-                notifyFailure(message, failure);
+                if (controlResult == null) notifyFailure(message, failure);
             }
-            completeControl(new IllegalStateException(message));
-            completeOutcome(new IllegalStateException(message));
+            Throwable cause = failure != null ? failure : operation != null && operation.error() != null
+                    ? new ReProxyClient.Failure(operation.error()) : new IllegalStateException(message);
+            completeControl(cause);
+            completeOutcome(cause);
             saved.run();
             load();
         } else {
