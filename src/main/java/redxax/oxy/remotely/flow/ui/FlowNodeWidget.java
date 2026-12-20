@@ -34,7 +34,6 @@ import java.util.Map;
 public class FlowNodeWidget extends NodeWidget {
     private final FlowNode flowNode;
     private final FlowGraph flowGraph;
-    private final FunctionBoundaryCatalog boundaryCatalog;
 
     public FlowNodeWidget(int x, int y, FlowNode node, FlowGraph graph, String nodeId) {
         this(x, y, node, graph, nodeId, null, null, null, FunctionBoundaryCatalog.unavailable());
@@ -85,21 +84,14 @@ public class FlowNodeWidget extends NodeWidget {
                           NodeValueMutationHandler nodeValueMutationHandler, ServerResourceLocator coreResource,
                           Map<PinId, PinValue> corePinValues) {
         super(x, y, node, graph, nodeId, serverId, onClose, onMutation, definitionOverride, definitionReadOnly,
-            definitionLookupBlocked, nodeValueMutationHandler, coreResource, corePinValues);
+            definitionLookupBlocked, nodeValueMutationHandler, coreResource, corePinValues,
+            boundaryCatalog != null ? boundaryCatalog : serverId != null ? boundaryCatalogForServer(serverId) : FunctionBoundaryCatalog.unavailable());
         this.flowNode = node;
         this.flowGraph = graph;
-        this.boundaryCatalog = boundaryCatalog != null ? boundaryCatalog
-            : serverId != null ? boundaryCatalogForServer(serverId) : FunctionBoundaryCatalog.unavailable();
         refreshFunctionParameterButton();
         if (this.boundaryCatalog.intent(node) != null) {
             refreshInputWidgets();
         }
-    }
-
-    @Override
-    protected FunctionBoundaryCatalog functionBoundaryCatalog() {
-        FunctionBoundaryCatalog catalog = boundaryCatalog;
-        return catalog != null ? catalog : super.functionBoundaryCatalog();
     }
 
     @Override

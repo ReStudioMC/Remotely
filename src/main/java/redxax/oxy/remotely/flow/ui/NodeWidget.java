@@ -585,6 +585,17 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
                       Runnable onMutation, NodeDefinition definitionOverride, boolean definitionReadOnly,
                       boolean definitionLookupBlocked, NodeValueMutationHandler nodeValueMutationHandler,
                       ServerResourceLocator coreResource, Map<PinId, PinValue> corePinValues) {
+        this(x, y, node, graph, nodeId, serverId, onClose, onMutation, definitionOverride, definitionReadOnly,
+            definitionLookupBlocked, nodeValueMutationHandler, coreResource, corePinValues, null);
+    }
+
+    protected final FlowNodeWidget.FunctionBoundaryCatalog boundaryCatalog;
+
+    protected NodeWidget(int x, int y, FlowNode node, FlowGraph graph, String nodeId, String serverId, Runnable onClose,
+                      Runnable onMutation, NodeDefinition definitionOverride, boolean definitionReadOnly,
+                      boolean definitionLookupBlocked, NodeValueMutationHandler nodeValueMutationHandler,
+                      ServerResourceLocator coreResource, Map<PinId, PinValue> corePinValues,
+                      FlowNodeWidget.FunctionBoundaryCatalog boundaryCatalog) {
         super(x, y, DEFAULT_WIDTH, 100, "");
         setCursorHoverReactive(true);
         this.node = node;
@@ -592,6 +603,7 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
         this.nodeId = nodeId;
         setCollaborationKey("node:" + nodeId);
         this.serverId = serverId;
+        this.boundaryCatalog = boundaryCatalog;
         this.coreResource = coreResource;
         this.corePinValues = immutableCorePinValues(corePinValues);
         boolean authorityLookupBlocked = definitionLookupBlocked
@@ -2300,7 +2312,7 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
     }
 
     private boolean legacyFunctionIdentityMode() {
-        return !isCoreWidget() && !typedCatalogAuthorityActive();
+        return !isCoreWidget() && !typedCatalogAuthorityActive() && (serverId != null || functionBoundaryCatalog().intent(node) == null);
     }
 
     private String generatedFunctionParameterId(String scope, int index) {
@@ -3444,7 +3456,7 @@ public class NodeWidget extends AnimatedWidget implements AutoCloseable, WidgetC
     }
 
     protected FlowNodeWidget.FunctionBoundaryCatalog functionBoundaryCatalog() {
-        return FlowNodeWidget.boundaryCatalogForServer(catalogServerId());
+        return boundaryCatalog != null ? boundaryCatalog : FlowNodeWidget.boundaryCatalogForServer(catalogServerId());
     }
 
     private NodeDefinition.PinDefinition declaredFunctionFlowPin(NodeDefinition.PinDirection direction) {
