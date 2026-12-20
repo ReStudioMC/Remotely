@@ -1,3 +1,4 @@
+import com.android.build.api.artifact.SingleArtifact
 import com.android.build.api.variant.ApplicationAndroidComponentsExtension
 import com.android.build.gradle.internal.tasks.CompileArtProfileTask
 import com.android.tools.profgen.ArtProfile
@@ -37,6 +38,12 @@ android {
     }
 
     buildTypes {
+        create("direct") {
+            initWith(getByName("release"))
+            matchingFallbacks += "release"
+            manifestPlaceholders["diagnosticCaptures"] = "false"
+            buildConfigField("boolean", "SSH_CONTROLLER_DEV_RELEASES", "false")
+        }
         named("debug") {
             isDebuggable = false
         }
@@ -94,6 +101,35 @@ abstract class EmbeddedArtProfile : DefaultTask() {
 }
 
 extensions.getByType<ApplicationAndroidComponentsExtension>().onVariants { variant ->
+    if (variant.name == "direct") {
+        val code = providers.environmentVariable("RESTUDIO_ANDROID_VERSION_CODE")
+        val version = providers.environmentVariable("RESTUDIO_ANDROID_VERSION_NAME")
+        variant.outputs.single().versionCode.set(code.map { it.toInt() }.orElse(44))
+        variant.outputs.single().versionName.set(version.orElse("unspecified"))
+        tasks.matching { it.name == "preDirectBuild" }.configureEach {
+            doFirst {
+                require(code.orNull?.matches(Regex("[1-9][0-9]{0,9}")) == true && code.get().toLong() in 45L..2100000000L) {
+                    "RESTUDIO_ANDROID_VERSION_CODE must increase beyond 44 and be at most 2100000000"
+                }
+                require(version.orNull?.matches(Regex("[0-9][0-9A-Za-z.+-]{0,95}")) == true) {
+                    "RESTUDIO_ANDROID_VERSION_NAME is required"
+                }
+            }
+        }
+        val unsigned = variant.artifacts.get(SingleArtifact.APK)
+        val signed = layout.buildDirectory.file("outputs/Remotely-android-direct.apk")
+        val signing = projectDir.resolve("sign.py")
+        val sdk = extensions.getByType<ApplicationAndroidComponentsExtension>().sdkComponents.sdkDirectory
+        tasks.register<Exec>("signDirect") {
+            dependsOn("assembleDirect")
+            inputs.dir(unsigned)
+            doFirst {
+                val apk = unsigned.get().asFile.listFiles().orEmpty().single { it.extension == "apk" }
+                environment("ANDROID_HOME", sdk.get().asFile.absolutePath)
+                commandLine("python3", "-B", signing, "--release", apk, signed.get().asFile)
+            }
+        }
+    }
     val suffix = variant.name.replaceFirstChar { it.uppercaseChar() }
     val embedded = tasks.register<EmbeddedArtProfile>("embed${suffix}ArtProfile") {
         val compiled = tasks.named<CompileArtProfileTask>("compile${suffix}ArtProfile")

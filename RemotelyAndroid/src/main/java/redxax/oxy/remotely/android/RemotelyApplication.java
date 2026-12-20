@@ -32,6 +32,7 @@ public final class RemotelyApplication extends Application {
     private static final long CLOSE_TIMEOUT = 15_000;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Runnable networkSample = this::sampleNetworkUsage;
+    private AndroidUpdates updates;
     private AndroidNetworkUsage networkUsage;
     private long networkSampleInterval;
     private AndroidHttpTransport http;
@@ -87,6 +88,14 @@ public final class RemotelyApplication extends Application {
         sockets = new AndroidWebSocketTransport(this);
         scheduler = new AndroidScheduler();
         AndroidReStudioHost.install(this, http, drain, sockets);
+        updates = new AndroidUpdates(this);
+    }
+
+    AndroidUpdates updates() { return updates; }
+
+    RemotelyActivity updateActivity() {
+        requireMainThread();
+        return resumed != null && acceptsInput(resumed) ? resumed : null;
     }
 
     void attach(RemotelyActivity activity) {
@@ -116,6 +125,7 @@ public final class RemotelyApplication extends Application {
         if (acceptsInput(activity)) owner.view.resume();
         updateConnections();
         openConnectionSettings();
+        updates.accessResult();
         connectionLog("Android Activity Resumed");
     }
 
@@ -134,6 +144,7 @@ public final class RemotelyApplication extends Application {
         updateNetworkUsage();
         if (waiting == activity) waiting = null;
         if (owner == null || owner.activity != activity) return;
+        updates.cancel();
         if (activity.isFinishing() || owner.retiring) retire(owner);
         else {
             detach(owner);

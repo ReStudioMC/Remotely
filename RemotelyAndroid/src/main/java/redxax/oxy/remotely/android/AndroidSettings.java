@@ -79,7 +79,7 @@ final class AndroidSettings {
                 ReProxySettingsCapability.unavailable(ReStudio.getInstance().isAuthenticated(), "Manage ReProxy From Its Server"), null,
                 SettingsActionCapability.unavailable("settings.discord-rpc", "Discord Activity Is Unavailable On Android"),
                 PackContentSettingsProvider.unavailable("Pack Content Refresh Is Unavailable On Android"), java(), lsp(config), assets(config),
-                "Android Uses The Integrated File Explorer", BackupSettingsProvider.unavailable(true, LOCAL), presets(), resources(), account(),
+                "Android Uses The Integrated File Explorer", BackupSettingsProvider.unavailable(true, LOCAL), presets(), resources(), account(((RemotelyApplication) view.getContext().getApplicationContext()).updates()),
                 new CollaborationSettingsProvider() {}, logs(config), () -> connections(config), new SettingsScreenRuntime() {
                     @Override public void afterApply() { config.notificationsChanged(); }
                 });
@@ -357,22 +357,23 @@ final class AndroidSettings {
         };
     }
 
-    private static ReStudioAccountSettingsProvider account() {
+    private static ReStudioAccountSettingsProvider account(AndroidUpdates updates) {
         return new ReStudioAccountSettingsProvider() {
             public ReStudioCommunityProvider community() { return ReStudioCommunityProviders.current(); }
             public ReStudioAccountManagementProvider accountManagement() { return community() instanceof ReStudioAccountManagementProvider value ? value : null; }
             public String applicationName() { return "Remotely"; }
-            public String applicationVersion() { return "Android"; }
-            public String updateChannel() { return "Android"; }
-            public void setUpdateChannel(String value) { throw unavailable("Android Updates Are Installed As APKs"); }
-            public String updateMode() { return "APK"; }
+            public String applicationVersion() { return updates.version(); }
+            public String updateChannel() { return updates.direct() ? "Stable" : "Installer"; }
+            public boolean updateChannelEditable() { return false; }
+            public void setUpdateChannel(String value) { throw unavailable("The Installer Selects The Update Channel"); }
+            public String updateMode() { return updates.status(); }
             public String runtimeName() { return "Android " + Build.VERSION.RELEASE; }
             public String runtimeVendor() { return "Android"; }
             public String systemName() { return "Android"; }
             public String systemArchitecture() { return Build.SUPPORTED_ABIS.length == 0 ? "Unknown" : Build.SUPPORTED_ABIS[0]; }
             public String sessionStatus() { return community().sessionState().name().replace('_', ' '); }
-            public boolean updatesAvailable() { return false; }
-            public void checkForUpdates() { throw unavailable("Android Updates Are Installed As APKs"); }
+            public boolean updatesAvailable() { return updates.direct(); }
+            public void checkForUpdates() { updates.check(); }
             public boolean avatarAvailable() { return false; }
         };
     }

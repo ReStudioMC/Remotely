@@ -107,5 +107,24 @@ command = ["python3", "-B", "RemotelyAndroid/sign.py"]
 needs = ["android"]
 inputs = ["RemotelyAndroid/sign.py", "ReScreen:android/build.py", "Rebuilt:native/resolve.py", "Rebuilt:native/host.py"]
 outputs = ["Remotely-android-debug.apk"]
+[tasks.android-direct]
+description = "Build the direct distribution APK for external signing"
+command = ["python3", "-B", "RemotelyAndroid/apk.py", "--direct"]
+inputs = [
+    "RemotelyAndroid/apk.py", "RemotelyAndroid/AndroidTools.java", "RemotelyAndroid/dependencies.lock.json",
+    "RemotelyAndroid/src/direct", "RemotelyAndroid/src/main", "src/main/java", "NetworkCore/src/main/java", "src/main/resources",
+    "Rebase:android/src/main", "Rebase:src/main/java", "Rebase:src/jvm/java", "Rebase:access/src/main/java",
+    "Rebase:src/main/resources", "ReSync:ReSyncCore/src/main/java", "ReProxy:java/src/main/java",
+    "ReScreen:android/build.py", "ReScreen:android/AndroidSources.java", "ReScreen:android/dependencies.lock.json",
+    "ReScreen:android/src/main", "ReScreen:src/main/java", "ReScreen:core/src/main/java", "ReScreen:src/main/resources",
+    "ReScreen:src/browser/java/restudio/rescreen/platform/input/GlfwInputTranslator.java",
+    "ReScreen:src/browser/java/restudio/rescreen/util/ResourceManager.java",
+    "Remodel:src/main/java", "Remodel:src/main/resources", "ReRTC:src/main/kotlin",
+    "Rebuilt:native/resolve.py", "Rebuilt:native/host.py", "Rebuilt:native/compile.py"
+]
+outputs = ["Remotely-android-unsigned.apk"]
+inherit = ["ANDROID_HOME", "ANDROID_SDK_ROOT", "JAVA_HOME", "HOME", "USERPROFILE", "LOCALAPPDATA", "REBUILT_OFFLINE", "REBUILT_MAVEN_MIRROR", "REBUILT_JAVA_21_HOME", "RESTUDIO_ANDROID_VERSION_CODE", "RESTUDIO_ANDROID_VERSION_NAME"]
+timeout = 900
+
 inherit = ["ANDROID_HOME", "ANDROID_SDK_ROOT", "JAVA_HOME", "HOME", "USERPROFILE", "LOCALAPPDATA", "REBUILT_JAVA_21_HOME"]
 timeout = 120
