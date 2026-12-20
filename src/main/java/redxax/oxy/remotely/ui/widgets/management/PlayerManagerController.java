@@ -1589,6 +1589,8 @@ public class PlayerManagerController {
                 if (snapshot == null || snapshot.owner().isBlank()) {
                     String reason = snapshot == null ? "" : snapshot.availability().reason();
                     setLoadState(LoadState.FAILED, reason.isBlank() ? "Player State Is Unavailable" : reason);
+                } else if (policyFailure == null && !snapshot.presenceCurrent(System.currentTimeMillis())) {
+                    setLoadState(LoadState.LOADING, "");
                 } else setLoadState(LoadState.LOADED, policyFailure == null ? "" : policyFailure.message());
                 return;
             }
