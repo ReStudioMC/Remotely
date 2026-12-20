@@ -75,6 +75,7 @@ final class HistoryMap extends ServerMap {
     private PlayerManagementScreen.WorldMapComposition composition;
     private final ReSyncWorldMapDataProvider provider;
     private final List<Long> cursors = new ArrayList<>();
+    private final MapAnnotations annotations = new MapAnnotations(this, this::mapPoint);
     private final LinkedHashMap<UUID, String> players = new LinkedHashMap<>();
     private final LinkedHashMap<Change, PlayerHeadButton> activity = new LinkedHashMap<>();
     private IconButton toggle;
@@ -148,6 +149,7 @@ final class HistoryMap extends ServerMap {
                     else hidePanel();
                 }).build();
             addMapAction(toggle);
+            addMapAction(annotations.button);
         }
     }
 
@@ -173,6 +175,7 @@ final class HistoryMap extends ServerMap {
             flow = current;
             if (flow != null) watch = flow.watchServerSettings();
         }
+        annotations.tick(flow, world);
         containers.update(flow);
         boolean available = supports(Action.DISCOVER);
         if (toggle.active != available) {
@@ -203,6 +206,9 @@ final class HistoryMap extends ServerMap {
             if (!panel.isSheet() && Math.abs(panel.getAnimatedWidth() - panel.getConfiguredWidth()) > .5f) FrameSchedule.animate();
         } else if (panelExtent() > collapsedExtent() + 1) FrameSchedule.animate();
         else clearPanelContent();
+        if (historyOpen()) {
+            annotations.passive(null, null, null);
+        } else annotations.passive(mapRenderer(), screenBounds(), viewedHeight());
         super.render(context, mouseX, mouseY, delta);
     }
 
@@ -553,6 +559,7 @@ final class HistoryMap extends ServerMap {
 
     @Override public void onSuspended() {
         suspended = true;
+        annotations.close();
         provider.setActive(false);
         containers.dismiss();
         ++jump;
@@ -569,6 +576,7 @@ final class HistoryMap extends ServerMap {
     @Override public void removed() {
         containers.dismiss();
         release();
+        annotations.close();
         removeSidePanel(panel);
         panel = null;
         provider.close();
@@ -957,6 +965,7 @@ final class HistoryMap extends ServerMap {
         return super.worldViewport(regions);
     }
 
+        annotations.draw(context);
     @Override protected boolean pickingLocation() {
         return historyOpen() && search == null && supports(Action.INSPECT);
     }
@@ -976,6 +985,7 @@ final class HistoryMap extends ServerMap {
         pressed = false;
         boolean inside = historyOpen() && overMapControl(event.x(), event.y());
         boolean pick = pickingLocation() && dimension != null && match != null && !inside && !event.modifiers().shift()
+        if (viewport().camera() == null && !overMapControl(event.x(), event.y()) && annotations.click(event)) return true;
             && event.button() == ReMouseButton.LEFT;
         boolean handled = super.mouseClicked(event);
         if (pick && isPanning) {
@@ -991,11 +1001,13 @@ final class HistoryMap extends ServerMap {
     }
 
     @Override public boolean mouseDragged(ReMouseEvent event) {
+        if (annotations.drag(event)) return true;
         if (pressed && Math.hypot(event.x() - pressX, event.y() - pressY) > 3) pressed = false;
         return super.mouseDragged(event);
     }
 
     @Override public boolean mouseReleased(ReMouseEvent event) {
+        if (annotations.release(event)) return true;
         boolean click = pressed && historyOpen() && isPanning && !mapAreaDragging() && event.button() == ReMouseButton.LEFT
             && event.action() != ReMouseEvent.Action.CANCELLED && Math.hypot(event.x() - pressX, event.y() - pressY) <= 3
             && !overMapControl(event.x(), event.y());

@@ -162,6 +162,7 @@ import restudio.resync.flow.type.TypedValue;
 import restudio.resync.protocol.PlayerControl;
 import restudio.resync.protocol.PlayerSceneView;
 import restudio.resync.protocol.Retrace;
+import restudio.resync.protocol.MapNotes;
 import restudio.resync.protocol.ReSyncProtocolContract.FlowContract;
 import restudio.resync.resource.ReSyncResourceKey;
 
@@ -711,6 +712,7 @@ public class ReSyncFlowClient implements RetraceClient {
     private final Map<UUID, List<AutoCloseable>> watchedPlayers = BrowserSafeState.map();
     private record SceneView(PlayerSceneUpdate.Stream decoder, PlayerSceneUpdate.Layers layers) {}
     private final Map<String, SceneView> playerScenes = BrowserSafeState.map();
+    private final Map<UUID, Consumer<MapNotes.Frame>> mapNotes = BrowserSafeState.map();
     private final List<Consumer<JsonArray>> blockListeners = BrowserSafeState.list();
     private final Map<UUID, List<Consumer<PlayerVisualEvent>>> playerVisualListeners = BrowserSafeState.map();
     private final Map<String, HistoryWatch> playerHistoryWatches = BrowserSafeState.map();
@@ -1419,6 +1421,16 @@ public class ReSyncFlowClient implements RetraceClient {
         sessionHydrationGeneration.set(-1);
         sessionPublicationHydrationGeneration.set(-1);
         if (typedInteractionState.get() == null) residentTypedInteraction = null;
+    }
+
+    public AutoCloseable watchMapNotes(UUID ticket, Consumer<MapNotes.Frame> listener) {
+        mapNotes.put(ticket, listener);
+        return () -> mapNotes.remove(ticket, listener);
+    }
+
+    public boolean sendMapNote(MapNotes.Frame frame, int generation) {
+        return generation >= 0 && sendScopedControlData(numericChannel("world_management", WORLD_MANAGEMENT_CHANNEL_ID),
+            MapNotes.encode(frame), generation);
     }
 
     public AutoCloseable watchWorldData() {
@@ -10062,7 +10074,11 @@ public class ReSyncFlowClient implements RetraceClient {
         }
 
         if (channel == numericChannel("world_management", WORLD_MANAGEMENT_CHANNEL_ID)) {
-            handleWorldManagementMessage(data);
+            if (MapNotes.matches(data)) {
+                MapNotes.Frame frame = MapNotes.decode(data);
+                Consumer<MapNotes.Frame> listener = mapNotes.get(frame.ticket());
+                if (listener != null && isConnectionReadyGeneration(generation)) listener.accept(frame);
+            } else handleWorldManagementMessage(data);
             return;
         }
 
