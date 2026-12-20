@@ -201,7 +201,7 @@ public class RemotelyInit {
         JvmTaskScheduler scheduler = new JvmTaskScheduler();
         current.scheduler = scheduler;
         TaskSchedulers.configure(scheduler);
-        RemotelyManager manager = RemotelyManager.prepare(current.directory, current.config);
+        RemotelyManager manager = RemotelyManager.prepare(current.directory, current.config, current.application == RemotelyApplication.MOD);
         current.manager = manager;
         return manager;
     }
@@ -654,6 +654,11 @@ public class RemotelyInit {
             else result.fail(failure);
         }));
         return result;
+    }
+
+    public static void launchDesktop(String[] args, Consumer<Runnable> presented, Consumer<Boolean> closed) {
+        ReStudioEntry.observeDesktop(presented, closed);
+        main(args);
     }
 
     public static void main(String[] args) {

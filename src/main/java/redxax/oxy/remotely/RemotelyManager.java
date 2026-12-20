@@ -183,18 +183,22 @@ public class RemotelyManager implements IRebaseManager, AutoCloseable {
     }
 
     public static RemotelyManager prepare(Path applicationDir, RemotelyConfigManager configManager) {
-        return new RemotelyManager(new Bootstrap(applicationDir, configManager, false));
+        return prepare(applicationDir, configManager, false);
+    }
+
+    static RemotelyManager prepare(Path applicationDir, RemotelyConfigManager configManager, boolean minecraft) {
+        return new RemotelyManager(new Bootstrap(applicationDir, configManager, false, minecraft));
     }
 
     private static Bootstrap bootstrap(Path applicationDir, RemotelyConfigManager configManager) {
-        Bootstrap bootstrap = new Bootstrap(applicationDir, configManager, true);
+        Bootstrap bootstrap = new Bootstrap(applicationDir, configManager, true, false);
         StartupTiming.mark("remotely.config.apply.begin");
         bootstrap.configManager().apply();
         StartupTiming.mark("remotely.config.apply.ready");
         return bootstrap;
     }
 
-    private record Bootstrap(Path applicationDir, RemotelyConfigManager configManager, boolean start) {
+    private record Bootstrap(Path applicationDir, RemotelyConfigManager configManager, boolean start, boolean minecraft) {
         private Bootstrap {
             Objects.requireNonNull(applicationDir, "applicationDir");
             Objects.requireNonNull(configManager, "configManager");
@@ -211,7 +215,7 @@ public class RemotelyManager implements IRebaseManager, AutoCloseable {
         StartupTiming.mark("remotely.backups.begin");
         StartupTiming.mark("remotely.backups.ready");
         try {
-            this.applicationUpdateManager = new ApplicationUpdateManager(applicationDir, this, "remotely", "remotely-dev");
+            this.applicationUpdateManager = new ApplicationUpdateManager(applicationDir, this, "remotely", "remotely-dev", bootstrap.minecraft());
             this.controller = session(applicationDir);
             this.controller.serverOwners(controllerOwners);
             this.javaManager = controller.java();
@@ -964,6 +968,8 @@ public class RemotelyManager implements IRebaseManager, AutoCloseable {
         return "Remotely";
     }
 
+        String host = System.getProperty("restudio.desktop.host");
+        if (host != null) return Path.of(host);
     @Override
     public Path getInstancesDir() {
         return instanceManager.getInstancesDir();

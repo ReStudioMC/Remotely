@@ -18,7 +18,7 @@ dependencies = []
 [profiles.rma]
 root = "Remotely"
 version = "2.6.0"
-modules = ["ReScreen", "ReScreen:compileLiveAgentJava", "ReScreen:core", "ReSync:ReSyncCore", "Rebase", "Rebase:access", "Rebase:session-agent", "Rebase:session-agent:compileBootstrapJava", "Rebase:session-agent:compileJava9Java", "Remodel", "Remotely", "Remotely:NetworkCore", "reproxy-connector", "reproxy-rtc", "rertc-jvm"]
+modules = ["ReScreen", "ReScreen:compileLiveAgentJava", "ReScreen:core", "ReSync:ReSyncCore", "Rebase", "Rebase:access", "Rebase:distribution", "Rebase:session-agent", "Rebase:session-agent:compileBootstrapJava", "Rebase:session-agent:compileJava9Java", "Remodel", "Remotely", "Remotely:NetworkCore", "reproxy-connector", "reproxy-rtc", "rertc-jvm"]
 runtime = ["Remotely:NetworkCore", "Rebase", "ReScreen", "Remodel", "reproxy-connector", "ReSync:ReSyncCore", "ReScreen:core", "Rebase:access"]
 requires = []
 
