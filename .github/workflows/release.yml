@@ -49,6 +49,8 @@ name: Release Remotely
         options:
         - app
         - mod
+env:
+  RESTUDIO_CONTROLLER_TARGET: production
 permissions:
   contents: read
 concurrency:
@@ -81,6 +83,7 @@ jobs:
       resync_ref: ${{ steps.dependencies.outputs.resync }}
       reproxy_ref: ${{ steps.dependencies.outputs.reproxy }}
       rertc_ref: ${{ steps.dependencies.outputs.rertc }}
+      qualification_ref: ${{ steps.dependencies.outputs.qualification }}
       commits: ${{ steps.dependencies.outputs.commits }}
       tooling: ${{ steps.dependencies.outputs.tooling }}
     steps:
@@ -278,10 +281,15 @@ jobs:
       id: dependencies
       shell: bash
       run: |
-        python3 bootstrap-tools/scripts/packaging/release.py freeze-inputs --app remotely --config frozen-app/packaging/app.json --version "$RELEASE_VERSION" --tools-sha "$(git -C bootstrap-tools rev-parse HEAD)" --output frozen-inputs
+        operation=verify
+        if [[ "$RELEASE_TARGET" == app ]]; then operation=$RELEASE_OPERATION; fi
+        python3 bootstrap-tools/scripts/packaging/release.py freeze-inputs --app remotely --config frozen-app/packaging/app.json --version "$RELEASE_VERSION" --operation "$operation" --tools-sha "$(git -C bootstrap-tools rev-parse HEAD)" --output frozen-inputs
       env:
         GH_TOKEN: ${{ secrets.REPROJECTS_PAT }}
         RELEASE_VERSION: ${{ steps.release.outputs.version }}
+        RELEASE_OPERATION: ${{ steps.release.outputs.operation }}
+        RELEASE_TARGET: ${{ steps.release.outputs.target }}
+        RESTUDIO_QUALIFICATION_REF: ${{ vars.RESTUDIO_QUALIFICATION_REF }}
         PUBLISH_TRUSTED_SOURCE_SHA: ${{ github.sha }}
         PUBLISH_TRUSTED_WORKFLOW_SHA: ${{ github.workflow_sha }}
         PUBLISH_TRUSTED_RUN_ID: ${{ github.run_id }}
@@ -381,12 +389,29 @@ jobs:
     - name: Build Frozen Application Jar
       working-directory: ReProjects/Remotely
       shell: bash
+      env:
+        RESTUDIO_RUNTIME_KEYS: ${{ vars.RESTUDIO_RUNTIME_KEYS }}
+        RELEASE_CHANNEL: ${{ needs.prepare.outputs.channel }}
       run: |
+        set -euo pipefail
+        pins=$(mktemp "$RUNNER_TEMP/desktop-keys.XXXXXX")
+        trap 'rm -f "$pins"' EXIT
+        keys=()
+        if [[ -n "$RESTUDIO_RUNTIME_KEYS" ]]; then
+          printf '%s\n' "$RESTUDIO_RUNTIME_KEYS" | tr ',' '\n' > "$pins"
+          keys=(--keys "$pins")
+        elif [[ "$RELEASE_OPERATION" == release ]]; then
+          echo "Missing Runtime Publisher Keys" >&2
+          exit 1
+        fi
         chmod +x gradlew
-        flock /var/lock/restudio-release-build.lock ./gradlew "-Premotely.version=$RELEASE_VERSION" fatJar --no-daemon --max-workers=2 --no-parallel --stacktrace
+        flock /var/lock/restudio-release-build.lock ./gradlew "-Premotely.version=$RELEASE_VERSION" -Pcontroller.sshTargets=desktop fatJar :Rebase:distribution:jar --no-daemon --max-workers=2 --no-parallel --stacktrace
         mkdir -p release-artifacts
         artifact=build/libs/Remotely-Fat.jar
-        cp "$artifact" "release-artifacts/Remotely-$RELEASE_VERSION.jar"
+        python3 -B ../ReStudio/scripts/packaging/core/desktop_runtime.py --product remotely --channel "$RELEASE_CHANNEL" \
+          --version "$RELEASE_VERSION" --fat "$artifact" --bootstrap ../Rebase/distribution/build/libs/restudio-distribution.jar \
+          --runtime "build/runtime/Remotely-App.jar" --host "release-artifacts/Remotely-$RELEASE_VERSION.jar" "${keys[@]}"
+        python3 -B ../ReStudio/scripts/packaging/release.py verify-jar --jar "release-artifacts/Remotely-$RELEASE_VERSION.jar"
       if: steps.reuse.outputs.reused != 'true'
     - name: Record Frozen Sources
       working-directory: ReProjects/Remotely
@@ -800,6 +825,72 @@ jobs:
         if [[ -n "${RELEASE_JDK_STAGE:-}" ]]; then
           case "$RELEASE_JDK_STAGE" in "$HOME/ReTests/tmp/"release-jdk-*) rm -rf -- "$RELEASE_JDK_STAGE" ;; *) exit 1 ;; esac
         fi
+  qualify:
+    name: Qualify Desktop ${{ matrix.target }}
+    needs: [prepare, jar, linux, windows, macos]
+    if: needs.prepare.outputs.target == 'app' && needs.prepare.outputs.operation == 'release' && needs.prepare.outputs.qualification_ref != ''
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - {target: linux-x64, os: linux, arch: x64}
+        - {target: windows-x64, os: windows, arch: x64}
+        - {target: darwin-x64, os: macOS, arch: x64}
+        - {target: darwin-arm64, os: macOS, arch: ARM64}
+    runs-on: [self-hosted, desktop-qualification, '${{ matrix.os }}', '${{ matrix.arch }}']
+    permissions:
+      contents: read
+      actions: read
+    env:
+      RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+      RELEASE_CHANNEL: ${{ needs.prepare.outputs.channel }}
+      RELEASE_FROZEN_COMMITS: ${{ needs.prepare.outputs.commits }}
+      RELEASE_FROZEN_TOOLING: ${{ needs.prepare.outputs.tooling }}
+      RESTUDIO_QUALIFICATION_SOURCE_SHA: ${{ needs.prepare.outputs.qualification_ref }}
+      PUBLISH_TRUSTED_SOURCE_SHA: ${{ needs.prepare.outputs.source_ref }}
+      PUBLISH_TRUSTED_WORKFLOW_SHA: ${{ github.workflow_sha }}
+      PUBLISH_TRUSTED_RUN_ID: ${{ github.run_id }}
+      PUBLISH_TRUSTED_RUN_ATTEMPT: ${{ github.run_attempt }}
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        repository: ${{ github.repository }}
+        token: ${{ secrets.REPROJECTS_PAT }}
+        path: ReProjects/Remotely
+        ref: ${{ needs.prepare.outputs.source_ref }}
+        persist-credentials: false
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        repository: RedxAx/ReStudio
+        token: ${{ secrets.REPROJECTS_PAT }}
+        path: ReProjects/ReStudio
+        ref: ${{ needs.prepare.outputs.tools_ref }}
+        persist-credentials: false
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        repository: RedxAx/ReMeta
+        token: ${{ secrets.REPROJECTS_PAT }}
+        path: ReProjects/ReMeta
+        ref: ${{ needs.prepare.outputs.qualification_ref }}
+        sparse-checkout: scripts/testing
+        persist-credentials: false
+    - name: Run Native Qualification
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        QUALIFICATION_TARGET: ${{ matrix.target }}
+      run: |
+        qa_python=python3
+        if [[ "$RUNNER_OS" == Windows ]]; then qa_python=python; fi
+        "$qa_python" -B ReProjects/ReStudio/scripts/packaging/qualification-release.py run --config ReProjects/Remotely/packaging/app.json \
+          --host "$QUALIFICATION_TARGET" --version "$RELEASE_VERSION" --channel "$RELEASE_CHANNEL" --output "$RUNNER_TEMP/qualification-receipts-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+    - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      with:
+        name: remotely-qualification-${{ github.run_attempt }}-${{ matrix.target }}
+        path: ${{ runner.temp }}/qualification-receipts-${{ github.run_id }}-${{ github.run_attempt }}/
+        if-no-files-found: error
+        retention-days: 30
   publish:
     needs:
     - prepare
@@ -807,7 +898,12 @@ jobs:
     - linux
     - windows
     - macos
-    if: needs.prepare.outputs.target == 'app'
+    - qualify
+    if: >-
+      always() && !cancelled() && needs.prepare.result == 'success' && needs.jar.result == 'success' &&
+      needs.linux.result == 'success' && needs.windows.result == 'success' && needs.macos.result == 'success' &&
+      needs.prepare.outputs.target == 'app' &&
+      (needs.prepare.outputs.operation != 'release' || needs.qualify.result == 'success')
     runs-on:
     - self-hosted
     - node1
@@ -832,6 +928,7 @@ jobs:
       RELEASE_VISIBILITY: ${{ needs.prepare.outputs.visibility }}
       RELEASE_OPERATION: ${{ needs.prepare.outputs.operation }}
       RELEASE_CHANGELOG: ${{ needs.prepare.outputs.changelog }}
+      RESTUDIO_QUALIFICATION_SOURCE_SHA: ${{ needs.prepare.outputs.qualification_ref }}
       PUBLISH_TRUSTED_SOURCE_SHA: ${{ needs.prepare.outputs.source_ref }}
       PUBLISH_TRUSTED_WORKFLOW_SHA: ${{ github.workflow_sha }}
       PUBLISH_TRUSTED_RUN_ID: ${{ github.run_id }}
@@ -858,6 +955,20 @@ jobs:
         token: ${{ secrets.REPROJECTS_PAT }}
         path: ReProjects/ReScreen
         ref: ${{ needs.prepare.outputs.rescreen_ref }}
+    - name: Require Frozen Qualification Sources
+      if: needs.prepare.outputs.operation == 'release'
+      shell: bash
+      run: |
+        [[ "$RESTUDIO_QUALIFICATION_SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]] || { printf 'Frozen Qualification Sources Are Required\n' >&2; exit 1; }
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      if: needs.prepare.outputs.operation == 'release'
+      with:
+        repository: RedxAx/ReMeta
+        token: ${{ secrets.REPROJECTS_PAT }}
+        path: ReProjects/ReMeta
+        ref: ${{ needs.prepare.outputs.qualification_ref }}
+        sparse-checkout: scripts/testing
+        persist-credentials: false
     - name: Preflight Channel Publication
       shell: bash
       run: |
@@ -880,6 +991,11 @@ jobs:
         python3 ReProjects/ReStudio/scripts/packaging/release.py download-inputs --config ReProjects/Remotely/packaging/app.json --version "$RELEASE_VERSION" --operation "$RELEASE_OPERATION" --output "$RELEASE_RUN/release-input"
       env:
         RELEASE_RUN: ${{ steps.paths.outputs.run }}
+    - uses: actions/download-artifact@d3f86a106a0bc45b974a628896c90dbdf5c8093
+      if: needs.prepare.outputs.operation == 'release'
+      with:
+        pattern: remotely-qualification-*
+        path: ${{ steps.paths.outputs.run }}/qualification-receipts
     - name: Verify And Coordinate Release
       shell: bash
       run: |
@@ -887,10 +1003,30 @@ jobs:
         export TMPDIR="$HOME/ReTests/tmp" TMP="$HOME/ReTests/tmp" TEMP="$HOME/ReTests/tmp"
         python3 ReProjects/ReStudio/scripts/packaging/release.py prepare --config ReProjects/Remotely/packaging/app.json --input "$RELEASE_RUN/release-input" --output "$RELEASE_RUN/coordinated-release" --version "$RELEASE_VERSION" --channel "$RELEASE_CHANNEL" --visibility "$RELEASE_VISIBILITY" --operation "$RELEASE_OPERATION"
         if [[ "$RELEASE_OPERATION" == release ]]; then
+          qa_archives=$(python3 -B ReProjects/ReStudio/scripts/packaging/qualification-release.py archives --app remotely --input "$RELEASE_RUN/qualification-receipts")
+          export RESTUDIO_QUALIFICATION_ARCHIVES="$qa_archives"
           python3 ReProjects/ReStudio/scripts/packaging/release.py publish --config ReProjects/Remotely/packaging/app.json --manifest "$RELEASE_RUN/coordinated-release/manifest.json" --confirm "remotely:$RELEASE_VERSION:$RELEASE_CHANNEL"
         fi
       env:
         RELEASE_RUN: ${{ steps.paths.outputs.run }}
+    - name: Publish Frozen Desktop Runtime
+      if: needs.prepare.outputs.operation == 'release'
+      shell: bash
+      env:
+        RELEASE_RUN: ${{ steps.paths.outputs.run }}
+        RESTUDIO_RUNTIME_SIGNING_KEY: ${{ secrets.RESTUDIO_RUNTIME_SIGNING_KEY }}
+        RESTUDIO_RUNTIME_SEQUENCE: ${{ github.run_id }}
+      run: |
+        set -euo pipefail
+        : "${RESTUDIO_RUNTIME_SIGNING_KEY:?Missing Runtime Signing Key}"
+        umask 077
+        RESTUDIO_RUNTIME_SIGNING_KEY_FILE=$(mktemp "$RUNNER_TEMP/desktop-signing.XXXXXX")
+        export RESTUDIO_RUNTIME_SIGNING_KEY_FILE
+        trap 'rm -f "$RESTUDIO_RUNTIME_SIGNING_KEY_FILE"' EXIT
+        printf '%s\n' "$RESTUDIO_RUNTIME_SIGNING_KEY" > "$RESTUDIO_RUNTIME_SIGNING_KEY_FILE"
+        unset RESTUDIO_RUNTIME_SIGNING_KEY
+        python3 -B ReProjects/ReStudio/scripts/packaging/release.py publish-runtime --config ReProjects/Remotely/packaging/app.json \
+          --manifest "$RELEASE_RUN/coordinated-release/manifest.json" --confirm "remotely:$RELEASE_VERSION:$RELEASE_CHANNEL"
     - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
       if: always()
       with:
@@ -999,84 +1135,63 @@ jobs:
         Remotely/RemotelyMod/scripts/ci-ensure-remodel-java21.sh Remodel
         chmod +x Remotely/RemotelyMod/scripts/ensure-version-project-dirs.sh
         Remotely/RemotelyMod/scripts/ensure-version-project-dirs.sh
-    - name: Build Every RemotelyMod Version
+    - name: Build Universal RemotelyMod
       working-directory: ReProjects/Remotely
       shell: bash
+      env:
+        RESTUDIO_RUNTIME_KEYS: ${{ vars.RESTUDIO_RUNTIME_KEYS }}
       run: |
+        set -euo pipefail
+        : "${RESTUDIO_RUNTIME_KEYS:?Missing Runtime Publisher Keys}"
+        pins=$(mktemp "$RUNNER_TEMP/mod-keys.XXXXXX")
+        trap 'rm -f "$pins"' EXIT
+        printf '%s\n' "$RESTUDIO_RUNTIME_KEYS" | tr ',' '\n' > "$pins"
         chmod +x gradlew RemotelyMod/gradlew
-        flock /var/lock/restudio-release-build.lock ./gradlew jar --no-daemon --max-workers=2 --no-parallel --stacktrace
         cd RemotelyMod
-        flock /var/lock/restudio-release-build.lock ./gradlew "-Premotely.version=$RELEASE_VERSION" buildAllVersions --no-daemon --max-workers=2 --no-parallel --stacktrace
-        mapfile -t jars < <(find build/versions -maxdepth 1 -type f -name "Remotely-$RELEASE_VERSION+*.jar" -print | sort)
-        [[ ${#jars[@]} -gt 0 ]] || { printf 'No RemotelyMod Jars Were Produced\n' >&2; exit 1; }
+        flock /var/lock/restudio-release-build.lock ./gradlew "-Premotely.version=$RELEASE_VERSION" \
+          -Premotely.universalProof=true -Premotely.devBuild=true "-Premotely.distributionKeys=$pins" \
+          universalProof --no-daemon --max-workers=2 --no-parallel --stacktrace
+        sha256sum "build/universal/Remotely-$RELEASE_VERSION.jar" build/runtime/Remotely-App.jar > "$RUNNER_TEMP/mod-checksums.txt"
+    - name: Retain RemotelyMod Checksums
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      with:
+        name: remotelymod-checksums-attempt-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/mod-checksums.txt
+        if-no-files-found: error
+        retention-days: 30
     - name: Retain RemotelyMod Bundle
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
       with:
-        name: remotelymod-${{ needs.prepare.outputs.version }}
-        path: ReProjects/Remotely/RemotelyMod/build/versions/*.jar
+        name: remotelymod-${{ needs.prepare.outputs.version }}-attempt-${{ github.run_attempt }}
+        path: |
+          ReProjects/Remotely/RemotelyMod/build/universal/Remotely-${{ needs.prepare.outputs.version }}.jar
+          ReProjects/Remotely/RemotelyMod/build/runtime/Remotely-App.jar
+          ReProjects/Remotely/RemotelyMod/build/runtime/Remotely-App.jar.json
         if-no-files-found: error
         retention-days: 30
-    - name: Checkout Release Tools
-      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      with:
-        repository: RedxAx/ReStudio
-        token: ${{ secrets.REPROJECTS_PAT }}
-        path: release-tools
-        ref: ${{ needs.prepare.outputs.tools_ref }}
-    - name: Publish Every RemotelyMod Version To ReStudio
+    - name: Publish Universal RemotelyMod And Runtime
+      working-directory: ReProjects
       shell: bash
+      env:
+        RESTUDIO_RUNTIME_SIGNING_KEY: ${{ secrets.RESTUDIO_RUNTIME_SIGNING_KEY }}
+        RESTUDIO_RUNTIME_SEQUENCE: ${{ github.run_id }}
       run: |
-        chmod +x release-tools/scripts/releases/publish-release.sh
-        api=${RESTUDIO_RELEASE_API:-https://restudiomc.net/api/releases}
-        audience=${RESTUDIO_RELEASE_AUDIENCE:-https://restudiomc.net/api/releases}
-        project=remotely-dev
-        channel=dev
-        published_ids=()
-        oidc_token() {
-          local audience_encoded
-          audience_encoded=$(jq -rn --arg value "$audience" '$value | @uri')
-          curl --fail --silent --show-error --location --retry 3 --retry-all-errors \
-            --header "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
-            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${audience_encoded}" | jq -er '.value'
-        }
-        rollback_releases() {
-          local status=$?
-          trap - EXIT
-          if [[ "$status" != "0" && ${#published_ids[@]} -gt 0 ]]; then
-            set +e
-            printf 'Rolling Back %s Published RemotelyMod Artifacts\n' "${#published_ids[@]}" >&2
-            for ((index=${#published_ids[@]} - 1; index >= 0; index--)); do
-              token=$(oidc_token)
-              curl --silent --show-error --location --output /dev/null --request DELETE \
-                --header "Authorization: Bearer $token" "$api/${published_ids[$index]}"
-            done
-          fi
-          exit "$status"
-        }
-        publish_release() {
-          local file=$1
-          local name variant loader minecraft platform checksum existing response release_id
-          name=$(basename "$file")
-          variant=${name#"Remotely-$RELEASE_VERSION+"}
-          variant=${variant%.jar}
-          loader=${variant##*-}
-          minecraft=${variant%-*}
-          platform="$loader-$minecraft"
-          checksum=$(sha256sum "$file" | awk '{print tolower($1)}')
-          existing=$(curl --fail --silent --show-error --location --retry 3 --retry-all-errors "$api/$project" | jq -r \
-            --arg version "$RELEASE_VERSION" --arg channel "$channel" --arg platform "$platform" --arg checksum "$checksum" \
-            '[.[] | select(.version == $version and .channel == $channel and .platform == $platform and (.checksum | ascii_downcase) == $checksum)] | first | .id // empty')
-          response=$(release-tools/scripts/releases/publish-release.sh "$file" "$project" "$RELEASE_VERSION" "$channel" "$platform" "$RELEASE_VISIBILITY")
-          printf '%s\n' "$response" | jq .
-          release_id=$(jq -er '.id' <<< "$response")
-          if [[ -z "$existing" ]]; then
-            published_ids+=("$release_id")
-          fi
-        }
-        mapfile -t artifacts < <(find ReProjects/Remotely/RemotelyMod/build/versions -maxdepth 1 -type f -name "Remotely-$RELEASE_VERSION+*.jar" -print | sort)
-        [[ ${#artifacts[@]} -gt 0 ]] || { printf 'No RemotelyMod Artifacts Were Found\n' >&2; exit 1; }
-        trap rollback_releases EXIT
-        for artifact in "${artifacts[@]}"; do
-          publish_release "$artifact"
-        done
-        trap - EXIT
+        set -euo pipefail
+        case "$RELEASE_VISIBILITY" in PUBLIC|UNLISTED) ;; *) exit 1 ;; esac
+        : "${RESTUDIO_RUNTIME_SIGNING_KEY:?Missing Runtime Signing Key}"
+        umask 077
+        RESTUDIO_RUNTIME_SIGNING_KEY_FILE=$(mktemp "$RUNNER_TEMP/mod-signing.XXXXXX")
+        export RESTUDIO_RUNTIME_SIGNING_KEY_FILE
+        trap 'rm -f "$RESTUDIO_RUNTIME_SIGNING_KEY_FILE"' EXIT
+        printf '%s\n' "$RESTUDIO_RUNTIME_SIGNING_KEY" > "$RESTUDIO_RUNTIME_SIGNING_KEY_FILE"
+        unset RESTUDIO_RUNTIME_SIGNING_KEY
+        root=Remotely/RemotelyMod
+        (cd "$root" && sha256sum --check "$RUNNER_TEMP/mod-checksums.txt")
+        host="$root/build/universal/Remotely-$RELEASE_VERSION.jar"
+        app="$root/build/runtime/Remotely-App.jar"
+        python3 ReStudio/scripts/packaging/runtime.py --with-host --host "$host" \
+          --host-sha256 "$(awk 'NR==1 {print $1}' "$RUNNER_TEMP/mod-checksums.txt")" \
+          --runtime "$app" --sha256 "$(awk 'NR==2 {print $1}' "$RUNNER_TEMP/mod-checksums.txt")" \
+          --channel dev --version "$RELEASE_VERSION" --sequence "$RESTUDIO_RUNTIME_SEQUENCE" \
+          --visibility "$RELEASE_VISIBILITY" --output "$RUNNER_TEMP/mod-runtime-$GITHUB_RUN_ATTEMPT" \
+          --publish --confirm "remotely:$RELEASE_VERSION:dev"

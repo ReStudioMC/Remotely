@@ -22,6 +22,12 @@ modules = ["ReScreen", "ReScreen:compileLiveAgentJava", "ReScreen:core", "ReSync
 runtime = ["Remotely:NetworkCore", "Rebase", "ReScreen", "Remodel", "reproxy-connector", "ReSync:ReSyncCore", "ReScreen:core", "Rebase:access"]
 requires = []
 
+[publish.rma.staging]
+command = ["python3", "-EB", "ReStudio/scripts/packaging/staging_runtime.py", "--build"]
+
+[publish.rma.personal]
+command = ["python3", "-EB", "ReMeta/scripts/publish/personal_host.py"]
+
 [profiles.rmm]
 extends = "rma"
 omit = ["ReScreen:compileLiveAgentJava"]
@@ -101,12 +107,6 @@ outputs = ["Remotely-android-unsigned.apk"]
 inherit = ["ANDROID_HOME", "ANDROID_SDK_ROOT", "JAVA_HOME", "HOME", "USERPROFILE", "LOCALAPPDATA", "REBUILT_OFFLINE", "REBUILT_MAVEN_MIRROR", "REBUILT_JAVA_21_HOME", "RESTUDIO_ANDROID_CAPTURE", "RESTUDIO_ANDROID_SSH_CONTROLLER_DEV"]
 timeout = 900
 
-[tasks.android-debug]
-description = "Sign the Remotely APK with a disposable test key and verify the signature"
-command = ["python3", "-B", "RemotelyAndroid/sign.py"]
-needs = ["android"]
-inputs = ["RemotelyAndroid/sign.py", "ReScreen:android/build.py", "Rebuilt:native/resolve.py", "Rebuilt:native/host.py"]
-outputs = ["Remotely-android-debug.apk"]
 [tasks.android-direct]
 description = "Build the direct distribution APK for external signing"
 command = ["python3", "-B", "RemotelyAndroid/apk.py", "--direct"]
@@ -126,5 +126,11 @@ outputs = ["Remotely-android-unsigned.apk"]
 inherit = ["ANDROID_HOME", "ANDROID_SDK_ROOT", "JAVA_HOME", "HOME", "USERPROFILE", "LOCALAPPDATA", "REBUILT_OFFLINE", "REBUILT_MAVEN_MIRROR", "REBUILT_JAVA_21_HOME", "RESTUDIO_ANDROID_VERSION_CODE", "RESTUDIO_ANDROID_VERSION_NAME"]
 timeout = 900
 
+[tasks.android-debug]
+description = "Sign the Remotely APK with a disposable test key and verify the signature"
+command = ["python3", "-B", "RemotelyAndroid/sign.py"]
+needs = ["android"]
+inputs = ["RemotelyAndroid/sign.py", "ReScreen:android/build.py", "Rebuilt:native/resolve.py", "Rebuilt:native/host.py"]
+outputs = ["Remotely-android-debug.apk"]
 inherit = ["ANDROID_HOME", "ANDROID_SDK_ROOT", "JAVA_HOME", "HOME", "USERPROFILE", "LOCALAPPDATA", "REBUILT_JAVA_21_HOME"]
 timeout = 120
