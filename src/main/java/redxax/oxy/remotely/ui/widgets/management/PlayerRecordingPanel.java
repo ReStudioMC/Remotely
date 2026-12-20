@@ -51,7 +51,7 @@ public final class PlayerRecordingPanel implements AutoCloseable {
         boolean canList() { return client != null && (player != null || serverList); }
     }
 
-    private record Retention(boolean pinned, long protectedUntil) {
+    private record Retention(boolean pinned, long protectedUntil, boolean automatic, long expires, String incident, String state) {
         boolean removable() { return !pinned && protectedUntil <= System.currentTimeMillis(); }
     }
 
@@ -72,6 +72,9 @@ public final class PlayerRecordingPanel implements AutoCloseable {
     private int page, total, days;
     private long refreshAt;
     private String order = "Newest";
+    private String search = "", protection = "All";
+    private long revision;
+    private boolean push;
     private String failure = "";
     private String activity = "";
     private Async<?> pending;
@@ -117,6 +120,7 @@ public final class PlayerRecordingPanel implements AutoCloseable {
             return;
         }
         JsonObject caps = source == null ? null : source.getPlayerControlCapabilities();
+        push = FlowJson.integer(caps, "recordingCatalogVersion", 0) == 1;
         boolean listed = FlowJson.integer(caps, "playerRecordingVersion", 0) == PlayerRecording.VERSION;
         boolean files = ReplayFiles.canOpen();
         boolean canManage = listed && FlowJson.bool(caps, "playerRecordingManage",
@@ -138,8 +142,11 @@ public final class PlayerRecordingPanel implements AutoCloseable {
                 selectedPlayer = player;
                 days = 0;
                 order = "Newest";
+                search = "";
+                protection = "All";
                 sections.clear();
             }
+            revision = 0;
             page = total = 0;
             loaded = more = coverageGaps = false;
             activeRecording = null;
@@ -167,7 +174,7 @@ public final class PlayerRecordingPanel implements AutoCloseable {
     }
 
     private boolean due() {
-        return loaded && refreshAt != 0 && System.nanoTime() >= refreshAt
+        return loaded && failure.isEmpty() && (push ? scope.canList() && source.recordingRevision(scope.player()) > revision : refreshAt != 0 && System.nanoTime() >= refreshAt)
             && dialog == null && owner.getContextMenu() == null;
     }
 
@@ -180,6 +187,11 @@ public final class PlayerRecordingPanel implements AutoCloseable {
         Scope ticket = scope;
         JsonObject request = PlayerReplay.request(ticket.player() == null ? "server_list" : "list", ticket.player(), null);
         request.addProperty("page", requestedPage);
+        if (push) {
+            request.addProperty("recordingCatalogVersion", 1);
+            request.addProperty("recordingSearch", search);
+            request.addProperty("recordingFilter", protection);
+        }
         request.addProperty("since", days == 0 ? 0 : LocalDate.now(ZONE).minusDays(days - 1L).atStartOfDay(ZONE).toInstant().toEpochMilli());
         request.addProperty("order", order.toLowerCase(Locale.ROOT));
         boolean background = requestedPage == page && due();
@@ -191,7 +203,9 @@ public final class PlayerRecordingPanel implements AutoCloseable {
                 var item = PlayerReplay.metadata(element.getAsJsonObject(), ticket.player());
                 items.add(item);
                 JsonObject state = FlowJson.object(states, item.id());
-                if (state != null) policies.put(item.id(), new Retention(FlowJson.bool(state, "pinned", false), FlowJson.longValue(state, "protectedUntil", 0)));
+                if (state != null) policies.put(item.id(), new Retention(FlowJson.bool(state, "pinned", false), FlowJson.longValue(state, "protectedUntil", 0),
+                    FlowJson.bool(state, "automatic", false), FlowJson.longValue(state, "expires", 0), FlowJson.string(state, "incident", ""),
+                    FlowJson.string(state, "state", "")));
             }
             int nextPage = FlowJson.integer(reply, "page", requestedPage);
             if (page != nextPage) container.resetScroll();
@@ -201,6 +215,7 @@ public final class PlayerRecordingPanel implements AutoCloseable {
             total = FlowJson.integer(reply, "total", items.size());
             more = FlowJson.bool(reply, "more", false);
             coverageGaps = FlowJson.bool(reply, "coverageGaps", false);
+            revision = FlowJson.longValue(reply, "catalogRevision", 0);
             loaded = true;
             if (ticket.player() != null && ticket.serverList()) {
                 JsonObject current = FlowJson.object(reply, "activeRecording");
@@ -220,7 +235,7 @@ public final class PlayerRecordingPanel implements AutoCloseable {
     }
 
     private void scheduleRefresh() {
-        refreshAt = activeRecording != null || recordings.stream().anyMatch(PlayerReplay.Recording::active) ? System.nanoTime() + REFRESH_NANOS : 0;
+        refreshAt = !push && (activeRecording != null || recordings.stream().anyMatch(PlayerReplay.Recording::active)) ? System.nanoTime() + REFRESH_NANOS : 0;
     }
 
     private void toggleRecording() {
@@ -240,7 +255,7 @@ public final class PlayerRecordingPanel implements AutoCloseable {
     }
 
     private void open(PlayerReplay.Recording item) {
-        if (!ready() || !playback || !admitted() || item.active()) return;
+        if (!ready() || !playback || !admitted() || item.pages() == 0 || item.active() && !push) return;
         var target = new ReplayScreen.Saved(item.player(), UUID.fromString(item.id()), item.name());
         ScreenManager.getInstance().navigate(owner, new ReplayScreen(owner, scope.client(), target));
     }
@@ -249,6 +264,9 @@ public final class PlayerRecordingPanel implements AutoCloseable {
         if (!ready()) return;
         ContextMenuWidget.Builder choices = new ContextMenuWidget.Builder(owner);
         if (scope.canList()) choices.addIconItem("Filter And Sort", "search.png", this::filters, "Choose A Date Range And Sort Order");
+        if (CaptureSettingsEditor.available(source)) choices.addIconItem("ReSync Settings", "settings.png",
+            () -> CaptureSettingsEditor.open(owner, source, scope.player()), "Edit Recording Policy And Check Clip Status");
+        if (scope.canList()) choices.addIconItem("Refresh Recordings", "reload.png", this::refresh, "Request The Latest Page");
         if (fileAccess) choices.addIconItem("Play From File", "folder.png", () -> select(false), "Play A Recording Saved On This Device");
         if (restore) choices.addIconItem("Restore From File", "backup.png", () -> select(true), "Copy A Saved Recording To This Server");
         showMenu(choices);
@@ -262,9 +280,15 @@ public final class PlayerRecordingPanel implements AutoCloseable {
             .displayFunction(value -> value + " First").build();
         range.setSelectedItem(days);
         sort.setSelectedItem(order);
-        dialog = new PopupWidget.Builder("Filter Recordings").width(300).setExpandWithDropdowns(true)
-            .addRow("Date Range", range).addRow("Sort Order", sort)
-            .addTitleAction("Apply", () -> {
+        var form = new PopupWidget.Builder("Filter Recordings").width(340).setExpandWithDropdowns(true)
+            .addRow("Date Range", range).addRow("Sort Order", sort);
+        String[] filters = {search, protection};
+        if (push) form.addTextField("Player Or Incident", search, value -> filters[0] = value)
+            .addDropdown("Recording Type", List.of("All", "Protected", "Expiring", "Automatic", "Manual", "Incidents", "Active"),
+                protection, value -> value, value -> filters[1] = value);
+        dialog = form.addTitleAction("Apply", () -> {
+                search = filters[0];
+                protection = filters[1];
                 closeDialog();
                 days = range.getSelectedItem();
                 boolean grouped = groupDates();
@@ -416,8 +440,9 @@ public final class PlayerRecordingPanel implements AutoCloseable {
         boolean idle = ready();
         boolean paging = listed && (page > 0 || more);
         record.setVisible(listed && scope.player() != null && managing && (online || activeRecording != null));
-        record.setActive(idle && loaded);
-        record.setMessage(activeRecording == null ? "Start Recording" : "Stop Recording");
+        boolean saving = activeRecording != null && finalizing(activeRecording);
+        record.setActive(idle && loaded && !saving);
+        record.setMessage(activeRecording == null ? "Start Recording" : saving ? "Finalizing" : "Stop Recording");
         record.setIcon(activeRecording == null ? "video.png" : "stop.png");
         record.setAccent(activeRecording == null ? ThemeManager.getDefaultAccent() : ThemeManager.getAccent("danger"));
         previous.setVisible(paging);
@@ -448,14 +473,15 @@ public final class PlayerRecordingPanel implements AutoCloseable {
             Row row = rows.get(item.id());
             Retention policy = retention.get(item.id());
             if (row == null || !Objects.equals(row.retention, policy) || row.recording.active() != item.active()) row = new Row(item, policy);
-            else if (!row.recording.equals(item)) {
+            else if (!row.recording.equals(item) || item.active()) {
                 row.recording = item;
                 row.card.setDescription(details(item));
+                row.card.setHint(details(item));
             }
             row.card.setActive(idle);
-            row.actions.setVisible(item.active() ? managing && scope.player() == null
+            row.actions.setVisible(item.active() ? managing && scope.player() == null && !finalizing(item)
                 : export || pin || managing && (policy == null || policy.removable()));
-            row.play.setVisible(!item.active() && playback);
+            row.play.setVisible(playback && item.pages() > 0 && (!item.active() || push));
             visible.put(item.id(), row);
             if (grouped) byDate.computeIfAbsent(day(item), ignored -> new ArrayList<>()).add(new PanelContent.Entry(row.card));
             else widgets.add(row.card);
@@ -486,12 +512,31 @@ public final class PlayerRecordingPanel implements AutoCloseable {
         return Instant.ofEpochMilli(item.startedAt()).atZone(ZONE).toLocalDate();
     }
 
+    private boolean finalizing(PlayerReplay.Recording item) {
+        return item.active() && source != null && source.recordingFinalizing(item.id());
+    }
+
     private String details(PlayerReplay.Recording item) {
         String time = TIME.format(Instant.ofEpochMilli(item.startedAt()));
         if (!groupDates()) time = DATE.format(day(item)) + " · " + time;
         String size = item.size();
-        return time + " · " + (item.active() ? "Recording · " : "") + PlayerReplayControls.duration(item.durationTicks())
-            + (size.isEmpty() ? "" : " · " + size);
+        Retention state = retention.get(item.id());
+        String type = state != null && state.automatic() ? "Automatic" : "Manual";
+        if (finalizing(item)) type += " · Finalizing";
+        else if (item.active()) type += item.pages() == 0 ? " · Starting" : " · Recording · Published Portion";
+        else if (state != null && "Incomplete".equals(state.state())) type += " · Incomplete";
+        if (state != null) {
+            if (state.pinned()) type += " · Pinned";
+            else if (state.protectedUntil() > System.currentTimeMillis()) type += " · Protected Until " + date(state.protectedUntil());
+            else if (state.expires() > 0) type += " · Expires " + date(state.expires());
+            if (!state.incident().isBlank()) type += " · " + state.incident();
+        }
+        return time + " · " + type + " · " + PlayerReplayControls.duration(item.durationTicks()) + (size.isEmpty() ? "" : " · " + size);
+    }
+
+    private static String date(long at) {
+        Instant value = Instant.ofEpochMilli(at);
+        return DATE.format(value.atZone(ZONE).toLocalDate()) + " " + TIME.format(value);
     }
 
     private static SquareButtonWidget action(String icon, String hint, Runnable run) {
@@ -525,6 +570,7 @@ public final class PlayerRecordingPanel implements AutoCloseable {
                 this::open, () -> face.apply(recording.player()));
             card.setHeight(30);
             card.setDescription(details(item));
+            card.setHint(details(item));
         }
 
         private boolean current() {

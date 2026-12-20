@@ -11778,6 +11778,24 @@ public class ReSyncFlowClient implements RetraceClient {
             });
             return;
         }
+        if ("recording_catalog".equals(type)) {
+            ConnectionSource source = inboundSource.get();
+            long revision = FlowJson.longValue(envelope, "revision", 0);
+            callbacks.add(() -> {
+                if (source == null || connectionSource(currentConnectionGeneration()) != source || shutdownRequested) return;
+                var previous = recordingCatalog;
+                if (previous != null && previous.source() == source && previous.revision() >= revision) return;
+                boolean reset = previous == null || previous.source() != source || FlowJson.bool(envelope, "reset", false)
+                    || previous.players().size() > 256;
+                var players = reset ? new HashMap<UUID, Long>() : new HashMap<>(previous.players());
+                for (var value : FlowJson.array(envelope, "players")) players.put(UUID.fromString(value.getAsString()), revision);
+                var finalizing = new HashSet<String>();
+                for (var value : FlowJson.array(envelope, "finalizing")) finalizing.add(value.getAsString());
+                recordingCatalog = new RecordingRevision(source, revision, reset ? revision : previous.floor(), Map.copyOf(players), Set.copyOf(finalizing));
+                FrameSchedule.request();
+            });
+            return;
+        }
         if ("player_control_capabilities".equals(type)) {
             ConnectionSource source = inboundSource.get();
             PlayerControlSnapshot capabilities = PlayerControlSnapshot.read(source, envelope);
@@ -19168,6 +19186,20 @@ public class ReSyncFlowClient implements RetraceClient {
 
     void updateMovement() {
         subscriptions.refresh(new ReSyncSubscriptions.Key(ReSyncSubscriptions.Resource.MAP_LOCATIONS, ""));
+    }
+
+    private record RecordingRevision(ConnectionSource source, long revision, long floor, Map<UUID, Long> players, Set<String> finalizing) {}
+    private volatile RecordingRevision recordingCatalog;
+
+    public boolean recordingFinalizing(String recording) {
+        var current = recordingCatalog;
+        return current != null && current.source() == connectionSource(currentConnectionGeneration()) && current.finalizing().contains(recording);
+    }
+
+    public long recordingRevision(UUID player) {
+        var current = recordingCatalog;
+        if (current == null || current.source() != connectionSource(currentConnectionGeneration())) return 0;
+        return player == null ? current.revision() : current.players().getOrDefault(player, current.floor());
     }
 
     public AutoCloseable watchServerSettings() {
