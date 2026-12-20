@@ -1168,10 +1168,6 @@ public final class DesktopServerHost implements ServerScreenHost {
     }
 
     private CompletableFuture<Boolean> controllerApprovalConsent(ControllerApproval.Consent consent) {
-        return controllerApprovalConsent(consent, true);
-    }
-
-    private CompletableFuture<Boolean> controllerApprovalConsent(ControllerApproval.Consent consent, boolean collaboration) {
         CompletableFuture<Boolean> result = new CompletableFuture<>();
         application().execute(() -> {
             if (result.isDone()) return;
@@ -1257,7 +1253,7 @@ public final class DesktopServerHost implements ServerScreenHost {
         }).thenCompose(expires -> {
             var consent = new ControllerApproval.Consent("Allow Regen Background Reads", "Let Regen read this server after Remotely closes.", selected.getName(),
                     "Server Status And Online Players", expires, ControllerApproval.accountService(environment));
-            return JvmAsyncBridge.fromFuture(controllerApprovalConsent(consent, false).thenCompose(approved -> {
+            return JvmAsyncBridge.fromFuture(controllerApprovalConsent(consent).thenCompose(approved -> {
                 if (!approved) return CompletableFuture.failedFuture(new Async.Cancellation());
                 current.get();
                 return JvmAsyncBridge.toFuture(cloud.register(new Registration(server, "HOSTED", selected.getName()))).thenCompose(registered -> {
@@ -1331,7 +1327,7 @@ public final class DesktopServerHost implements ServerScreenHost {
                 body.addProperty("expiresAt", expires.toString());
                 var consent = new ControllerApproval.Consent("Allow Regen Background Reads", "Let this controller read the paired SSH server after Remotely closes.",
                         selected.getName(), "Server Status And Online Players", expires, ControllerApproval.accountService(environment));
-                return controllerApprovalConsent(consent, false).thenCompose(approved -> {
+                return controllerApprovalConsent(consent).thenCompose(approved -> {
                     if (!approved || !current.getAsBoolean()) return CompletableFuture.<Void>failedFuture(new Async.Cancellation());
                     return JvmAsyncBridge.toFuture(studio.getApi().async().communityRequest("POST", "/controller-device/regen-ssh/approve", body.toString(), current))
                             .thenCompose(reply -> {

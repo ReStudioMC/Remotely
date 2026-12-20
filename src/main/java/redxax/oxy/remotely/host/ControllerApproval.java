@@ -79,11 +79,8 @@ final class ControllerApproval {
             require(expected, account);
             if (status.kind() == ControllerDeviceAccess.StatusKind.UNPAIRED) return CompletableFuture.failedFuture(new IllegalStateException("The Controller Is Not Paired. Approve Server Sharing To Continue"));
             if (status.kind() == ControllerDeviceAccess.StatusKind.RECOVERY) return CompletableFuture.failedFuture(new IllegalStateException(status.detail()));
-            return restoring(device.open(), restored).thenCompose(snapshot -> {
-                require(expected, account);
-                requireOwner(snapshot, account);
-                return existing(expected, original, snapshot, restored);
-            }).thenCompose(valid -> {
+            requireOwner(status.snapshot(), account);
+            return existing(expected, original, status.snapshot(), restored).thenCompose(valid -> {
                 require(expected, account);
                 if (!valid) return CompletableFuture.failedFuture(new IllegalStateException("The Original Hosting Grant Is Missing. Approve Server Sharing To Continue"));
                 return restoring(JvmAsyncBridge.toFuture(cloud.server(original.resourceId())), restored).thenApply(server -> {
@@ -152,12 +149,12 @@ final class ControllerApproval {
                     return link(expected, registered, grant);
                 });
                 CompletableFuture<ControllerDeviceFeature.Snapshot> opened = status.kind() == ControllerDeviceAccess.StatusKind.RECOVERY
-                        ? recover(expected, account, "Preparing Sharing For " + name, recoveryApproval, (prior, plan) -> {
+                        ? recover(expected, account, status, "Preparing Sharing For " + name, recoveryApproval, (prior, plan) -> {
                             requirePreparation(result);
                             return account.equals(plan.ownerId()) && registered.resourceId().equals(prior.resourceId())
                                     && registered.resourceId().equals(plan.resourceId()) && prior.peerId().equals(plan.replacementPeerId())
                                     && prior.fingerprint().equals(plan.fingerprint()) && onlyHostingScope(prior.scopes()) && onlyHostingScope(plan.scopes());
-                        }) : device.open();
+                        }) : CompletableFuture.completedFuture(status.snapshot());
                 return opened.thenCompose(snapshot -> {
                     requirePreparation(result);
                     require(expected, account);
@@ -231,7 +228,7 @@ final class ControllerApproval {
             });
         };
         Function<String, CompletableFuture<Boolean>> approveProxy = expiry -> approval.apply(proposal("Approve ReProxy",
-                "Allow This Controller To Connect This Server Through ReProxy.", name, "ReProxy Through " + selected.name(), expiry));
+                "Allow This Controller To Start ReProxy For This Server.", name, selected.address() == null ? "ReProxy" : selected.address().publicHost(), expiry));
         CompletableFuture<ControllerDeviceFeature.Status> deviceStatus = device.status();
         return JvmAsyncBridge.toFuture(cloud.register(new Registration(original.sourceId(), original.source().name(), name))).thenCompose(server -> {
             require(expected, account);
@@ -255,7 +252,7 @@ final class ControllerApproval {
                                 .findFirst().orElseThrow(() -> new SecurityException("The Approved ReProxy Grant Is Missing"));
                         return new ControllerOwnerPairing.Granted(snapshot.device(), grant);
                     });
-                    case RECOVERY -> recover(expected, account, "Connecting " + name + " Through ReProxy", approval, (prior, plan) -> startApproved
+                    case RECOVERY -> recover(expected, account, status, "Connecting " + name + " Through ReProxy", approval, (prior, plan) -> startApproved
                             && account.equals(plan.ownerId()) && registered.resourceId().equals(prior.resourceId()) && registered.resourceId().equals(plan.resourceId())
                             && prior.peerId().equals(plan.replacementPeerId()) && prior.fingerprint().equals(plan.fingerprint())
                             && exactProxyScope(prior.scopes(), scope) && exactProxyScope(plan.scopes(), scope))
@@ -352,12 +349,17 @@ final class ControllerApproval {
                 && scopes.getFirst().connectionId() == null && scopes.getFirst().bindingId() == null;
     }
 
-    private CompletableFuture<ControllerDeviceFeature.Snapshot> recover(ControllerBinding expected, String account, String action,
+    private CompletableFuture<ControllerDeviceFeature.Snapshot> recover(ControllerBinding expected, String account, ControllerDeviceFeature.Status status, String action,
             Function<Consent, CompletableFuture<Boolean>> approval, BiPredicate<ControllerDeviceFeature.Approval, ControllerOwnerPairing.Plan> startApproved) {
         return device.pairingStatus().thenCompose(pending -> {
             require(expected, account);
             ControllerDeviceFeature.Approval prior = pending.approval();
-            if (prior == null || pending.acknowledged()) return device.open();
+            if (prior == null || pending.acknowledged()) {
+                String reason = status.detail();
+                if (reason == null || reason.isBlank()) reason = "Controller Pairing Requires Recovery";
+                if ("Controller Device Authorization Was Rejected".equals(reason)) reason += ". Update The Controller And Try Again";
+                return CompletableFuture.failedFuture(new IllegalStateException(reason));
+            }
             if (!account.equals(prior.ownerId())) return CompletableFuture.failedFuture(new SecurityException("The Unfinished Controller Approval Belongs To Another Account"));
             return JvmAsyncBridge.toFuture(cloud.server(prior.resourceId())).thenCompose(server -> {
                 require(expected, account);
@@ -368,6 +370,7 @@ final class ControllerApproval {
                 List<ControllerDeviceFeature.ScopeApproval> scopes = prior.scopes().stream().map(scope ->
                         new ControllerDeviceFeature.ScopeApproval(UUID.randomUUID().toString(), scope.scope(), scope.connectionId(), scope.bindingId())).toList();
                 return pairDevice(expected, original, scopes, plan -> {
+                    if (!prior.peerId().equals(plan.replacementPeerId())) throw new SecurityException("The Original Controller Enrollment Changed");
                     require(expected, account);
                     if (startApproved.test(prior, plan)) return CompletableFuture.completedFuture(true);
                     return approval.apply(proposal("Recover Controller Approval",
