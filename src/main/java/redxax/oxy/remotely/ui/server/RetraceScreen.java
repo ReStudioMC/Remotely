@@ -1,11 +1,13 @@
 package redxax.oxy.remotely.ui.server;
 
+import redxax.oxy.remotely.flow.data.FlowJson;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import redxax.restudio.Remodel.minecraft.MinecraftGameItems;
 import redxax.restudio.Remodel.minecraft.MinecraftRenderItem;
 import redxax.oxy.remotely.data.flow.FlowManager;
 import redxax.oxy.remotely.data.flow.ReSyncFlowClient;
+import redxax.oxy.remotely.ui.widgets.management.CaptureSettingsEditor;
 import redxax.oxy.remotely.ui.widgets.management.PlayerHeadButton;
 import redxax.oxy.remotely.ui.widgets.management.ReplayScreen;
 import restudio.rebase.minecraft.nbt.NbtDocument;
@@ -27,9 +29,10 @@ import restudio.rescreen.ui.widgets.ItemSelectorWidget;
 import restudio.rescreen.ui.widgets.MountableButtonWidget;
 import restudio.rescreen.ui.widgets.RowWidget;
 import restudio.rescreen.ui.widgets.SliderWidget;
+import restudio.rescreen.ui.widgets.TabSwitchWidget;
 import restudio.rescreen.ui.widgets.TextInputWidget;
 import restudio.rescreen.ui.widgets.TitledRowWidget;
-import restudio.rescreen.ui.widgets.VirtualizedListWidget;
+import restudio.rescreen.render.FrameSchedule;
 import restudio.rescreen.util.JsonTreeParser;
 import restudio.rescreen.util.Notification;
 import restudio.resync.protocol.Retrace;
@@ -46,15 +49,21 @@ import restudio.resync.protocol.Retrace.ItemTransfer;
 import restudio.resync.protocol.Retrace.Read;
 import restudio.resync.protocol.Retrace.Receipt;
 import restudio.resync.protocol.Retrace.Repair;
+import restudio.resync.protocol.Retrace.RepairJob;
+import restudio.resync.protocol.Retrace.RepairScope;
+import restudio.resync.protocol.Retrace.RepairState;
 import restudio.resync.protocol.Retrace.Reply;
 import restudio.resync.protocol.Retrace.Request;
 import restudio.resync.protocol.Retrace.Status;
 import restudio.resync.protocol.RetraceSection;
+import restudio.resync.protocol.TransferSlots;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.DateTimeException;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayDeque;
@@ -81,7 +90,7 @@ import static restudio.rescreen.render.TextRenderer.tr;
 
 final class RetraceScreen {
     private static final int PAGE_SIZE = 64;
-    private static final DateTimeFormatter TIME = DateTimeFormatter.ofPattern("MMM d, uuuu h:mm a", Locale.ENGLISH).withZone(ZoneId.systemDefault());
+    private static final DateTimeFormatter TIME = DateTimeFormatter.ofPattern("MMM d, uuuu h:mm:ss a", Locale.ENGLISH).withZone(ZoneId.systemDefault());
 
     private final HistoryMap owner;
     private final Container rows;
@@ -89,7 +98,8 @@ final class RetraceScreen {
     private final ReSyncFlowClient flow;
     private final int x, z;
     private final Runnable back;
-    private final int generation;
+    private final long generation;
+    private Async<Reply> cancellable;
     private final Set<Action> access;
     private final ArrayDeque<PanelPage> previous = new ArrayDeque<>();
     private Runnable surface;
@@ -99,13 +109,17 @@ final class RetraceScreen {
     private boolean editing;
     private View view;
     private View repairOrigin;
+    private View repairWatch;
+    private boolean checkingRepair;
+    private long nextRepairCheck;
     private Comparison comparison;
     private Action settled;
-    private Request activitySelection;
     private ItemSelectorWidget picker;
 
     private record PanelPage(Runnable draw, float offset, boolean editing) {}
-    private record View(Request request, Reply reply, List<Long> previous) {}
+    private record View(Request request, Reply reply, List<Long> previous, String text) {
+        View(Request request, Reply reply, List<Long> previous) { this(request, reply, previous, ""); }
+    }
     private record Comparison(Cut source, Cut earlier, Cut later, Filter filter, Moment from, Moment until) {}
 
     RetraceScreen(HistoryMap owner, Container rows, FlowManager manager, ReSyncFlowClient flow, String world, int x, int z, Runnable back) {
@@ -116,7 +130,7 @@ final class RetraceScreen {
         this.x = x;
         this.z = z;
         this.back = back;
-        generation = flow.collaborationGeneration();
+        generation = flow.retraceGeneration();
         access = flow.retraceActions();
     }
 
@@ -125,20 +139,34 @@ final class RetraceScreen {
     }
 
     private boolean hasAuthority() {
-        return manager.existingFlowClient(flow.getServerId()) == flow && generation == flow.collaborationGeneration()
+        return manager.existingFlowClient(flow.getServerId()) == flow && generation == flow.retraceGeneration()
             && flow.retraceActions().containsAll(access) && access.contains(Action.DISCOVER);
+    }
+
+    void filters(Request request) {
+        query(request, (Filter) request.params());
+    }
+
+    private Request review;
+    private long reviewTime;
+
+    void preview(Request request, long after) {
+        Filter filter = (Filter) request.params();
+        boolean playersOnly = request.action() == Action.PLAYER_ACTIVITY;
+        if (filter.action() == null && filter.transfer() == null && (!supports(Action.TRANSFERS) || supports(Action.REPAIR_TIMELINE)))
+            filter = new Filter(filter.first(), filter.from(), filter.until(), filter.actor(), Retrace.BLOCK_CHANGE, filter.cause(), null, filter.actorId());
+        Request preview = HistoryCommit.preview(access, request.cut(), request.bounds(), new RepairScope(filter, List.of(), playersOnly, ""));
+        review = preview.selection();
+        reviewTime = after;
+        load(preview);
     }
 
     void inspect(Request request) {
         if (request.action() != Action.DISCOVER) load(request);
     }
 
-    void inspectActivity(Request request) {
-        activitySelection = request;
-        inspect(request);
-    }
-
     void dispose() {
+        cancelRead();
         if (picker != null) picker.hide();
         disposed = true;
         epoch++;
@@ -164,6 +192,7 @@ final class RetraceScreen {
             picker.hide();
             return true;
         }
+        cancelRead();
         if (previous.isEmpty()) return false;
         epoch++;
         busy = false;
@@ -173,6 +202,14 @@ final class RetraceScreen {
         paint(surface);
         rows.setScrollOffset(page.offset);
         return true;
+    }
+
+    private void cancelRead() {
+        if (surface instanceof EventPicker events) events.feed.cancel();
+        if (cancellable != null) {
+            flow.cancelRetrace(cancellable);
+            cancellable = null;
+        }
     }
 
     private void remember(float offset) {
@@ -191,6 +228,7 @@ final class RetraceScreen {
     }
 
     private void paint(Runnable page) {
+        repairWatch = null;
         clearRows();
         rows.beginBatchAdd();
         try {
@@ -204,10 +242,18 @@ final class RetraceScreen {
         load(request, List.of(), true);
     }
 
+    private void load(Request request, String text) {
+        load(request, List.of(), true, text);
+    }
+
     private void load(Request request, List<Long> previous, boolean addToHistory) {
+        load(request, previous, addToHistory, !addToHistory && view != null ? view.text : "");
+    }
+
+    private void load(Request request, List<Long> previous, boolean addToHistory, String text) {
         float offset = rows.getCurrentScrollOffset();
-        send(request, reply -> {
-            View result = new View(request, reply, previous);
+        send(request, text, reply -> {
+            View result = new View(request, reply, previous, text);
             Runnable page = () -> {
                 view = result;
                 populate();
@@ -218,13 +264,17 @@ final class RetraceScreen {
     }
 
     private void send(Request request, Consumer<Reply> done) {
+        send(request, "", done);
+    }
+
+    private void send(Request request, String text, Consumer<Reply> done) {
         if (busy || !admitted()) return;
         if (!supports(request.action())) {
             new Notification("This History Action Is Unavailable", Notification.Type.ERROR);
             return;
         }
         String server = flow.getServerId();
-        if (request.params() instanceof Repair && request.action() != Action.RECEIPT && !manager.beginRepair(server, request)) {
+        if (request.params() instanceof Repair && !request.action().repairJob() && request.action() != Action.RECEIPT && !manager.beginRepair(server, request)) {
             new Notification("Check The Pending Repair Before Starting Another", Notification.Type.ERROR);
             return;
         }
@@ -232,8 +282,14 @@ final class RetraceScreen {
         float offset = rows.getCurrentScrollOffset();
         busy = true;
         int token = ++epoch;
-        paint(() -> notice("Loading History", title(request.action())));
-        flow.retrace(request).whenComplete((reply, failure) -> ScreenManager.getInstance().execute(() -> {
+        paint(() -> {
+            if (request.action() == Action.REPAIR_SELECTION || request.action() == Action.REPAIR_TIMELINE) notice("Checking Changes", "The World Is Unchanged");
+            else notice("Loading History", title(request.action()));
+        });
+        var pendingRequest = flow.retrace(request, text);
+        if (isInvestigation(request.action()) || request.action() == Action.RESOLVE) cancellable = pendingRequest;
+        pendingRequest.whenComplete((reply, failure) -> ScreenManager.getInstance().execute(() -> {
+            if (pendingRequest == cancellable) cancellable = null;
             boolean repairSettled = pending != null && pending.params().equals(request.params()) && failure == null
                 && (reply.status() == Status.OK && reply.entries().stream().anyMatch(entry -> entry instanceof Receipt receipt && receipt.applied())
                 || reply.status() == Status.FAILED || reply.status() == Status.CONFLICT || reply.status() == Status.INVALID
@@ -273,6 +329,10 @@ final class RetraceScreen {
     private void populate() {
         var current = view.request;
         var page = view.reply;
+        if (current.action().repairJob()) {
+            repairs(current, page);
+            return;
+        }
         notice(title(current.action()), current.cut().dimension() + " • " + area(current.bounds()));
         if (isInvestigation(current.action())) {
             Filter filter = current.params() instanceof Filter selection ? selection : compareFilter(current);
@@ -292,7 +352,9 @@ final class RetraceScreen {
             if (entry instanceof Retrace.Setting setting) policy(setting.policy());
             if (entry instanceof Retrace.Capability capability) notice(title(capability.action()), capability.available() ? "Available" : capability.detail());
             if (entry instanceof Retrace.Mark marker) {
-                notice("Replay Clip Saved", marker.marker().label());
+                notice("Marker Accepted", marker.marker().label());
+                if (CaptureSettingsEditor.available(flow)) tool("Check Clip Status", "history.png",
+                    () -> CaptureSettingsEditor.open(owner, flow, marker.marker().player()));
                 field("Player UUID", marker.marker().player().toString());
             }
         }
@@ -304,7 +366,9 @@ final class RetraceScreen {
         if (current.params() instanceof Filter filter) {
             if (isInvestigation(current.action())) {
                 var edit = button("Edit Filters", () -> query(current, filter));
-                if (supports(Action.PREVIEW) && page.coverage() == Coverage.COMPLETE && !page.entries().isEmpty()) {
+                if (supports(Action.REPAIR_SELECTION) && (page.coverage() == Coverage.COMPLETE || page.coverage() == Coverage.GAP) && !page.entries().isEmpty()) {
+                    toolbar(edit, button("Preview Repair", () -> chooseRepair(current, page, filter)));
+                } else if (view.text.isBlank() && current.action() != Action.PLAYER_ACTIVITY && supports(Action.PREVIEW) && page.coverage() == Coverage.COMPLETE && !page.entries().isEmpty()) {
                     toolbar(edit, button("Preview Repair", () -> {
                         repairOrigin = view;
                         Filter selection = current.action() == Action.TRANSFERS ? transfers(filter) : filter;
@@ -338,7 +402,7 @@ final class RetraceScreen {
     }
 
     private static boolean isInvestigation(Action action) {
-        return action == Action.INSPECT || action == Action.TRANSFERS || action == Action.COMPARE;
+        return action == Action.INSPECT || action == Action.TRANSFERS || action == Action.COMPARE || action == Action.PLAYER_ACTIVITY;
     }
 
     private void pagination() {
@@ -393,7 +457,7 @@ final class RetraceScreen {
         return new Filter(first, Long.MIN_VALUE, Long.MAX_VALUE, 0, null, null, null);
     }
 
-    private static Filter transfers(Filter filter) {
+    static Filter transfers(Filter filter) {
         return new Filter(filter.first(), filter.from(), filter.until(), filter.actor(), Retrace.ITEM_TRANSFER, filter.cause(), filter.transfer(), filter.actorId());
     }
 
@@ -427,6 +491,9 @@ final class RetraceScreen {
         openPage(() -> {
             view = null;
             if (current != null) {
+                if (supports(Action.REPAIR_JOBS)) tool("Active And Recent Repairs", "history.png",
+                    () -> load(new Request(Action.REPAIR_JOBS, current.cut(), current.scope(), 0, 16, new Read())));
+                if (supports(Action.RESOLVE) && supports(Action.SURFACE)) tool("Go To Date And Time", "calendar.png", () -> date(current, current.scope()));
                 Bounds area = around(current.scope(), 0);
                 Filter filter = defaultFilter(current.earliest());
                 if (supports(Action.INSPECT)) tool("Search History", "search.png",
@@ -438,7 +505,8 @@ final class RetraceScreen {
             }
             if (ReplayScreen.canFind(flow)) tool("Saved Recordings", "video.png", owner::openRecordings);
             if (current != null) {
-                if (supports(Action.GET_POLICY)) tool("Replay Capture Settings", "settings.png",
+                if (CaptureSettingsEditor.available(flow)) tool("ReSync Settings", "settings.png", () -> CaptureSettingsEditor.open(owner, flow, null));
+                else if (supports(Action.GET_POLICY)) tool("Replay Capture Settings", "settings.png",
                     () -> load(new Request(Action.GET_POLICY, current.cut(), current.scope(), 0, 1, new Read())));
                 if (supports(Action.MARK)) tool("Save Replay Clip", "video.png", () -> marker(current));
                 if (supports(Action.CAPABILITIES)) tool("Available History Actions", "info.png",
@@ -461,18 +529,27 @@ final class RetraceScreen {
         }
         int x = focus == null ? midpoint(area.minX(), area.maxX()) : focus.x();
         int z = focus == null ? midpoint(area.minZ(), area.maxZ()) : focus.z();
-        if (supports(Action.SURFACE)) tool(other == null ? "Open Historical Map" : "Compare Historical Maps", "map.png",
+        Change event = focus;
+        if (supports(Action.SURFACE) && other != null) tool("Compare Historical Maps", "map.png",
             () -> ScreenManager.getInstance().navigate(owner, new RetraceMap(owner, flow, cut, other, x, z, this::admitted)));
+        else if (supports(Action.SURFACE) && supports(Action.RESOLVE) && event != null) {
+            tool("View Change On Map", "map.png", () -> owner.at(event, cut, false));
+        }
         Filter filter = current.params() instanceof Filter active ? active : null;
         boolean transfers = current.action() == Action.TRANSFERS || filter != null && Integer.valueOf(Retrace.ITEM_TRANSFER).equals(filter.action());
         if (supports(Action.SECTION) && supports(Action.RESOLVE) && transfers && focus != null) {
             Change transfer = focus;
-            tool("View Transfer In 3D", "block.png", () -> owner.at(transfer, cut, true));
+            String search = view.text;
+            tool("View Transfers In 3D", "block.png", () -> ScreenManager.getInstance().navigate(owner,
+                new RetraceScene(owner, flow, cut, transfer, this::admitted).transfers(current, search)));
         }
-        if (supports(Action.SECTION) && !transfers) tool("View Changes In 3D", "block.png", () -> {
+        boolean single = other == null && event != null && area.minX() == area.maxX() && area.minY() == area.maxY() && area.minZ() == area.maxZ();
+        if (supports(Action.SECTION) && !transfers && single && supports(Action.RESOLVE)) {
+            tool("View This Change In 3D", "block.png", () -> owner.at(event, cut, true));
+        } else if (supports(Action.SECTION) && !transfers && (event != null || other != null)) tool("View Changes In 3D", "block.png", () -> {
             RetraceScene scene;
             if (other != null) scene = new RetraceScene(owner, flow, cut, other, area, this::admitted);
-            else if (at(current, 0).equals(activitySelection)) {
+            else if (current.action() == Action.PLAYER_ACTIVITY) {
                 scene = RetraceScene.activity(owner, flow, cut, area, filter, this::admitted);
             } else scene = new RetraceScene(owner, flow, cut, area, filter, this::admitted);
             ScreenManager.getInstance().navigate(owner, scene);
@@ -519,7 +596,9 @@ final class RetraceScreen {
                 dropdown("Action", actions, action[0] == null ? 0 : action[0], option -> option == 0 ? "Any Action" : Retrace.actionName(option),
                     option -> action[0] = option == 0 ? null : option);
             }
-            dropdown("Cause", List.of(-1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10), cause[0] == null ? -1 : cause[0],
+            var causes = new ArrayList<>(List.of(-1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11));
+            if (FlowJson.bool(flow.getPlayerControlCapabilities(), "retraceHideSpread", false)) causes.add(1, Retrace.HIDE_SPREAD);
+            dropdown("Cause", causes, cause[0] == null ? -1 : cause[0],
                 option -> option == -1 ? "Any Cause" : Retrace.causeName(option), option -> cause[0] = option == -1 ? null : option);
             submit("Show Changes", () -> {
                 if (times[0].time > times[1].time) {
@@ -560,7 +639,7 @@ final class RetraceScreen {
             remember(rows.getCurrentScrollOffset());
             var picker = new EventPicker(label, events, fallback, chosen -> times[index] = chosen);
             showPage(picker);
-            picker.fetch(List.of(0L));
+            picker.fetch();
         }));
     }
 
@@ -578,6 +657,8 @@ final class RetraceScreen {
             }
             Filter range = new Filter(events.first, from.time, until.time, 0, null, null, null);
             comparison = new Comparison(events.cut, earlier, later, range, from, until);
+            owner.session().comparison = earlier;
+            owner.session().moment = later;
             load(new Request(Action.COMPARE, later, events.bounds, 0, PAGE_SIZE, new Compare(earlier)));
         }));
     }
@@ -602,29 +683,37 @@ final class RetraceScreen {
         });
     }
 
-    private static final class RecordedEvents {
-        final Cut cut;
-        final Bounds bounds;
-        final long first;
-        final Map<Long, Reply> pages = new LinkedHashMap<>();
+    private record RecordedEvents(Cut cut, Bounds bounds, long first) {}
 
-        RecordedEvents(Cut cut, Bounds bounds, long first) {
-            this.cut = cut;
-            this.bounds = bounds;
-            this.first = first;
-        }
+    private static final DateTimeFormatter WALL_CLOCK = DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm:ss", Locale.ROOT);
 
-        void store(long cursor, Reply reply) {
-            if (pages.size() == 8) pages.remove(pages.keySet().iterator().next());
-            pages.put(cursor, reply);
-        }
+    void date(Dimension dimension, Bounds bounds) {
+        exact(time -> resolve(dimension.cut(), bounds, 0, time, cut -> {
+            paint(surface);
+            owner.view(cut, time);
+        }));
     }
 
-    static List<Entry> playerEvents(Reply reply) {
-        if (reply.action() == Action.PLAYER_ACTIVITY) return reply.entries();
-        return reply.entries().stream()
-            .filter(entry -> entry instanceof Change change && change.actorId() != null && !change.actorId().equals(reply.cut().authority())
-                && change.coverage() == Coverage.COMPLETE && (change.action() == Retrace.BLOCK_CHANGE || change.action() == Retrace.ITEM_TRANSFER)).toList();
+    private void exact(Consumer<Long> selected) {
+        var zone = ZoneId.systemDefault();
+        String[] input = {WALL_CLOCK.format(LocalDateTime.now(zone))};
+        show(() -> {
+            notice("Go To Date And Time", zone.toString());
+            input("Date And Time", "YYYY-MM-DD HH:MM:SS", input[0], text -> input[0] = text.trim());
+            submit("Use Recorded Time", () -> {
+                try {
+                    var value = LocalDateTime.parse(input[0], WALL_CLOCK);
+                    if (!WALL_CLOCK.format(value).equals(input[0]) || !value.atZone(zone).toLocalDateTime().equals(value)) throw new DateTimeException("Invalid Time");
+                    selected.accept(value.atZone(zone).toInstant().toEpochMilli());
+                } catch (DateTimeException | ArithmeticException invalid) {
+                    new Notification("Enter A Valid Local Date And Time", Notification.Type.ERROR);
+                }
+            }, false);
+        });
+    }
+
+    void updatePicker(long now) {
+        if (surface instanceof EventPicker picker) picker.update(now);
     }
 
     private final class EventPicker implements Runnable {
@@ -632,17 +721,10 @@ final class RetraceScreen {
         private final RecordedEvents events;
         private final Moment fallback;
         private final Consumer<Moment> select;
-        private List<Long> cursors = List.of(0L);
-        private AnimatedButton newer;
-        private AnimatedButton older;
-        private VirtualizedListWidget list;
+        private final HistoryFeed feed = new HistoryFeed(owner.session(), rows, this::eventRow, this::status);
         private TextInputWidget search;
         private IconButton status;
-        private Reply page;
-        private List<EventRow> choices = List.of();
-        private boolean loading;
-
-        private record EventRow(Change change, String key, String terms) {}
+        private long due;
 
         EventPicker(String label, RecordedEvents events, Moment fallback, Consumer<Moment> select) {
             this.label = label;
@@ -653,96 +735,50 @@ final class RetraceScreen {
 
         @Override public void run() {
             notice(label, "");
-            toolbar(button(fallback.label, () -> choose(fallback)));
-            newer = button("Newer", () -> fetch(cursors.subList(0, cursors.size() - 1)));
-            older = button("Older", () -> {
-                var previous = new ArrayList<>(cursors);
-                previous.add(page.next());
-                fetch(previous);
-            });
-            toolbar(newer, older);
-            list = new VirtualizedListWidget(29, 3, 2, rows.scrollController());
-            search = new TextInputWidget.Builder().placeholder("Search Recorded Changes").maxLength(100)
-                .entranceAnimation(false).onChange(this::filter).build();
+            toolbar(button(fallback.label, () -> choose(fallback)), button("Exact Time", () -> {
+                feed.cancel();
+                exact(time -> {
+                    select.accept(Moment.time(time, fallback));
+                    back();
+                    back();
+                });
+            }));
+            if (search == null) search = new TextInputWidget.Builder().size(160, 18).placeholder("Search Recorded Changes").maxLength(100)
+                .entranceAnimation(false).onChange(ignored -> {
+                    feed.cancel();
+                    due = System.currentTimeMillis() + 220;
+                    status.setMessage("Searching");
+                    status.setVisible(true);
+                    feed.widget().setVisible(false);
+                    FrameSchedule.deadline(due);
+                }).build();
             rows.addWidget(search);
             status = new IconButton.Builder().label("Loading Recorded Changes").size(18, 19).autoWidthOnTextChange(true)
                 .animateElevation(false).enableHoverColors(false).entranceAnimation(false).build();
             rows.addWidget(status);
-            rows.addWidget(list);
-            loadChoices();
-            updateButtons();
-            filter("");
+            rows.addWidget(feed.widget());
+            status(feed);
         }
 
-        void fetch(List<Long> path) {
-            loading = true;
-            updateButtons();
-            filter(search.getText());
-            long cursor = path.getLast();
-            Reply cached = events.pages.get(cursor);
-            if (cached != null) {
-                display(cached, path);
-                return;
-            }
-            readEvents(path, cursor, 0);
+        private void status(HistoryFeed page) {
+            if (surface != this) return;
+            String value = page.status();
+            status.setMessage(value);
+            status.setVisible(!value.isBlank());
         }
 
-        private void readEvents(List<Long> path, long cursor, int skipped) {
-            Action action = supports(Action.PLAYER_ACTIVITY) ? Action.PLAYER_ACTIVITY : supports(Action.ACTIVITY) ? Action.ACTIVITY : Action.INSPECT;
-            flow.retrace(new Request(action, events.cut, events.bounds, cursor, PAGE_SIZE, defaultFilter(events.first)))
-                .whenComplete((reply, failure) -> ScreenManager.getInstance().execute(() -> {
-                    if (surface != this || !admitted()) return;
-                    if (failure != null || reply.status() != Status.OK) {
-                        loading = false;
-                        updateButtons();
-                        status.setMessage("Could Not Load Recorded Changes");
-                        new Notification("Could Not Load Recorded Changes", Notification.Type.ERROR);
-                        return;
-                    }
-                    if (reply.next() != 0 && skipped < 12 && playerEvents(reply).isEmpty()) {
-                        readEvents(path, reply.next(), skipped + 1);
-                        return;
-                    }
-                    events.store(path.getLast(), reply);
-                    display(reply, path);
-                }));
+        void update(long now) {
+            if (due != 0) {
+                if (now >= due) fetch();
+                else FrameSchedule.deadline(due);
+            } else feed.update();
         }
 
-        private void display(Reply reply, List<Long> path) {
-            page = reply;
-            cursors = List.copyOf(path);
-            loading = false;
-            list.removeItems(choices.stream().map(EventRow::key).toList());
-            loadChoices();
-            filter(search.getText());
-            updateButtons();
-        }
-
-        private void updateButtons() {
-            boolean recentFirst = supports(Action.PLAYER_ACTIVITY) || supports(Action.ACTIVITY);
-            newer.setMessage(recentFirst ? "Newer" : "Previous");
-            older.setMessage(recentFirst ? "Older" : "Next");
-            newer.setActive(!loading && cursors.size() > 1);
-            older.setActive(!loading && page != null && page.next() != 0);
-        }
-
-        private void filter(String query) {
-            String text = query.strip().toLowerCase(Locale.ROOT);
-            boolean any = false;
-            for (EventRow choice : choices) {
-                boolean matches = choice.terms.contains(text);
-                any |= matches;
-                list.setItemVisible(choice.key, matches);
-            }
-            status.setMessage(loading ? "Loading Recorded Changes" : any ? "" : "No Matching Changes On This Page");
-            status.setVisible(loading || !any);
-        }
-
-        private void loadChoices() {
-            choices = page == null ? List.of() : playerEvents(page).stream().map(entry -> (Change) entry)
-                .map(change -> new EventRow(change, Long.toString(change.sequence()), eventText(change).toLowerCase(Locale.ROOT))).toList();
-            list.appendItems(choices.stream().map(choice -> new VirtualizedListWidget.RetainedItem(choice.key, choice.change.sequence(),
-                29, () -> eventRow(choice.change), widget -> {})).toList());
+        void fetch() {
+            due = 0;
+            feed.widget().setVisible(true);
+            Action action = supports(Action.ACTIVITY) ? Action.ACTIVITY : Action.INSPECT;
+            feed.search(new Request(action, events.cut, events.bounds, 0, PAGE_SIZE, defaultFilter(events.first)), search.getText().strip());
         }
 
         private String eventText(Change change) {
@@ -775,7 +811,7 @@ final class RetraceScreen {
     private record PlayerChoice(UUID id, String label) {}
 
     private List<PlayerChoice> roster(UUID selected) {
-        var names = new LinkedHashMap<UUID, String>();
+        var names = new LinkedHashMap<UUID, String>(flow.retraceNames());
         String server = flow.getServerId();
         var roster = manager.getPlayerRoster(server);
         var dossiers = roster == null ? manager.getOnlinePlayersForServer(server) : roster.getDossiers();
@@ -786,7 +822,7 @@ final class RetraceScreen {
         }
         if (view != null) {
             for (Entry entry : view.reply.entries()) {
-                if (entry instanceof Change change && change.actorId() != null) {
+                if (entry instanceof Change change && change.actorId() != null && !view.reply.cut().authority().equals(change.actorId())) {
                     names.putIfAbsent(change.actorId(), actorName(change.actorId(), "Recorded Player"));
                 }
             }
@@ -815,7 +851,7 @@ final class RetraceScreen {
                 });
                 face.setHead(choice.label, choice.id);
                 face.setHeight(22);
-                options.addCustomEntry(face, choice.label);
+                options.addCustomEntry(face, choice.label + " " + choice.id);
             }
             if (picker != null) picker.hide();
             picker = options.build();
@@ -845,6 +881,9 @@ final class RetraceScreen {
     }
 
     private static MinecraftRenderItem blockModel(String id) {
+        if (id.equals("sign") || id.equals("minecraft:sign")) id = "minecraft:oak_sign";
+        else if (id.endsWith("_wall_hanging_sign")) id = id.replace("_wall_hanging_sign", "_hanging_sign");
+        else if (id.endsWith("_wall_sign")) id = id.replace("_wall_sign", "_sign");
         return switch (id) {
             case "minecraft:air", "minecraft:cave_air", "minecraft:void_air", "air", "cave_air", "void_air" -> null;
             default -> MinecraftGameItems.of(id, 1);
@@ -866,6 +905,7 @@ final class RetraceScreen {
 
     void evidence(Cut source, Change change) {
         if (!admitted() || busy) return;
+        owner.session().select(new InvestigationSession.Evidence(source, change));
         var evidence = new Evidence(source, change);
         openPage(evidence);
         evidence.loadComponents();
@@ -880,7 +920,8 @@ final class RetraceScreen {
         private final TransferEnd to;
         private final MinecraftRenderItem baseItem;
         private final Runnable technical = this::technicalTransfer;
-        private final SlotCounts counts;
+        private final TransferSlots counts;
+        private boolean fromAfter, toAfter = true;
         private TransferItem recordedItem;
         private HistoryTransferSlot.Material fromBlock;
         private HistoryTransferSlot.Material toBlock;
@@ -894,7 +935,11 @@ final class RetraceScreen {
             from = item == null ? null : transferEnd(item.source(), item.sourceSlot());
             to = item == null ? null : transferEnd(item.destination(), item.destinationSlot());
             baseItem = item == null ? null : MinecraftGameItems.of(item.identity(), item.amount());
-            counts = item == null ? null : SlotCounts.read(change.before(), change.after());
+            counts = item == null ? null : TransferSlots.read(change.before(), change.after());
+            if (counts != null) {
+                if (counts.source() != null) fromBlock = HistoryTransferSlot.Material.read(counts.source().type());
+                if (counts.destination() != null) toBlock = HistoryTransferSlot.Material.read(counts.destination().type());
+            }
         }
 
         @Override public void run() {
@@ -926,8 +971,8 @@ final class RetraceScreen {
             actorCard();
             rows.addWidget(new WrappedText(when(change.time()), null));
             Function<UUID, String> names = id -> actorName(id, "");
-            renderTransferEnd("From", from, fromBlock, names, model, counts == null ? -1 : counts.fromBefore, counts == null ? -1 : counts.fromAfter);
-            renderTransferEnd("To", to, toBlock, names, model, counts == null ? -1 : counts.toBefore, counts == null ? -1 : counts.toAfter);
+            renderTransferEnd("From", from, fromBlock, names, model, counts == null ? -1 : counts.fromBefore(), counts == null ? -1 : counts.fromAfter());
+            renderTransferEnd("To", to, toBlock, names, model, counts == null ? -1 : counts.toBefore(), counts == null ? -1 : counts.toAfter());
             if (!enchantments.isBlank()) rows.addWidget(new WrappedText(enchantments, null));
             if (canPreviewTransfer()) tool("Preview Transfer Rollback", "Rewind.png", this::previewTransfer);
             linkedEvidence();
@@ -936,9 +981,13 @@ final class RetraceScreen {
 
         private void actorCard() {
             UUID id = change.actorId();
-            if (id == null) return;
+            if (id == null || id.equals(source.authority())) {
+                field("Cause", Retrace.causeName(change.cause()) + " • " + attribution(change, source));
+                return;
+            }
             String name = actorName(id, "");
-            var face = new PlayerHeadButton(name.isBlank() ? "Unknown Player" : name, List.of(), () -> {
+            String incident = owner.session().name(id, change.time());
+            var face = new PlayerHeadButton(incident.isBlank() ? name.isBlank() ? id.toString() : name : incident, List.of(), () -> {
                 if (!busy && admitted()) owner.openPlayer(change);
             });
             face.setHead(name, id);
@@ -950,16 +999,33 @@ final class RetraceScreen {
         private void renderTransferEnd(String direction, TransferEnd end, HistoryTransferSlot.Material type, Function<UUID, String> names,
                                        MinecraftRenderItem item, int before, int after) {
             String count = before < 0 || after < 0 ? "" : " · " + before + " → " + after;
-            if (type == null) rows.addWidget(new WrappedText(direction + "  " + end.describe(source, names, true) + count, null));
-            else {
+            if (type == null) {
+                String description = end.describe(source, names, true) + count;
+                if (end.world == null) rows.addWidget(new WrappedText(direction + "  " + description, null));
+                else rows.addWidget(itemCard(direction + "  " + description, "Recorded Transfer Only", item, null, null));
+                return;
+            } else {
                 String world = end.world == source.incarnation() ? source.dimension() + " · " : "";
                 String detail = world + coords(end.x, end.y, end.z) + " · " + type.slotName(end.slot) + count;
                 var location = itemCard(direction + "  " + blockName(type.id()), detail, blockModel(type.id()), null, null);
                 location.setHint(detail);
                 rows.addWidget(location);
             }
-            var preview = type == null || item == null || after < 0 ? null : HistoryTransferSlot.create(type, end.slot, item, after);
-            if (preview != null) rows.addWidget(preview);
+            if (end.world == null || counts == null) return;
+            boolean outgoing = end == from;
+            var snapshot = outgoing ? counts.source() : counts.destination();
+            var preview = HistoryTransferSlot.create(type, end.slot, item, before, after, snapshot);
+            if (preview == null) return;
+            boolean showAfter = outgoing ? fromAfter : toAfter;
+            preview.showAfter(showAfter);
+            rows.addWidget(new TabSwitchWidget.Builder().options(List.of("Before Transfer", "After Transfer"))
+                .size(240, 18).entranceAnimation(false).currentIndex(showAfter ? 1 : 0).onChange(index -> {
+                    if (outgoing) fromAfter = index == 1;
+                    else toAfter = index == 1;
+                    preview.showAfter(index == 1);
+                }).build());
+            rows.addWidget(preview);
+            if (!preview.complete()) rows.addWidget(new WrappedText("Only The Highlighted Slot Was Recorded", null));
         }
 
         private boolean canPreviewTransfer() {
@@ -976,7 +1042,9 @@ final class RetraceScreen {
             Filter filter = new Filter(change.sequence(), Long.MIN_VALUE, Long.MAX_VALUE, 0,
                 Retrace.ITEM_TRANSFER, change.cause(), change.transfer(), change.actorId());
             Bounds point = new Bounds(change.x(), change.y(), change.z(), change.x(), change.y(), change.z());
-            load(new Request(Action.PREVIEW, source, point, 0, Retrace.MAX_ENTRIES, filter));
+            if (supports(Action.REPAIR_SELECTION))
+                load(new Request(Action.REPAIR_SELECTION, source, point, 0, 1, new RepairScope(filter, List.of(change.sequence()))));
+            else load(new Request(Action.PREVIEW, source, point, 0, Retrace.MAX_ENTRIES, filter));
         }
 
         private record EvidenceAction(String label, String hint, String icon, Runnable open) {}
@@ -985,24 +1053,33 @@ final class RetraceScreen {
             var actions = new ArrayList<EvidenceAction>();
             if (change.action() != Retrace.COVERAGE_GAP) {
                 if (supports(Action.RESOLVE) && supports(Action.SURFACE)) {
-                    actions.add(new EvidenceAction("Map", "Map At Change", "map.png", () -> owner.at(change, source, false)));
+                    actions.add(new EvidenceAction("Before", "Map Just Before This Change", "goback.png", () -> owner.before(change)));
+                    actions.add(new EvidenceAction("After", "Map At This Change", "map.png", () -> owner.at(change, source, false)));
                 }
                 if (supports(Action.RESOLVE) && supports(Action.SECTION)) {
                     actions.add(new EvidenceAction("3D View", "View This Change In 3D", "block.png", () -> owner.at(change, source, true)));
                 }
-                if (change.actorId() != null && ReplayScreen.canFind(flow)) {
+                if (change.time() > 0 && change.actorId() != null && !source.authority().equals(change.actorId()) && ReplayScreen.canFind(flow)) {
                     actions.add(new EvidenceAction("Replay", "Replay At Change", "video.png", () -> owner.replay(change, source)));
+                    if (ReplayScreen.canPreserve(flow)) actions.add(new EvidenceAction("Keep", "Preserve Evidence • Keep The Matching Recording Until Released",
+                        "pin.png", () -> ReplayScreen.preserve(flow, ReplayScreen.Moment.at(change, source))));
                 }
+                if (change.item() != null && supports(Action.TRANSFERS)) actions.add(new EvidenceAction("Items", "Show Item History", "item.png", () -> {
+                    var selected = owner.session().dimension;
+                    if (selected == null || !source.sameWorld(selected.cut())) return;
+                    var item = new Filter(selected.earliest(), Long.MIN_VALUE, Long.MAX_VALUE, 0, Retrace.ITEM_TRANSFER, null, null);
+                    load(new Request(Action.TRANSFERS, source, selected.scope(), 0, PAGE_SIZE, item), change.item().identity());
+                }));
                 if (supports(Action.INSPECT)) actions.add(new EvidenceAction("History", "History At This Block", "history.png", () -> {
                     Bounds point = new Bounds(change.x(), change.y(), change.z(), change.x(), change.y(), change.z());
                     load(new Request(Action.INSPECT, source, point, 0, PAGE_SIZE, defaultFilter(0)));
                 }));
             }
             for (int i = 0; i < actions.size(); i += 3) {
-                var row = new TitledRowWidget.Builder().gap(4);
+                var row = new RowWidget.Builder().size(240, 18).padding(4);
                 for (EvidenceAction action : actions.subList(i, Math.min(i + 3, actions.size()))) {
                     row.addWidget(new IconButton.Builder().label(action.label).hint(action.hint).imagePath(action.icon)
-                        .size(20, 20).autoWidthOnTextChange(true).entranceAnimation(false).onClick(() -> {
+                        .size(100, 18).entranceAnimation(false).onClick(() -> {
                             if (!busy && admitted()) action.open.run();
                         }).build());
                 }
@@ -1013,7 +1090,7 @@ final class RetraceScreen {
         private String recordFacts() {
             var facts = new ArrayList<String>();
             facts.add(Retrace.actionName(change.action()) + " • " + Retrace.causeName(change.cause()));
-            if (!change.confidence().isBlank()) facts.add("Attribution  " + words(change.confidence()));
+            facts.add("Attribution  " + attribution(change, source));
             facts.add("Coverage  " + words(change.coverage().name()));
             if (change.impact() != null) {
                 var impact = change.impact();
@@ -1031,7 +1108,7 @@ final class RetraceScreen {
             String endpoints = "Source  " + item.source() + " • Slot Index " + item.sourceSlot()
                 + "\nDestination  " + item.destination() + " • Slot Index " + item.destinationSlot();
             field("Transfer", (change.transfer() == 0 ? "" : "Transfer ID  " + change.transfer() + "\n") + endpoints
-                + "\nBefore  " + change.before() + "\nAfter  " + change.after());
+                + "\nBefore  " + TransferSlots.quantities(change.before()) + "\nAfter  " + change.after());
             field("Record", recordFacts());
             field("Item Components", recordedItem == null ? "Reading Recorded Components" : recordedItem.components);
             tool("Copy Recorded Item Data", "clipboard.png", () -> copy(item.components()));
@@ -1051,7 +1128,8 @@ final class RetraceScreen {
         }
 
         private void loadContainerTypes() {
-            if (!supports(Action.RESOLVE) || !supports(Action.SECTION) || !from.inWorld(source) && !to.inWorld(source)) return;
+            if (!supports(Action.RESOLVE) || !supports(Action.SECTION)
+                    || (fromBlock != null || !from.inWorld(source)) && (toBlock != null || !to.inWorld(source))) return;
             Bounds point = new Bounds(change.x(), change.y(), change.z(), change.x(), change.y(), change.z());
             Filter sequence = new Filter(change.sequence(), Long.MIN_VALUE, Long.MAX_VALUE, 0, null, null, null);
             flow.retrace(new Request(Action.RESOLVE, source, point, 0, 1, sequence)).whenComplete((reply, failure) ->
@@ -1059,8 +1137,8 @@ final class RetraceScreen {
                     if (!admitted() || failure != null || reply.status() != Status.OK || reply.entries().isEmpty()
                             || !(reply.entries().getFirst() instanceof Dimension moment)) return;
                     var sections = new LinkedHashMap<Section, Async<RetraceSection>>();
-                    readContainer(sections, moment.cut(), from, material -> fromBlock = material);
-                    readContainer(sections, moment.cut(), to, material -> toBlock = material);
+                    if (fromBlock == null) readContainer(sections, moment.cut(), from, material -> fromBlock = material);
+                    if (toBlock == null) readContainer(sections, moment.cut(), to, material -> toBlock = material);
                 }));
         }
 
@@ -1147,20 +1225,6 @@ final class RetraceScreen {
         }
     }
 
-    private record SlotCounts(int fromBefore, int toBefore, int fromAfter, int toAfter) {
-        private static SlotCounts read(String before, String after) {
-            if (!before.startsWith("slots:") || !after.startsWith("slots:")) return null;
-            String[] from = before.substring(6).split(",", -1);
-            String[] to = after.substring(6).split(",", -1);
-            if (from.length != 2 || to.length != 2) return null;
-            try {
-                return new SlotCounts(Integer.parseInt(from[0]), Integer.parseInt(from[1]), Integer.parseInt(to[0]), Integer.parseInt(to[1]));
-            } catch (NumberFormatException invalid) {
-                return null;
-            }
-        }
-    }
-
     private static TransferEnd transferEnd(String key, int slot) {
         String[] parts = key.split(":", -1);
         try {
@@ -1174,6 +1238,12 @@ final class RetraceScreen {
         } catch (IllegalArgumentException invalid) {
         }
         return new TransferEnd(null, null, 0, 0, 0, slot);
+    }
+
+    static RetraceBatch.Cell endpoint(Change change, Cut cut, boolean source) {
+        var item = change.item();
+        TransferEnd end = source ? transferEnd(item.source(), item.sourceSlot()) : transferEnd(item.destination(), item.destinationSlot());
+        return end.inWorld(cut) ? RetraceBatch.Cell.at(end.x, end.y, end.z) : null;
     }
 
     static String transferLocation(Change change, Cut cut, boolean source, Function<UUID, String> names) {
@@ -1451,6 +1521,246 @@ final class RetraceScreen {
         return String.join(" • ", labels);
     }
 
+    private static String attribution(Change change, Cut cut) {
+        if (change.cause() == 10) return "Repair";
+        if ("plugin".equalsIgnoreCase(change.confidence())) return "Plugin";
+        if ("inferred".equalsIgnoreCase(change.confidence())) return "Inferred";
+        if (change.actorId() != null && !change.actorId().equals(cut.authority()) && "verified".equalsIgnoreCase(change.confidence()))
+            return "Confirmed Player";
+        if (change.cause() >= 3 && change.cause() <= 8 || change.cause() == 11) return "Environmental";
+        return "Unknown";
+    }
+
+    private void chooseRepair(Request current, Reply page, Filter filter) {
+        repairOrigin = view;
+        var ids = page.entries().stream().filter(entry -> entry instanceof Change).map(entry -> ((Change) entry).sequence()).toList();
+        Filter selection = current.action() == Action.TRANSFERS ? transfers(filter) : filter;
+        boolean playersOnly = current.action() == Action.PLAYER_ACTIVITY;
+        String text = view.text;
+        openPage(() -> {
+            notice("Preview Repair", current.cut().dimension() + " • " + area(current.bounds()));
+            field("Filters", filterSummary(selection).isBlank() ? "All Changes" : filterSummary(selection));
+            if (playersOnly) field("Attribution", "Players Only");
+            if (!text.isBlank()) field("Search", text);
+            if (!ids.isEmpty()) {
+                toolbar(button("This Page • " + ids.size() + " Changes", () -> load(new Request(Action.REPAIR_SELECTION,
+                    current.cut(), current.bounds(), 0, 1, new RepairScope(selection, ids, playersOnly, text)))));
+            }
+            toolbar(button("Full Selection • All Matching Changes", () -> load(new Request(Action.REPAIR_SELECTION,
+                current.cut(), current.bounds(), 0, 1, new RepairScope(selection, List.of(), playersOnly, text)))));
+        });
+    }
+
+    private static Request jobRequest(RepairJob job, Action action) {
+        Request selection = job.selection();
+        return new Request(action, selection.cut(), selection.bounds(), 0, 1, new Repair(job.operation(), job.revision(), UUID.randomUUID()));
+    }
+
+    private static String progress(RepairJob job) {
+        if (job.state() == RepairState.SEARCHING) return job.selected() + " Matching Changes";
+        if (job.action() == Action.REPAIR_SELECTION) {
+            if (job.state() == RepairState.FAILED || job.state() == RepairState.CANCELLED) return "No Changes Applied";
+            return job.selected() + " Matching Changes • " + locations(job.eligible()) + " Eligible";
+        }
+        if (job.groups() == 0) return locations(job.changed()) + " Changed";
+        return job.completed() + " Of " + job.groups() + " Groups • " + job.conflicts() + " Conflicts";
+    }
+
+    private void repairs(Request current, Reply page) {
+        boolean list = current.action() == Action.REPAIR_JOBS;
+        if (list) {
+            notice("Active And Recent Repairs", current.cut().dimension());
+            if (page.entries().isEmpty()) notice("No Repairs", "Preview A Repair From Block Or Item History");
+            tool("Refresh Repairs", "reload.png", () -> load(current, view.previous, false));
+        }
+        for (Entry entry : page.entries()) {
+            RepairJob job = (RepairJob) entry;
+            if (job.active()) {
+                repairWatch = view;
+                nextRepairCheck = System.currentTimeMillis() + 700;
+                FrameSchedule.deadline(nextRepairCheck);
+            }
+            String label = (job.force() && job.action() != Action.REPAIR_FORCE_APPLY ? "Force • " : "") + title(job.action()) + " • " + words(job.state().name());
+            if (list) {
+                card(label, progress(job) + " • " + area(job.selection().bounds()), "history.png", () -> load(jobRequest(job, Action.REPAIR_JOB)));
+            } else {
+                boolean preview = job.action() == Action.REPAIR_SELECTION;
+                boolean failed = preview && job.state() == RepairState.FAILED;
+                if (preview) label = switch (job.state()) {
+                    case READY -> job.eligible() == 0 ? "Nothing To Repair"
+                        : job.conflicts() == 0 && job.unsupported() == 0 ? "Review Repair" : "Review Partial Repair";
+                    case FAILED -> job.selected() == 0 && job.detail().equals("No Eligible Changes") ? "No Matching Changes" : "No Eligible Changes";
+                    case CANCELLED -> "Review Cancelled";
+                    default -> "Checking Changes";
+                };
+                if (preview && !job.active() && supports(Action.REPAIR_FORCE_APPLY)
+                        && !Integer.valueOf(Retrace.ITEM_TRANSFER).equals(((RepairScope) job.selection().params()).filter().action())) {
+                    rows.addWidget(new TabSwitchWidget.Builder().options(List.of("Safe Repair", "Force Repair"))
+                        .optionsHints(List.of("Skip Conflicts", "Review Overwrites Before Applying"))
+                        .currentIndex(job.force() ? 1 : 0).size(240, 18).entranceAnimation(false).onChange(index -> {
+                            if (busy || !admitted() || job.force() == (index == 1)) return;
+                            Request original = job.selection();
+                            var scope = (RepairScope) original.params();
+                            var next = new Request(Action.REPAIR_SELECTION, original.cut(), original.bounds(), 0, 1,
+                                new RepairScope(scope.filter(), scope.visible(), scope.playersOnly(), scope.text(), index == 1));
+                            if (original.equals(review)) {
+                                review = next;
+                                next = HistoryCommit.preview(access, next.cut(), next.bounds(), (RepairScope) next.params());
+                            }
+                            load(next, List.of(), false, "");
+                        }).build());
+                }
+                if (preview && job.force()) {
+                    if (job.state() == RepairState.READY) label = "Review Force Repair";
+                    rows.addWidget(new WrappedText("Later Edits May Be Replaced. Restoring Items Can Duplicate Drops.", null));
+                }
+                notice(label, progress(job));
+                if (!job.detail().isBlank()) rows.addWidget(new WrappedText(job.detail(), null));
+                if (failed) {
+                    var selection = job.selection();
+                    var scope = (RepairScope) selection.params();
+                    Filter filter = scope.filter();
+                    if (scope.visible().isEmpty() && filter.action() == null && filter.transfer() == null && !Integer.valueOf(9).equals(filter.cause())) {
+                        toolbar(button("Check Blocks Only", () -> {
+                            var blocks = new Filter(filter.first(), filter.from(), filter.until(), filter.actor(), Retrace.BLOCK_CHANGE,
+                                filter.cause(), null, filter.actorId());
+                            var request = new Request(Action.REPAIR_SELECTION, selection.cut(), selection.bounds(), 0, 1,
+                                new RepairScope(blocks, List.of(), scope.playersOnly(), scope.text(), scope.force()));
+                            if (selection.equals(review)) review = request;
+                            load(request);
+                        }));
+                    }
+                    toolbar(button("Change Time Or Area", back));
+                }
+                if (!preview) field("Changed", locations(job.changed()));
+                if (preview && job.state() == RepairState.READY) {
+                    rows.addWidget(new WrappedText("Preview Only • No Changes Applied", null));
+                }
+                if (preview && !job.active() && (job.conflicts() > 0 || job.unsupported() > 0))
+                    card("Excluded", job.conflicts() + " Conflicts • " + job.unsupported() + " Unsupported Changes", null, null);
+                repairScope(job);
+                repairControls(job);
+                if (preview && !job.active() && job.selected() > 0) {
+                    var selection = job.selection();
+                    var scope = (RepairScope) selection.params();
+                    if (scope.visible().isEmpty()) tool("Inspect Matching Changes", "search.png", () -> load(new Request(
+                        scope.playersOnly() ? Action.PLAYER_ACTIVITY : Action.INSPECT, selection.cut(), selection.bounds(), 0, PAGE_SIZE,
+                        scope.filter()), scope.text()));
+                }
+                tool("Operation Details", "info.png", () -> openPage(() -> {
+                    field("Operation ID", job.operation().toString());
+                    field("Revision", Long.toString(job.revision()));
+                    if (!preview) field("Mutation ID", job.mutationId().toString());
+                    repairDetails(job);
+                }));
+                tool("Active And Recent Repairs", "history.png",
+                    () -> load(new Request(Action.REPAIR_JOBS, job.selection().cut(), job.selection().bounds(), 0, 16, new Read())));
+                if (repairOrigin != null && repairOrigin.request.cut().equals(job.selection().cut())
+                        && repairOrigin.request.bounds().equals(job.selection().bounds())) toolbar(button("Back To Changes", this::returnToChanges));
+            }
+        }
+        if (list) pagination();
+    }
+
+    private void repairScope(RepairJob job) {
+        Request selection = job.selection();
+        RepairScope scope = (RepairScope) selection.params();
+        card("Area • " + selection.cut().dimension(), area(selection.bounds()), "map.png", null);
+        if (selection.equals(review)) card("Undo Changes After", HistoryTimeline.clock(reviewTime), "calendar.png", null);
+        String filter = filterSummary(scope.filter());
+        if (filter.isBlank()) filter = "All Changes";
+        if (scope.playersOnly()) filter = "Players Only • " + filter;
+        if (!scope.text().isBlank()) filter += " • " + scope.text();
+        if (!scope.visible().isEmpty()) filter += " • " + scope.visible().size() + " Selected Edits";
+        rows.addWidget(new WrappedText(filter, null));
+    }
+
+    private void repairDetails(RepairJob job) {
+        Request selection = job.selection();
+        RepairScope scope = (RepairScope) selection.params();
+        field("Evidence", "Tick " + selection.cut().tick() + " • Sequence " + selection.cut().sequence());
+        field("Filters", filterSummary(scope.filter()).isBlank() ? "All Changes" : filterSummary(scope.filter()));
+        if (scope.playersOnly()) field("Attribution", "Players Only");
+        if (!scope.text().isBlank()) field("Search", scope.text());
+        if (scope.filter().actorId() != null) field("Player UUID", scope.filter().actorId().toString());
+        if (scope.filter().first() != 0) field("First Sequence", Long.toString(scope.filter().first()));
+        if (scope.filter().transfer() != null) field("Transfer", Long.toString(scope.filter().transfer()));
+        if (!scope.visible().isEmpty()) field("Selected Sequences", scope.visible().stream().map(String::valueOf).collect(Collectors.joining(", ")));
+        field("Preview", locations(job.eligible()) + " Eligible • " + job.unsupported() + " Unsupported Changes");
+    }
+
+    private void repairControls(RepairJob job) {
+        switch (job.state()) {
+            case READY -> {
+                if (job.eligible() > 0) confirmRepair(job, job.force() ? Action.REPAIR_FORCE_APPLY : Action.REPAIR_APPLY, job.eligible());
+                cancelRepair(job);
+            }
+            case RUNNING -> {
+                toolbar(button("Pause", () -> load(jobRequest(job, Action.REPAIR_PAUSE), List.of(), false)));
+                cancelRepair(job);
+            }
+            case SEARCHING, CHECKING -> cancelRepair(job);
+            case PAUSED, INTERRUPTED -> {
+                toolbar(button("Resume Repair", () -> load(jobRequest(job, Action.REPAIR_RESUME), List.of(), false)));
+                if (job.state() == RepairState.PAUSED) cancelRepair(job);
+            }
+            case COMPLETE, FAILED, CANCELLED -> {
+                if (job.undoable() > 0) confirmRepair(job, Action.REPAIR_UNDO, job.undoable());
+                if (job.redoable() > 0) confirmRepair(job, Action.REPAIR_REDO, job.redoable());
+            }
+            default -> {}
+        }
+    }
+
+    private void cancelRepair(RepairJob job) {
+        toolbar(button("Cancel Repair", () -> load(jobRequest(job, Action.REPAIR_CANCEL), List.of(), false)));
+    }
+
+    private void confirmRepair(RepairJob job, Action action, int count) {
+        String label = title(action);
+        toolbar(button(label + " • " + locations(count), () -> show(() -> {
+            notice(label, locations(count) + " Will Be Checked Again");
+            repairScope(job);
+            field("Excluded", job.conflicts() + " Conflicts • " + job.unsupported() + " Unsupported Changes");
+            if (!job.detail().isBlank()) rows.addWidget(new WrappedText(job.detail(), null));
+            if (action == Action.REPAIR_FORCE_APPLY) notice("Overwrite Reviewed Blocks", "Later Edits May Be Replaced. Nearby Blocks Can Update. Drops And Experience Are Not Reclaimed.");
+            notice("Live Checks", "New Edits Since This Preview Will Be Skipped With Their Linked Blocks.");
+            submit("Confirm " + label, () -> load(jobRequest(job, action), List.of(), false), true);
+        })));
+    }
+
+    void updateRepairs(long now) {
+        View watch = repairWatch;
+        if (watch == null || checkingRepair || busy || !admitted() || watch != view) return;
+        if (now < nextRepairCheck) {
+            FrameSchedule.deadline(nextRepairCheck);
+            return;
+        }
+        checkingRepair = true;
+        Request current = watch.request.action() == Action.REPAIR_JOBS ? watch.request : jobRequest((RepairJob) watch.reply.entries().getFirst(), Action.REPAIR_JOB);
+        flow.retrace(current).whenComplete((page, failure) -> ScreenManager.getInstance().execute(() -> {
+            checkingRepair = false;
+            if (!admitted() || repairWatch != watch || view != watch) return;
+            if (failure != null || page.status() != Status.OK) {
+                nextRepairCheck = System.currentTimeMillis() + 2500;
+                FrameSchedule.deadline(nextRepairCheck);
+                return;
+            }
+            if (page.entries().equals(watch.reply.entries()) && page.next() == watch.reply.next()) {
+                nextRepairCheck = System.currentTimeMillis() + 700;
+                FrameSchedule.deadline(nextRepairCheck);
+                return;
+            }
+            float offset = rows.getCurrentScrollOffset();
+            var updated = new View(current, page, watch.previous);
+            showPage(() -> {
+                view = updated;
+                populate();
+            });
+            rows.setScrollOffset(offset);
+        }));
+    }
+
     private void repairReceipt(Receipt receipt) {
         Request current = view.request;
         Reply page = view.reply;
@@ -1600,7 +1910,7 @@ final class RetraceScreen {
             notice("Save Replay Clip", "");
             playerField("Player", player[0], false, id -> player[0] = id);
             input("Reason (Optional)", reason[0], text -> reason[0] = text.trim());
-            dropdown("Trigger", List.of(false, true), report[0], v -> v ? "Report" : "Marker", v -> report[0] = v);
+            dropdown("Trigger", List.of(false, true), report[0], v -> v ? "Manual Report" : "Marker", v -> report[0] = v);
             submit("Save Clip", () -> {
                 try {
                     if (player[0] == null) throw new IllegalArgumentException();
@@ -1630,7 +1940,13 @@ final class RetraceScreen {
             case TRANSFERS -> "Item Transfers";
             case COMPARE -> "Compare Times";
             case RESOLVE -> "Find Recorded Time";
-            case PREVIEW -> "Preview Repair";
+            case PREVIEW, REPAIR_SELECTION, REPAIR_TIMELINE -> "Preview Repair";
+            case REPAIR_JOBS -> "Active And Recent Repairs";
+            case REPAIR_JOB -> "Repair Progress";
+            case REPAIR_APPLY -> "Apply Repair";
+            case REPAIR_FORCE_APPLY -> "Force Repair";
+            case REPAIR_UNDO -> "Undo Repair";
+            case REPAIR_REDO -> "Redo Repair";
             case EXECUTE -> "Apply Repair";
             case UNDO -> "Undo Repair";
             case REDO -> "Redo Repair";
@@ -1671,7 +1987,7 @@ final class RetraceScreen {
     }
 
     private AnimatedButton button(String label, Runnable run) {
-        return new AnimatedButton.Builder().label(label).hint(label).size(140, 20).entranceAnimation(false).onClick(() -> {
+        return new AnimatedButton.Builder().label(label).hint(label).size(140, 18).entranceAnimation(false).onClick(() -> {
             if (!busy && admitted()) run.run();
         }).build();
     }
@@ -1712,8 +2028,8 @@ final class RetraceScreen {
     }
 
     private void tool(String label, String icon, Runnable run) {
-        rows.addWidget(new IconButton.Builder().label(label).imagePath(icon).hint(label).size(22, 22)
-            .autoWidthOnTextChange(true).entranceAnimation(false).onClick(() -> {
+        rows.addWidget(new IconButton.Builder().label(label).imagePath(icon).hint(label).size(140, 18)
+            .entranceAnimation(false).onClick(() -> {
                 if (!busy && admitted()) run.run();
             }).build());
     }
@@ -1734,13 +2050,13 @@ final class RetraceScreen {
     }
 
     private void input(String label, String description, String value, Consumer<String> changed) {
-        formField(label, description, new TextInputWidget.Builder().text(value).placeholder(description).onChange(changed)
+        formField(label, description, new TextInputWidget.Builder().size(160, 18).text(value).placeholder(description).onChange(changed)
             .entranceAnimation(false).build());
     }
 
     private <T> void dropdown(String label, List<T> options, T selected, Function<T, String> display, Consumer<T> changed) {
         formField(label, "", new DropDownWidget.Builder<>(options).displayFunction(display).selectedItem(selected)
-            .onSelectionChanged(changed).size(160, 20).entranceAnimation(false).build());
+            .onSelectionChanged(changed).size(160, 18).entranceAnimation(false).build());
     }
 
     private void submit(String label, Runnable run, boolean destructive) {
