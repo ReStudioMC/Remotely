@@ -17,6 +17,13 @@ public final class DesktopProcessLauncher {
         try {
             String javaHome = System.getProperty("java.home");
             String javaBin = javaHome + File.separator + "bin" + File.separator + "java";
+            String host = System.getProperty("restudio.desktop.host");
+            if (host != null) {
+                String nativePath = System.getProperty("restudio.app.path", "");
+                ProcessBuilder launch = nativePath.isBlank() ? new ProcessBuilder(javaBin, "-jar", host) : new ProcessBuilder(nativePath);
+                launch.start();
+                return true;
+            }
             String classpath = System.getProperty("java.class.path");
             String className = RemotelyInit.class.getName();
 

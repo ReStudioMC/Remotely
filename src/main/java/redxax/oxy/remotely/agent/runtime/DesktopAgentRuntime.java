@@ -407,7 +407,7 @@ public final class DesktopAgentRuntime {
         AgentHost.Command command = new AgentHost.Command(launch.argv(), Path.of(launch.directory()), launch.environment());
         String executable = System.getProperty("os.name", "").toLowerCase().contains("win") ? "java.exe" : "java";
         Path java = Path.of(System.getProperty("java.home"), "bin", executable).toAbsolutePath();
-        return new AgentHost(command, relayDirectory, java, System.getProperty("java.class.path", ""));
+        return new AgentHost(command, relayDirectory, java, System.getProperty("restudio.desktop.classpath", System.getProperty("java.class.path", "")));
     }
 
     static Async<Void> admitSource(AgentDirectory directory, AgentProfile profile) {

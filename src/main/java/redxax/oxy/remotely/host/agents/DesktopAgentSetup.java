@@ -480,7 +480,7 @@ public final class DesktopAgentSetup implements AgentDirectory.HostOperations {
         Files.deleteIfExists(directory.resolve("installer-output"));
         Path java = Path.of(System.getProperty("java.home"), "bin", DesktopAgentFiles.windows() ? "java.exe" : "java");
         List<String> classpath = new ArrayList<>();
-        for (String entry : System.getProperty("java.class.path", "").split(File.pathSeparator, -1)) classpath.add(Path.of(entry.isEmpty() ? "." : entry).toAbsolutePath().normalize().toString());
+        for (String entry : System.getProperty("restudio.desktop.classpath", System.getProperty("java.class.path", "")).split(File.pathSeparator, -1)) classpath.add(Path.of(entry.isEmpty() ? "." : entry).toAbsolutePath().normalize().toString());
         List<String> argv = new ArrayList<>(List.of(java.toString(), "-cp", String.join(File.pathSeparator, classpath), DesktopAgentInstallMain.class.getName(), directory.toString()));
         argv.addAll(command);
         long deadline = System.nanoTime() + Duration.ofMinutes(5).toNanos();
