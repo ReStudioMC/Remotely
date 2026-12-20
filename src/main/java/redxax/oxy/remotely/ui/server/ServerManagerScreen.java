@@ -671,7 +671,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
             if (hosts.isEmpty()) {
                 if (serverHost.reviewLocalControllerRecovery()) return;
                 serverHost.recoveryProjection(null).whenComplete((projection, problem) -> screens.execute(() -> {
-                    if (screens.getCurrentScreen() == owner) browseRecovery("Local", projection, problem);
+                    if (screens.getCurrentScreen() == owner) browseRecovery(serverHost, null, "Local", projection, problem);
                 }));
                 return;
             }
@@ -681,9 +681,10 @@ public class ServerManagerScreen extends DesktopShellScreen {
         }));
     }
 
-    private static void browseRecovery(String name, ControllerProjection projection, Throwable failure) {
+    private static void browseRecovery(ServerScreenHost host, ServerScreenHost.HostView remote, String name, ControllerProjection projection, Throwable failure) {
         if (failure == null) {
-            ControllerRecoveryReview.browse(projection.transport(), name, projection::refreshCommitted, null);
+            ControllerRecoveryReview.browse(projection.transport(), name, projection::refreshCommitted, null,
+                    remote == null ? null : workspaces -> host.desktopRecovery(remote, projection, workspaces));
         } else if (!(failure instanceof Async.Cancellation)) {
             Notification.error(name + " · Controller Recovery Unavailable", failure);
         }
@@ -717,7 +718,7 @@ public class ServerManagerScreen extends DesktopShellScreen {
                 connecting = false;
                 if (failure == null) popup.hide();
                 else popup.setTitle("Choose Controller");
-                browseRecovery(name, projection, failure);
+                browseRecovery(host, remote, name, projection, failure);
             }));
         }
     }

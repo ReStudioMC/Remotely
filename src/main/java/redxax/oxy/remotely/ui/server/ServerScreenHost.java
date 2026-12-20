@@ -3,6 +3,8 @@ package redxax.oxy.remotely.ui.server;
 import restudio.rebase.backend.feature.RewindFeature;
 import restudio.rebase.content.app.PackInstalls;
 import restudio.rebase.controller.ControllerProjection;
+import restudio.rebase.controller.ControllerWorkspace;
+import restudio.rebase.ui.controller.ControllerRecoveryReview.DesktopServer;
 import restudio.rebase.rewind.RewindFeatures;
 import restudio.rebase.platform.ExternalOpenResult;
 import restudio.rebase.collaboration.ServerCollaborationModels;
@@ -87,6 +89,10 @@ import java.util.function.Supplier;
 
 public interface ServerScreenHost {
     default boolean reviewLocalControllerRecovery() { return false; }
+
+    default List<DesktopServer> desktopRecovery(HostView host, ControllerProjection projection, ControllerWorkspace[] workspaces) {
+        return List.of();
+    }
 
     default Async<ControllerProjection> recoveryProjection(HostView host) {
         return Async.failed(new UnsupportedOperationException("Open The Remotely App Or Mod To Review Local Or SSH Controller Recovery"));

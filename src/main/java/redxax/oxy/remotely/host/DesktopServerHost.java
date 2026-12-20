@@ -58,6 +58,8 @@ import restudio.rebase.controller.ControllerAssociation;
 import restudio.rebase.controller.ControllerFeature;
 import restudio.rebase.controller.ControllerProducts;
 import restudio.rebase.controller.ControllerProjection;
+import restudio.rebase.controller.ControllerWorkspace;
+import restudio.rebase.ui.controller.ControllerRecoveryReview.DesktopServer;
 import restudio.rebase.controller.ControllerLocalWorkspace;
 import restudio.rebase.controller.ControllerBinding;
 import restudio.rebase.controller.ControllerClients;
@@ -222,6 +224,7 @@ import restudio.rebase.util.ssh.SshOriginalAdmission.StorageRefused;
 import restudio.rebase.controller.jvm.DesktopSshController;
 import restudio.rebase.controller.jvm.DesktopSshController.ControllerBuilds;
 import restudio.rebase.controller.jvm.DesktopSshController.ProfileRecoveryRequiresUpdate;
+import restudio.rebase.controller.ControllerSshProtocol.ProfileRefusal;
 import restudio.rebase.controller.jvm.DesktopSshController.ProfileRequired;
 import restudio.rebase.controller.ControllerScope;
 import restudio.rebase.backup.ControllerBackupManager;
@@ -2591,6 +2594,14 @@ public final class DesktopServerHost implements ServerScreenHost {
     }
 
     @Override
+    public List<DesktopServer> desktopRecovery(HostView host, ControllerProjection projection, ControllerWorkspace[] workspaces) {
+        if (host == null || closed || impersonating() || !(Rebase.get() instanceof RemotelyManager manager)) return List.of();
+        RemoteHost remote = findHost(host);
+        DesktopSshController connected = remote == null ? null : manager.boundSshController(remote.hostId);
+        return connected == null ? List.of() : connected.desktopRecovery(projection, workspaces);
+    }
+
+    @Override
     public Async<ControllerProjection> recoveryProjection(HostView host) {
         try {
             if (closed || impersonating() || !(Rebase.get() instanceof RemotelyManager manager)) {
@@ -3208,7 +3219,7 @@ public final class DesktopServerHost implements ServerScreenHost {
     private ManagedSettingsTarget managedSettingsTarget(Instance instance, ControllerUiAccess access) {
         if (closed || !(Rebase.get() instanceof RemotelyManager manager)) throw new IllegalStateException("Server Settings Are Unavailable");
         ControllerBinding binding = access.binding();
-        boolean ssh = binding.association().source() == ControllerAssociation.Source.SSH;
+        boolean ssh = isSshInstance(instance);
         RemoteHost host = ssh ? findHost(instance) : null;
         if (ssh && host == null || !binding.instanceId().equals(instance.getInstanceId())) throw new IllegalStateException("Server Settings Owner Changed");
         ControllerProjection projection = ssh ? manager.existingSshController(instance).projection() : manager.controller().projection();
@@ -3242,7 +3253,11 @@ public final class DesktopServerHost implements ServerScreenHost {
         return access.ready("content-v1").thenCompose(ignored -> {
             requireManagedSettingsTarget(target, committed);
             ControllerProjection projection = target.projection();
-            return projection.client().local(committed.scope(), projection.clientId());
+            if (target.host() == null) return projection.client().local(committed.scope(), projection.clientId());
+            RemotelyManager manager = (RemotelyManager) Rebase.get();
+            DesktopSshController ssh = manager.existingSshController(target.instance());
+            if (ssh.projection() != projection) return Async.failed(new IllegalStateException("The SSH Controller Connection Changed"));
+            return ssh.readCommittedServer(committed);
         }).thenCompose(local -> Async.supplyAsync(() -> committedSettings(target, local))).thenCompose(profile -> {
             Instance original = target.instance();
             proposed.setName(profile.getName());
@@ -5103,9 +5118,10 @@ public final class DesktopServerHost implements ServerScreenHost {
 
     private record SshUpdateCheck(DesktopSshController controller, ControllerBuilds builds) {
         private boolean current() { return builds.equals(controller.controllerBuilds()); }
+        private boolean sameOwner() { return builds.sameOwner(controller.controllerBuilds()); }
     }
 
-    private enum SshNotice { CONNECTING, CONNECTION, OFFER, UPDATE }
+    private enum SshNotice { CONNECTING, CONNECTION, OFFER, UPDATE, MANAGED_ON_HOST }
 
     private final class SshControllerStatus {
         private final RemoteHost host;
@@ -5160,7 +5176,9 @@ public final class DesktopServerHost implements ServerScreenHost {
                 notice.progress(progress.message(), progress.percent());
             });
             Async.supply(() -> readySshController(host, report, null)).thenCompose(ready -> ready).whenComplete((controller, failure) -> {
-                ControllerBuilds builds = failure == null ? controller.controllerBuilds() : null;
+                DesktopSshController bound = failure != null && Rebase.get() instanceof RemotelyManager manager ? manager.boundSshController(host.hostId) : controller;
+                ControllerBuilds builds = bound == null ? null : bound.controllerBuilds();
+                SshUpdateCheck check = builds == null ? null : new SshUpdateCheck(bound, builds);
                 application().execute(() -> {
                     connection = null;
                     if (!current()) {
@@ -5173,12 +5191,20 @@ public final class DesktopServerHost implements ServerScreenHost {
                         pending.cancel();
                     } else if (failure != null) {
                         if (canShowConnection()) {
-                            if (failure instanceof DesktopManaged) {
+                            ProfileRefusal refusal = ProfileRefusal.find(failure);
+                            if (refusal != null) {
+                                showProfileRefusal(refusal, bound != null && bound.desktopManaged());
+                            } else if (failure instanceof DesktopManaged) {
                                 showDesktopManagedUpdate();
                             } else if (failure instanceof ProfileRecoveryRequiresUpdate) {
                                 presentation = SshNotice.UPDATE;
                                 notice.show("SSH Controller Update Required", "Update The SSH Controller To Reconnect To Its Existing Servers. " + SSH_UPDATE_DETAIL,
                                         Notification.Type.WARN, false, "Update", null, () -> start(null));
+                            } else if (check != null && check.current() && builds.updateAvailable()) {
+                                checked = check;
+                                presentation = SshNotice.OFFER;
+                                notice.show("SSH Controller Connection Failed", NotificationDetails.describe(failure),
+                                        Notification.Type.WARN, false, "Update Controller", failure, () -> start(builds));
                             } else {
                                 presentation = SshNotice.CONNECTION;
                                 notice.show("SSH Controller Connection Failed", NotificationDetails.describe(failure),
@@ -5187,10 +5213,13 @@ public final class DesktopServerHost implements ServerScreenHost {
                         }
                         pending.fail(failure);
                     } else {
-                        if (builds != null) observe(new SshUpdateCheck(controller, builds));
+                        if (check != null) observe(check);
                         if (presentation == SshNotice.CONNECTING) {
                             presentation = SshNotice.CONNECTION;
-                            if (notice.visible()) notice.show("SSH Controller Connected", "", Notification.Type.SUCCESS, false);
+                            if (!controller.ready()) {
+                                notice.show("SSH Servers Available", "Finish Workspace Setup In Remotely On " + host.name + ", Then Reconnect Here.",
+                                        Notification.Type.WARN, false, "Reconnect", null, () -> connect(true));
+                            } else if (notice.visible()) notice.show("SSH Controller Connected", "", Notification.Type.SUCCESS, false);
                         }
                         pending.complete(null);
                     }
@@ -5200,7 +5229,8 @@ public final class DesktopServerHost implements ServerScreenHost {
         }
 
         private boolean canShowConnection() {
-            return attempt == null && (presentation == SshNotice.CONNECTING || presentation == SshNotice.CONNECTION || !notice.visible());
+            return attempt == null && (presentation == SshNotice.CONNECTING || presentation == SshNotice.CONNECTION
+                    || presentation == SshNotice.MANAGED_ON_HOST || !notice.visible());
         }
 
         private void showConnecting() {
@@ -5224,9 +5254,24 @@ public final class DesktopServerHost implements ServerScreenHost {
         }
 
         private void showDesktopManagedUpdate() {
-            presentation = SshNotice.CONNECTION;
-            notice.show("Controller Update Managed On Host", "Open Remotely On " + host.name + ", Press F5, Then Choose Update.",
+            if (notice.visible() && presentation == SshNotice.MANAGED_ON_HOST) return;
+            presentation = SshNotice.MANAGED_ON_HOST;
+            notice.show("Controller Update Managed On " + host.name, "On " + host.name + ", Open Remotely, Press F5 In That Window, And Choose Update.",
                     Notification.Type.WARN, false);
+        }
+
+        private void showProfileRefusal(ProfileRefusal refusal, boolean desktopManaged) {
+            presentation = SshNotice.CONNECTION;
+            String next = desktopManaged ? "Open Controller Recovery In Remotely On " + host.name + "."
+                    : "Open Controller Recovery For " + host.name + " And Review Pending Work In The Original App.";
+            String detail = switch (refusal.reason()) {
+                case INVALID_ROOT -> "Check That The Saved Workspace Folder On " + host.name + " Is Available.";
+                case ROOT_CONFLICT, PROFILE_CONFLICT -> "Review The Conflicting Workspace Folders. " + next;
+                case PROFILE_REMOVING -> "Wait For The Host To Finish Removing This Workspace.";
+                case PROFILE_FEATURES, PROFILE_HANDOFF -> "Finish Workspace Setup In The Original App. " + next;
+                default -> "Review The Affected Server. " + next;
+            };
+            notice.show("SSH Workspace Needs Attention · " + host.name, detail, Notification.Type.WARN, false, "Reconnect", null, () -> connect(true));
         }
 
         private void observe(SshUpdateCheck check) {
@@ -5249,7 +5294,7 @@ public final class DesktopServerHost implements ServerScreenHost {
 
         private boolean admits(ControllerBuilds expected) {
             SshUpdateCheck check = checked;
-            return current() && (expected == null || check != null && expected.equals(check.builds()) && check.current());
+            return current() && (expected == null || check != null && expected.equals(check.builds()) && check.sameOwner());
         }
 
         private void start(ControllerBuilds expected) {
@@ -5282,8 +5327,20 @@ public final class DesktopServerHost implements ServerScreenHost {
                 } else {
                     Throwable cause = failure;
                     while (cause instanceof CompletionException && cause.getCause() != null) cause = cause.getCause();
-                    if (cause instanceof DesktopManaged) showDesktopManagedUpdate();
-                    else notice.paused(NotificationDetails.describe(cause), cause instanceof UpdatePaused ? null : failure, () -> start(null));
+                    DesktopSshController bound = Rebase.get() instanceof RemotelyManager manager ? manager.boundSshController(host.hostId) : null;
+                    ControllerBuilds builds = bound == null ? null : bound.controllerBuilds();
+                    ProfileRefusal refusal = ProfileRefusal.find(cause);
+                    if (refusal != null) {
+                        showProfileRefusal(refusal, bound != null && bound.desktopManaged());
+                    } else if (cause instanceof DesktopManaged) {
+                        showDesktopManagedUpdate();
+                    } else if (builds != null && !builds.desktopManaged() && !builds.updateAvailable()) {
+                        presentation = SshNotice.CONNECTION;
+                        notice.show("SSH Controller Needs Reconnection", NotificationDetails.describe(cause),
+                                Notification.Type.WARN, false, "Reconnect", failure, () -> connect(true));
+                    } else {
+                        notice.paused(NotificationDetails.describe(cause), cause instanceof UpdatePaused ? null : failure, () -> start(null));
+                    }
                 }
             }));
         }
@@ -5304,7 +5361,7 @@ public final class DesktopServerHost implements ServerScreenHost {
                 if (typedRecovery) notice.cause(issue.cause()).autoSlideOut(false);
                 boolean recovery = typedRecovery || issue.cause() instanceof DesktopSshController.TransferRecovery;
                 String message = recovery ? "SSH Server Needs Recovery" : "SSH Server Needs Attention";
-                String detail = Notification.actionFor(issue.cause()) == null ? NotificationDetails.describe(issue.cause()) : "Resolve The Interrupted Operation To Reconnect";
+                String detail = sshEnrollmentDetail(issue.cause(), Notification.actionFor(issue.cause()));
                 notice.message(issue.server() + " · " + message)
                         .description(detail + "\n" + issue.folder())
                         .collapsedLines(1).build();
@@ -5314,13 +5371,24 @@ public final class DesktopServerHost implements ServerScreenHost {
                 boolean typedRecovery = ControllerRecovery.find(issue.cause()) != null;
                 Notification.Action action = typedRecovery ? Notification.actionFor(issue.cause()) : null;
                 boolean recovery = typedRecovery || issue.cause() instanceof DesktopSshController.TransferRecovery;
-                String detail = (action == null ? NotificationDetails.describe(issue.cause()) : "Resolve The Interrupted Operation To Reconnect") + "\n" + issue.folder();
+                String detail = sshEnrollmentDetail(issue.cause(), action) + "\n" + issue.folder();
                 return new Notification.Item(issue.server(), recovery ? "Needs Recovery" : "Could Not Connect", detail, 0, Notification.Type.WARN, action);
             }).toList();
             String detail = issues.size() + " Servers On " + host.name + " Could Not Connect. Open Details To See Which Ones.";
             if (items.stream().anyMatch(item -> item.action() != null)) notice.deduplicate(false).autoSlideOut(false);
             notice.message("SSH Servers Need Attention").description(detail).items(items).build();
         });
+    }
+
+    private static String sshEnrollmentDetail(Throwable failure, Notification.Action action) {
+        if (action != null) return "Resolve The Interrupted Operation To Reconnect";
+        ProfileRefusal refusal = ProfileRefusal.find(failure);
+        if (refusal == null) return NotificationDetails.describe(failure);
+        return switch (refusal.reason()) {
+            case MEMBER_FOLDER, MEMBER_CONFLICT -> "Open Controller Recovery On The Host To Review This Server Folder";
+            case MEMBER_HANDOFF -> "Finish Setting Up This Server In Its Original App, Then Reconnect";
+            default -> refusal.getMessage();
+        };
     }
 
     private void confirmSshFolderRepair(RemoteHost host, List<StorageRefused> repairs) {
