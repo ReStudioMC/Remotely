@@ -11,6 +11,7 @@ import redxax.oxy.remotely.flow.data.FlowDataTypeAdapter;
 import redxax.oxy.remotely.flow.registry.NodeDefinition;
 import redxax.oxy.remotely.DesktopRemotelyPaths;
 import restudio.rebase.platform.jvm.NativeFileAttributes;
+import restudio.rebase.platform.jvm.StorageDiagnostics;
 import restudio.rebase.util.DurableDocument;
 import restudio.rebase.util.DurableFiles;
 import restudio.rebase.util.SystemUtils;
@@ -31,6 +32,7 @@ import java.nio.file.LinkOption;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.nio.file.attribute.FileTime;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.nio.file.attribute.PosixFileAttributes;
 import java.util.Arrays;
@@ -71,7 +73,7 @@ public final class DesktopReSyncStorage implements ReSyncStorage {
     private ReadStamp textStamp;
     private WeakReference<String> text = new WeakReference<>(null);
 
-    private record Stamp(Object key, long bytes, Object modified, Object created, Object changed, Object owner) { }
+    private record Stamp(Object key, long bytes, FileTime modified, FileTime created, Object changed, Object owner) { }
     private record ReadStamp(Stamp file, ParentStamp parent, boolean trustworthy) { }
     private record Security(Object owner, Object group, Object permissions) { }
     private record ParentStamp(Object key, Object created, Object owner) { }
@@ -438,11 +440,7 @@ public final class DesktopReSyncStorage implements ReSyncStorage {
         try {
             ensureDirectories();
             Path parent = path.getParent();
-            BasicFileAttributes attributes = NativeFileAttributes.read(parent);
-            if (!attributes.isDirectory() || attributes.fileKey() == null || !parent.equals(parent.toRealPath())) {
-                throw new IOException("Resource Recovery Storage Parent Changed");
-            }
-            ParentStamp anchor = new ParentStamp(attributes.fileKey(), attributes.creationTime(), owner(parent));
+            ParentStamp anchor = parentStamp(parent);
             Stamp journal = mutationDocumentStamp(MUTATION_RECOVERY_KEY);
             Stamp legacy = mutationDocumentStamp("payload");
             List<BodyStamp> entries = new ArrayList<>(bodies.size());
@@ -450,9 +448,7 @@ public final class DesktopReSyncStorage implements ReSyncStorage {
                 if (!body.startsWith(MUTATION_BODY_PREFIX)) throw new IOException("Resource Recovery Storage Body Is Invalid");
                 entries.add(new BodyStamp(body, mutationDocumentStamp(body)));
             }
-            BasicFileAttributes after = NativeFileAttributes.read(parent);
-            if (!anchor.equals(new ParentStamp(after.fileKey(), after.creationTime(), owner(parent)))
-                    || !parent.equals(parent.toRealPath())) throw new IOException("Resource Recovery Storage Parent Changed");
+            if (!anchor.equals(parentStamp(parent))) throw new IOException("Resource Recovery Storage Parent Changed");
             return new MutationStamp(path, anchor, journal, legacy, List.copyOf(entries));
         } catch (IOException | RuntimeException failure) {
             invalidateReads();
@@ -506,9 +502,22 @@ public final class DesktopReSyncStorage implements ReSyncStorage {
         Stamp file = stamp(target);
         Stamp after = nativeStamp(parent, true);
         if (!Objects.equals(before, after)) throw new IOException("Resource Recovery Storage Parent Changed");
-        ParentStamp identity = after == null ? null : new ParentStamp(after.key(), after.created(), after.owner());
+        ParentStamp identity = after == null ? null : parentStamp(parent, after.key(), after.created(), after.modified(), after.owner());
         boolean trustworthy = after != null && after.changed() != null && (file == null || file.changed() != null);
         return new ReadStamp(file, identity, trustworthy);
+    }
+
+    private static ParentStamp parentStamp(Path parent) throws IOException {
+        BasicFileAttributes attributes = NativeFileAttributes.read(parent);
+        if (!attributes.isDirectory() || attributes.fileKey() == null || !parent.equals(parent.toRealPath())) {
+            throw new IOException("Resource Recovery Storage Parent Changed");
+        }
+        return parentStamp(parent, attributes.fileKey(), attributes.creationTime(), attributes.lastModifiedTime(), owner(parent));
+    }
+
+    private static ParentStamp parentStamp(Path parent, Object key, FileTime created, FileTime modified, Object owner) {
+        String identity = created.equals(modified) ? StorageDiagnostics.directoryIdentity(parent, key.toString(), created.toString(), null, null) : null;
+        return new ParentStamp(key, identity == null ? created : identity, owner);
     }
 
     private static Object owner(Path target) throws IOException {
