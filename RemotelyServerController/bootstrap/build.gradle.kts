@@ -50,7 +50,7 @@ dependencies {
 val packager = rootProject.file("../../ReStudio/scripts/packaging")
 val packageScript = rootProject.file("core/package_runtime.py")
 val bundledLibraries = layout.buildDirectory.file("embedded/bootstrap-libraries.jar")
-val libraryRoots = listOf("restudio.rebase.util.VerifiedDelta", "restudio.rebase.restudio.ReStudioEnvironment",
+val libraryRoots = listOf("restudio.rebase.controller.ControllerPatch", "restudio.rebase.util.VerifiedDelta", "restudio.rebase.restudio.ReStudioEnvironment",
     "restudio.rebase.resource.provider.ResourceCompatibilityTokens")
 val packageLibraries by tasks.registering(Exec::class) {
     inputs.file(packageScript)

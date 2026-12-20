@@ -3,6 +3,7 @@ package redxax.oxy.remotely.servercontroller;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import restudio.rebase.controller.ControllerPatch;
 import restudio.rebase.restudio.ReStudioEnvironment;
 import restudio.rebase.util.VerifiedDelta;
 import restudio.rebase.util.VerifiedDelta.Identity;
@@ -25,10 +26,10 @@ import java.util.UUID;
 import java.util.regex.Pattern;
 
 final class LinkReleases {
-    static final long JAR_LIMIT = 128L * 1024 * 1024;
-    static final long PATCH_LIMIT = 8L * 1024 * 1024;
+    static final long JAR_LIMIT = ControllerPatch.JAR_LIMIT;
+    static final long PATCH_LIMIT = ControllerPatch.PATCH_LIMIT;
     static final int RECEIPT_LIMIT = 16384;
-    static final VerifiedDelta DELTA = new VerifiedDelta("RSCDJAR1", JAR_LIMIT, PATCH_LIMIT);
+    static final VerifiedDelta DELTA = ControllerPatch.DECODER;
     private static final int LIST_LIMIT = 2 * 1024 * 1024;
     private static final int CATALOG_LIMIT = 256 * 1024;
     private static final Pattern SHA256 = Pattern.compile("[a-f0-9]{64}");
@@ -192,7 +193,7 @@ final class LinkReleases {
     private static Patch patch(JsonElement element, Identity artifact) {
         if (element == null || !element.isJsonObject()) return null;
         JsonObject row = element.getAsJsonObject();
-        if (!"jar-ranges-gzip-v1".equals(string(row, "format"))) return null;
+        if (!ControllerPatch.FORMAT.equals(string(row, "format"))) return null;
         try {
             Identity base = identity(row, "baseSha256", "baseBytes", JAR_LIMIT);
             Identity patch = identity(row, "sha256", "bytes", PATCH_LIMIT);
