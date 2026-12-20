@@ -103,8 +103,13 @@ public final class DesktopControllerOwners implements DesktopControllerSession.S
         try {
             requireCurrent(binding);
             Instance instance = binding.owner();
+            String id = binding.metadata().id();
+            if (id == null || id.isBlank()) id = instance == null ? null : instance.getInstanceId();
+            if (instance == null || id == null || id.isBlank()) {
+                return CompletableFuture.failedFuture(new IllegalStateException("The Original Server Identity Is Missing"));
+            }
             RemotelyInit.retireProxy(instance);
-            return JvmAsyncBridge.toFuture(ReProxyManager.retireServer(JvmReProxyConnectorCapability.server(instance), deadline))
+            return JvmAsyncBridge.toFuture(ReProxyManager.retireServer(JvmReProxyConnectorCapability.server(instance, id), deadline))
                     .thenRun(() -> requireCurrent(binding));
         } catch (RuntimeException failure) { return CompletableFuture.failedFuture(failure); }
     }

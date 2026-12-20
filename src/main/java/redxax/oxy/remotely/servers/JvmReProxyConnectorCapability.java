@@ -41,7 +41,13 @@ public final class JvmReProxyConnectorCapability implements ReProxyConnectorCapa
     }
 
     public static Server server(Instance instance) {
-        return instance == null ? null : new NativeServer(instance, instance.getInstanceId());
+        return server(instance, instance == null ? null : instance.getInstanceId());
+    }
+
+    public static Server server(Instance instance, String instanceId) {
+        if (instance == null) return null;
+        String resolved = instanceId != null && !instanceId.isBlank() ? instanceId : instance.getInstanceId();
+        return new NativeServer(instance, resolved);
     }
 
     @Override
