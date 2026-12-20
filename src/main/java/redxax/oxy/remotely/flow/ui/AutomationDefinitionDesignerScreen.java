@@ -238,6 +238,7 @@ public final class AutomationDefinitionDesignerScreen extends ReScreen implement
         if (!disposed && worker != null) {
             return;
         }
+        if (navigation != null) removeSidePanel(navigation.sidePanel());
         navigation = null;
         workspace = null;
         super.init();
