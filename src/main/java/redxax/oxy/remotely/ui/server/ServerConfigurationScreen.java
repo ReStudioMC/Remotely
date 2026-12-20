@@ -8,6 +8,7 @@ import restudio.rescreen.logging.LogSource;
 import restudio.rescreen.logging.LogTypes;
 import restudio.rescreen.logging.ReLog;
 import redxax.oxy.remotely.RemotelyClient;
+import redxax.oxy.remotely.ui.settings.controllers.ReSyncSettingsController;
 import redxax.oxy.remotely.RemotelyServerApi;
 import redxax.oxy.remotely.discord.DiscordRpcBridge;
 import redxax.oxy.remotely.settings.server.ServerSettingsRegistry;
@@ -733,6 +734,12 @@ public class ServerConfigurationScreen extends ReScreen {
         };
         settingsCleanup = combinedCleanup;
 
+        var server = isEditMode && originalInstance != null ? screenHost().serverView(originalInstance.raw()) : null;
+        var flows = remotelyClient == null ? null : remotelyClient.getFlowManager();
+        String reSyncId = server == null ? "" : screenHost().capabilities(server).reSyncServerId(server);
+        var reSync = flows == null || reSyncId == null || reSyncId.isBlank() ? null
+                : new ReSyncSettingsController(() -> flows.existingFlowClient(reSyncId), null);
+        if (reSync != null) cleanupActions.add(reSync::close);
         settingsScreen = new SettingsScreen(parent, configurationUi.title(), settingsByTab, this::saveConfiguration,
                 combinedCleanup, initialTab) {
             { enableLegacyPaintCaching(); }
@@ -745,6 +752,7 @@ public class ServerConfigurationScreen extends ReScreen {
 
             @Override
             public void init() {
+                if (reSync != null) reSync.attach(this);
                 super.init();
                 updatePoolConfiguration();
                 finishRoute();
@@ -753,6 +761,7 @@ public class ServerConfigurationScreen extends ReScreen {
             @Override
             public void tick() {
                 super.tick();
+                if (reSync != null) reSync.update();
                 if (poolCreation != null && !poolSettingsLoading && pendingSettingsController != null
                         && pendingSettingsTabs.stream().noneMatch(this::hasActiveEdit)) applyPendingDataDrivenReload();
                 updatePoolConfiguration();
