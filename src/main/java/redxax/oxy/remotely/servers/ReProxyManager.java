@@ -2131,7 +2131,8 @@ public final class ReProxyManager {
         }
         List<Async<?>> admitted = List.copyOf(originalWork.getOrDefault(key, List.of()));
         if (!admitted.isEmpty()) {
-            TaskScheduler.ScheduledTask timeout = TaskSchedulers.current().schedule(() -> work.execute(() -> result.fail(new IllegalStateException("Original Proxy Settlement Requires Recovery"))), Duration.between(Instant.now(), deadline));
+            Duration remaining = Duration.between(Instant.now(), deadline);
+            TaskScheduler.ScheduledTask timeout = TaskSchedulers.current().schedule(() -> work.execute(() -> result.fail(new IllegalStateException("Original Proxy Settlement Requires Recovery"))), remaining.isNegative() ? Duration.ZERO : remaining);
             Async.allOf(admitted.toArray(Async[]::new)).whenComplete((ignored, failure) -> work.execute(() -> {
                 timeout.cancel();
                 if (failure != null) result.fail(new IllegalStateException("Original Proxy Work Requires Recovery", failure));
