@@ -134,3 +134,14 @@ inputs = ["RemotelyAndroid/sign.py", "ReScreen:android/build.py", "Rebuilt:nativ
 outputs = ["Remotely-android-debug.apk"]
 inherit = ["ANDROID_HOME", "ANDROID_SDK_ROOT", "JAVA_HOME", "HOME", "USERPROFILE", "LOCALAPPDATA", "REBUILT_JAVA_21_HOME"]
 timeout = 120
+
+[tests.resync-recovery]
+profile = "rma"
+selectors = [
+    "redxax.oxy.remotely.data.flow.ReSyncResourceRevisionReconcilerTest",
+    "redxax.oxy.remotely.data.flow.ReSyncFlowClientWebSocketRecoveryTest",
+    "redxax.oxy.remotely.data.flow.CoreAuthoringRecoveryAcceptanceTest",
+    "redxax.oxy.remotely.data.flow.ReSyncFlowClientCoreSaveAckOrderingTest",
+    "redxax.oxy.remotely.data.flow.ReSyncFlowClientResourceActivationTest",
+    "redxax.oxy.remotely.flow.ui.DesktopReSyncInstallationTest",
+]
