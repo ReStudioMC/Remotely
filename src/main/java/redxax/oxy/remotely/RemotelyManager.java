@@ -493,8 +493,7 @@ public class RemotelyManager implements IRebaseManager, AutoCloseable {
                 controllerProfile = null;
                 long connecting = Profiler.start();
                 controllerConnection = controller.start("remotely", getInstancesDir(), Map.of(), ControllerTransfers.remotelyProfile(new RemotelyAgentStore(configManager), this::drainLocalAgent), deadline)
-                        .thenComposeAsync(workspace -> JvmAsyncBridge.toFuture(packs.restoreCreatedServers(workspace, failure ->
-                                ReLog.logger(LogTypes.APPLICATION).component(RemotelyManager.class).warn("Could Not Restore Saved Server", failure)))
+                        .thenComposeAsync(workspace -> JvmAsyncBridge.toFuture(packs.restoreCreatedServers(workspace))
                                 .thenApply(ignored -> workspace))
                         .thenAcceptAsync(workspace -> {
                             synchronized (this) {
@@ -1064,7 +1063,7 @@ public class RemotelyManager implements IRebaseManager, AutoCloseable {
                 });
             connecting.thenApply(ignored -> {
                         synchronized (this) {
-                            if (!currentSshMigration(owner) || !selected.ready()) throw new IllegalStateException("The SSH Controller Is Unavailable");
+                            if (!currentSshMigration(owner) || !selected.serversReady()) throw new IllegalStateException("The SSH Controller Is Unavailable");
                         }
                         return selected;
                     }).whenComplete((ready, failure) -> {
@@ -1123,7 +1122,7 @@ public class RemotelyManager implements IRebaseManager, AutoCloseable {
     }
 
     private synchronized void migrateSshServers(SshOwner owner) {
-        if (!currentSshMigration(owner) || sshSetups.containsKey(owner.controller()) || !owner.controller().ready()) return;
+        if (!currentSshMigration(owner) || sshSetups.containsKey(owner.controller()) || !owner.controller().serversReady()) return;
         SshMigration migration = owner.migration();
         if (migration.work != null) {
             migration.changed = true;
@@ -1143,7 +1142,8 @@ public class RemotelyManager implements IRebaseManager, AutoCloseable {
         }).thenComposeAsync(value -> {
             synchronized (this) { if (!currentSshMigration(owner)) return CompletableFuture.completedFuture(null); }
             return owner.controller().restoreCreatedServers().handle((restored, failure) -> {
-                if (failure != null) issues.add(sshEnrollmentIssue(owner.host(), "Created SSH Servers", failure));
+                if (failure == null) issues.addAll(restored);
+                else issues.add(sshEnrollmentIssue(owner.host(), "Created SSH Servers", failure));
                 return null;
             });
         }).thenCompose(value -> {
@@ -1204,7 +1204,7 @@ public class RemotelyManager implements IRebaseManager, AutoCloseable {
 
     private static CompletableFuture<Void> activateSshController(DesktopSshController controller, Supplier<CompletableFuture<Boolean>> confirmUpdate,
                                                                  SshSetup setup, Supplier<CompletableFuture<RemotePath>> profileFolder) {
-        return controller.prepareInstall(setup::stage, setup::transfer).thenCompose(prepared -> {
+        return controller.prepareInstall(setup::stage, setup::transfer, setup.update).thenCompose(prepared -> {
             boolean retire = "LEGACY".equals(prepared.legacy().state());
             if (retire) setup.stage("Waiting For Controller Update Confirmation");
             CompletableFuture<Boolean> approval = retire ? confirmUpdate.get() : CompletableFuture.completedFuture(true);
@@ -1307,7 +1307,7 @@ public class RemotelyManager implements IRebaseManager, AutoCloseable {
     public synchronized DesktopSshController existingSshController(Instance instance) {
         BackendConfig config = instance.getBackendConfig();
         SshOwner current = sshOwner(config == null || config.credentials == null ? null : config.credentials.get("hostId"));
-        if (current == null || !current.binding().current() || !current.controller().ready()) throw new IllegalStateException("Connect This SSH Controller First");
+        if (current == null || !current.binding().current() || !current.controller().serversReady()) throw new IllegalStateException("Connect This SSH Controller First");
         return current.controller();
     }
 
