@@ -1672,7 +1672,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
                 session.setPlayersContainer(players);
             }
             return players;
-        }, "steve.png", "Players", () -> List.of(session.getPlayersContainer().viewSwitcher())));
+        }, "steve.png", "Players", () -> session.getPlayersContainer().toolbar()));
     }
 
     private void showTerminalMessage(TabContext context, ViewId viewId, String reason) {

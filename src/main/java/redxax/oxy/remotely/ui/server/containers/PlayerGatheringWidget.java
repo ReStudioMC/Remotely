@@ -140,8 +140,9 @@ public final class PlayerGatheringWidget extends AnimatedWidget implements Widge
         List<UnifiedPlayer> roster = players;
         boolean clusters = clustered;
         PlayerCrowdLayout previous = layout;
+        boolean reset = startOnAdmission;
         crowdSkins.building();
-        pendingLayout = AsyncTools.supply(TaskSchedulers.current(), () -> PlayerCrowdLayout.build(roster, clusters, previous, crowdSkins::material));
+        pendingLayout = AsyncTools.supply(TaskSchedulers.current(), () -> PlayerCrowdLayout.build(roster, clusters, reset ? null : previous, crowdSkins::material));
         pendingLayout.whenComplete((result, failure) -> ScreenManager.getInstance().execute(() -> {
             if (closed) return;
             pendingLayout = null;

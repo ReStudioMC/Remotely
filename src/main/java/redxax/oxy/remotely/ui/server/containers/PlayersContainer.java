@@ -13,6 +13,7 @@ import redxax.oxy.remotely.ui.server.ServerUiCapabilityProvider;
 import redxax.oxy.remotely.ui.widgets.management.PlayerEntryWidget;
 import redxax.oxy.remotely.ui.widgets.management.PlayerManagerController;
 import restudio.rebase.ui.widgets.TerminalWidget;
+import restudio.rebase.ui.widgets.ViewModeButton;
 import restudio.rescreen.platform.IDrawContext;
 import restudio.rescreen.platform.Async;
 import restudio.rescreen.ui.core.WidgetCleanup;
@@ -23,7 +24,6 @@ import restudio.rescreen.ui.rescreen.ReScreen;
 import restudio.rescreen.ui.rescreen.layout.FillLayout;
 import restudio.rescreen.ui.rescreen.layout.ManagedLayout;
 import restudio.rescreen.ui.widgets.*;
-import restudio.rescreen.util.SearchUtils;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -39,19 +39,19 @@ public class PlayersContainer extends SelectableContainer implements WidgetClean
     private TerminalWidget terminalWidget;
     private PlayerManagerController controller;
     private final ServerUiCapabilityProvider capabilities;
-    private final TabSwitchWidget viewSwitcher = new TabSwitchWidget.Builder()
-            .size(38, 18).iconMode(true).options(List.of("text.png", "block.png"))
-            .optionsHints(List.of("Player List", "Player Gathering")).onChange(index -> {
-                viewChosen = true;
-                setGathering(index == 1);
-            }).build();
     private boolean gatheringMode;
-    private boolean viewChosen;
+    private final ViewModeButton viewSwitcher = ViewModeButton.players(() -> setGathering(!gatheringMode));
     private PlayerGatheringWidget gathering;
     private ServerScreenHost presentedHost;
     private ServerPackContent.Lease pack;
     private IconMessage emptyMessage;
-    private String searchQuery = "";
+    private final DropDownWidget<PlayerListing.Filter> filter = new DropDownWidget.Builder<>(List.of(PlayerListing.Filter.values()))
+            .displayFunction(value -> value.label).size(86, 18).animateElevation(false).onSelectionChanged(value -> refreshListing()).build();
+    private final DropDownWidget<PlayerListing.Sort> sort = new DropDownWidget.Builder<>(List.of(PlayerListing.Sort.values()))
+            .displayFunction(value -> value.label).size(98, 18).animateElevation(false).onSelectionChanged(value -> refreshListing()).build();
+    private final SquareButtonWidget ops = new SquareButtonWidget.Builder().imagePath("op.png").size(18, 18).hint("Show Operators First")
+            .onClick(this::toggleOps).build();
+    private PlayerListing listing = new PlayerListing(PlayerListing.Filter.ALL, PlayerListing.Sort.ONLINE, false, "");
     private int bindingToken;
     private Async<PlayerManagerController> bindingTask;
     private boolean binding;
@@ -64,7 +64,6 @@ public class PlayersContainer extends SelectableContainer implements WidgetClean
     private boolean viewDirty;
     private View view = new View(List.of(), Map.of(), List.of());
     private List<UnifiedPlayer> requestedSnapshot;
-    private String requestedQuery;
 
     private record View(List<UnifiedPlayer> players, Map<UUID, PlayerEntryWidget> rows, List<AnimatedWidget> widgets) { }
     private record Plan(List<UnifiedPlayer> players, List<UnifiedPlayer> updates, Map<UUID, PlayerEntryWidget> rows,
@@ -81,6 +80,11 @@ public class PlayersContainer extends SelectableContainer implements WidgetClean
         this.terminalWidget = terminalWidget;
         this.capabilities = capabilities == null ? ServerUiCapabilityProvider.unavailable() : capabilities;
         emptyMessage = new IconMessage(0, 0, 64, 64, "Loading Players", "remotely.png");
+        filter.setPriority(100);
+        sort.setPriority(100);
+        filter.setHint("Filter Players");
+        sort.setHint("Sort Players");
+        updateViewSwitcher();
         bind(instance);
     }
 
@@ -90,8 +94,23 @@ public class PlayersContainer extends SelectableContainer implements WidgetClean
         return this;
     }
 
-    public TabSwitchWidget viewSwitcher() {
-        return viewSwitcher;
+    private void updateViewSwitcher() {
+        viewSwitcher.mode(gatheringMode, gatheringMode ? "Switch To Player List" : "Switch To Player Gathering");
+    }
+
+    public List<AnimatedWidget> toolbar() {
+        return List.of(viewSwitcher, ops, sort, filter);
+    }
+
+    private void toggleOps() {
+        boolean enabled = !listing.opsFirst();
+        ops.setAccent(enabled ? ThemeManager.getAccent("calm") : ThemeManager.getDefaultAccent());
+        ops.setHint(enabled ? "Stop Showing Operators First" : "Show Operators First");
+        updateListing(new PlayerListing(listing.filter(), listing.sort(), enabled, listing.query()));
+    }
+
+    private void refreshListing() {
+        updateListing(new PlayerListing(filter.getSelectedItem(), sort.getSelectedItem(), listing.opsFirst(), listing.query()));
     }
 
     private void setGathering(boolean enabled) {
@@ -101,7 +120,7 @@ public class PlayersContainer extends SelectableContainer implements WidgetClean
         gathering = null;
         view = new View(List.of(), Map.of(), List.of());
         gatheringMode = enabled;
-        syncRenderScope();
+        updateViewSwitcher();
         enableSelecting(!enabled);
         if (enabled) layout(new FillLayout()).padding(0).scrolling(false);
         else useListLayout();
@@ -116,7 +135,7 @@ public class PlayersContainer extends SelectableContainer implements WidgetClean
     }
 
     private void syncRenderScope() {
-        if (!gatheringMode || presentedHost == null || controller == null) {
+        if (presentedHost == null || controller == null) {
             if (pack != null) {
                 if (host.minecraftRenderScope() == pack.scope()) host.setMinecraftRenderScope(null);
                 pack.close();
@@ -229,16 +248,11 @@ public class PlayersContainer extends SelectableContainer implements WidgetClean
     public void syncUi(List<UnifiedPlayer> snapshot) {
         if (snapshot == null || controller == null) return;
         lastSnapshot = snapshot;
-        if (!viewChosen && !gatheringMode && snapshot.size() >= 256) {
-            viewSwitcher.setCurrentIndex(1);
-            setGathering(true);
-            return;
-        }
         if (viewPending || !ScreenManager.getInstance().presentationActive()) return;
-        if (requestedSnapshot == snapshot && Objects.equals(requestedQuery, searchQuery)) return;
+        if (requestedSnapshot == snapshot) return;
         requestedSnapshot = snapshot;
-        requestedQuery = searchQuery;
-        if (gatheringMode && searchQuery.isEmpty()) {
+        PlayerListing selection = listing;
+        if (gatheringMode && selection.unchanged()) {
             showGathering(snapshot, controller);
             finish(snapshot, Map.of(), List.of(), false, controller);
             return;
@@ -247,12 +261,11 @@ public class PlayersContainer extends SelectableContainer implements WidgetClean
         long ticket = ++viewToken;
         PlayerManagerController owner = controller;
         int binding = bindingToken;
-        String query = searchQuery;
         View base = view;
         boolean dirty = viewDirty;
         boolean scene = gatheringMode;
         AsyncTools.supply(TaskSchedulers.current(), () -> {
-            List<UnifiedPlayer> players = query.isEmpty() ? snapshot : snapshot.stream().filter(player -> matchesSearch(player, query)).toList();
+            List<UnifiedPlayer> players = selection.select(snapshot);
             return scene ? new Plan(players, List.of(), Map.of(), List.of(), false) : plan(players, base, dirty);
         })
                 .whenComplete((plan, failure) -> ScreenManager.getInstance().execute(() -> {
@@ -376,18 +389,16 @@ public class PlayersContainer extends SelectableContainer implements WidgetClean
 
     public void search(String query) {
         String next = query == null ? "" : query.trim();
-        if (searchQuery.equals(next)) return;
-        searchQuery = next;
+        updateListing(new PlayerListing(listing.filter(), listing.sort(), listing.opsFirst(), next));
+    }
+
+    private void updateListing(PlayerListing next) {
+        if (listing.equals(next)) return;
+        listing = next;
+        resetScroll();
         if (gathering != null) gathering.resetViewOnNextRoster();
         presentationChanged();
         syncUi(lastSnapshot);
-    }
-
-    private static boolean matchesSearch(UnifiedPlayer player, String query) {
-        if (query == null || query.isBlank()) return true;
-        String name = Objects.requireNonNullElse(player.getName(), "");
-        String uuid = player.getUuid() == null ? "" : player.getUuid().toString();
-        return SearchUtils.isFuzzyMatch(name, query) || SearchUtils.isFuzzyMatch(uuid, query);
     }
 
     private boolean empty() {
