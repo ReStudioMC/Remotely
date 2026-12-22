@@ -14,6 +14,8 @@ import redxax.oxy.remotely.ui.widgets.management.PlayerEntryWidget;
 import redxax.oxy.remotely.ui.widgets.management.PlayerManagerController;
 import restudio.rebase.ui.widgets.TerminalWidget;
 import restudio.rebase.ui.widgets.ViewModeButton;
+import restudio.rescreen.config.Config;
+import restudio.rescreen.config.ConfigStore;
 import restudio.rescreen.platform.IDrawContext;
 import restudio.rescreen.platform.Async;
 import restudio.rescreen.ui.core.WidgetCleanup;
@@ -45,13 +47,14 @@ public class PlayersContainer extends SelectableContainer implements WidgetClean
     private ServerScreenHost presentedHost;
     private ServerPackContent.Lease pack;
     private IconMessage emptyMessage;
+    private final ConfigStore preferences = Config.configManager instanceof ConfigStore store ? store : null;
+    private PlayerListing listing = PlayerListing.load(preferences);
     private final DropDownWidget<PlayerListing.Filter> filter = new DropDownWidget.Builder<>(List.of(PlayerListing.Filter.values()))
             .displayFunction(value -> value.label).size(86, 18).animateElevation(false).onSelectionChanged(value -> refreshListing()).build();
     private final DropDownWidget<PlayerListing.Sort> sort = new DropDownWidget.Builder<>(List.of(PlayerListing.Sort.values()))
-            .displayFunction(value -> value.label).size(98, 18).animateElevation(false).onSelectionChanged(value -> refreshListing()).build();
+            .selectedItem(listing.sort()).displayFunction(value -> value.label).size(98, 18).animateElevation(false).onSelectionChanged(value -> refreshListing()).build();
     private final SquareButtonWidget ops = new SquareButtonWidget.Builder().imagePath("op.png").size(18, 18).hint("Show Operators First")
             .onClick(this::toggleOps).build();
-    private PlayerListing listing = new PlayerListing(PlayerListing.Filter.ALL, PlayerListing.Sort.ONLINE, false, "");
     private int bindingToken;
     private Async<PlayerManagerController> bindingTask;
     private boolean binding;
@@ -84,6 +87,7 @@ public class PlayersContainer extends SelectableContainer implements WidgetClean
         sort.setPriority(100);
         filter.setHint("Filter Players");
         sort.setHint("Sort Players");
+        reflectOps(listing.opsFirst());
         updateViewSwitcher();
         bind(instance);
     }
@@ -104,9 +108,13 @@ public class PlayersContainer extends SelectableContainer implements WidgetClean
 
     private void toggleOps() {
         boolean enabled = !listing.opsFirst();
+        reflectOps(enabled);
+        updateListing(new PlayerListing(listing.filter(), listing.sort(), enabled, listing.query()));
+    }
+
+    private void reflectOps(boolean enabled) {
         ops.setAccent(enabled ? ThemeManager.getAccent("calm") : ThemeManager.getDefaultAccent());
         ops.setHint(enabled ? "Stop Showing Operators First" : "Show Operators First");
-        updateListing(new PlayerListing(listing.filter(), listing.sort(), enabled, listing.query()));
     }
 
     private void refreshListing() {
@@ -394,6 +402,7 @@ public class PlayersContainer extends SelectableContainer implements WidgetClean
 
     private void updateListing(PlayerListing next) {
         if (listing.equals(next)) return;
+        if (listing.sort() != next.sort() || listing.opsFirst() != next.opsFirst()) next.saveSort(preferences);
         listing = next;
         resetScroll();
         if (gathering != null) gathering.resetViewOnNextRoster();

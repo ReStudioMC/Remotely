@@ -2,6 +2,7 @@ package redxax.oxy.remotely.ui.server.containers;
 
 import redxax.oxy.remotely.data.player.model.UnifiedPlayer;
 import restudio.rebase.backend.player.PlayerSnapshot;
+import restudio.rescreen.config.ConfigStore;
 import restudio.rescreen.util.SearchUtils;
 
 import java.util.Comparator;
@@ -32,6 +33,24 @@ record PlayerListing(Filter filter, Sort sort, boolean opsFirst, String query) {
 
         final String label;
         Sort(String label) { this.label = label; }
+    }
+
+    static PlayerListing load(ConfigStore config) {
+        Sort sort = Sort.RECENT;
+        if (config != null) {
+            String saved = config.get("players.sort", sort.name());
+            for (Sort option : Sort.values()) {
+                if (option.name().equals(saved)) sort = option;
+            }
+        }
+        return new PlayerListing(Filter.ALL, sort, config != null && config.bool("players.opsFirst", false), "");
+    }
+
+    void saveSort(ConfigStore config) {
+        if (config == null) return;
+        config.set("players.sort", sort.name());
+        config.set("players.opsFirst", Boolean.toString(opsFirst));
+        config.save();
     }
 
     private static boolean banned(UnifiedPlayer player) {
