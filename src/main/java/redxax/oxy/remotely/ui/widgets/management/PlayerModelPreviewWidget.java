@@ -16,6 +16,7 @@ import restudio.rebase.minecraft.player.PlayerItem;
 import restudio.rebase.ui.widgets.EntityPreviewWidget;
 import restudio.rebase.ui.worldmap.WorldMapSession;
 import restudio.rescreen.game.MinecraftGameAssets;
+import restudio.rescreen.util.IconCatalog;
 import restudio.rescreen.util.Identifier;
 import restudio.rescreen.util.Notification;
 import restudio.rescreen.platform.IDrawContext;
@@ -37,6 +38,7 @@ import restudio.rescreen.ui.core.WidgetCleanup;
 import restudio.rescreen.ui.core.WidgetComposite;
 import restudio.rescreen.ui.widgets.AnimatedButton;
 import restudio.rescreen.ui.widgets.AnimatedWidget;
+import restudio.rescreen.ui.widgets.ContextMenuWidget;
 import restudio.rescreen.ui.widgets.IconButton;
 import restudio.resync.protocol.PlayerSceneView;
 
@@ -144,6 +146,8 @@ public final class PlayerModelPreviewWidget extends AnimatedWidget implements Au
                 .hint("Show 3D World").onClick(this::toggleWorldView).build();
         perspective = new IconButton.Builder().imagePath("person.png").size(18, 18).autoWidthOnTextChange(true).animateElevation(false).entranceAnimation(false)
                 .hint("Switch To First Person (" + SWITCH_PERSPECTIVE.display() + ")").onClick(this::togglePerspective).build();
+        worldView.setOnRightClick(this::viewOptions);
+        perspective.setOnRightClick(this::viewOptions);
         children = List.of(switchView, expand, worldView, audio, perspective, control, inventory, hud, inventoryState);
         animateElevation = false;
         entranceAnimationEnabled = false;
@@ -383,7 +387,7 @@ public final class PlayerModelPreviewWidget extends AnimatedWidget implements Au
         boolean worldAvailable = PlayerPreviewScene.supportsWorld(visualClient);
         worldView.setVisible(live && !showInventory);
         worldView.setActive(worldAvailable || scene.worldView());
-        worldView.setHint(scene.worldView() ? "Show Player Model" : worldAvailable ? "Show 3D World" : worldUnavailable());
+        worldView.setHint(scene.worldView() ? "Show Player Model\nRight Click For View Options" : worldAvailable ? "Show 3D World" : worldUnavailable());
         audio.setVisible(expanded && live && scene.worldView() && visualClient != null && visualClient.supportsSceneLayers());
         audio.setMessage(scene.sounds() ? "Mute" : "Sound");
         audio.setHint(scene.sounds() ? "Mute World Sounds" : "Play World Sounds");
@@ -795,7 +799,7 @@ public final class PlayerModelPreviewWidget extends AnimatedWidget implements Au
             return PlayerPreviewScene.supportsWorld(visualClient) ? "This ReSync Server Does Not Support First Person" : worldUnavailable();
         }
         return "Switch To " + (scene.firstPerson() ? "Third Person" : "First Person") + " (" + SWITCH_PERSPECTIVE.display() + ")"
-                + (scene.firstPerson() ? "\nField Of View " + scene.fieldOfView() + "°\nScroll To Zoom\nRight Click To Reset" : "");
+                + (scene.firstPerson() ? "\nField Of View " + scene.fieldOfView() + "°\nScroll To Zoom" : "") + "\nRight Click For View Options";
     }
 
     @Override public boolean hasScreenOverlay() { return expanded; }
@@ -921,14 +925,41 @@ public final class PlayerModelPreviewWidget extends AnimatedWidget implements Au
         return event.finish(true);
     }
 
+    void viewOptions(ReMouseEvent event) {
+        var owner = paintOwner();
+        if (owner == null || impersonation.engaged()) return;
+        var menu = new ContextMenuWidget[1];
+        menu[0] = new ContextMenuWidget.Builder(owner)
+                .onClose(() -> owner.remove(menu[0]))
+                .addToggle("X-Ray", Identifier.icon(IconCatalog.Icon.XRAY), scene.xray(), enabled -> {
+                    if (enabled && !scene.worldView() && !replaying) toggleWorldView();
+                    scene.xray(enabled);
+                    invalidatePaint();
+                })
+                .addToggle("X-Ray Outlines", scene.xrayOutlines(), enabled -> {
+                    scene.xrayOutlines(enabled);
+                    invalidatePaint();
+                })
+                .addItem("Reset Camera", this::resetCamera, "Reset View And Zoom")
+                .build();
+        owner.addDrawableChild(menu[0]);
+        if (expanded) owner.registerTransientWidget(menu[0]);
+        menu[0].show(event.x(), event.y());
+    }
+
+    private void resetCamera() {
+        scene.resetCamera();
+        modelScale = MODEL_SCALE;
+        updateLayers();
+        invalidatePaint();
+        FrameSchedule.request();
+    }
+
     private boolean cameraClick(ReMouseEvent event) {
         if (event.button() == ReMouseButton.LEFT && scene.worldView() && !scene.firstPerson()) orbiting = true;
         else if (event.button() == ReMouseButton.RIGHT) {
-            scene.resetCamera();
-            modelScale = MODEL_SCALE;
-            updateLayers();
-            invalidatePaint();
-            FrameSchedule.request();
+            if (scene.worldView() || replaying) viewOptions(event);
+            else resetCamera();
         } else return false;
         return true;
     }

@@ -3,6 +3,8 @@ package redxax.oxy.remotely.ui.server;
 import restudio.rebase.ui.worldmap.WorldMapFeatures;
 import restudio.rescreen.ui.core.Widget;
 import restudio.rescreen.ui.widgets.ContextMenuWidget;
+import restudio.rescreen.util.IconCatalog;
+import restudio.rescreen.util.Identifier;
 import restudio.rescreen.ui.widgets.MenuPage;
 
 import java.util.function.IntConsumer;
@@ -18,6 +20,8 @@ final class MapLayers {
         ContextMenuWidget[] menu = new ContextMenuWidget[1];
         var actions = new ContextMenuWidget.Builder(owner)
                 .onClose(() -> owner.remove(menu[0]))
+                .addToggle("X-Ray", Identifier.icon(IconCatalog.Icon.XRAY), features.xray, value -> features.xray = value)
+                .addToggle("X-Ray Outlines", features.xrayOutlines, value -> features.xrayOutlines = value)
                 .addToggle("Realistic Lighting", features.realisticLighting, value -> features.realisticLighting = value)
                 .addToggle("Live Block Updates", features.liveBlocks, value -> features.liveBlocks = value)
                 .addToggle("Players", features.players, value -> features.players = value)

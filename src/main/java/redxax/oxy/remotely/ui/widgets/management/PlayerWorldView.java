@@ -2,6 +2,7 @@ package redxax.oxy.remotely.ui.widgets.management;
 
 import redxax.oxy.remotely.data.player.model.UnifiedPlayer;
 import restudio.rebase.minecraft.MinecraftPlayerLocation;
+import restudio.rebase.ui.worldmap.WorldMapFeatures;
 import restudio.rebase.ui.worldmap.WorldMapSession;
 import restudio.rebase.ui.worldmap.WorldMapViewport;
 import restudio.rescreen.platform.IDrawContext;
@@ -24,7 +25,7 @@ public final class PlayerWorldView implements WorldMapViewport.Camera {
     private int x, y, width, height;
     private long checkAt, waitingSince;
 
-    public PlayerWorldView(MinecraftPlayerLocation location, PlayerManagerController controller, Screen owner) {
+    public PlayerWorldView(MinecraftPlayerLocation location, PlayerManagerController controller, Screen owner, WorldMapFeatures features) {
         this.controller = controller;
         online = location.online();
         player = new UnifiedPlayer(location.uuid(), location.name());
@@ -32,6 +33,7 @@ public final class PlayerWorldView implements WorldMapViewport.Camera {
         preview = new PlayerModelPreviewWidget(player, controller, FrameSchedule::request);
         preview.host(owner, location);
         scene = preview.world();
+        scene.mapFeatures(features);
         scene.arrive(location.yaw());
         presence = controller.observePresence(snapshot -> {
             if (!snapshot.presenceKnown()) return;
@@ -44,6 +46,10 @@ public final class PlayerWorldView implements WorldMapViewport.Camera {
 
     @Override public void surface(WorldMapSession session) {
         if (!closed) preview.setSurface(session);
+    }
+
+    public void viewOptions(ReMouseEvent event) {
+        if (!closed && !controlling()) preview.viewOptions(event);
     }
 
     public boolean firstPerson() { return scene.firstPerson(); }
@@ -130,8 +136,7 @@ public final class PlayerWorldView implements WorldMapViewport.Camera {
     @Override public boolean mouseClicked(ReMouseEvent event) {
         if (!inside(event.x(), event.y())) return false;
         if (event.button() == ReMouseButton.RIGHT) {
-            scene.resetCamera();
-            FrameSchedule.request();
+            viewOptions(event);
         } else if (event.button() == ReMouseButton.LEFT && !firstPerson()) orbiting = true;
         else return false;
         return event.finish(true);

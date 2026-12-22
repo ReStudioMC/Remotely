@@ -26,6 +26,10 @@ final class MapCamera {
             if (view() != null) view().togglePerspective();
             FrameSchedule.request();
         });
+        perspective.setOnRightClick(event -> {
+            var view = view();
+            if (view != null) view.viewOptions(event);
+        });
         sound = button("audio.png", "Sound", "Play World Sounds", () -> {
             if (!active()) return;
             var features = viewport.get().features();
@@ -54,7 +58,7 @@ final class MapCamera {
     void open(MinecraftPlayerLocation target, PlayerManagerController controller, Screen owner) {
         var current = viewport.get();
         if (current == null || !target.online() || controller == null || !WorldHistoryNavigation.playerAccess(controller.getInstance())) return;
-        current.camera(new PlayerWorldView(target, controller, owner));
+        current.camera(new PlayerWorldView(target, controller, owner, current.features()));
         update();
     }
 
@@ -78,7 +82,7 @@ final class MapCamera {
         sound.setActive(audible);
         view.sounds(sounds);
         perspective.setActive(!controlling && view.firstPersonSupported());
-        perspective.setHint(eyes ? "Switch To Third Person" : "Switch To First Person");
+        perspective.setHint((eyes ? "Switch To Third Person" : "Switch To First Person") + "\nRight Click For View Options");
         sound.setHint(!audible ? "World Sounds Unavailable" : sounds ? "Mute World Sounds" : "Play World Sounds");
         sound.setAccent(sounds ? ThemeManager.getAccent("calm") : ThemeManager.getDefaultAccent());
         if (!compact) {
