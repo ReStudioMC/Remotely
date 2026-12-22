@@ -22,6 +22,10 @@ modules = ["ReScreen", "ReScreen:compileLiveAgentJava", "ReScreen:core", "ReSync
 runtime = ["Remotely:NetworkCore", "Rebase", "ReScreen", "Remodel", "reproxy-connector", "ReSync:ReSyncCore", "ReScreen:core", "Rebase:access"]
 requires = []
 
+[publish.android.staging]
+snapshot = false
+command = ["python3", "-EB", "ReStudio/scripts/packaging/staging_runtime.py", "--android"]
+
 [publish.rma.staging]
 command = ["python3", "-EB", "ReStudio/scripts/packaging/staging_runtime.py", "--build"]
 
@@ -123,7 +127,7 @@ inputs = [
     "Rebuilt:native/resolve.py", "Rebuilt:native/host.py", "Rebuilt:native/compile.py"
 ]
 outputs = ["Remotely-android-unsigned.apk"]
-inherit = ["ANDROID_HOME", "ANDROID_SDK_ROOT", "JAVA_HOME", "HOME", "USERPROFILE", "LOCALAPPDATA", "REBUILT_OFFLINE", "REBUILT_MAVEN_MIRROR", "REBUILT_JAVA_21_HOME", "RESTUDIO_ANDROID_VERSION_CODE", "RESTUDIO_ANDROID_VERSION_NAME"]
+inherit = ["ANDROID_HOME", "ANDROID_SDK_ROOT", "JAVA_HOME", "HOME", "USERPROFILE", "LOCALAPPDATA", "REBUILT_OFFLINE", "REBUILT_MAVEN_MIRROR", "REBUILT_JAVA_21_HOME", "RESTUDIO_ANDROID_VERSION_CODE", "RESTUDIO_ANDROID_VERSION_NAME", "RESTUDIO_ANDROID_STAGING_PUBLISHER"]
 timeout = 900
 
 [tasks.android-debug]

@@ -34,7 +34,8 @@ final class AndroidUpdates {
             PackageManager.GET_SIGNING_CERTIFICATES | PackageManager.GET_PERMISSIONS);
     private final RemotelyApplication app;
     private final PackageManager packages;
-    private final AndroidReleases releases;
+    private AndroidReleases releases;
+    private long installedCode;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private volatile String version = "Android";
@@ -51,7 +52,6 @@ final class AndroidUpdates {
     AndroidUpdates(RemotelyApplication app) {
         this.app = app;
         packages = app.getPackageManager();
-        releases = new AndroidReleases(Path.of(app.getApplicationInfo().sourceDir));
         worker.execute(() -> {
             try {
                 PackageInfo installed = packages.getPackageInfo(app.getPackageName(), FLAGS);
@@ -61,6 +61,14 @@ final class AndroidUpdates {
                     status = owner;
                     return;
                 }
+                String certificate = null;
+                if (AndroidReleases.STAGING) {
+                    Signature[] signers = installed.signingInfo.getApkContentsSigners();
+                    if (signers.length != 1) throw new IOException("Expected One Staging Signer");
+                    certificate = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(signers[0].toByteArray()));
+                }
+                installedCode = installed.getLongVersionCode();
+                releases = new AndroidReleases(Path.of(app.getApplicationInfo().sourceDir), certificate);
                 clean();
                 main.post(() -> {
                     direct = true;
@@ -104,7 +112,7 @@ final class AndroidUpdates {
             try {
                 Release release = releases.latest();
                 if (release == null) complete("No Direct APK Published", null, null);
-                else if (ReVersionUtils.isNewer(release.version(), version, "remotely")) {
+                else if (AndroidReleases.STAGING ? release.code() > installedCode : ReVersionUtils.isNewer(release.version(), version, "remotely")) {
                     complete("Update Available · " + release.version(), release, releases.patch(release));
                 } else if (version.equals(release.version()) && releases.matchesInstalled(release)) {
                     complete("Up To Date", null, null);
@@ -256,6 +264,7 @@ final class AndroidUpdates {
         PackageInfo next = packages.getPackageArchiveInfo(path.toString(), FLAGS);
         if (next == null || !app.getPackageName().equals(next.packageName) || owner(installed) != null
                 || !release.version().equals(next.versionName) || next.getLongVersionCode() <= installed.getLongVersionCode()
+                || AndroidReleases.STAGING && next.getLongVersionCode() != release.code()
                 || next.applicationInfo == null || next.applicationInfo.minSdkVersion > Build.VERSION.SDK_INT
                 || installed.signingInfo == null || next.signingInfo == null || next.requestedPermissions == null
                 || !Arrays.asList(next.requestedPermissions).contains(Manifest.permission.REQUEST_INSTALL_PACKAGES)) return false;

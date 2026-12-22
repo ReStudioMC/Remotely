@@ -205,8 +205,12 @@ def main():
     ctx = context()
     with tempfile.TemporaryDirectory(prefix="remotely-android-") as folder:
         tmp = Path(folder)
-        dev = flag("SSH_CONTROLLER_DEV")
-        (tmp / "BuildConfig.java").write_text(f"package {PACKAGE}; public final class BuildConfig {{ public static final boolean SSH_CONTROLLER_DEV_RELEASES = {dev}; }}\n")
+        publisher = os.getenv("RESTUDIO_ANDROID_STAGING_PUBLISHER", "")
+        if publisher and (sys.argv[1:] != ["--direct"] or not re.fullmatch("[A-Za-z0-9+/]{43}=", publisher)):
+            raise ValueError("Invalid Android staging publisher")
+        dev = "true" if publisher else flag("SSH_CONTROLLER_DEV")
+        (tmp / "BuildConfig.java").write_text(f'package {PACKAGE}; public final class BuildConfig {{ public static final boolean SSH_CONTROLLER_DEV_RELEASES = {dev}; '
+                                             f'public static final String STAGING_PUBLISHER = "{publisher}"; }}\n')
         build.resolve_files(ctx)
         linked, symbols, helper, natives = unpack(tmp, ctx, sdk)
         rtc, app = build.compile_sources(tmp, ctx, sdk, product=True)
