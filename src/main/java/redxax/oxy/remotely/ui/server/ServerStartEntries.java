@@ -16,41 +16,6 @@ import java.util.Map;
 import java.util.function.BiConsumer;
 
 final class ServerStartEntries {
-    private record Section(String tab, String terms) {
-    }
-
-    private static final List<Section> GLOBAL = List.of(
-            new Section("Appearance", "ui scale animations font desktop wallpaper windows taskbar cursor borders shadows"),
-            new Section("Theme", "colors accents background text dark light theme presets"),
-            new Section("Sounds", "audio volume mute notification sound"),
-            new Section("Servers", "server defaults automatic refresh terminal console polling scan for servers use custom reverse proxy host user terminal code suggestions precreate quick server keep running auto restart mirror mods hidden servers"),
-            new Section("Storage", "paths folders storage location disk cache"),
-            new Section("ReProxy", "domain address ports tunnel forwarding network"),
-            new Section("Discord", "rich presence activity privacy rpc"),
-            new Section("Pack Content", "resource packs plugins mods server content"),
-            new Section("Java", "jvm java executable runtime installations arguments memory ram"),
-            new Section("LSP", "language servers completion diagnostics editor"),
-            new Section("Minecraft Assets", "minecraft assets textures metadata download cache"),
-            new Section("File Explorer", "files hidden files sorting quick access clipboard transfers editor"),
-            new Section("Backups", "backup restore retention archive compression"),
-            new Section("Presets", "server presets templates defaults"),
-            new Section("Account", "account sign in login sharing collaboration tokens privacy"),
-            new Section("About", "version updates license information"),
-            new Section("Resources", "resources marketplace providers downloads plugins mods modpacks catalogs"),
-            new Section("Logs", "logs logging debug diagnostics"),
-            new Section("Development", "developer testing debugging"));
-    private static final List<Section> SERVER = List.of(
-            new Section("General", "name version software loader location modpack updates resources memory cpu disk relaunched sync content"),
-            new Section("Features", "keep running auto restart restart delay restart attempts auto start reproxy player data interval"),
-            new Section("Java", "jvm java runtime memory ram xmx xms arguments garbage collector executable"),
-            new Section("Discord", "discord presence privacy rpc"),
-            new Section("Backups", "backup restore retention compression archive"),
-            new Section("Schedules", "schedule timer cron backup restart tasks"),
-            new Section("Player Actions", "player commands actions moderation kick ban whitelist operator"),
-            new Section("Live Settings", "game rules gamerules difficulty weather time whitelist players resync"),
-            new Section("Extra Files", "configuration config files yaml json properties settings"),
-            new Section("Storage Breakdown", "storage disk usage space folder size"));
-
     private static final Map<String, List<String>> GLOBAL_OPTIONS = Map.ofEntries(
             Map.entry("Appearance", List.of("Text Shadow", AppearanceSettingsController.UNIFIED_ENTRIES, "Desktop Mode", "Cover Minecraft Panorama", "Enable Wallpaper", "Wallpaper Source", "Custom Image Path", "Random Panoramas", "Panorama Version", "Panorama Speed", "Panorama Blur", "Enable Animations", "Scroll Speed", "Console Scroll Speed", "Movement Speed", "Scale Speed", "Scale Factor", "Expand Speed", "Enable Custom Mouse", "Mouse Size", "Tail Size", "Tail Follow Speed")),
             Map.entry("Theme", List.of("Current Theme", "Control Style", "Theme Actions", "Preview", "Default Accent")),
@@ -78,12 +43,15 @@ final class ServerStartEntries {
         List<StartEntry> entries = new ArrayList<>();
         entries.add(new StartEntry("settings:global", "Global Settings", "Customize Remotely", StartEntry.Category.SETTINGS,
                 Identifier.icon("settings.png"), () -> open.accept(null, null), List.of("preferences", "options", "configuration")));
-        for (Section section : GLOBAL) {
-            entries.add(new StartEntry("settings:global:" + section.tab(), section.tab(), "Global Settings", StartEntry.Category.SETTINGS,
-                    Identifier.icon("edit.png"), () -> open.accept(section.tab(), section.tab()), List.of(section.terms())));
+        for (SettingsScreenFactory.Category category : SettingsScreenFactory.GLOBAL_CATEGORIES) {
+            String tab = category.tab();
+            if ("Connections".equals(tab) && !tabs.contains(tab)) continue;
+            entries.add(new StartEntry("settings:global:" + tab, SettingsScreenFactory.globalLabel(tab), "Global Settings / " + category.group(), StartEntry.Category.SETTINGS,
+                    Identifier.icon("edit.png"), () -> open.accept(tab, tab), List.of(tab, category.group(), category.terms())));
         }
-        for (Section section : GLOBAL) {
-            String tab = section.tab();
+        for (SettingsScreenFactory.Category category : SettingsScreenFactory.GLOBAL_CATEGORIES) {
+            String tab = category.tab();
+            if ("Connections".equals(tab) && !tabs.contains(tab)) continue;
             for (String label : GLOBAL_OPTIONS.getOrDefault(tab, List.of())) entries.add(new StartEntry("settings:global:" + tab + ":" + label, label, "Global Settings / " + tab,
                     StartEntry.Category.SETTINGS, Identifier.icon("edit.png"), () -> open.accept(tab, label), List.of(tab, label)));
         }
@@ -93,33 +61,37 @@ final class ServerStartEntries {
                     StartEntry.Category.SETTINGS, Identifier.icon("edit.png"), () -> open.accept("Appearance", label), List.of("Appearance", "hide Regen")));
         }
         for (String tab : tabs) {
+            if ("Connections".equals(tab)) continue;
             entries.add(new StartEntry("settings:global:" + tab, tab, "Global Settings", StartEntry.Category.SETTINGS,
                     Identifier.icon("edit.png"), () -> open.accept(tab, tab), List.of(tab, "connections", "hosts", "panel", "ssh")));
         }
         return List.copyOf(entries);
     }
 
-    static List<StartEntry> server(String key, String name, String backend, ServerSettingsFeature.Access access, boolean enabled, boolean proxy, boolean pluginController,
+    static List<StartEntry> server(String key, String name, String backend, ServerSettingsFeature.Access access, boolean enabled, boolean proxy, boolean pluginController, boolean rewind,
                                    List<String> tokens, ServerSettingsSnapshot settings, BiConsumer<String, String> open) {
         List<StartEntry> entries = new ArrayList<>();
         if (!enabled) return List.of();
         entries.add(new StartEntry(key + ":settings", name + " Settings", "Server Settings", StartEntry.Category.SETTINGS,
                 Identifier.icon("edit.png"), () -> open.accept(null, null), List.of(name, "configuration", "options")));
-        if (access == ServerSettingsFeature.Access.PROVIDER) {
-            if (!pluginController) entries.add(section(open, key, name, new Section("Panel", "startup resources memory cpu disk name environment limits")));
-            entries.add(section(open, key, name, new Section("Storage Breakdown", "storage disk usage space folder size")));
-            return List.copyOf(entries);
+        boolean hosted = "RESTUDIO".equalsIgnoreCase(backend);
+        boolean provider = access == ServerSettingsFeature.Access.PROVIDER;
+        for (ServerConfigurationScreen.Category category : ServerConfigurationScreen.SERVER_CATEGORIES) {
+            String tab = category.tab();
+            boolean available = switch (tab) {
+                case "Resources" -> false;
+                case "Panel" -> provider && !pluginController;
+                case "Storage Breakdown" -> true;
+                case "Rewind" -> rewind;
+                case "ReProxy" -> !provider && proxy;
+                case "Software Settings" -> !provider && hosted;
+                case "Network" -> !provider && (!pluginController || hosted);
+                case "Features", "Java" -> !provider && !pluginController;
+                default -> !provider;
+            };
+            if (available) entries.add(section(open, key, name, category));
         }
-        for (Section section : SERVER) {
-            if (pluginController && (section.tab().equals("Features") || section.tab().equals("Java"))) continue;
-            entries.add(section(open, key, name, section));
-        }
-        if ("RESTUDIO".equalsIgnoreCase(backend)) {
-            entries.add(section(open, key, name, new Section("Software Settings", "startup environment update install executable")));
-            entries.add(section(open, key, name, new Section("Network", "ports addresses domain subdomain allocations")));
-        }
-        if (pluginController || "RESTUDIO".equalsIgnoreCase(backend)) entries.add(section(open, key, name, new Section("ReCollab", "sharing team users access permissions collaboration subusers")));
-        if (proxy) entries.add(section(open, key, name, new Section("ReProxy", "domain ports addresses tunnel forwarding")));
+        if (provider) return List.copyOf(entries);
         SERVER_OPTIONS.forEach((tab, labels) -> {
             if (pluginController && (tab.equals("Features") || tab.equals("Java"))) return;
             for (String label : labels) {
@@ -144,8 +116,8 @@ final class ServerStartEntries {
         return List.copyOf(entries);
     }
 
-    private static StartEntry section(BiConsumer<String, String> open, String key, String name, Section section) {
-        return new StartEntry(key + ":settings:" + section.tab(), section.tab(), name + " Settings", StartEntry.Category.SETTINGS,
-                Identifier.icon("edit.png"), () -> open.accept(section.tab(), section.tab()), List.of(name, section.terms()));
+    private static StartEntry section(BiConsumer<String, String> open, String key, String name, ServerConfigurationScreen.Category section) {
+        return new StartEntry(key + ":settings:" + section.tab(), section.tab(), name + " / " + section.group(), StartEntry.Category.SETTINGS,
+                Identifier.icon("edit.png"), () -> open.accept(section.tab(), section.tab()), List.of(name, section.group(), section.terms()));
     }
 }
