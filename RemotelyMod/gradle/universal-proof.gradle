@@ -94,7 +94,7 @@ bootstrapProjects.fabric.plugins.withId('java') {
 def application = files('../build/libs/Remotely-App.jar').builtBy(gradle.includedBuild('RemotelyApp').task(':jar'))
 def network = files("../NetworkCore/build/libs/NetworkCore-${version}.jar").builtBy(gradle.includedBuild('RemotelyApp').task(':NetworkCore:jar'))
 def pins = providers.gradleProperty('remotely.distributionKeys').orNull
-def channel = providers.gradleProperty('remotely.devBuild').orElse('false').map { it.toBoolean() ? 'dev' : 'stable' }
+def channel = providers.gradleProperty('remotely.releaseChannel').orElse(providers.gradleProperty('remotely.devBuild').orElse('false').map { it.toBoolean() ? 'dev' : 'stable' })
 def packaging = file('scripts/package-runtime.py')
 def checker = file('scripts/VariantCheck.java')
 def asm = new File(ClassReader.protectionDomain.codeSource.location.toURI())

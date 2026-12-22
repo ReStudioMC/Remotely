@@ -363,7 +363,7 @@ final class AndroidSettings {
             public ReStudioAccountManagementProvider accountManagement() { return community() instanceof ReStudioAccountManagementProvider value ? value : null; }
             public String applicationName() { return "Remotely"; }
             public String applicationVersion() { return updates.version(); }
-            public String updateChannel() { return updates.direct() ? "Stable" : "Installer"; }
+            public String updateChannel() { return updates.direct() ? AndroidReleases.CHANNEL.label() : "Installer"; }
             public boolean updateChannelEditable() { return false; }
             public void setUpdateChannel(String value) { throw unavailable("The Installer Selects The Update Channel"); }
             public String updateMode() { return updates.status(); }

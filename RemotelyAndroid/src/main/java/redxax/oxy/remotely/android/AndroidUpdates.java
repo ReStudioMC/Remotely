@@ -62,9 +62,9 @@ final class AndroidUpdates {
                     return;
                 }
                 String certificate = null;
-                if (AndroidReleases.STAGING) {
+                if (AndroidReleases.SIGNED) {
                     Signature[] signers = installed.signingInfo.getApkContentsSigners();
-                    if (signers.length != 1) throw new IOException("Expected One Staging Signer");
+                    if (signers.length != 1) throw new IOException("Expected One APK Signer");
                     certificate = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(signers[0].toByteArray()));
                 }
                 installedCode = installed.getLongVersionCode();
@@ -112,7 +112,7 @@ final class AndroidUpdates {
             try {
                 Release release = releases.latest();
                 if (release == null) complete("No Direct APK Published", null, null);
-                else if (AndroidReleases.STAGING ? release.code() > installedCode : ReVersionUtils.isNewer(release.version(), version, "remotely")) {
+                else if (AndroidReleases.SIGNED ? release.code() > installedCode : ReVersionUtils.isNewer(release.version(), version, "remotely")) {
                     complete("Update Available · " + release.version(), release, releases.patch(release));
                 } else if (version.equals(release.version()) && releases.matchesInstalled(release)) {
                     complete("Up To Date", null, null);
@@ -264,7 +264,7 @@ final class AndroidUpdates {
         PackageInfo next = packages.getPackageArchiveInfo(path.toString(), FLAGS);
         if (next == null || !app.getPackageName().equals(next.packageName) || owner(installed) != null
                 || !release.version().equals(next.versionName) || next.getLongVersionCode() <= installed.getLongVersionCode()
-                || AndroidReleases.STAGING && next.getLongVersionCode() != release.code()
+                || AndroidReleases.SIGNED && next.getLongVersionCode() != release.code()
                 || next.applicationInfo == null || next.applicationInfo.minSdkVersion > Build.VERSION.SDK_INT
                 || installed.signingInfo == null || next.signingInfo == null || next.requestedPermissions == null
                 || !Arrays.asList(next.requestedPermissions).contains(Manifest.permission.REQUEST_INSTALL_PACKAGES)) return false;

@@ -275,6 +275,12 @@ def runtime_only(args):
         publish_files(candidate, args.runtime, descriptor)
 
 
+def fabric_resources(adapter, metadata):
+    mod = json.loads(adapter.read("fabric.mod.json"))
+    metadata.update({key: mod[key] for key in ("name", "description", "authors", "contact", "license", "icon")})
+    return {"fabric.mod.json": json.dumps(metadata).encode(), mod["icon"]: adapter.read(mod["icon"])}
+
+
 def assemble(args):
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.runtime.parent.mkdir(parents=True, exist_ok=True)
@@ -287,14 +293,15 @@ def assemble(args):
         version = mod["version"]
         package = "redxax.oxy.remotely.shell."
         resource = "META-INF/remotely/"
-        metadata = dict(schemaVersion=1, id="remotely_shell", name="Remotely Loader", version=version,
+        metadata = dict(schemaVersion=1, id="remotely_shell", version=version,
                         depends=mod["depends"], jars=[dict(file=resource + "adapter.jar")],
                         entrypoints=dict(preLaunch=[package + "FabricRuntime"]))
         with ZipFile(shell, "w") as jar, ZipFile(args.bootstrap) as bootstrap:
             put(jar, "META-INF/MANIFEST.MF", b"Manifest-Version: 1.0\r\nAutomatic-Module-Name: dev.restudio.remotely.shell\r\n\r\n")
-            put(jar, "fabric.mod.json", json.dumps(metadata).encode())
             put(jar, "META-INF/services/net.neoforged.neoforgespi.locating.IModFileCandidateLocator", (package + "NeoForgeRuntime\n").encode())
             with ZipFile(adapter) as source:
+                for name, data in fabric_resources(source, metadata).items():
+                    put(jar, name, data)
                 put(jar, "remotely-variants.properties", source.read("remotely-variants.properties"))
             for path in sorted(args.classes.rglob("*.class")):
                 put(jar, path.relative_to(args.classes).as_posix(), path.read_bytes())
@@ -338,7 +345,7 @@ if __name__ == "__main__":
     for option in ("universal", "application", "network", "classes", "bootstrap", "asm", "output", "keys"):
         parser.add_argument("--" + option, type=Path)
     parser.add_argument("--java", default="java")
-    parser.add_argument("--channel", choices=("stable", "dev"))
+    parser.add_argument("--channel", choices=("stable", "beta", "alpha", "dev"))
     args = parser.parse_args()
     if not args.asm:
         cache = Path(os.environ.get("GRADLE_USER_HOME", Path.home() / ".gradle")) / "caches/modules-2/files-2.1"

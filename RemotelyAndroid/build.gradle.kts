@@ -29,6 +29,7 @@ android {
 
     defaultConfig {
         buildConfigField("boolean", "SSH_CONTROLLER_DEV_RELEASES", providers.gradleProperty("restudio.android.sshControllerDev").map { (it == "true").toString() }.orElse("false").get())
+        buildConfigField("String", "RELEASE_CHANNEL", "\"stable\"")
         buildConfigField("String", "STAGING_PUBLISHER", "\"\"")
         applicationId = "redxax.oxy.remotely.android"
         minSdk = 34

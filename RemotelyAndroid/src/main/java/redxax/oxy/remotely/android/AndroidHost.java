@@ -307,6 +307,7 @@ public final class AndroidHost implements ApplicationHost, ServerScreenHost, Aut
         selected.start();
     }
 
+    @Override public String updateChannel() { return AndroidReleases.CHANNEL.id(); }
     @Override public ApplicationHost application() { return this; }
     @Override public ServerScreenHost serverScreenHost(RemotelyClient client) { attach(client); return this; }
     @Override public FlowManagerUiAdapter flowManagerUiAdapter() { return flowUi; }
