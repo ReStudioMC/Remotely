@@ -739,11 +739,15 @@ public final class DesktopServerHost implements ServerScreenHost {
         if (access != null) controllerOwnerObservations.put(instance, new OwnerObservation(access, access.observe(changed)));
     }
 
+    private static ControllerAssociation selectedLink(ControllerBinding binding) {
+        return binding.association().forEnvironment(ReStudio.getInstance().getEnvironment().name());
+    }
+
     private boolean ownerCurrent(Instance instance, Instance.Binding target, ControllerUiAccess access, CollaborationComposition composition, ControllerBinding binding, String account) {
         try {
             return !closed && watchedCollaboration == composition && collaboration() == composition && account.equals(composition.accountAuthority().get())
                     && target != null && target.current() && target.owner() == instance
-                    && (binding.association().state() != ControllerAssociation.State.LINKED || binding.association().ownerId().equals(composition.accountSubject().get()))
+                    && (binding.association().peer() == null || selectedLink(binding).ownerId().equals(composition.accountSubject().get()))
                     && binding.equals(access.binding()) && instance.currentBackend() != null
                     && instance.currentBackend().getFeature(ControllerUiAccess.class).orElse(null) == access;
         } catch (RuntimeException unavailable) { return false; }
@@ -766,7 +770,7 @@ public final class DesktopServerHost implements ServerScreenHost {
             if (composition != null && access != null && instance.isServer()) {
                 ControllerOwner owner = collaborationOwner(access);
                 if (owner == null || owner == ControllerOwner.CLIENT) return;
-                ControllerAssociation association = access.binding().association();
+                ControllerAssociation association = selectedLink(access.binding());
                 if (association.state() == ControllerAssociation.State.LINKED && association.ownerId().equals(composition.accountSubject().get())) controllerOwner(instance, access, composition);
             }
         } catch (ControllerProjection.Unavailable | ControllerProjection.WorkspaceUnavailable reconnecting) {
@@ -923,7 +927,7 @@ public final class DesktopServerHost implements ServerScreenHost {
             if (owner == null) return;
             if (owner != ControllerOwner.CLIENT) {
                 ControllerBinding binding = access.binding();
-                ControllerAssociation association = binding.association();
+                ControllerAssociation association = selectedLink(binding);
                 if (association.state() != ControllerAssociation.State.LINKED || !association.ownerId().equals(composition.accountSubject().get())) return;
                 String account = composition.accountAuthority().get();
                 synchronized (controllerOwners) {
@@ -1030,12 +1034,12 @@ public final class DesktopServerHost implements ServerScreenHost {
     private ServerCollaborationSettingsProvider controllerOwner(Instance instance, ControllerUiAccess access, CollaborationComposition composition) {
         ControllerBinding binding = access.binding();
         Instance.Binding target = instance.catalogBinding();
-        ControllerAssociation association = binding.association();
+        ControllerAssociation association = selectedLink(binding);
         String account = composition.accountAuthority().get();
         String subject = composition.accountSubject().get();
         if (association.kind() != ControllerAssociation.ResourceKind.SERVER) return ServerCollaborationSettingsProvider.unavailable();
         if (account == null || account.isBlank() || subject == null || subject.isBlank()) return ServerCollaborationSettingsProvider.unavailable("Sign In To Share This Server");
-        if (association.state() == ControllerAssociation.State.LINKED && !association.ownerId().equals(subject)) return ServerCollaborationSettingsProvider.unavailable("Sign In As This Server Owner");
+        if (binding.association().peer() != null && !association.ownerId().equals(subject)) return ServerCollaborationSettingsProvider.unavailable("Sign In As This Server Owner");
         String source = association.sourceId();
         watchControllerOwner(instance, access);
         synchronized (composition) {
@@ -1056,7 +1060,7 @@ public final class DesktopServerHost implements ServerScreenHost {
                 Function<Server, ServerCollaborationOwner> admitted = server -> {
                     if (server == null) return null;
                     ControllerBinding committed = access.binding();
-                    ControllerAssociation linked = committed.association();
+                    ControllerAssociation linked = selectedLink(committed);
                     if (closed || !account.equals(composition.accountAuthority().get()) || !subject.equals(composition.accountSubject().get())
                             || linked.state() != ControllerAssociation.State.LINKED
                             || !linked.resourceId().equals(server.id()) || !linked.ownerId().equals(server.ownerId()) || !linked.sourceId().equals(server.sourceId())
@@ -1080,9 +1084,9 @@ public final class DesktopServerHost implements ServerScreenHost {
                     return result;
                 };
                 LoadingCollaborationOwner control = new LoadingCollaborationOwner(() -> admission.apply(approval.restore()),
-                        null, association.state() == ControllerAssociation.State.LINKED ? access : null,
+                        null, association.state() == ControllerAssociation.State.LINKED && subject.equals(association.ownerId()) ? access : null,
                         client.getComposition().scheduler(), () -> ownerCurrent(selected, target, access, composition, binding, account),
-                        () -> prepareControllerOwner(selected, target, access, composition, binding, account, subject, approval));
+                        () -> prepareControllerOwner(selected, target, access, composition, binding, account, subject, approval), association.resourceId());
                 controllerOwners.put(source, new OwnerView(instance, target, access, composition, binding, account, control));
                 composition.owner(source, selected, control);
                 return controllerSettings(instance, access, composition, control, source, account);
