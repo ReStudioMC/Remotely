@@ -159,6 +159,7 @@ final class PlayerPreviewScene {
             eyeUntil = fovUntil = 0;
         }
         controlled = enabled;
+        scene.interactiveTerrain(enabled);
         controlYaw = yaw;
         controlPitch = pitch;
     }
@@ -351,6 +352,7 @@ final class PlayerPreviewScene {
     void stop() {
         replay = null;
         controlled = firstPerson = false;
+        scene.interactiveTerrain(false);
         if (viewId == null) return;
         if (client != null) client.previewScene(playerId, viewId, sentYaw, sentPitch, sentDistance, sentAspect, sentFov, false);
         client = null;
@@ -510,8 +512,9 @@ final class PlayerPreviewScene {
             }
             scene.particles().biome(biome == null ? surface.biome() : biome);
         }
-        actors.update(update.actors(), update.damage(), displayTime);
-        media.emit(scene, update, originX, originY, originZ, displayTime, true, sounds, update.x(), update.y() + 1.6, update.z(), null);
+        long effectTime = controlled && replay == null ? received : displayTime;
+        actors.update(update.actors(), update.damage(), displayTime, effectTime);
+        media.emit(scene, update, originX, originY, originZ, effectTime, true, sounds, update.x(), update.y() + 1.6, update.z(), null);
     }
 
     private void aim(Target next) {
@@ -698,7 +701,7 @@ final class PlayerPreviewScene {
         if (snapshot != null || tintChanged || edited) {
             pendingBlocks = null;
             try {
-                blend.terrain(scene, edits.display(snapshot == null ? blocks : snapshot), snapshot != null || edited, originX, originY, originZ);
+                blend.terrain(scene, edits.display(snapshot == null ? blocks : snapshot, terrain), snapshot != null || edited, originX, originY, originZ);
                 if (edited) outline();
             } catch (RuntimeException | Error failure) {
                 if (snapshot == null || replay != null) throw failure;
@@ -848,11 +851,13 @@ final class PlayerPreviewScene {
                 block = null;
                 return;
             }
-            chip();
             if (creative) {
-                remove();
+                if (!remove()) chip();
                 block = null;
-            } else scene.breaking(block, 0);
+            } else {
+                chip();
+                scene.breaking(block, 0);
+            }
         }
 
         private Block source() {
@@ -860,9 +865,12 @@ final class PlayerPreviewScene {
             return source != null && source.state().equals(((MinecraftScene.Block) block.content()).state()) ? source : null;
         }
 
-        void remove() {
+        boolean remove() {
             Block source = source();
-            if (source != null) edits.predict(serial, blocks, source.x(), source.y(), source.z(), null, source, MinecraftPlayerAnimation.now());
+            long now = MinecraftPlayerAnimation.now();
+            if (source == null || !edits.predict(serial, blocks, source.x(), source.y(), source.z(), null, source, now)) return false;
+            media.breakBlock(scene, source.x(), source.y(), source.z(), source.state(), originX, originY, originZ, now);
+            return true;
         }
 
         boolean place(String state) {

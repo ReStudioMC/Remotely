@@ -48,8 +48,9 @@ final class PlayerTerrain implements MinecraftScene.Tile.Lighting {
             var result = job;
             job = null;
             if (result.failure() != null) throw new IllegalStateException("Could Not Prepare Player Sections", result.failure());
+            PlayerTerrainMesh previous = mesh;
             mesh = result.value();
-            nearX = Integer.MIN_VALUE;
+            if (previous == null || nearX == Integer.MIN_VALUE || !mesh.sameNearby(previous, nearX, nearY, nearZ)) nearX = Integer.MIN_VALUE;
             if (mesh.source != source) update(source);
         }
         if (mesh == null) return null;
@@ -72,6 +73,15 @@ final class PlayerTerrain implements MinecraftScene.Tile.Lighting {
         if (section == null) return UNKNOWN;
         int i = index(x, y, z);
         return section.state(i).opaque() ? BLOCKED : section.light(i);
+    }
+
+    Block exposed(int x, int y, int z, int face, int light) {
+        var section = source.section(x >> 4, y >> 4, z >> 4);
+        if (section == null) return null;
+        int cell = index(x, y, z);
+        State state = section.state(cell);
+        if (state.air() || !state.solid() || !state.collision() || state.name().equals("minecraft:barrier")) return null;
+        return new Block(x, y, z, state.name(), section.biome(cell), face, light);
     }
 
     boolean solid(int x, int y, int z) {

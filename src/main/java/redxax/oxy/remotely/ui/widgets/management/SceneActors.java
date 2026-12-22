@@ -65,11 +65,15 @@ final class SceneActors {
     }
 
     void update(List<Actor> actors, List<PlayerSceneUpdate.Damage> hits, long displayTime) {
+        update(actors, hits, displayTime, displayTime);
+    }
+
+    void update(List<Actor> actors, List<PlayerSceneUpdate.Damage> hits, long displayTime, long effectTime) {
         for (PlayerSceneUpdate.Damage damage : hits) {
             Neighbor neighbor = neighbors.get(damage.id());
             if (neighbor == null) continue;
-            neighbor.hit = displayTime;
-            if (damage.lethal()) neighbor.death = displayTime;
+            neighbor.hit = effectTime;
+            if (damage.lethal()) neighbor.death = effectTime;
         }
         if (actors != null) updateNeighbors(actors, displayTime);
     }

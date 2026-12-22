@@ -73,7 +73,7 @@ final class PlayerBlockPreview {
         return changed;
     }
 
-    List<Block> display(List<Block> blocks) {
+    List<Block> display(List<Block> blocks, PlayerTerrain terrain) {
         if (edits.isEmpty()) return blocks;
         var result = new ArrayList<>(blocks);
         for (Edit edit : edits) {
@@ -82,14 +82,25 @@ final class PlayerBlockPreview {
                 result.add(cell);
                 continue;
             }
+            int missing = 63;
             for (int i = 0; i < result.size(); i++) {
                 Block block = result.get(i);
                 int dx = cell.x() - block.x(), dy = cell.y() - block.y(), dz = cell.z() - block.z();
                 int distance = Math.abs(dx) + Math.abs(dy) + Math.abs(dz);
                 if (distance == 0) result.set(i, cell);
-                if (distance != 1 || block.faces() == 63) continue;
+                if (distance != 1) continue;
                 int face = dx < 0 ? 16 : dx > 0 ? 32 : dy < 0 ? 1 : dy > 0 ? 2 : dz < 0 ? 4 : 8;
+                missing &= ~face;
                 if ((block.faces() & face) == 0) result.set(i, new Block(block.x(), block.y(), block.z(), block.state(), block.biome(), block.faces() | face, block.light(), block.sides()));
+            }
+            if (terrain == null) continue;
+            for (int face = 1; face <= 32; face <<= 1) {
+                if ((missing & face) == 0) continue;
+                int x = cell.x() + (face == 16 ? 1 : face == 32 ? -1 : 0);
+                int y = cell.y() + (face == 1 ? 1 : face == 2 ? -1 : 0);
+                int z = cell.z() + (face == 4 ? 1 : face == 8 ? -1 : 0);
+                Block exposed = terrain.exposed(x, y, z, face, cell.light());
+                if (exposed != null) result.add(exposed);
             }
         }
         return result;
