@@ -417,6 +417,14 @@ jobs:
         go-version: '1.27.5'
         cache: false
       if: steps.reuse.outputs.reused != 'true'
+    - name: Fetch Controller Dependencies
+      working-directory: ReProjects/Remotely/RemotelyAgent
+      shell: bash
+      run: |
+        go mod download
+        go mod verify
+        git diff --exit-code -- go.mod go.sum
+      if: steps.reuse.outputs.reused != 'true'
     - name: Build Frozen Application Jar
       working-directory: ReProjects/Remotely
       shell: bash
@@ -1201,6 +1209,13 @@ jobs:
       with:
         go-version: '1.27.5'
         cache: false
+    - name: Fetch Controller Dependencies
+      working-directory: ReProjects/Remotely/RemotelyAgent
+      shell: bash
+      run: |
+        go mod download
+        go mod verify
+        git diff --exit-code -- go.mod go.sum
     - name: Prepare RemotelyMod Sources
       working-directory: ReProjects
       shell: bash
