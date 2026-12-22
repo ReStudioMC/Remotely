@@ -182,8 +182,8 @@ final class RetraceScene extends ReScreen {
         next = arrow("goforward.png", "Next Change", 1);
         var back = new IconButton.Builder().size(18, 18).imagePath("goback.png").autoWidthOnTextChange(true)
             .label("Back").hint("Back To History").onClick(this::close).build();
-        header().addLeft(back).addLeft(label)
-            .addRight("reload.png", this::load, "Refresh History").addRight(next).addRight(previous).addRight(overviewButton).build();
+        header().navigation(back).primary(label)
+            .tools(overviewButton).tools(previous).tools(next).tools("reload.png", this::load, "Refresh History").build();
         if (comparing()) {
             List<String> options = transfer() ? List.of("Source", "Transfer", "Destination") : List.of("Before", "Changes", "After");
             modes = new TabSwitchWidget.Builder().options(options).currentIndex(mode.ordinal()).size(240, 20)
@@ -565,9 +565,9 @@ final class RetraceScene extends ReScreen {
         overviewButton.setVisible(multiple);
         overviewButton.setMessage(overview ? "Scene" : "Areas");
         if (modes != null) modes.setVisible(!overview);
-        previous.setVisible(canNavigate && (transferQuery == null || (transferQuery.action() == Action.PLAYER_ACTIVITY
+        header().setButtonVisible(previous, canNavigate && (transferQuery == null || (transferQuery.action() == Action.PLAYER_ACTIVITY
             ? !newerTransfers.isEmpty() : source.retraceActions().contains(Action.ACTIVITY))));
-        next.setVisible(canNavigate);
+        header().setButtonVisible(next, canNavigate);
         requestLayoutUpdate();
         invalidateScene();
     }

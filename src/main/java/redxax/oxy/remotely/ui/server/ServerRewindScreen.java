@@ -175,7 +175,7 @@ public final class ServerRewindScreen extends ReScreen implements DesktopWindowB
             fileTree.setQuery(fileQuery);
             updateFileState();
         });
-        header().size(28).addRight("close.png", this::close, "Close");
+        header().size(28).exit("close.png", this::close, "Close");
         addHeaderAction("reload.png", Action.REFRESH, "Refresh History");
         addHeaderAction("settings.png", Action.SETTINGS, "Configuration");
         addHeaderAction("add.png", Action.CAPTURE, "Save Point");
@@ -254,7 +254,8 @@ public final class ServerRewindScreen extends ReScreen implements DesktopWindowB
         SquareButtonWidget button = new SquareButtonWidget.Builder().imagePath(icon).hint(hint)
                 .onClick(() -> controller.dispatch(action)).build();
         headerActions.put(action, button);
-        header().addRight(button);
+        if (action == Action.CAPTURE) header().primary(button);
+        else header().utilities(button);
     }
 
     private void refreshView() {
@@ -282,7 +283,11 @@ public final class ServerRewindScreen extends ReScreen implements DesktopWindowB
     private void refreshContent() {
         RewindView view = controller.view();
         boolean saved = view.state() == RewindView.State.HISTORY;
-        for (Map.Entry<Action, SquareButtonWidget> entry : headerActions.entrySet()) updateControl(entry.getValue(), view.controls().get(entry.getKey()));
+        headerActions.forEach((action, button) -> {
+            Control control = view.controls().get(action);
+            button.setActive(control != null && control.active());
+            header().setButtonVisible(button, control != null && control.visible());
+        });
         tracking.setValue(view.tracking());
         updateControl(tracking, view.controls().get(Action.ENABLE));
         trackingRow.setDescription(view.subtitle());

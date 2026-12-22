@@ -87,7 +87,7 @@ public final class RewindEditor implements AutoCloseable {
             button = new SquareButtonWidget.Builder().imagePath("Rewind.png").hint("File History")
                     .onClick(() -> open(editor.activeFile())).build();
             button.setVisible(false);
-            editor.header().addRight(button);
+            editor.header().tools(button);
         }
 
         private boolean active() {
@@ -114,7 +114,7 @@ public final class RewindEditor implements AutoCloseable {
                 path = relative(next);
             }
             boolean visible = active() && path != null;
-            button.setVisible(visible);
+            editor.header().setButtonVisible(button, visible);
             button.setActive(visible);
         }
 
@@ -136,7 +136,7 @@ public final class RewindEditor implements AutoCloseable {
         public void close() {
             if (disposed) return;
             disposed = true;
-            button.setVisible(false);
+            editor.header().remove(button);
             button.setActive(false);
             bindings.remove(this);
         }

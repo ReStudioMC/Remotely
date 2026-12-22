@@ -105,7 +105,7 @@ public final class ReplayScreen extends ReScreen {
 
     @Override public void init() {
         super.init();
-        header().addLeft("close.png", this::close, "Close Replay").build();
+        header().exit("close.png", this::close, "Close Replay").build();
         boolean first = preview == null;
         if (first) {
             if (source != null) watch = source.watchServerSettings();
