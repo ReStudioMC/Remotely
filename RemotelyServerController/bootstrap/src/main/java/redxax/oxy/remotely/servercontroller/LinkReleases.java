@@ -73,6 +73,10 @@ final class LinkReleases {
             return null;
         }
 
+        boolean accepts(String channel) {
+            return "dev".equals(channel) || this == PRODUCTION && "beta".equals(channel);
+        }
+
         boolean trusted(URI candidate) {
             return secure(candidate) && (origin.getHost().equalsIgnoreCase(candidate.getHost())
                     || this == PRODUCTION && R2_HOST.matcher(candidate.getHost()).matches());
@@ -116,7 +120,7 @@ final class LinkReleases {
         for (JsonElement entry : list.getAsJsonArray()) {
             if (!entry.isJsonObject()) continue;
             JsonObject row = entry.getAsJsonObject();
-            if (!"controller".equals(string(row, "projectId")) || !"dev".equals(string(row, "channel"))
+            if (!"controller".equals(string(row, "projectId")) || !source.accepts(string(row, "channel"))
                     || !"universal".equals(string(row, "platform")) || !"PUBLIC".equals(string(row, "visibility"))) continue;
             Version version = Version.parse(string(row, "version"));
             if (version == null) continue;
@@ -147,7 +151,7 @@ final class LinkReleases {
             throw new IOException("RemotelyLink Release Catalog Identity Changed");
         }
         JsonObject catalog = object(json(bytes));
-        if (size(catalog, "schemaVersion", 1) != 1 || !latest.name().equals(string(catalog, "version")) || !"dev".equals(string(catalog, "channel"))) {
+        if (size(catalog, "schemaVersion", 1) != 1 || !latest.name().equals(string(catalog, "version")) || !string(selected, "channel").equals(string(catalog, "channel"))) {
             throw new IOException("RemotelyLink Release Catalog Version Changed");
         }
         if (!catalog.has("linkRuntime")) return null;
