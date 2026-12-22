@@ -294,6 +294,8 @@ public interface ServerUiCapabilityProvider {
         return Async.completed(null);
     }
 
+    default int playerStatisticsBatchSize() { return PlayerStatistics.LIMIT; }
+
     default Async<PlayerStatistics.Snapshot> playerStatistics(Object server, PlayerStatistics.Query query) {
         return Async.completed(null);
     }

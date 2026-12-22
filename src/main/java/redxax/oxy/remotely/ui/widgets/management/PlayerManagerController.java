@@ -1477,7 +1477,7 @@ public class PlayerManagerController {
     public PlayerAnalytics getPlayerAnalytics() {
         ensureServiceInitialized();
         if (playerAnalytics == null) playerAnalytics = new PlayerAnalytics(historyProvider, this::getPlayerDossier, this::requestPlayerDossier, this::isReSyncPlayerManagementAvailable,
-                (person, force) -> getPlayerManagementService().statistics(person.id(), person.name(), force), this::readAnalyticsStatistics);
+                (person, force) -> getPlayerManagementService().statistics(person.id(), person.name(), force), this::readAnalyticsStatistics, capabilities.playerStatisticsBatchSize());
         return playerAnalytics;
     }
 

@@ -110,6 +110,7 @@ public final class PlayerAnalytics implements AutoCloseable {
     private final BooleanSupplier connected;
     private final BiFunction<Person, Boolean, Async<PlayerDataContribution>> statisticSource;
     private final Function<List<UUID>, Async<PlayerStatistics.Snapshot>> statisticBatch;
+    private final int statisticBatchSize;
     private final Map<UUID, StatisticEntry> statisticEntries = new LinkedHashMap<>();
     private final Set<UUID> statisticFresh = new HashSet<>();
     private final Set<UUID> statisticFailures = new HashSet<>();
@@ -207,6 +208,13 @@ public final class PlayerAnalytics implements AutoCloseable {
     public PlayerAnalytics(IPlayerHistoryProvider history, Function<UUID, PlayerDossier> dossiers, Consumer<UUID> requestDossier, BooleanSupplier connected,
                            BiFunction<Person, Boolean, Async<PlayerDataContribution>> statisticSource,
                            Function<List<UUID>, Async<PlayerStatistics.Snapshot>> statisticBatch) {
+        this(history, dossiers, requestDossier, connected, statisticSource, statisticBatch, PlayerStatistics.LIMIT);
+    }
+
+    public PlayerAnalytics(IPlayerHistoryProvider history, Function<UUID, PlayerDossier> dossiers, Consumer<UUID> requestDossier, BooleanSupplier connected,
+                           BiFunction<Person, Boolean, Async<PlayerDataContribution>> statisticSource,
+                           Function<List<UUID>, Async<PlayerStatistics.Snapshot>> statisticBatch, int statisticBatchSize) {
+        this.statisticBatchSize = Math.max(1, Math.min(statisticBatchSize, PlayerStatistics.LIMIT));
         this.history = history;
         this.dossiers = dossiers;
         this.requestDossier = requestDossier;
@@ -618,7 +626,7 @@ public final class PlayerAnalytics implements AutoCloseable {
 
     private Async<Void> readStatisticsBatch(List<Person> people, int start, long ticket, boolean force, Map<UUID, StatisticEntry> previous) {
         if (closed || ticket != generation || start >= people.size()) return Async.completed(null);
-        int end = Math.min(people.size(), start + PlayerStatistics.LIMIT);
+        int end = Math.min(people.size(), start + statisticBatchSize);
         List<Person> batch = people.subList(start, end);
         Async<List<Read<StatisticRead>>> work = AsyncTools.supply(TaskSchedulers.current(), () -> {
             Async<PlayerStatistics.Snapshot> request = statisticBatch.apply(batch.stream().map(Person::id).toList());

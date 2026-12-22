@@ -12,6 +12,8 @@ import restudio.rebase.backend.player.PlayerActionResult;
 import restudio.rebase.backend.player.PlayerHistory;
 import restudio.rebase.backend.player.PlayerPolicies;
 import restudio.rebase.backend.player.PlayerDetails;
+import restudio.rebase.backend.player.PlayerEquipment;
+import restudio.rebase.backend.player.PlayerStatistics;
 import restudio.rebase.minecraft.PlayerRead;
 import java.util.UUID;
 import java.util.stream.Stream;
@@ -348,6 +350,24 @@ public final class CollaborationGuestCapabilities implements ServerUiCapabilityP
     @Override public Async<PlayerHistory> playerHistory(Object server, PlayerHistory.Query query) {
         if (!owns(server) || !action("players.history").available()) return ServerUiCapabilityProvider.super.playerHistory(server, query);
         return target.controller().ready().thenCompose(ignored -> target.players().history(UUID.randomUUID().toString(), query));
+    }
+
+    private Async<Boolean> savedBatch(Object server, String route) {
+        if (!owns(server) || !target.controllerAvailable() || !action("players.details-saved").available()) return Async.completed(false);
+        return target.controller().ready().thenCompose(ignored -> target.controllerTransport().readyCatalogue())
+                .thenApply(ignored -> target.controllerTransport().supportsRoute("players", route));
+    }
+
+    @Override public Async<PlayerEquipment.Snapshot> playerEquipment(Object server, PlayerEquipment.Query query) {
+        return savedBatch(server, PlayerEquipment.ROUTE).thenCompose(available -> available
+                ? target.players().equipment(UUID.randomUUID().toString(), query) : Async.completed(null));
+    }
+
+    @Override public int playerStatisticsBatchSize() { return 64; }
+
+    @Override public Async<PlayerStatistics.Snapshot> playerStatistics(Object server, PlayerStatistics.Query query) {
+        return savedBatch(server, PlayerStatistics.ROUTE).thenCompose(available -> available
+                ? target.players().statistics(UUID.randomUUID().toString(), query) : Async.completed(null));
     }
 
     @Override public Async<PlayerDetails.Result> playerDetails(Object server, PlayerDetails.Request request) {
