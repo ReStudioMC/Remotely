@@ -37,6 +37,54 @@ import java.util.function.Supplier;
 public final class SettingsScreenFactory {
     public static final String SHOW_REGEN_BUTTONS = "Show Regen Buttons";
 
+    public record Category(String group, String tab, String terms) {
+    }
+
+    public static final List<Category> GLOBAL_CATEGORIES = List.of(
+            new Category("Personalization", "Appearance", "ui scale animations font desktop wallpaper windows taskbar cursor borders shadows"),
+            new Category("Personalization", "Theme", "colors accents background text dark light theme presets"),
+            new Category("Personalization", "Sounds", "audio volume mute notification sound"),
+            new Category("Servers", "Servers", "server defaults automatic refresh terminal console polling scan for servers use custom reverse proxy host user terminal code suggestions precreate quick server keep running auto restart mirror mods hidden servers"),
+            new Category("Servers", "Presets", "server presets templates defaults"),
+            new Category("Servers", "Java", "jvm java executable runtime installations arguments memory ram"),
+            new Category("Servers", "Storage", "paths folders storage location disk cache"),
+            new Category("Servers", "Backups", "backup restore retention archive compression"),
+            new Category("Workspace", "File Explorer", "files hidden files sorting quick access clipboard transfers editor"),
+            new Category("Workspace", "LSP", "language servers completion diagnostics editor"),
+            new Category("Content", "Resources", "resources marketplace providers downloads plugins mods modpacks catalogs"),
+            new Category("Content", "Pack Content", "resource packs plugins mods server content"),
+            new Category("Content", "Minecraft Assets", "minecraft assets textures metadata download cache"),
+            new Category("Connectivity", "Connections", "connections hosts panel ssh sftp credentials"),
+            new Category("Connectivity", "ReProxy", "domain address ports tunnel forwarding network"),
+            new Category("Connectivity", "Discord", "rich presence activity privacy rpc"),
+            new Category("Account", "Account", "account sign in login sharing collaboration tokens privacy membership billing"),
+            new Category("Advanced", "Logs", "logs logging debug diagnostics"),
+            new Category("Advanced", "Development", "developer testing debugging"),
+            new Category("Advanced", "About", "version updates license information"));
+
+    private static final Map<String, String> GLOBAL_GROUPS = createGlobalGroups();
+
+    private static Map<String, String> createGlobalGroups() {
+        Map<String, String> groups = new LinkedHashMap<>();
+        for (Category category : GLOBAL_CATEGORIES) {
+            groups.put(category.tab(), category.group());
+        }
+        return Map.copyOf(groups);
+    }
+
+    public static String globalLabel(String tab) {
+        return switch (tab) {
+            case "Servers" -> "Server Defaults";
+            case "LSP" -> "Language Servers";
+            case "Account" -> "Account & Collaboration";
+            default -> tab;
+        };
+    }
+
+    public static String globalGroup(String tab) {
+        return GLOBAL_GROUPS.getOrDefault("Membership".equals(tab) ? "Account" : tab, "Advanced");
+    }
+
     private SettingsScreenFactory() {
     }
 
@@ -79,35 +127,41 @@ public final class SettingsScreenFactory {
         CollaborationSettingsController collaboration = new CollaborationSettingsController(config, providers.collaboration());
         LogSettingsController logs = new LogSettingsController(providers.logs());
         RebaseDevelopmentSettingsController development = new RebaseDevelopmentSettingsController(config);
-        Map<String, Supplier<List<Setting>>> settingsByTab = new LinkedHashMap<>();
-        settingsByTab.put("Appearance", appearance::getSettings);
-        settingsByTab.put("Theme", () -> {
+        Map<String, Supplier<List<Setting>>> availableTabs = new LinkedHashMap<>();
+        availableTabs.put("Appearance", appearance::getSettings);
+        availableTabs.put("Theme", () -> {
             List<Setting> settings = new ArrayList<>(theme.getThemeSettings());
             settings.addAll(theme.getAccentSettings());
             return settings;
         });
-        settingsByTab.put("Sounds", sounds::getSettings);
-        settingsByTab.put("Servers", servers::getSettings);
-        settingsByTab.put("Storage", storage::getSettings);
-        settingsByTab.put("ReProxy", reProxy::getSettings);
-        settingsByTab.put("Discord", discord::getSettings);
-        settingsByTab.put("Pack Content", packContent::getSettings);
-        settingsByTab.put("Java", () -> runtime.javaSettings(java::getSettings));
-        settingsByTab.put("LSP", lsp::getSettings);
-        settingsByTab.put("Minecraft Assets", minecraftAssets::getSettings);
-        settingsByTab.put("File Explorer", explorer::getSettings);
-        settingsByTab.put("Backups", backups::getSettings);
-        settingsByTab.put("Presets", presets::getSettings);
-        settingsByTab.put("Resources", resources::getSettings);
-        settingsByTab.put("Account", () -> {
+        availableTabs.put("Sounds", sounds::getSettings);
+        availableTabs.put("Servers", servers::getSettings);
+        availableTabs.put("Presets", presets::getSettings);
+        availableTabs.put("Java", () -> runtime.javaSettings(java::getSettings));
+        availableTabs.put("Storage", storage::getSettings);
+        availableTabs.put("Backups", backups::getSettings);
+        availableTabs.put("File Explorer", explorer::getSettings);
+        availableTabs.put("LSP", lsp::getSettings);
+        availableTabs.put("Resources", resources::getSettings);
+        availableTabs.put("Pack Content", packContent::getSettings);
+        availableTabs.put("Minecraft Assets", minecraftAssets::getSettings);
+        if (providers.connections() != null) availableTabs.put("Connections", providers.connections());
+        availableTabs.put("ReProxy", reProxy::getSettings);
+        availableTabs.put("Discord", discord::getSettings);
+        availableTabs.put("Account", () -> {
             List<Setting> settings = new ArrayList<>(account.getAccountSettings());
             settings.addAll(collaboration.getSettings());
             return settings;
         });
-        settingsByTab.put("About", account::getAboutSettings);
-        if (providers.connections() != null) settingsByTab.put("Connections", providers.connections());
-        settingsByTab.put("Logs", logs::getSettings);
-        settingsByTab.put("Development", development::getSettings);
+        availableTabs.put("Logs", logs::getSettings);
+        availableTabs.put("Development", development::getSettings);
+        availableTabs.put("About", account::getAboutSettings);
+        Map<String, Supplier<List<Setting>>> settingsByTab = new LinkedHashMap<>();
+        for (Category category : GLOBAL_CATEGORIES) {
+            Supplier<List<Setting>> supplier = availableTabs.remove(category.tab());
+            if (supplier != null) settingsByTab.put(category.tab(), supplier);
+        }
+        settingsByTab.putAll(availableTabs);
         boolean[] active = {false};
         Runnable cleanup = () -> {
             if (active[0]) {
@@ -172,6 +226,6 @@ public final class SettingsScreenFactory {
             public DesktopWindowBehavior getDesktopWindowBehavior() {
                 return DesktopWindowBehaviorProvider.DesktopWindowBehavior.SINGLETON;
             }
-        };
+        }.groupCategories(SettingsScreenFactory::globalGroup).categoryLabels(SettingsScreenFactory::globalLabel);
     }
 }
