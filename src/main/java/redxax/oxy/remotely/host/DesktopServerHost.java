@@ -1094,6 +1094,13 @@ public final class DesktopServerHost implements ServerScreenHost {
         }
     }
 
+    private static ControllerUiAccess approvalAccess(Instance instance, ControllerUiAccess original) {
+        ServerBackend backend = instance.currentBackend();
+        ControllerUiAccess current = backend == null ? null : backend.getFeature(ControllerUiAccess.class).orElse(null);
+        if (current == null || current == original) return current;
+        return current.client() == original.client() && current.binding().equals(original.binding()) ? current : null;
+    }
+
     private Async<ServerCollaborationOwner> prepareControllerOwner(Instance instance, Instance.Binding target, ControllerUiAccess access, CollaborationComposition composition,
                                                ControllerBinding original, String account, String subject, ControllerApproval approval) {
         if (!ownerCurrent(instance, target, access, composition, original, account)) return Async.failed(new SecurityException("The Original Server Sharing Source Changed"));
@@ -1105,16 +1112,17 @@ public final class DesktopServerHost implements ServerScreenHost {
             try {
                 application().execute(() -> {
                     try {
-                        if (receipt == null || !original.equals(receipt.original()) || !subject.equals(receipt.server().ownerId())
-                                || !receipt.committed().association().resourceId().equals(receipt.server().id())
+                        ControllerUiAccess committedAccess = approvalAccess(instance, access);
+                        if (committedAccess == null || receipt == null || !original.equals(receipt.original()) || !subject.equals(receipt.server().ownerId())
+                                || !selectedLink(receipt.committed()).resourceId().equals(receipt.server().id())
                                 || !receipt.committed().association().sourceId().equals(receipt.server().sourceId())
-                                || !ownerCurrent(instance, target, access, composition, receipt.committed(), account)) {
+                                || !ownerCurrent(instance, instance.catalogBinding(), committedAccess, composition, receipt.committed(), account)) {
                             throw new SecurityException("The Prepared Server Sharing Source Changed");
                         }
                         reconcileControllerOwner(instance);
                         OwnerView current;
                         synchronized (controllerOwners) { current = controllerOwners.get(receipt.committed().association().sourceId()); }
-                        if (current == null || current.instance() != instance || current.access() != access || current.composition() != composition
+                        if (current == null || current.instance() != instance || current.access() != committedAccess || current.composition() != composition
                                 || !current.account().equals(account) || !current.binding().equals(receipt.committed()) || !current.control().current()) {
                             throw new IllegalStateException("The Prepared Server Projection Is Unavailable");
                         }
@@ -1144,11 +1152,11 @@ public final class DesktopServerHost implements ServerScreenHost {
             if (successor == null || successor == control) return null;
             OwnerView current;
             synchronized (controllerOwners) { current = controllerOwners.get(source); }
-            if (current == null || current.control() != successor || current.instance() != instance || current.access() != access
+            if (current == null || current.control() != successor || current.instance() != instance || current.access() != approvalAccess(instance, access)
                     || current.composition() != composition || !current.account().equals(account) || !current.control().current()) return null;
-            return controllerSettings(instance, access, composition, successor, source, account);
+            return controllerSettings(instance, current.access(), composition, successor, source, account);
         }, () -> !closed && watchedCollaboration == composition && collaboration() == composition && account.equals(composition.accountAuthority().get())
-                && instance.currentBackend() != null && instance.currentBackend().getFeature(ControllerUiAccess.class).orElse(null) == access,
+                && approvalAccess(instance, access) != null,
                 ControllerApproval.APPROVAL_DAYS + "-Day Hosting Permission Through " + service);
     }
 
@@ -1164,8 +1172,8 @@ public final class DesktopServerHost implements ServerScreenHost {
             if (!projection.workspace(access.binding().scope().workspaceId()).binding().equals(access.binding())) throw new SecurityException("The Controller Workspace Changed");
             ControllerApproval value = new ControllerApproval(projection, access.binding().scope().workspaceId(), ssh == null ? null : ssh.peer(), cloud,
                     ReStudio.getInstance().getApi().async(), composition.accountSubject(), this::controllerApprovalConsent,
-                    () -> !closed && account.equals(composition.accountAuthority().get()) && ReStudio.getInstance().getEnvironment() == environment && instance.currentBackend() != null
-                            && instance.currentBackend().getFeature(ControllerUiAccess.class).orElse(null) == access, environment);
+                    () -> !closed && account.equals(composition.accountAuthority().get()) && ReStudio.getInstance().getEnvironment() == environment
+                            && approvalAccess(instance, access) != null, environment);
             controllerApprovals.put(instance, new ApprovalView(access, account, value));
             return value;
         }

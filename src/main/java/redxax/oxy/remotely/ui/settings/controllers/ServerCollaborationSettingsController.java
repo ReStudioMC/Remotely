@@ -333,12 +333,12 @@ public final class ServerCollaborationSettingsController {
         if (currentServer(server)) run("Update Sharing", () -> runtime.policy(server.id(), new PolicyRequest(server.revision(), policy)));
     }
 
-    private Async<Session> approveSharing(ServerCollaborationSettingsProvider selected) {
-        return selected.runtime().prepare().thenCompose(ignored -> {
-            ServerCollaborationSettingsProvider prepared = selected.prepared() == null ? null : selected.prepared().get();
-            ServerCollaborationSettingsProvider target = prepared == null ? selected : prepared;
-            if (!target.active() || !selected.sourceId().equals(target.sourceId())) return Async.failed(new SecurityException("The Approved Sharing Source Changed"));
-            Async<Session> starting = target.runtime().enableAlways(target.sourceId());
+    private Async<?> approveSharing(ServerCollaborationSettingsProvider selected) {
+        Async<Void> approval = selected.runtime().prepare();
+        if (selected.prepared() != null) return approval;
+        return approval.thenCompose(ignored -> {
+            if (!selected.active()) return Async.failed(new SecurityException("The Approved Sharing Source Changed"));
+            Async<Session> starting = selected.runtime().enableAlways(selected.sourceId());
             return AsyncTools.withTimeout(starting, TaskSchedulers.current(), Duration.ofSeconds(30)).whenComplete((session, error) -> {
                 if (error != null) starting.cancel();
             });
@@ -680,8 +680,12 @@ public final class ServerCollaborationSettingsController {
             if (!approval) pending = AsyncTools.withTimeout(pending, TaskSchedulers.current(), Duration.ofSeconds(30));
             pending.whenComplete((ignored, error) ->
                     ScreenManager.getInstance().execute(() -> {
-                        if (closed || operation != stamp || provider != selected || runtime != original || popupOwner.get() != owner || !selected.active()) return;
+                        if (closed || operation != stamp || provider != selected || runtime != original) return;
                         busy = false;
+                        if (popupOwner.get() != owner || !selected.active()) {
+                            refresh();
+                            return;
+                        }
                         if (approval && selected.prepared() != null) adopt(selected.prepared().get());
                         if (error != null) failure(title, error);
                         snapshot = runtime.snapshot();

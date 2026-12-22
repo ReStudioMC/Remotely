@@ -26,6 +26,7 @@ import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CancellationException;
+import java.util.concurrent.TimeUnit;
 import java.util.function.BiPredicate;
 import java.util.function.Function;
 import java.util.function.BooleanSupplier;
@@ -200,10 +201,13 @@ final class ControllerApproval {
                         return valid ? CompletableFuture.completedFuture(expected) : grantHosting(expected, registered, snapshot.device(), result);
                     });
                 });
-            }).thenApply(committed -> {
+            }).thenCompose(committed -> {
                 requirePreparation(result);
                 requireCommit(expected, registered, committed);
-                return new Hosting(expected, committed, server);
+                return JvmAsyncBridge.toFuture(cloud.enableAlways(server, () -> {
+                    requirePreparation(result);
+                    require(committed, account);
+                })).orTimeout(30, TimeUnit.SECONDS).thenApply(enabled -> new Hosting(expected, committed, enabled));
             });
         });
         work.whenComplete((receipt, failure) -> {
