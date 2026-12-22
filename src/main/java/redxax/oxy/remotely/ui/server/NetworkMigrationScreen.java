@@ -84,7 +84,7 @@ public class NetworkMigrationScreen extends ReScreen {
         List<Instance> targets = velocityTargets();
         targetProxy = targets.stream().filter(instance -> instance.getInstanceId().equals(targetInstanceId)).findFirst().orElse(targets.isEmpty() ? null : targets.getFirst());
         firewallVerified = initialFirewallVerified;
-        header().addLeft("close.png", () -> client.setScreen(parent), "Back").addRight("checkmark.png", this::review, "Review Migration").build();
+        header().navigation("goback.png", () -> client.setScreen(parent), "Back").confirm("checkmark.png", this::review, "Review Migration").build();
         int contentY = 60;
         int contentHeight = Math.max(80, height - contentY - 6);
         Container routes = createContainer("network_migration_routes", 6, contentY, width - 12, contentHeight).columns(1).padding(8).layout(new ManagedLayout()).scrolling(true).backgroundDrawing(false);

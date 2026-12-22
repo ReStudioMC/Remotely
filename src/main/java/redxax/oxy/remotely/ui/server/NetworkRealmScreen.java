@@ -101,9 +101,9 @@ public class NetworkRealmScreen extends ReScreen {
         sharedDataPolicy = initialSharedDataPolicy == null ? network.sharedDataPolicy() : initialSharedDataPolicy;
         instances = Rebase.get().getInstanceManager().getAllInstances();
         if (addingRealm || editingRealmId != null) {
-            header().addLeft("close.png", this::refreshDraft, "Back To Player Data").build();
+            header().navigation("goback.png", this::refreshDraft, "Back To Player Data").build();
         } else {
-            header().addLeft("close.png", () -> client.setScreen(parent), "Back").addRight("checkmark.png", this::review, "Apply Player Data").build();
+            header().navigation("goback.png", () -> client.setScreen(parent), "Back").confirm("checkmark.png", this::review, "Apply Player Data").build();
         }
         Container container = createContainer("network_shared_data", 6, 38, width - 12, Math.max(80, height - 44)).columns(1).padding(8).verticalSpacing(4).layout(new ManagedLayout()).scrolling(true).backgroundDrawing(true);
         populate(container);

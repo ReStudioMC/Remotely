@@ -176,7 +176,7 @@ public class NetworkCreationScreen extends ReScreen implements DesktopWindowBeha
         closed = false;
         cancelButton = new SquareButtonWidget.Builder().size(18, 18).hint("Cancel").identifier(Identifier.icon("goback.png")).onClick(this::cancel).build();
         createButton = new IconButton.Builder().size(18, 18).label("Create Network").centered(true).autoWidthOnTextChange(true).onClick(this::create).build();
-        header().addLeft(cancelButton).addRight(createButton).setSearchMode(search, true).searchDebounce(100).build();
+        header().navigation(cancelButton).confirm(createButton).setSearchMode(search, true).searchDebounce(100).build();
         tabs().builder()
             .allowAdd(true)
             .allowClose(true)

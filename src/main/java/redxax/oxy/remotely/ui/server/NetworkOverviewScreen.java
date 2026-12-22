@@ -326,14 +326,14 @@ public class NetworkOverviewScreen extends ReScreen {
         deletePlayerGroupButton = new SquareButtonWidget.Builder().identifier(Identifier.icon("delete.png")).hint("Delete Player Group")
                 .accentType(ThemeManager.getAccent("danger")).onClick(this::deleteActivePlayerGroup).visible(false).build();
         header()
-            .addLeft(networkPowerButton)
-            .addRight("close.png", this::close, RIGHT_HEADER_ACTIONS.getLast())
-            .addRight("save.png", this::saveAll, RIGHT_HEADER_ACTIONS.getFirst())
-            .addRight(deletePlayerGroupButton)
-            .addRight("ContextMenu.png", this::sectionMenu, "Network Actions")
-            .addRight("reload.png", () -> resourcesPanel.refresh(), "Refresh Resources")
-            .addRight("update.png", () -> resourcesPanel.checkUpdates(), "Check Resource Updates")
-            .addRight("plus.png", this::addToSection, "Add")
+            .primary(networkPowerButton)
+            .primary(deletePlayerGroupButton)
+            .tools("plus.png", this::addToSection, "Add")
+            .tools("update.png", () -> resourcesPanel.checkUpdates(), "Check Resource Updates")
+            .tools("reload.png", () -> resourcesPanel.refresh(), "Refresh Resources")
+            .tools("ContextMenu.png", this::sectionMenu, "Network Actions")
+            .confirm("save.png", this::saveAll, RIGHT_HEADER_ACTIONS.getFirst())
+            .exit("close.png", this::close, RIGHT_HEADER_ACTIONS.getLast())
             .build();
         int contentY = 60;
         int contentHeight = Math.max(80, height - contentY - 6);

@@ -80,7 +80,7 @@ public class NetworkSnapshotScreen extends ReScreen {
         playerId = initialPlayerId;
         snapshots = initialSnapshots;
         hasMore = initialHasMore;
-        header().addLeft("close.png", () -> client.setScreen(parent), "Back").addRight("reload.png", this::reload, "Reload").build();
+        header().navigation("goback.png", () -> client.setScreen(parent), "Back").tools("reload.png", this::reload, "Reload").build();
         Container container = createContainer("network_snapshots", 6, 38, width - 12, Math.max(80, height - 44)).columns(1).padding(8).layout(new ManagedLayout()).scrolling(true).backgroundDrawing(false);
         populate(container);
         setActiveContainer(container);

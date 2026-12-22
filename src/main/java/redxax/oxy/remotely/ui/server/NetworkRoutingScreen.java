@@ -70,9 +70,9 @@ public class NetworkRoutingScreen extends ReScreen {
         }
         if (groups == null) groups = List.copyOf(network.routingGroups());
         instances = Rebase.get().getInstanceManager().getAllInstances();
-        header().addLeft("close.png", this::close, "Back")
-                .addRight("checkmark.png", this::review, "Review Routing")
-                .addRight("plus.png", () -> joinRules.editById(""), "Add Join Rule").build();
+        header().navigation("goback.png", this::close, "Back")
+                .tools("plus.png", () -> joinRules.editById(""), "Add Join Rule")
+                .confirm("checkmark.png", this::review, "Review Routing").build();
         Container routing = createContainer("network_routing", 6, 38, width - 12, Math.max(80, height - 44)).columns(1).padding(8).verticalSpacing(4).layout(new ManagedLayout()).scrolling(true).backgroundDrawing(true);
         joinRules = new NetworkJoinRules(this, routing, draft -> {
             groups = draft;

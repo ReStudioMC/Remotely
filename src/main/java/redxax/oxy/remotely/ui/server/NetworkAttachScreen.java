@@ -91,7 +91,7 @@ public class NetworkAttachScreen extends ReScreen {
             return;
         }
         instances = Rebase.get().getInstanceManager().getAllInstances();
-        header().addLeft("close.png", () -> client.setScreen(parent), "Back").build();
+        header().navigation("goback.png", () -> client.setScreen(parent), "Back").build();
         Container servers = createContainer("network_attach_servers", 6, 38, width - 12, Math.max(80, height - 44)).columns(1).padding(8).layout(new ManagedLayout()).scrolling(true).backgroundDrawing(false);
         populate(servers);
         setActiveContainer(servers);

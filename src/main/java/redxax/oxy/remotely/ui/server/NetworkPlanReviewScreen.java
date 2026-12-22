@@ -131,7 +131,7 @@ public class NetworkPlanReviewScreen extends ReScreen {
     public void init() {
         super.init();
         instances = Rebase.get().getInstanceManager().getAllInstances();
-        header().addLeft("close.png", this::back, "Back").addRight("checkmark.png", this::apply, "Apply Changes").build();
+        header().navigation("goback.png", this::back, "Back").confirm("checkmark.png", this::apply, "Apply Changes").build();
         int contentY = 60;
         int contentHeight = Math.max(80, height - contentY - 6);
         Container changes = createContainer("network_review_changes", 6, contentY, width - 12, contentHeight).columns(1).padding(4).verticalSpacing(3).layout(new ManagedLayout()).scrolling(true).backgroundDrawing(true);

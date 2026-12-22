@@ -79,7 +79,7 @@ public class NetworkAdoptionScreen extends ReScreen implements DesktopWindowBeha
         routeMappingFlow = new NetworkRouteMappingFlow(this, remotelyClient, screen -> ScreenManager.getInstance().replaceScreen(this, screen));
         importButton = new AnimatedButton.Builder().label("Import Network").size(110, 18).fitContent().onClick(this::adopt).build();
         scanButton = new SquareButtonWidget.Builder().hint("Scan Again").identifier(Identifier.icon("reload.png")).size(18, 18).onClick(this::scan).build();
-        header().addLeft(scanButton).addRight(importButton).build();
+        header().tools(scanButton).confirm(importButton).build();
         tabs().setVisible(false);
         Container content = createContainer("network_import", 6, 36, width - 12, Math.max(1, height - 42))
             .columns(1).padding(4).verticalSpacing(2).layout(new ManagedLayout()).scrolling(true).backgroundDrawing(true);

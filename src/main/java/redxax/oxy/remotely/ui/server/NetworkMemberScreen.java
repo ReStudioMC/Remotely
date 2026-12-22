@@ -129,7 +129,7 @@ public final class NetworkMemberScreen extends ReScreen implements DesktopWindow
     public void init() {
         super.init();
         if (source == null) buildOptions();
-        header().addLeft(cancelButton).addRight(addButton).build();
+        header().navigation(cancelButton).confirm(addButton).build();
         content = createContainer(6, 36, width - 12, Math.max(80, height - 42));
         content.layout(new ManagedLayout()).columns(1).padding(4).verticalSpacing(6).scrolling(true);
         setActiveContainer(content);
