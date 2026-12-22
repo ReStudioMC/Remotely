@@ -9,7 +9,7 @@ val product = Properties().apply { file("../gradle.properties").inputStream().us
 
 allprojects {
     group = "redxax.oxy.remotely"
-    version = product.getProperty("remotely.version")
+    version = providers.gradleProperty("remotely.version").getOrElse(product.getProperty("remotely.version"))
 }
 
 configure(listOf(project(":fabricModern"), project(":neoforgeModern"))) {
