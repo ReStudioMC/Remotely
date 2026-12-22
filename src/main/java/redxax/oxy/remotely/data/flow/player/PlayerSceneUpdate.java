@@ -8,6 +8,7 @@ import redxax.restudio.Remodel.minecraft.MinecraftFluid;
 import redxax.restudio.Remodel.minecraft.MinecraftGameItems;
 import redxax.restudio.Remodel.minecraft.MinecraftRenderItem;
 import restudio.resync.protocol.PlayerSceneView;
+import restudio.resync.protocol.PlayerSections;
 import restudio.resync.protocol.PlayerSceneTrait;
 
 import java.util.ArrayList;
@@ -23,7 +24,7 @@ import static restudio.resync.protocol.PlayerSceneView.SCALE;
 
 public record PlayerSceneUpdate(String viewId, String world, long tick, long cloudTime, float skyTime, int moonPhase, boolean advancing, double x, double y, double z,
                                 float clearance, float eyeHeight, int eyeFluid, boolean enclosed, Target target, List<Block> blocks, List<Actor> actors,
-                                List<Damage> damage, List<Particle> particles, List<Sound> sounds) {
+                                List<Damage> damage, List<Particle> particles, List<Sound> sounds, PlayerSections sections) {
     public record Layers(boolean mapView, boolean entities, boolean particles, boolean sounds, int entityTicks) {
         public Layers(boolean mapView, boolean entities, boolean particles, boolean sounds) {
             this(mapView, entities, particles, sounds, 2);
@@ -43,7 +44,11 @@ public record PlayerSceneUpdate(String viewId, String world, long tick, long clo
     public record Damage(UUID id, boolean lethal) {}
     public record Particle(String type, double x, double y, double z, int count, float dx, float dy, float dz, float speed, int color, String material, float scale) {}
 
-    public record Block(int x, int y, int z, String state, String biome, int faces, int light) {
+    public record Block(int x, int y, int z, String state, String biome, int faces, int light, long sides) {
+        public Block(int x, int y, int z, String state, String biome, int faces, int light) {
+            this(x, y, z, state, biome, faces, light, 0);
+        }
+
         public Block(int x, int y, int z, String state, String biome, int faces) {
             this(x, y, z, state, biome, faces, -1);
         }
@@ -56,7 +61,7 @@ public record PlayerSceneUpdate(String viewId, String world, long tick, long clo
 
     public static final class Stream {
         private record Cell(int x, int y, int z) {}
-        private record State(String model, String biome, int faces, int light) {}
+        private record State(String model, String biome, int faces, int light, long sides) {}
         private final UUID playerId;
         private final String viewId;
         private final int generation;
@@ -76,6 +81,7 @@ public record PlayerSceneUpdate(String viewId, String world, long tick, long clo
         private int moonPhase;
         private boolean advancing;
         private boolean sampleLight;
+        private PlayerSections sections;
 
         public Stream(UUID playerId, String viewId, int generation) {
             this.playerId = playerId;
@@ -85,6 +91,16 @@ public record PlayerSceneUpdate(String viewId, String world, long tick, long clo
 
         public boolean current(UUID player, int connection) {
             return generation == connection && playerId.equals(player);
+        }
+
+        public PlayerVisualEvent motion(JsonObject json, int connection, long received) {
+            if (generation != connection || epoch < 0 || FlowJson.longValue(json, "epoch", -1) != epoch) return null;
+            double px = FlowJson.decimal(json, "x", Double.NaN), py = FlowJson.decimal(json, "y", Double.NaN), pz = FlowJson.decimal(json, "z", Double.NaN);
+            if (!Double.isFinite(px) || !Double.isFinite(py) || !Double.isFinite(pz)) return null;
+            var motion = new PlayerVisualEvent.Motion(viewId, FlowJson.longValue(json, "control", 0), FlowJson.longValue(json, "input", -1),
+                    px, py, pz, FlowJson.bool(json, "blocked", false));
+            return new PlayerVisualEvent(playerId, 0, 0, "motion", false, false, false, 0, null, "", "", null, null,
+                    FlowJson.longValue(json, "t", -1), received, epoch, "", generation, null, false, false, FlowJson.bool(json, "grounded", false), motion);
         }
 
         public PlayerVisualEvent read(JsonObject json, int connection, long tick, long received) {
@@ -100,6 +116,7 @@ public record PlayerSceneUpdate(String viewId, String world, long tick, long clo
                 biomes.clear();
                 palette.clear();
                 terrain.clear();
+                sections = null;
                 for (int i = 0; i < slots.length; i++) slots[i] = null;
                 x = y = z = 0;
             }
@@ -140,7 +157,23 @@ public record PlayerSceneUpdate(String viewId, String world, long tick, long clo
                 }
             }
             if (json.has("s")) {
-                for (JsonElement entry : json.getAsJsonArray("s")) {
+                JsonArray models = json.getAsJsonArray("s");
+                long[] sides = null;
+                if (sampleLight && json.has("faceLight")) {
+                    JsonArray packed = json.getAsJsonArray("faceLight");
+                    if (models.size() > MAX_PALETTE || (packed.size() & 1) != 0 || packed.size() > models.size() * 2)
+                        throw new IllegalArgumentException("Invalid Scene Face Lights");
+                    sides = new long[models.size()];
+                    for (int i = 0; i < packed.size(); i += 2) {
+                        int index = packed.get(i).getAsInt();
+                        long value = packed.get(i + 1).getAsLong();
+                        if (index < 0 || index >= sides.length || value >>> 48 != 0 || sides[index] != 0)
+                            throw new IllegalArgumentException("Invalid Scene Face Light");
+                        sides[index] = value;
+                    }
+                }
+                int start = palette.size();
+                for (JsonElement entry : models) {
                     JsonArray row = entry.isJsonArray() ? entry.getAsJsonArray() : null;
                     if (row != null && row.size() != (sampleLight ? 2 : 3)) throw new IllegalArgumentException("Invalid Scene Palette Entry");
                     JsonElement model = row == null ? entry : row.get(0);
@@ -153,7 +186,7 @@ public record PlayerSceneUpdate(String viewId, String world, long tick, long clo
                             || faces == 0 && !MinecraftFluid.waterlogged(state) && !state.startsWith("minecraft:bubble_column")) {
                         throw new IllegalArgumentException("Invalid Scene Palette");
                     }
-                    palette.add(new State(state, biome, faces, light));
+                    palette.add(new State(state, biome, faces, light, sides == null ? 0 : sides[palette.size() - start]));
                 }
             }
             boolean compact = json.has("q"), changed = compact || json.has("b");
@@ -166,20 +199,22 @@ public record PlayerSceneUpdate(String viewId, String world, long tick, long clo
                     else {
                         Cell cell = new Cell(nx + dx, ny + dy, nz + dz);
                         State data = palette.get(state - 1);
-                        terrain.put(cell, new Block(cell.x, cell.y, cell.z, data.model, data.biome, data.faces, data.light));
+                        terrain.put(cell, new Block(cell.x, cell.y, cell.z, data.model, data.biome, data.faces, data.light, data.sides));
                     }
                 };
                 if (compact) PlayerSceneView.readCompact(json.get("q").getAsString(), apply);
                 else PlayerSceneView.readCells(json.get("b").getAsString(), apply);
                 if (terrain.size() > MAX_BLOCKS) throw new IllegalArgumentException("Too Many Scene Blocks");
             }
+            if (json.has("sections")) sections = PlayerSections.read(sections, json.get("sections").getAsString());
+            if (sections != null && changed) throw new IllegalArgumentException("Conflicting Scene Terrain");
             List<Block> blocks = reset || changed ? List.copyOf(terrain.values()) : null;
             List<Damage> damage = damage(json);
             List<Actor> actors = reset || json.has("a") || json.has("r") ? actors(json) : null;
             PlayerSceneUpdate update = new PlayerSceneUpdate(viewId, world, tick, tick + gameOffset, skyTime, moonPhase, advancing, units(x), units(y), units(z),
-                    clearance, eyeHeight, eyeFluid, enclosed, target, blocks, actors, damage, particles(json), sounds(json));
+                    clearance, eyeHeight, eyeFluid, enclosed, target, blocks, actors, damage, particles(json), sounds(json), sections);
             return new PlayerVisualEvent(playerId, 0, 0, "scene", false, false, false, 0, null, "", "", null, null,
-                    tick, received, epoch, "", generation, update, false, false, true);
+                    tick, received, epoch, "", generation, update, false, false, true, null);
         }
 
         private List<Damage> damage(JsonObject json) {

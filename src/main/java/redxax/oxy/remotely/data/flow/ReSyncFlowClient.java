@@ -161,6 +161,7 @@ import restudio.resync.flow.storage.CoreGraphAssetCodec;
 import restudio.resync.flow.type.TypedValue;
 import restudio.resync.protocol.PlayerControl;
 import restudio.resync.protocol.PlayerSceneView;
+import restudio.resync.protocol.PlayerSections;
 import restudio.resync.protocol.Retrace;
 import restudio.resync.protocol.MapNotes;
 import restudio.resync.protocol.ReSyncProtocolContract.FlowContract;
@@ -11411,7 +11412,7 @@ public class ReSyncFlowClient implements RetraceClient {
                     }
                 }
             } else {
-                if (!"player_scene".equals(type)) callbacks.add(() -> touchPlayerStream(serverTick, 0, null));
+                if (!"player_scene".equals(type) && !"player_motion".equals(type)) callbacks.add(() -> touchPlayerStream(serverTick, 0, null));
                 handlePlayerTrackingEnvelope(envelope, received, serverTick, callbacks);
             }
             submitPlayerCallbacks(callbacks);
@@ -11745,15 +11746,16 @@ public class ReSyncFlowClient implements RetraceClient {
             callbacks.add(() -> touchPlayerStream(serverTick, -1, metrics));
             return;
         }
-        if ("player_visual".equals(type) || "player_scene".equals(type)) {
+        if ("player_visual".equals(type) || "player_scene".equals(type) || "player_motion".equals(type)) {
             ConnectionSource source = inboundSource.get();
             int generation = source == null ? currentConnectionGeneration() : source.generation();
             PlayerVisualEvent event;
-            if ("player_scene".equals(type)) {
+            if ("player_scene".equals(type) || "player_motion".equals(type)) {
                 SceneView stream = playerScenes.get(FlowJson.string(envelope, "v", ""));
                 if (stream == null) return;
                 try {
-                    event = stream.decoder().read(envelope, generation, serverTick, received);
+                    event = "player_motion".equals(type) ? stream.decoder().motion(envelope, generation, received)
+                            : stream.decoder().read(envelope, generation, serverTick, received);
                 } catch (RuntimeException invalid) {
                     rejectPlayerStreamDelivery(generation);
                     return;
@@ -19037,6 +19039,8 @@ public class ReSyncFlowClient implements RetraceClient {
         else {
             request.addProperty("action", "previewScene");
             if (enabled) {
+                if (!layers.mapView() && FlowJson.integer(getPlayerControlCapabilities(), "playerSections", 0) == PlayerSections.VERSION)
+                    request.addProperty("playerSections", PlayerSections.VERSION);
                 request.addProperty("compactCells", true);
                 request.addProperty("sampleLight", true);
                 request.addProperty("waterFaces", true);

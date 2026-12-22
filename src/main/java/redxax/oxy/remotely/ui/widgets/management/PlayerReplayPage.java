@@ -153,13 +153,13 @@ final class PlayerReplayPage {
         PlayerSceneUpdate state = update.scene();
         PlayerSceneUpdate scene = new PlayerSceneUpdate(state.viewId(), state.world(), state.tick(), state.cloudTime(), state.skyTime(),
                 state.moonPhase(), state.advancing(), state.x(), state.y(), state.z(), state.clearance(), state.eyeHeight(), state.eyeFluid(),
-                state.enclosed(), state.target(), blocks, actors, state.damage(), state.particles(), state.sounds());
+                state.enclosed(), state.target(), blocks, actors, state.damage(), state.particles(), state.sounds(), state.sections());
         return restore(update, scene, null);
     }
 
     private static PlayerVisualEvent restore(PlayerVisualEvent event, PlayerSceneUpdate scene, PlayerContainerSnapshot.Update container) {
         return new PlayerVisualEvent(event.playerId(), event.sequence(), event.timestamp(), container == null ? "scene" : "containerOpen",
                 event.offHand(), false, event.leftHanded(), event.durationTicks(), null, "", "", null, container, event.serverTick(),
-                event.receivedNanos(), event.motionEpoch(), event.useItem(), -1, scene, event.sprinting(), event.flying(), event.onGround());
+                event.receivedNanos(), event.motionEpoch(), event.useItem(), -1, scene, event.sprinting(), event.flying(), event.onGround(), null);
     }
 }
