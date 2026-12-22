@@ -39,8 +39,12 @@ final class PlayerPreviewStream implements AutoCloseable {
         synchronized (pending) {
             if (closed) return;
             PlayerVisualEvent tail = pending.peekLast();
-            if (event.replaceable() && tail != null && tail.replaceable() && tail.connectionGeneration() == event.connectionGeneration()
-                    && tail.motionEpoch() == event.motionEpoch()) pending.removeLast();
+            if (tail != null && tail.connectionGeneration() == event.connectionGeneration() && tail.motionEpoch() == event.motionEpoch()
+                    && (event.replaceable() && tail.replaceable()
+                    || event.motion() != null && tail.motion() != null && event.motion().control() == tail.motion().control()
+                    && event.serverTick() >= tail.serverTick())) {
+                pending.removeLast();
+            }
             if (pending.size() >= 256) {
                 source.rejectPlayerStreamDelivery(event.connectionGeneration());
                 throw new IllegalStateException("Player Preview Delivery Is Full");

@@ -31,6 +31,9 @@ import java.util.function.Predicate;
 public final class CollaborationReSyncTransport implements ReSyncFrameTransport {
     private static final int CHUNK_BYTES = 32768;
     private static final int RECEIVE_BATCH = 8;
+    private static final int POLL_WINDOW = 4;
+    private static final int POLL_SLOT_BYTES = 64 * 1024;
+    private static final int MIN_EXTRA_POLL_BYTES = 4096;
     private final BiFunction<String, JsonObject, Async<JsonObject>> requests;
     private final BooleanSupplier active;
     private final TaskScheduler scheduler;
@@ -42,6 +45,7 @@ public final class CollaborationReSyncTransport implements ReSyncFrameTransport 
     private final boolean pollCredit;
     private final int sendBytes;
     private final int sendWindow;
+    private final int pollWindow;
     private final ArrayDeque<Pending> sends = new ArrayDeque<>();
     private final ByteArrayOutputStream received = new ByteArrayOutputStream();
     private Predicate<byte[]> frames = ignored -> true;
@@ -62,6 +66,13 @@ public final class CollaborationReSyncTransport implements ReSyncFrameTransport 
     private boolean publishing;
     private boolean pollActive;
     private boolean pollScheduled;
+    private boolean pollDelayed;
+    private Object pollToken;
+    private int activePollTarget;
+    private long nextPollSequence = 1;
+    private final ArrayDeque<PollSlot> polls = new ArrayDeque<>();
+    private long reservedPollBytes;
+    private int reservedPollFrames;
     private long retainedBytes;
     private long sendBatchSequence = 1;
     private long plannedSendSequence = 1;
@@ -72,10 +83,10 @@ public final class CollaborationReSyncTransport implements ReSyncFrameTransport 
     private Runnable presentationWake;
 
     CollaborationReSyncTransport(BiFunction<String, JsonObject, Async<JsonObject>> requests, BooleanSupplier active, int maxMessageBytes, TaskScheduler scheduler, String connection, int negotiatedChunkBytes, int negotiatedReplyBytes, boolean frameBatch) {
-        this(requests, active, maxMessageBytes, scheduler, connection, negotiatedChunkBytes, negotiatedReplyBytes, frameBatch, false, false, negotiatedChunkBytes, 1);
+        this(requests, active, maxMessageBytes, scheduler, connection, negotiatedChunkBytes, negotiatedReplyBytes, frameBatch, false, false, negotiatedChunkBytes, 1, 1);
     }
 
-    private CollaborationReSyncTransport(BiFunction<String, JsonObject, Async<JsonObject>> requests, BooleanSupplier active, int maxMessageBytes, TaskScheduler scheduler, String connection, int negotiatedChunkBytes, int negotiatedReplyBytes, boolean frameBatch, boolean sendBatch, boolean pollCredit, int negotiatedSendBytes, int sendWindow) {
+    CollaborationReSyncTransport(BiFunction<String, JsonObject, Async<JsonObject>> requests, BooleanSupplier active, int maxMessageBytes, TaskScheduler scheduler, String connection, int negotiatedChunkBytes, int negotiatedReplyBytes, boolean frameBatch, boolean sendBatch, boolean pollCredit, int negotiatedSendBytes, int sendWindow, int pollWindow) {
         this.requests = Objects.requireNonNull(requests);
         this.active = Objects.requireNonNull(active);
         this.scheduler = scheduler;
@@ -86,6 +97,8 @@ public final class CollaborationReSyncTransport implements ReSyncFrameTransport 
         this.sendBatch = sendBatch;
         this.sendWindow = sendBatch ? sendWindow : 1;
         this.pollCredit = pollCredit && frameBatch;
+        this.pollWindow = this.pollCredit ? Math.max(1, Math.min(POLL_WINDOW, pollWindow)) : 1;
+        activePollTarget = this.pollWindow;
         sendBytes = Math.max(1, Math.min(negotiatedSendBytes, Math.min(chunkBytes, (maxMessageBytes - 8192) / 4 * 3)));
     }
 
@@ -146,15 +159,18 @@ public final class CollaborationReSyncTransport implements ReSyncFrameTransport 
         arguments.addProperty("sendBatch", true);
         arguments.addProperty("sendWindow", 4);
         arguments.addProperty("pollCredit", true);
+        arguments.addProperty("pollWindow", POLL_WINDOW);
         return target.request("resync.open", "/", arguments).thenCompose(result -> {
+            boolean frameBatch = result.has("frameBatch") && CollaborationWire.bool(result, "frameBatch");
+            boolean sendBatch = result.has("sendBatch") && CollaborationWire.bool(result, "sendBatch");
+            boolean pollCredit = frameBatch && result.has("pollCredit") && CollaborationWire.bool(result, "pollCredit");
             CollaborationReSyncTransport transport = new CollaborationReSyncTransport((action, payload) -> target.request(action, "/", payload), target::active, target.maxMessageBytes(), scheduler, CollaborationWire.string(result, "connection"),
                     CollaborationWire.integer(result, "chunkBytes", 8192, 1, CHUNK_BYTES),
                     CollaborationWire.integer(result, "replyBytes", CHUNK_BYTES, 1, ReSyncProtocolContract.MAX_ENCODED_FRAME_BYTES),
-                    result.has("frameBatch") && CollaborationWire.bool(result, "frameBatch"),
-                    result.has("sendBatch") && CollaborationWire.bool(result, "sendBatch"),
-                    result.has("pollCredit") && CollaborationWire.bool(result, "pollCredit"),
+                    frameBatch, sendBatch, pollCredit,
                     CollaborationWire.integer(result, "sendBytes", CHUNK_BYTES, 1, CHUNK_BYTES),
-                    CollaborationWire.integer(result, "sendWindow", 1, 1, 4));
+                    sendBatch ? CollaborationWire.integer(result, "sendWindow", 1, 1, 4) : 1,
+                    pollCredit ? CollaborationWire.integer(result, "pollWindow", 1, 1, POLL_WINDOW) : 1);
             target.reSync(transport, CollaborationWire.string(result, "serverId"));
             return flows.connectNetworkReSync(CollaborationWire.string(result, "serverId"),
                     CollaborationWire.string(result, "credential"), transport, () -> target.active() && target.reSyncTransport() == transport)
@@ -205,6 +221,7 @@ public final class CollaborationReSyncTransport implements ReSyncFrameTransport 
             queuedBytes += frame.length;
         }
         scheduleDrain();
+        if (pollWindow > 1 && Presentation.active()) warmPolls();
         return SendAdmission.ACCEPTED;
     }
 
@@ -262,11 +279,13 @@ public final class CollaborationReSyncTransport implements ReSyncFrameTransport 
         for (Pending pending : sends) {
             if (pending.reserved == pending.bytes.length) continue;
             int end = Math.min(pending.bytes.length, pending.reserved + remaining);
+            boolean last = end == pending.bytes.length;
+            byte[] slice = pending.reserved == 0 && last ? pending.bytes : Arrays.copyOfRange(pending.bytes, pending.reserved, end);
             JsonObject value = new JsonObject();
             value.addProperty("sequence", Long.toString(sequence));
             value.addProperty("offset", pending.reserved);
-            value.addProperty("content", Base64.getEncoder().encodeToString(Arrays.copyOfRange(pending.bytes, pending.reserved, end)));
-            value.addProperty("last", end == pending.bytes.length);
+            value.addProperty("content", Base64.getEncoder().encodeToString(slice));
+            value.addProperty("last", last);
             values.add(value);
             parts.add(new Part(pending, end));
             remaining -= end - pending.reserved;
@@ -348,9 +367,11 @@ public final class CollaborationReSyncTransport implements ReSyncFrameTransport 
             if (!isOpen() || sends.peekFirst() != pending) return;
             arguments.addProperty("sequence", Long.toString(sendSequence));
         }
+        boolean last = end == pending.bytes.length;
+        byte[] slice = offset == 0 && last ? pending.bytes : Arrays.copyOfRange(pending.bytes, offset, end);
         arguments.addProperty("offset", offset);
-        arguments.addProperty("content", Base64.getEncoder().encodeToString(Arrays.copyOfRange(pending.bytes, offset, end)));
-        arguments.addProperty("last", end == pending.bytes.length);
+        arguments.addProperty("content", Base64.getEncoder().encodeToString(slice));
+        arguments.addProperty("last", last);
         sendPart(pending, end, arguments, 0);
     }
 
@@ -397,14 +418,35 @@ public final class CollaborationReSyncTransport implements ReSyncFrameTransport 
         } else fail(failure);
     }
 
+    private int targetPolls() {
+        return pollWindow > 1 && Presentation.active() ? activePollTarget : 1;
+    }
+
+    private void warmPolls() {
+        synchronized (this) {
+            if (!isOpen() || pollWindow <= 1) return;
+            activePollTarget = pollWindow;
+            if (polls.size() >= targetPolls() && !pollDelayed) return;
+        }
+        schedulePoll(Duration.ZERO);
+    }
+
     private void wakePoll() {
         Runnable wake;
         TaskScheduler.ScheduledTask scheduled;
         synchronized (this) {
-            if (!isOpen() || pollActive || !pollScheduled) return;
+            if (!isOpen()) return;
+            if (pollWindow > 1) {
+                activePollTarget = pollWindow;
+                if (polls.size() >= targetPolls() && !pollScheduled) return;
+            } else if (pollActive || !pollScheduled) {
+                return;
+            }
             scheduled = pollTask;
             pollTask = null;
             pollScheduled = false;
+            pollDelayed = false;
+            pollToken = null;
             wake = presentationWake;
             presentationWake = null;
         }
@@ -415,14 +457,34 @@ public final class CollaborationReSyncTransport implements ReSyncFrameTransport 
 
     private void schedulePoll(Duration delay) {
         Runnable wake = null;
+        Runnable oldWake = null;
+        TaskScheduler.ScheduledTask oldTask = null;
+        boolean delayed = !delay.isZero();
+        Object token = new Object();
         synchronized (this) {
-            if (!isOpen() || pollActive || pollScheduled) return;
+            if (!isOpen()) return;
+            if (pollWindow > 1) {
+                if (polls.size() >= targetPolls()) return;
+                if (pollScheduled) {
+                    if (delayed || !pollDelayed) return;
+                    oldTask = pollTask;
+                    pollTask = null;
+                    oldWake = presentationWake;
+                    presentationWake = null;
+                }
+            } else if (pollActive || pollScheduled) {
+                return;
+            }
             pollScheduled = true;
-            if (!delay.isZero() && delay.toMillis() >= 1_000L && !Presentation.active()) {
+            pollDelayed = delayed;
+            pollToken = token;
+            if (delayed && delay.toMillis() >= 1_000L && !Presentation.active()) {
                 wake = () -> { if (Presentation.active()) wakePoll(); };
                 presentationWake = wake;
             }
         }
+        if (oldTask != null) oldTask.cancel();
+        if (oldWake != null) ScreenManager.getInstance().removePresentationListener(oldWake);
         if (wake != null) {
             ScreenManager.getInstance().addPresentationListener(wake);
             if (Presentation.active()) {
@@ -431,30 +493,39 @@ public final class CollaborationReSyncTransport implements ReSyncFrameTransport 
             }
         }
         try {
-            boolean[] ran = {false};
-            TaskScheduler.ScheduledTask scheduled = scheduler.schedule(() -> {
+            Runnable run = () -> {
                 Runnable previous;
                 synchronized (this) {
-                    ran[0] = true;
-                    if (!pollScheduled) return;
+                    if (pollToken != token) return;
+                    pollToken = null;
                     pollScheduled = false;
+                    pollDelayed = false;
                     pollTask = null;
                     previous = presentationWake;
                     presentationWake = null;
                 }
                 if (previous != null) ScreenManager.getInstance().removePresentationListener(previous);
                 poll();
-            }, delay);
-            boolean keep;
-            synchronized (this) {
-                keep = !ran[0] && pollScheduled && isOpen();
-                if (keep) pollTask = scheduled;
+            };
+            if (!delayed && pollWindow > 1) {
+                scheduler.execute(run);
+            } else {
+                TaskScheduler.ScheduledTask scheduled = scheduler.schedule(run, delay);
+                boolean keep;
+                synchronized (this) {
+                    keep = pollToken == token && isOpen();
+                    if (keep) pollTask = scheduled;
+                }
+                if (!keep) scheduled.cancel();
             }
-            if (!keep) scheduled.cancel();
         } catch (Throwable failure) { fail(failure); }
     }
 
     private void poll() {
+        if (pollWindow > 1) {
+            pollWindowed();
+            return;
+        }
         JsonObject arguments;
         int bytes;
         int count;
@@ -475,6 +546,95 @@ public final class CollaborationReSyncTransport implements ReSyncFrameTransport 
         poll(arguments, bytes, count, 0);
     }
 
+    private void pollWindowed() {
+        List<PollSlot> dispatch = new ArrayList<>();
+        synchronized (this) {
+            if (!isOpen()) return;
+            int needed = targetPolls() - polls.size();
+            if (needed <= 0) return;
+            long freeBytes = 2L * ReSyncProtocolContract.MAX_ENCODED_FRAME_BYTES - retainedBytes - received.size() - reservedPollBytes;
+            int freeFrames = 32 - retainedFrames.size() - reservedPollFrames;
+            if (freeBytes < 1 || freeFrames < 1) return;
+            int maxSlotBytes = Math.min(replyBytes, Math.min(POLL_SLOT_BYTES, (int) (2L * ReSyncProtocolContract.MAX_ENCODED_FRAME_BYTES / pollWindow)));
+            int maxSlotFrames = Math.max(1, 32 / pollWindow);
+            int minExtraBytes = Math.min(replyBytes, MIN_EXTRA_POLL_BYTES);
+            while (needed > 0 && freeBytes >= 1 && freeFrames >= 1) {
+                if (!polls.isEmpty() && freeBytes < minExtraBytes) break;
+                int slots = (int) Math.min(needed, Math.min(freeBytes, freeFrames));
+                int slotBytes = Math.min(maxSlotBytes, (int) Math.max(1L, freeBytes / slots));
+                int slotFrames = Math.min(maxSlotFrames, Math.max(1, freeFrames / slots));
+                long pollId = nextPollSequence;
+                nextPollSequence = Math.incrementExact(nextPollSequence);
+                JsonObject arguments = arguments();
+                arguments.addProperty("poll", Long.toString(pollId));
+                arguments.addProperty("sequence", Long.toString(receiveSequence));
+                arguments.addProperty("offset", received.size());
+                arguments.addProperty("maxBytes", slotBytes);
+                arguments.addProperty("maxFrames", slotFrames);
+                PollSlot slot = new PollSlot(pollId, slotBytes, slotFrames, arguments);
+                polls.addLast(slot);
+                reservedPollBytes += slotBytes;
+                reservedPollFrames += slotFrames;
+                freeBytes -= slotBytes;
+                freeFrames -= slotFrames;
+                needed--;
+                dispatch.add(slot);
+            }
+        }
+        for (PollSlot slot : dispatch) dispatchPoll(slot, 0);
+    }
+
+    private void dispatchPoll(PollSlot slot, int attempt) {
+        synchronized (this) { if (!isOpen() || !polls.contains(slot) || slot.completed) return; }
+        Async<JsonObject> request;
+        try { request = requests.apply("resync.poll", slot.arguments.deepCopy()); }
+        catch (Throwable failure) { retryWindowedPoll(slot, attempt, failure); return; }
+        synchronized (this) {
+            if (!isOpen() || !polls.contains(slot) || slot.completed) { request.cancel(); return; }
+            slot.request = request;
+        }
+        request.whenComplete((result, failure) -> {
+            synchronized (this) {
+                if (slot.request != request || !isOpen() || !polls.contains(slot)) return;
+                slot.request = null;
+            }
+            if (failure != null) { retryWindowedPoll(slot, attempt, failure); return; }
+            try {
+                boolean drained = false;
+                boolean hasContent = false;
+                boolean lastContent = false;
+                boolean emptyQueue;
+                synchronized (this) {
+                    if (!isOpen() || !polls.contains(slot)) return;
+                    slot.completed = true;
+                    slot.result = result;
+                    while (!polls.isEmpty() && polls.peekFirst().completed) {
+                        PollSlot head = polls.removeFirst();
+                        reservedPollBytes -= head.maxBytes;
+                        reservedPollFrames -= head.maxFrames;
+                        boolean content = consumePollResult(head.result, head.maxBytes, head.maxFrames);
+                        head.result = null;
+                        drained = true;
+                        lastContent = content;
+                        if (content) hasContent = true;
+                    }
+                    emptyQueue = polls.isEmpty();
+                    if (drained) activePollTarget = lastContent ? pollWindow : 1;
+                }
+                if (!drained) return;
+                if (lastContent) schedulePoll(Duration.ZERO);
+                else if (emptyQueue) schedulePoll(Presentation.active() ? Duration.ofMillis(10) : Duration.ofSeconds(5));
+                if (hasContent) publishFrames();
+            } catch (Throwable problem) { fail(problem); }
+        });
+    }
+
+    private void retryWindowedPoll(PollSlot slot, int attempt, Throwable failure) {
+        if (attempt < 4 && retryable(failure, true)) {
+            retry(() -> dispatchPoll(slot, attempt + 1), attempt);
+        } else fail(failure);
+    }
+
     private void poll(JsonObject arguments, int bytes, int count, int attempt) {
         synchronized (this) { if (!isOpen() || !pollActive) return; }
         Async<JsonObject> request;
@@ -493,45 +653,49 @@ public final class CollaborationReSyncTransport implements ReSyncFrameTransport 
             try {
                 boolean content;
                 synchronized (this) {
-                    JsonArray parts = new JsonArray();
-                    if (result.has("frames")) {
-                        if (!frameBatch || result.size() != 1 || !result.get("frames").isJsonArray()) throw new IllegalArgumentException("Shared ReSync Batch Is Invalid");
-                        parts = result.getAsJsonArray("frames");
-                        if (parts.isEmpty() || parts.size() > count) throw new IllegalArgumentException("Shared ReSync Batch Is Invalid");
-                    } else if (result.has("content")) parts.add(result);
-                    else if (result.size() != 0) throw new IllegalArgumentException("Shared ReSync Poll Is Invalid");
-                    content = !parts.isEmpty();
-                    int total = 0;
-                    for (int index = 0; index < parts.size(); index++) {
-                        JsonObject part = parts.get(index).getAsJsonObject();
-                        if (part.size() != 4 || !Long.toString(receiveSequence).equals(CollaborationWire.string(part, "sequence"))
-                                || CollaborationWire.integer(part, "offset", -1, 0, ReSyncProtocolContract.MAX_ENCODED_FRAME_BYTES) != received.size()) {
-                            throw new IllegalStateException("Shared ReSync Receive Cursor Changed");
-                        }
-                        String encoded = CollaborationWire.string(part, "content");
-                        if (encoded.length() > 4 * ((bytes + 2) / 3)) throw new IllegalArgumentException("Shared ReSync Frame Is Too Large");
-                        byte[] decoded = Base64.getDecoder().decode(encoded);
-                        total = Math.addExact(total, decoded.length);
-                        if (decoded.length == 0 || total > bytes || (long) received.size() + decoded.length > ReSyncProtocolContract.MAX_ENCODED_FRAME_BYTES
-                                || retainedBytes + received.size() + decoded.length > 2L * ReSyncProtocolContract.MAX_ENCODED_FRAME_BYTES) {
-                            throw new IllegalArgumentException("Shared ReSync Frame Is Too Large");
-                        }
-                        received.write(decoded, 0, decoded.length);
-                        if (CollaborationWire.bool(part, "last")) {
-                            if (received.size() < 12 || retainedFrames.size() >= 32) throw new IllegalArgumentException("Shared ReSync Frame Is Invalid");
-                            byte[] frame = received.toByteArray();
-                            retainedFrames.addLast(frame);
-                            retainedBytes += frame.length;
-                            received.reset();
-                            receiveSequence = Math.incrementExact(receiveSequence);
-                        } else if (index + 1 != parts.size()) throw new IllegalArgumentException("Shared ReSync Batch Is Invalid");
-                    }
+                    content = consumePollResult(result, bytes, count);
                     pollActive = false;
                 }
                 publishFrames();
                 schedulePoll(content ? Duration.ZERO : Presentation.active() ? Duration.ofMillis(10) : Duration.ofSeconds(5));
             } catch (Throwable problem) { fail(problem); }
         });
+    }
+
+    private boolean consumePollResult(JsonObject result, int bytes, int count) {
+        JsonArray parts = new JsonArray();
+        if (result.has("frames")) {
+            if (!frameBatch || result.size() != 1 || !result.get("frames").isJsonArray()) throw new IllegalArgumentException("Shared ReSync Batch Is Invalid");
+            parts = result.getAsJsonArray("frames");
+            if (parts.isEmpty() || parts.size() > count) throw new IllegalArgumentException("Shared ReSync Batch Is Invalid");
+        } else if (result.has("content")) parts.add(result);
+        else if (result.size() != 0) throw new IllegalArgumentException("Shared ReSync Poll Is Invalid");
+        int total = 0;
+        for (int index = 0; index < parts.size(); index++) {
+            JsonObject part = parts.get(index).getAsJsonObject();
+            if (part.size() != 4 || !Long.toString(receiveSequence).equals(CollaborationWire.string(part, "sequence"))
+                    || CollaborationWire.integer(part, "offset", -1, 0, ReSyncProtocolContract.MAX_ENCODED_FRAME_BYTES) != received.size()) {
+                throw new IllegalStateException("Shared ReSync Receive Cursor Changed");
+            }
+            String encoded = CollaborationWire.string(part, "content");
+            if (encoded.length() > 4 * ((bytes + 2) / 3)) throw new IllegalArgumentException("Shared ReSync Frame Is Too Large");
+            byte[] decoded = Base64.getDecoder().decode(encoded);
+            total = Math.addExact(total, decoded.length);
+            if (decoded.length == 0 || total > bytes || (long) received.size() + decoded.length > ReSyncProtocolContract.MAX_ENCODED_FRAME_BYTES
+                    || retainedBytes + received.size() + decoded.length > 2L * ReSyncProtocolContract.MAX_ENCODED_FRAME_BYTES) {
+                throw new IllegalArgumentException("Shared ReSync Frame Is Too Large");
+            }
+            received.write(decoded, 0, decoded.length);
+            if (CollaborationWire.bool(part, "last")) {
+                if (received.size() < 12 || retainedFrames.size() >= 32) throw new IllegalArgumentException("Shared ReSync Frame Is Invalid");
+                byte[] frame = received.toByteArray();
+                retainedFrames.addLast(frame);
+                retainedBytes += frame.length;
+                received.reset();
+                receiveSequence = Math.incrementExact(receiveSequence);
+            } else if (index + 1 != parts.size()) throw new IllegalArgumentException("Shared ReSync Batch Is Invalid");
+        }
+        return !parts.isEmpty();
     }
 
     private void retryPoll(JsonObject arguments, int bytes, int count, int attempt, Throwable failure) {
@@ -561,15 +725,22 @@ public final class CollaborationReSyncTransport implements ReSyncFrameTransport 
 
     private void publishFrame() {
         try {
+            boolean released = false;
+            boolean stopped = false;
             for (int delivered = 0; delivered < RECEIVE_BATCH; delivered++) {
                 byte[] frame;
                 Predicate<byte[]> handler;
                 synchronized (this) {
-                    if (!isOpen() || retainedFrames.isEmpty()) { publishing = false; return; }
+                    if (!isOpen() || retainedFrames.isEmpty()) {
+                        publishing = false;
+                        stopped = true;
+                        break;
+                    }
                     frame = retainedFrames.peekFirst();
                     handler = frames;
                 }
                 if (!handler.test(frame.clone())) {
+                    if (released) schedulePoll(Duration.ZERO);
                     scheduler.schedule(this::publishFrame, Duration.ofMillis(10));
                     return;
                 }
@@ -578,9 +749,16 @@ public final class CollaborationReSyncTransport implements ReSyncFrameTransport 
                     retainedFrames.removeFirst();
                     retainedBytes -= frame.length;
                 }
-                schedulePoll(Duration.ZERO);
+                released = true;
             }
-            scheduler.execute(this::publishFrame);
+            if (released) schedulePoll(Duration.ZERO);
+            if (stopped) return;
+            boolean more;
+            synchronized (this) {
+                more = isOpen() && !retainedFrames.isEmpty();
+                if (!more) publishing = false;
+            }
+            if (more) scheduler.execute(this::publishFrame);
         } catch (Throwable failure) { fail(failure); }
     }
 
@@ -622,12 +800,18 @@ public final class CollaborationReSyncTransport implements ReSyncFrameTransport 
             publishing = false;
             pollActive = false;
             pollScheduled = false;
+            pollDelayed = false;
+            pollToken = null;
             scheduledPoll = pollTask;
             pollTask = null;
             wake = presentationWake;
             presentationWake = null;
             for (Batch batch : batches) if (batch.request != null) pendingRequests.add(batch.request);
             batches.clear();
+            for (PollSlot slot : polls) if (slot.request != null) pendingRequests.add(slot.request);
+            polls.clear();
+            reservedPollBytes = 0;
+            reservedPollFrames = 0;
             if (sendingRequest != null) pendingRequests.add(sendingRequest);
             sendingRequest = null;
             poll = polling;
@@ -642,6 +826,23 @@ public final class CollaborationReSyncTransport implements ReSyncFrameTransport 
             for (Pending value : pending) value.tracker.fail(description);
             try { if (active.getAsBoolean()) requests.apply("resync.close", arguments()); }
             finally { callback.run(); }
+        }
+    }
+
+    private static final class PollSlot {
+        private final long poll;
+        private final int maxBytes;
+        private final int maxFrames;
+        private final JsonObject arguments;
+        private Async<JsonObject> request;
+        private boolean completed;
+        private JsonObject result;
+
+        private PollSlot(long poll, int maxBytes, int maxFrames, JsonObject arguments) {
+            this.poll = poll;
+            this.maxBytes = maxBytes;
+            this.maxFrames = maxFrames;
+            this.arguments = arguments;
         }
     }
 
