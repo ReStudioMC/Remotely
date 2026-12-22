@@ -161,14 +161,16 @@ jobs:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         repository: ${{ github.repository }}
-        token: ${{ secrets.REPROJECTS_PAT }}
+        token: ${{ github.token }}
+        persist-credentials: false
         path: frozen-app
         ref: ${{ github.sha }}
     - name: Recover Packaging Tools
       id: bootstrap
       shell: bash
       env:
-        GH_TOKEN: ${{ secrets.REPROJECTS_PAT }}
+        GH_TOKEN: ${{ github.token }}
+        REDXAX_CONTENTS_READ: ${{ secrets.REDXAX_CONTENTS_READ }}
         RELEASE_APP: remotely
         RELEASE_VERSION: ${{ steps.release.outputs.version }}
         RELEASE_WORKFLOW_SHA: ${{ github.workflow_sha }}
@@ -196,7 +198,8 @@ jobs:
         prefix = f'repos/{repo}/actions/runs/{run_id}'
 
         def fetch(endpoint, binary=False):
-            value = subprocess.run(['gh', 'api', '--hostname', 'github.com', '--method', 'GET', endpoint], check=True, stdout=subprocess.PIPE, timeout=120).stdout
+            token = os.environ['REDXAX_CONTENTS_READ' if endpoint.startswith('repos/RedxAx/ReStudio/commits/') else 'GH_TOKEN']
+            value = subprocess.run(['gh', 'api', '--hostname', 'github.com', '--method', 'GET', endpoint], env=dict(os.environ, GH_TOKEN=token), check=True, stdout=subprocess.PIPE, timeout=120).stdout
             return value if binary else json.loads(value)
 
         def stamp(value):
@@ -282,7 +285,8 @@ jobs:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         repository: RedxAx/ReStudio
-        token: ${{ secrets.REPROJECTS_PAT }}
+        token: ${{ secrets.REDXAX_CONTENTS_READ }}
+        persist-credentials: false
         path: bootstrap-tools
         ref: ${{ steps.bootstrap.outputs.tools }}
     - name: Preflight Enabled Channels
@@ -297,8 +301,10 @@ jobs:
         if [[ "$RELEASE_TARGET" == app ]]; then operation=$RELEASE_OPERATION; fi
         python3 bootstrap-tools/scripts/packaging/release.py freeze-inputs --app remotely --config frozen-app/packaging/app.json --version "$RELEASE_VERSION" --operation "$operation" --tools-sha "$(git -C bootstrap-tools rev-parse HEAD)" --output frozen-inputs
       env:
-        GH_TOKEN: ${{ secrets.REPROJECTS_PAT }}
+        GH_TOKEN: ${{ github.token }}
+        REDXAX_CONTENTS_READ: ${{ secrets.REDXAX_CONTENTS_READ }}
         RELEASE_VERSION: ${{ steps.release.outputs.version }}
+        RESTUDIOMC_CONTENTS_READ: ${{ secrets.RESTUDIOMC_CONTENTS_READ }}
         RELEASE_OPERATION: ${{ steps.release.outputs.operation }}
         RELEASE_TARGET: ${{ steps.release.outputs.target }}
         RESTUDIO_QUALIFICATION_REF: ${{ vars.RESTUDIO_QUALIFICATION_REF }}
@@ -340,50 +346,58 @@ jobs:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         repository: ${{ github.repository }}
-        token: ${{ secrets.REPROJECTS_PAT }}
+        token: ${{ github.token }}
+        persist-credentials: false
         path: ReProjects/Remotely
         ref: ${{ needs.prepare.outputs.source_ref }}
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         repository: RedxAx/ReStudio
-        token: ${{ secrets.REPROJECTS_PAT }}
+        token: ${{ secrets.REDXAX_CONTENTS_READ }}
+        persist-credentials: false
         path: ReProjects/ReStudio
         ref: ${{ needs.prepare.outputs.tools_ref }}
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         repository: RedxAx/ReScreen
-        token: ${{ secrets.REPROJECTS_PAT }}
+        token: ${{ secrets.REDXAX_CONTENTS_READ }}
+        persist-credentials: false
         path: ReProjects/ReScreen
         ref: ${{ needs.prepare.outputs.rescreen_ref }}
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         repository: RedxAx/Remodel
-        token: ${{ secrets.REPROJECTS_PAT }}
+        token: ${{ secrets.REDXAX_CONTENTS_READ }}
+        persist-credentials: false
         path: ReProjects/Remodel
         ref: ${{ needs.prepare.outputs.remodel_ref }}
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         repository: RedxAx/Rebase
-        token: ${{ secrets.REPROJECTS_PAT }}
+        token: ${{ secrets.REDXAX_CONTENTS_READ }}
+        persist-credentials: false
         path: ReProjects/Rebase
         ref: ${{ needs.prepare.outputs.rebase_ref }}
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         repository: RedxAx/ReSync
-        token: ${{ secrets.REPROJECTS_PAT }}
+        token: ${{ secrets.REDXAX_CONTENTS_READ }}
+        persist-credentials: false
         path: ReProjects/ReSync
         ref: ${{ needs.prepare.outputs.resync_ref }}
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         repository: RedxAx/ReProxy
-        token: ${{ secrets.REPROJECTS_PAT }}
+        token: ${{ secrets.REDXAX_CONTENTS_READ }}
+        persist-credentials: false
         path: ReProjects/ReProxy
         ref: ${{ needs.prepare.outputs.reproxy_ref }}
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       if: needs.prepare.outputs.rertc_ref != ''
       with:
         repository: ReStudioMC/ReRTC
-        token: ${{ secrets.REPROJECTS_PAT }}
+        token: ${{ secrets.RESTUDIOMC_CONTENTS_READ }}
+        persist-credentials: false
         path: ReProjects/ReRTC
         ref: ${{ needs.prepare.outputs.rertc_ref }}
     - name: Reuse Admitted Artifact
@@ -492,19 +506,22 @@ jobs:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         repository: ${{ github.repository }}
-        token: ${{ secrets.REPROJECTS_PAT }}
+        token: ${{ github.token }}
+        persist-credentials: false
         path: ReProjects/Remotely
         ref: ${{ needs.prepare.outputs.source_ref }}
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         repository: RedxAx/ReStudio
-        token: ${{ secrets.REPROJECTS_PAT }}
+        token: ${{ secrets.REDXAX_CONTENTS_READ }}
+        persist-credentials: false
         path: ReProjects/ReStudio
         ref: ${{ needs.prepare.outputs.tools_ref }}
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         repository: RedxAx/ReScreen
-        token: ${{ secrets.REPROJECTS_PAT }}
+        token: ${{ secrets.REDXAX_CONTENTS_READ }}
+        persist-credentials: false
         path: ReProjects/ReScreen
         ref: ${{ needs.prepare.outputs.rescreen_ref }}
     - name: Preflight Store Build Tools
@@ -595,19 +612,22 @@ jobs:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         repository: ${{ github.repository }}
-        token: ${{ secrets.REPROJECTS_PAT }}
+        token: ${{ github.token }}
+        persist-credentials: false
         path: ReProjects/Remotely
         ref: ${{ needs.prepare.outputs.source_ref }}
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         repository: RedxAx/ReStudio
-        token: ${{ secrets.REPROJECTS_PAT }}
+        token: ${{ secrets.REDXAX_CONTENTS_READ }}
+        persist-credentials: false
         path: ReProjects/ReStudio
         ref: ${{ needs.prepare.outputs.tools_ref }}
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         repository: RedxAx/ReScreen
-        token: ${{ secrets.REPROJECTS_PAT }}
+        token: ${{ secrets.REDXAX_CONTENTS_READ }}
+        persist-credentials: false
         path: ReProjects/ReScreen
         ref: ${{ needs.prepare.outputs.rescreen_ref }}
     - name: Reuse Admitted Artifact
@@ -737,19 +757,22 @@ jobs:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         repository: ${{ github.repository }}
-        token: ${{ secrets.REPROJECTS_PAT }}
+        token: ${{ github.token }}
+        persist-credentials: false
         path: ReProjects/Remotely
         ref: ${{ needs.prepare.outputs.source_ref }}
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         repository: RedxAx/ReStudio
-        token: ${{ secrets.REPROJECTS_PAT }}
+        token: ${{ secrets.REDXAX_CONTENTS_READ }}
+        persist-credentials: false
         path: ReProjects/ReStudio
         ref: ${{ needs.prepare.outputs.tools_ref }}
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         repository: RedxAx/ReScreen
-        token: ${{ secrets.REPROJECTS_PAT }}
+        token: ${{ secrets.REDXAX_CONTENTS_READ }}
+        persist-credentials: false
         path: ReProjects/ReScreen
         ref: ${{ needs.prepare.outputs.rescreen_ref }}
     - name: Reuse Admitted Artifact
@@ -868,21 +891,24 @@ jobs:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         repository: ${{ github.repository }}
-        token: ${{ secrets.REPROJECTS_PAT }}
+        token: ${{ github.token }}
+        persist-credentials: false
         path: ReProjects/Remotely
         ref: ${{ needs.prepare.outputs.source_ref }}
         persist-credentials: false
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         repository: RedxAx/ReStudio
-        token: ${{ secrets.REPROJECTS_PAT }}
+        token: ${{ secrets.REDXAX_CONTENTS_READ }}
+        persist-credentials: false
         path: ReProjects/ReStudio
         ref: ${{ needs.prepare.outputs.tools_ref }}
         persist-credentials: false
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         repository: RedxAx/ReMeta
-        token: ${{ secrets.REPROJECTS_PAT }}
+        token: ${{ secrets.REDXAX_CONTENTS_READ }}
+        persist-credentials: false
         path: ReProjects/ReMeta
         ref: ${{ needs.prepare.outputs.qualification_ref }}
         sparse-checkout: scripts/testing
@@ -952,19 +978,22 @@ jobs:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         repository: ${{ github.repository }}
-        token: ${{ secrets.REPROJECTS_PAT }}
+        token: ${{ github.token }}
+        persist-credentials: false
         path: ReProjects/Remotely
         ref: ${{ needs.prepare.outputs.source_ref }}
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         repository: RedxAx/ReStudio
-        token: ${{ secrets.REPROJECTS_PAT }}
+        token: ${{ secrets.REDXAX_CONTENTS_READ }}
+        persist-credentials: false
         path: ReProjects/ReStudio
         ref: ${{ needs.prepare.outputs.tools_ref }}
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         repository: RedxAx/ReScreen
-        token: ${{ secrets.REPROJECTS_PAT }}
+        token: ${{ secrets.REDXAX_CONTENTS_READ }}
+        persist-credentials: false
         path: ReProjects/ReScreen
         ref: ${{ needs.prepare.outputs.rescreen_ref }}
     - name: Require Frozen Qualification Sources
@@ -976,7 +1005,8 @@ jobs:
       if: needs.prepare.outputs.operation == 'release'
       with:
         repository: RedxAx/ReMeta
-        token: ${{ secrets.REPROJECTS_PAT }}
+        token: ${{ secrets.REDXAX_CONTENTS_READ }}
+        persist-credentials: false
         path: ReProjects/ReMeta
         ref: ${{ needs.prepare.outputs.qualification_ref }}
         sparse-checkout: scripts/testing
@@ -1104,48 +1134,55 @@ jobs:
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         repository: RedxAx/ReStudio
-        token: ${{ secrets.REPROJECTS_PAT }}
+        token: ${{ secrets.REDXAX_CONTENTS_READ }}
+        persist-credentials: false
         path: ReProjects/ReStudio
         ref: ${{ needs.prepare.outputs.tools_ref }}
     - name: Checkout ReScreen
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         repository: RedxAx/ReScreen
-        token: ${{ secrets.REPROJECTS_PAT }}
+        token: ${{ secrets.REDXAX_CONTENTS_READ }}
+        persist-credentials: false
         path: ReProjects/ReScreen
         ref: ${{ needs.prepare.outputs.rescreen_ref }}
     - name: Checkout Remodel
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         repository: RedxAx/Remodel
-        token: ${{ secrets.REPROJECTS_PAT }}
+        token: ${{ secrets.REDXAX_CONTENTS_READ }}
+        persist-credentials: false
         path: ReProjects/Remodel
         ref: ${{ needs.prepare.outputs.remodel_ref }}
     - name: Checkout Rebase
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         repository: RedxAx/Rebase
-        token: ${{ secrets.REPROJECTS_PAT }}
+        token: ${{ secrets.REDXAX_CONTENTS_READ }}
+        persist-credentials: false
         path: ReProjects/Rebase
         ref: ${{ needs.prepare.outputs.rebase_ref }}
     - name: Checkout ReSync
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         repository: RedxAx/ReSync
-        token: ${{ secrets.REPROJECTS_PAT }}
+        token: ${{ secrets.REDXAX_CONTENTS_READ }}
+        persist-credentials: false
         path: ReProjects/ReSync
         ref: ${{ needs.prepare.outputs.resync_ref }}
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         repository: RedxAx/ReProxy
-        token: ${{ secrets.REPROJECTS_PAT }}
+        token: ${{ secrets.REDXAX_CONTENTS_READ }}
+        persist-credentials: false
         path: ReProjects/ReProxy
         ref: ${{ needs.prepare.outputs.reproxy_ref }}
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       if: needs.prepare.outputs.rertc_ref != ''
       with:
         repository: ReStudioMC/ReRTC
-        token: ${{ secrets.REPROJECTS_PAT }}
+        token: ${{ secrets.RESTUDIOMC_CONTENTS_READ }}
+        persist-credentials: false
         path: ReProjects/ReRTC
         ref: ${{ needs.prepare.outputs.rertc_ref }}
     - name: Set Up JDK 21

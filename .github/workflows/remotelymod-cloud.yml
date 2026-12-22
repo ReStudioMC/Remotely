@@ -40,7 +40,8 @@ jobs:
       - id: dependencies
         shell: bash
         env:
-          GH_TOKEN: ${{ secrets.REPROJECTS_PAT }}
+          GH_TOKEN: ${{ secrets.REDXAX_CONTENTS_READ }}
+          ORG_READ: ${{ secrets.RESTUDIOMC_CONTENTS_READ }}
         run: |
           resolve() {
             local repository=$1
@@ -54,7 +55,7 @@ jobs:
           resolve RedxAx/Rebase rebase
           resolve RedxAx/ReSync resync
           resolve RedxAx/ReProxy reproxy
-          resolve ReStudioMC/ReRTC rertc
+          GH_TOKEN="$ORG_READ" resolve ReStudioMC/ReRTC rertc
 
   remotelymod:
     needs: prepare
@@ -81,7 +82,8 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           repository: RedxAx/ReScreen
-          token: ${{ secrets.REPROJECTS_PAT }}
+          token: ${{ secrets.REDXAX_CONTENTS_READ }}
+          persist-credentials: false
           path: ReScreen
           ref: ${{ needs.prepare.outputs.rescreen_ref }}
 
@@ -89,7 +91,8 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           repository: RedxAx/Remodel
-          token: ${{ secrets.REPROJECTS_PAT }}
+          token: ${{ secrets.REDXAX_CONTENTS_READ }}
+          persist-credentials: false
           path: Remodel
           ref: ${{ needs.prepare.outputs.remodel_ref }}
 
@@ -97,7 +100,8 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           repository: RedxAx/Rebase
-          token: ${{ secrets.REPROJECTS_PAT }}
+          token: ${{ secrets.REDXAX_CONTENTS_READ }}
+          persist-credentials: false
           path: Rebase
           ref: ${{ needs.prepare.outputs.rebase_ref }}
 
@@ -105,7 +109,8 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           repository: RedxAx/ReSync
-          token: ${{ secrets.REPROJECTS_PAT }}
+          token: ${{ secrets.REDXAX_CONTENTS_READ }}
+          persist-credentials: false
           path: ReSync
           ref: ${{ needs.prepare.outputs.resync_ref }}
 
@@ -113,7 +118,8 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           repository: RedxAx/ReProxy
-          token: ${{ secrets.REPROJECTS_PAT }}
+          token: ${{ secrets.REDXAX_CONTENTS_READ }}
+          persist-credentials: false
           path: ReProxy
           ref: ${{ needs.prepare.outputs.reproxy_ref }}
 
@@ -121,7 +127,8 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           repository: ReStudioMC/ReRTC
-          token: ${{ secrets.REPROJECTS_PAT }}
+          token: ${{ secrets.RESTUDIOMC_CONTENTS_READ }}
+          persist-credentials: false
           path: ReRTC
           ref: ${{ needs.prepare.outputs.rertc_ref }}
 
