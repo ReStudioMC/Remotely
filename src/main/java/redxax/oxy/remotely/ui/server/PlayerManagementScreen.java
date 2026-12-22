@@ -212,7 +212,7 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
         connectionHintState = "";
         connectionHintAt = 0L;
         refreshButton = new IconButton.Builder().imagePath("reload.png").size(18, 18).hint("Refresh Players").onClick(this::refresh).build();
-        header().size(28).addLeft(title).addLeft(connectionStatus).addRight("close.png", this::close, "Close").addRight(refreshButton).build();
+        header().size(28).primary(title).primary(connectionStatus).tools(refreshButton).exit("close.png", this::close, "Close").build();
         roster = createSidePanel("player-roster").collapsible("Players").left().y(54).width(208).minWidth(208).maxWidth(280).maxWidthRatio(45).padding(3).gap(0).scrolling(true).show();
         roster.container().enableSelecting(false);
         rosterSearch = new TextInputWidget.Builder().placeholder("Find Players").search(true).size(150, 18).build();
@@ -1025,8 +1025,7 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
         if (rosterSearch != null) rosterSearch.setWidth(Math.max(80, roster.getConfiguredWidth() - 6));
         int left = roster.layoutWidth(5);
         int width = Math.max(100, this.width - left - 5);
-        int context = inventoryTab() ? 43 : analyticsTab() ? 88 : 0;
-        tabs().layoutBounds(5, 31, Math.max(80, this.width - 10 - context), 18);
+        tabs().layoutBounds(5, 31, Math.max(1, this.width - 10), 18);
         for (Container container : List.of(overview, inventory, enderChest, analytics, extensions, retrace, recordings)) {
             container.setPosition(left, 54);
             container.setSize(width, Math.max(80, height - 59));
@@ -1035,14 +1034,14 @@ public final class PlayerManagementScreen extends ReScreen implements DesktopWin
         if (profile != null && overviewActive()) profile.resize();
         if (inventorySections != null && inventoryTab()) inventorySections.resize();
         if (inventoryView != null && inventoryView.getWidget() != null) {
-            inventoryView.setPosition(this.width - 43, 31);
-            if (inventoryView != null) inventoryView.getWidget().setVisible(inventoryTab());
+            inventoryView.getWidget().setVisible(inventoryTab());
         }
         if (dashboard != null) {
-            dashboard.rangeControl().setPosition(this.width - 88, 31);
             dashboard.rangeControl().setVisible(analyticsTab());
             if (analyticsTab()) dashboard.resize();
         }
+        tabs().toolbar(inventoryView == null ? null : inventoryView.getWidget(),
+                dashboard == null ? List.of() : List.of(dashboard.rangeControl()));
     }
 
     private void loadServerIcon() {

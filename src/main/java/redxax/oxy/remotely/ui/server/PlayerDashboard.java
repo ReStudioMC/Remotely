@@ -156,7 +156,7 @@ final class PlayerDashboard {
                 .animateElevation(false).onClick(() -> { detailedActivity = !detailedActivity; renderTimeline(null); }).build();
         viewPlayer = screen.player.getUuid();
         range = new DropDownWidget.Builder<>(List.of(7, 30, 90, 0)).selectedItem(days).displayFunction(value -> value == 0 ? "All Time" : value + " Days")
-                .size(84, 18).animateElevation(false).onSelectionChanged(value -> { days = value; invalidate(); }).build();
+                .size(84, 18).hint("Time Range").animateElevation(false).onSelectionChanged(value -> { days = value; invalidate(); }).build();
         eventFilter = new DropDownWidget.Builder<>(List.of("All Activity", "Sessions")).displayFunction(this::eventLabel).size(132, 18).animateElevation(false)
                 .onSelectionChanged(value -> { eventType = value; sessionLimit = 40; syncHistoryWatch(); tables(); }).build();
         timelineSearch = new TextInputWidget.Builder().placeholder("Search Timeline").hint("Search Players, Activity And Sources").search(true).size(220, 18).animateElevation(false)
