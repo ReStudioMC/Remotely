@@ -380,9 +380,10 @@ public final class ResourcePoolScreen extends ReScreen {
                 .imagePath("delete.png").label("Discard Previews").autoWidthOnTextChange(true)
                 .hint("Discard All Resource Previews")
                 .onClick(() -> discardChanges(null)).build();
-        header().addRight("close.png", this::close, "Back")
-                .addRight(applyChanges).addRight(discardChanges)
-                .addRight("reload.png", this::refreshPool, "Refresh")
+        header().primary(discardChanges)
+                .tools("reload.png", this::refreshPool, "Refresh")
+                .confirm(applyChanges)
+                .exit("close.png", this::close, "Back")
                 .build();
         updateChangeActions();
         content = createContainer("resource_pools", 6, 38, width - 12, Math.max(1, height - 44))

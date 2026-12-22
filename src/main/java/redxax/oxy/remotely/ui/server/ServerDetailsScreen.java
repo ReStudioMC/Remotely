@@ -761,13 +761,13 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         closed = false;
         tabs().clearTabs();
         header().reset();
-        header().addRight("close.png", this::closeScreen, "Close");
         resumePackButton = new IconButton.Builder().imagePath("download.png").label("Resume Install").size(18, 18)
                 .autoWidthOnTextChange(true).onClick(this::resumePack).build();
         discardPackButton = new IconButton.Builder().imagePath("delete.png").label("Discard Draft").size(18, 18).autoWidthOnTextChange(true)
                 .accentType(ThemeManager.getAccent("danger")).onClick(this::confirmDiscardPack).build();
-        header().addLeft(resumePackButton);
-        header().addLeft(discardPackButton);
+        header().primary(resumePackButton);
+        header().primary(discardPackButton);
+        header().exit("close.png", this::closeScreen, "Close");
         headerSearchMode = new SearchMode(false);
         headerSearchMode.setPlaceholder("Search Logs...");
         headerSearchMode.setSearchTarget(this::getActiveTerminalWidget);
@@ -1015,19 +1015,6 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
     }
 
     protected void setupHeader(){
-        header().addRight("close.png", this::closeScreen, "Close");
-        if (screenHost().supports(ServerScreenHost.Action.RESYNC_STUDIO)) header().addRight("ReSync.png", this::openReSyncStudio, "ReSync");
-        if (screenHost().collaboration() != null || screenHost().supports(ServerScreenHost.Action.WORLD)) header().addRight("map.png", this::openInstanceWorlds, "View World Map");
-        if (screenHost().supports(ServerScreenHost.Action.FILE_EXPLORER)) header().addRight("explorer.png", this::exploreInstanceFiles, "File Explorer");
-        if (screenHost().supports(ServerScreenHost.Action.SERVER_CONFIGURATION)) header().addRight("edit.png", this::openInstanceSettings, "Server Settings");
-        if (screenHost().supports(ServerScreenHost.Action.DEVELOPMENT)) header().addRight("merge.png", this::openDevModeScreen, "Development");
-        developmentModeToggle = new ToggleWidget.Builder().label("Local").toggled(true).size(66, 18)
-                .animateElevation(false).entranceAnimation(false).onChange(() -> {
-                    if (!applyingDevelopmentMode) setDevelopmentLocal(developmentModeToggle.getValue());
-                }).build();
-        developmentModeToggle.setVisible(false);
-        developmentModeToggle.setHint("Switch Local And Remote");
-        header().addLeft(developmentModeToggle);
         startIconButton = new LifecycleButtonWidget(this, this::launchOrStopInstance, "Server")
                 .lifecycleAction(LifecycleButtonWidget.Operation.START, () -> runLifecycleOperation(LifecycleButtonWidget.Operation.START), state -> !activeImportPending())
                 .lifecycleAction(LifecycleButtonWidget.Operation.STOP, () -> runLifecycleOperation(LifecycleButtonWidget.Operation.STOP))
@@ -1043,28 +1030,41 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
                     return context != null && screenHost().backgroundRegenAvailable(context.instance);
                 }, this::approveBackgroundRegen)
                 .shiftAction("Restart Server", "Restart Server", "reload.png", this::restartAvailable);
-        header().addLeft(startIconButton);
-        resourcePoolButton = new IconButton.Builder().imagePath("Reactor.png").hint("Pool Resources")
-                .onClick(this::showResourcePool).size(18, 18).build();
-        resourcePoolButton.setVisible(false);
-        header().addLeft(resourcePoolButton);
-        ServerScreenHost.EnvironmentNotice notice = screenHost().environmentNotice();
-        if (notice.visible()) {
-            header().addLeft(new IconButton.Builder().imagePath(notice.icon()).label(notice.label()).hint(notice.description())
-                    .active(false).size(18, 18).autoWidthOnTextChange(true).build());
-        }
+        header().primary(startIconButton);
         reProxyStartButton = new IconButton.Builder().identifier(REPROXY_CONNECT).hint("Start ReProxy").size(18, 18).onClick(() -> {
             TabContext context = getActiveContext();
             if (context != null) startReProxy(context);
         }).build();
-        header().addLeft(reProxyStartButton);
+        header().primary(reProxyStartButton);
         reProxyStartProgress = addProxyProgress("loadingBlue", "Starting ReProxy");
         reProxyStopProgress = addProxyProgress("loadingRed", "Stopping ReProxy");
-        header().addLeft("closeReverse.png", () -> {
+        header().primary("closeReverse.png", () -> {
             TabContext context = getActiveContext();
             if (context != null) stopReProxy(context);
         }, "Stop ReProxy");
         applyProxyButtons(proxyContext == null ? null : proxyContext.proxyView);
+        resourcePoolButton = new IconButton.Builder().imagePath("Reactor.png").hint("Pool Resources")
+                .onClick(this::showResourcePool).size(18, 18).build();
+        resourcePoolButton.setVisible(false);
+        header().primary(resourcePoolButton);
+        developmentModeToggle = new ToggleWidget.Builder().label("Local").toggled(true).size(66, 18)
+                .animateElevation(false).entranceAnimation(false).onChange(() -> {
+                    if (!applyingDevelopmentMode) setDevelopmentLocal(developmentModeToggle.getValue());
+                }).build();
+        developmentModeToggle.setVisible(false);
+        developmentModeToggle.setHint("Switch Local And Remote");
+        header().primary(developmentModeToggle);
+        ServerScreenHost.EnvironmentNotice notice = screenHost().environmentNotice();
+        if (notice.visible()) {
+            header().primary(new IconButton.Builder().imagePath(notice.icon()).label(notice.label()).hint(notice.description())
+                    .active(false).size(18, 18).autoWidthOnTextChange(true).build());
+        }
+        if (screenHost().supports(ServerScreenHost.Action.FILE_EXPLORER)) header().tools("explorer.png", this::exploreInstanceFiles, "File Explorer");
+        if (screenHost().collaboration() != null || screenHost().supports(ServerScreenHost.Action.WORLD)) header().tools("map.png", this::openInstanceWorlds, "View World Map");
+        if (screenHost().supports(ServerScreenHost.Action.RESYNC_STUDIO)) header().tools("ReSync.png", this::openReSyncStudio, "ReSync");
+        if (screenHost().supports(ServerScreenHost.Action.DEVELOPMENT)) header().tools("merge.png", this::openDevModeScreen, "Development");
+        if (screenHost().supports(ServerScreenHost.Action.SERVER_CONFIGURATION)) header().utilities("edit.png", this::openInstanceSettings, "Server Settings");
+        header().exit("close.png", this::closeScreen, "Close");
         headerSearchMode = new SearchMode(false);
         headerSearchMode.setPlaceholder("Search Logs...");
         headerSearchMode.setSearchTarget(this::getActiveTerminalWidget);
@@ -1469,7 +1469,6 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
             return null;
         }
         if (!lease.current()) {
-                    addResourcesView(ctx, info, inst, server, statusPad);
             releaseSession(info);
             showTerminalMessage(ctx, viewId, "Terminal Access Is Unavailable");
             return null;
@@ -1484,6 +1483,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
                 ServerModels.ClientServerView server = knownServerView(ctx);
                 if (server != null) {
                     addPlayersView(ctx, info, inst, statusPad);
+                    addResourcesView(ctx, info, inst, server, statusPad);
                 }
             }
             logTerminal("Terminal Admission Bound", ctx);
@@ -1500,7 +1500,6 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
             terminal.entranceAnimationEnabled = false;
             info.setTerminalWidget(terminal);
             bindImportOperation(terminal, server);
-                    addResourcesView(ctx, info, inst, server, statusPad);
             if (terminal instanceof ServerTerminal serverTerminal) {
                 serverTerminal.ownMaintenance();
                 serverTerminal.bindLease(lease, remotelyClient.getComposition().configManager());
@@ -1515,6 +1514,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
                 ctx.addView(terminal, "terminal.png", "Terminal", null);
                 if (server != null) {
                     addPlayersView(ctx, info, inst, statusPad);
+                    addResourcesView(ctx, info, inst, server, statusPad);
                 }
             }
             logTerminal("Terminal Admission Bound", ctx);
@@ -1779,8 +1779,6 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
             addResourcesView(context, info, target, toolsServer, 15);
             if (resourceEntry(context) != null) showViewSwitcher(context);
         }
-        header().setButtonVisible("steve.png", server && !screenHost().collaborationResourceId(target).isBlank());
-        header().setButtonVisible("history.png", target != null && recoveryActionAvailable(detailsTarget(target)));
         header().setButtonVisible("ReSync.png", (server || guest != null) && serverActionAvailable(toolsServer, ServerScreenHost.Action.RESYNC_STUDIO));
         header().setButtonVisible("map.png", toolsServer != null && screenHost().serverActionAvailability(toolsServer, ServerScreenHost.Action.WORLD).available());
         header().setButtonVisible("explorer.png", toolsServer != null && serverActionAvailable(toolsServer, ServerScreenHost.Action.FILE_EXPLORER)
@@ -2214,11 +2212,10 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
     }
 
     private void showTabContextMenu(TabsManager.Tab tab, ReMouseEvent event) {
-        tabs().menu(tab)
+        var menu = tabs().menu(tab).renameAction("Rename Tab", "edit.png", "Rename Tab");
+        menu.separator()
             .closeActions()
             .action("Close All Tabs", "close.png", () -> tabs().closeTabs(tabs().getTabView()), "Close All Tabs")
-            .separator()
-            .renameAction("Rename Tab", "edit.png", "Rename Tab")
             .show(event.x(), event.y());
     }
 
@@ -2386,7 +2383,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
     private IconButton addProxyProgress(String icon, String hint) {
         IconButton button = new IconButton.Builder().identifier(Identifier.animatedIcon(icon)).hint(hint).size(18, 18).active(false).build();
         button.setVisible(false);
-        header().addLeft(button);
+        header().primary(button);
         return button;
     }
 

@@ -496,13 +496,13 @@ public class ServerManagerScreen extends DesktopShellScreen {
         var headerBuilder = header();
         ServerScreenHost.EnvironmentNotice notice = serverHost().environmentNotice();
         if (!Config.desktopMode && notice.visible()) {
-            headerBuilder.addLeft(new IconButton.Builder().imagePath(notice.icon()).label(notice.label()).hint(notice.description())
+            headerBuilder.primary(new IconButton.Builder().imagePath(notice.icon()).label(notice.label()).hint(notice.description())
                     .active(false).size(18, 18).autoWidthOnTextChange(true).build());
         }
-        if (serverHost().supports(ServerScreenHost.Action.GLOBAL_TERMINAL)) headerBuilder.addLeft(terminalButton);
-        if (serverHost().supports(ServerScreenHost.Action.FILE_EXPLORER)) headerBuilder.addLeft(fileExplorerButton);
-        if (!Config.desktopMode && serverHost().supports(ServerScreenHost.Action.HOST_SETTINGS)) headerBuilder.addLeft(settingsButton);
-        if (serverHost().supports(ServerScreenHost.Action.SIGN_IN) || serverHost().supports(ServerScreenHost.Action.SIGN_OUT)) headerBuilder.addLeft(userButton);
+        if (serverHost().supports(ServerScreenHost.Action.GLOBAL_TERMINAL)) headerBuilder.primary(terminalButton);
+        if (serverHost().supports(ServerScreenHost.Action.FILE_EXPLORER)) headerBuilder.primary(fileExplorerButton);
+        if (!Config.desktopMode && serverHost().supports(ServerScreenHost.Action.HOST_SETTINGS)) headerBuilder.primary(settingsButton);
+        if (serverHost().supports(ServerScreenHost.Action.SIGN_IN) || serverHost().supports(ServerScreenHost.Action.SIGN_OUT)) headerBuilder.primary(userButton);
         headerBuilder.build();
         refreshAdminState();
         if (Config.desktopMode) addDesktopControls();
