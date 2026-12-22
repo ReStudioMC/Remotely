@@ -360,10 +360,46 @@ public class ServerConfigurationScreen extends ReScreen {
         if (canSubmitPoolCreation()) settingsScreen.saveSettings();
     }
 
+    record Category(String group, String tab, String terms) {
+    }
+
+    static final List<Category> SERVER_CATEGORIES = List.of(
+            new Category("Server", "Resources", "pool capacity"),
+            new Category("Server", "Panel", "startup resources memory cpu disk name environment limits"),
+            new Category("Server", "General", "name version software loader location modpack updates resources memory cpu disk relaunched sync content"),
+            new Category("Server", "Features", "keep running auto restart restart delay restart attempts auto start reproxy player data interval"),
+            new Category("Server", "Software Settings", "startup environment update install executable"),
+            new Category("Server", "Java", "jvm java runtime memory ram xmx xms arguments garbage collector executable"),
+            new Category("Gameplay", "Live Settings", "game rules gamerules difficulty weather time whitelist players resync"),
+            new Category("Gameplay", "Player Actions", "player commands actions moderation kick ban whitelist operator"),
+            new Category("Connectivity", "Network", "ports addresses domain subdomain allocations"),
+            new Category("Connectivity", "ReProxy", "domain ports addresses tunnel forwarding"),
+            new Category("Connectivity", "ReCollab", "sharing team users access permissions collaboration subusers"),
+            new Category("Connectivity", "Discord", "discord presence privacy rpc"),
+            new Category("Automation", "Schedules", "schedule timer cron backup restart tasks"),
+            new Category("Automation", "Backups", "backup restore retention compression archive"),
+            new Category("Automation", "Rewind", "rewind history restore snapshot rollback"),
+            new Category("Storage", "Storage Breakdown", "storage disk usage space folder size"),
+            new Category("Storage", "Extra Files", "configuration config files yaml json properties settings"));
+
+    private static final Map<String, String> SERVER_GROUPS = createServerGroups();
+
+    private static Map<String, String> createServerGroups() {
+        Map<String, String> groups = new LinkedHashMap<>();
+        for (Category category : SERVER_CATEGORIES) {
+            groups.put(category.tab(), category.group());
+        }
+        return Map.copyOf(groups);
+    }
+
+    static String serverGroup(String tab) {
+        return SERVER_GROUPS.getOrDefault(tab, "More");
+    }
+
     @Override
     public void init() {
         super.init();
-        header().addRight("close.png", this::close, "Back").build();
+        header().navigation("goback.png", this::close, "Back").build();
         if (isEditMode) {
             DiscordRpcBridge.setServerSettingsActive(originalInstance.id());
         } else {
@@ -772,7 +808,7 @@ public class ServerConfigurationScreen extends ReScreen {
                 settingsCleanup.run();
                 super.removed();
             }
-        };
+        }.groupCategories(ServerConfigurationScreen::serverGroup);
         if (isEditMode && remotelyClient != null && remotelyClient.collaboration() != null) {
             settingsScreen.screenRoute(new ScreenRoute(routeTarget, "settings", initialTab == null ? "" : initialTab));
         }
@@ -882,27 +918,20 @@ public class ServerConfigurationScreen extends ReScreen {
     }
 
     private void mergeDataDrivenTabs(Map<String, Supplier<List<Setting>>> settingsByTab) {
-        Supplier<List<Setting>> extraFiles = settingsByTab.remove("Extra Files");
         for (String tab : settingsController.plannedTabNames()) {
             Supplier<List<Setting>> fixed = settingsByTab.get(tab);
             settingsByTab.put(tab, combinedSupplier(fixed, () -> settingsController.settings(tab)));
         }
-        Supplier<List<Setting>> softwareSettings = settingsByTab.remove("Software Settings");
-        if (softwareSettings != null) {
-            LinkedHashMap<String, Supplier<List<Setting>>> ordered = new LinkedHashMap<>();
-            Iterator<Map.Entry<String, Supplier<List<Setting>>>> entries = settingsByTab.entrySet().iterator();
-            if (entries.hasNext()) {
-                Map.Entry<String, Supplier<List<Setting>>> first = entries.next();
-                ordered.put(first.getKey(), first.getValue());
+        LinkedHashMap<String, Supplier<List<Setting>>> ordered = new LinkedHashMap<>();
+        for (Category category : SERVER_CATEGORIES) {
+            Supplier<List<Setting>> supplier = settingsByTab.remove(category.tab());
+            if (supplier != null) {
+                ordered.put(category.tab(), supplier);
             }
-            ordered.put("Software Settings", softwareSettings);
-            entries.forEachRemaining(entry -> ordered.put(entry.getKey(), entry.getValue()));
-            settingsByTab.clear();
-            settingsByTab.putAll(ordered);
         }
-        if (extraFiles != null) {
-            settingsByTab.put("Extra Files", extraFiles);
-        }
+        ordered.putAll(settingsByTab);
+        settingsByTab.clear();
+        settingsByTab.putAll(ordered);
     }
 
     private Supplier<List<Setting>> combinedSupplier(Supplier<List<Setting>> first, Supplier<List<Setting>> second) {
