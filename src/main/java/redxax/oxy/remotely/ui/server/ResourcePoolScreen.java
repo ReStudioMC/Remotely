@@ -108,6 +108,10 @@ public final class ResourcePoolScreen extends ReScreen {
     private boolean createRequested;
     private String layoutStamp;
     private ResourcePurchaseFlow purchaseFlow;
+    private PurchaseDraft purchaseDraft;
+
+    private record PurchaseDraft(ResourcePoolModels.Domain domain, ResourcePoolModels.Resources resources) {}
+
     private final Map<UUID, PoolBoard> poolBoards = new HashMap<>();
     private final Map<UUID, IconButton> purchaseRows = new HashMap<>();
     private final Map<String, IconButton> pageButtons = new HashMap<>();
@@ -401,6 +405,7 @@ public final class ResourcePoolScreen extends ReScreen {
             if (applyingChanges()) advanceChanges();
             updateChangeActions();
             continueCreation(snapshot);
+            continuePurchase(snapshot);
         }));
         controller.refresh();
     }
@@ -1443,11 +1448,34 @@ public final class ResourcePoolScreen extends ReScreen {
         return "Ready To Review And Activate";
     }
 
+    public void prefill(ResourcePoolModels.Domain domain, ResourcePoolModels.Resources resources) {
+        purchaseDraft = new PurchaseDraft(domain, resources);
+    }
+
+    private void continuePurchase(ResourcePoolController.Snapshot snapshot) {
+        if (purchaseDraft == null || closed || snapshot.loading() || snapshot.generation() == 0 || !snapshot.message().isBlank()
+                || snapshot.accountId().isBlank() || !snapshot.accountId().equals(accountId()) || controller.snapshot() != snapshot) return;
+        PurchaseDraft draft = purchaseDraft;
+        purchaseDraft = null;
+        List<ResourcePoolModels.Offer> offers = snapshot.offers().stream().filter(offer -> offer.location().equals(draft.domain().location())
+                && offer.cpuClass().equals(draft.domain().cpuClass())).toList();
+        if (offers.isEmpty()) {
+            new Notification.Builder().message("Plan Unavailable").description("Choose Another Configuration In Buy Resources").type(Notification.Type.WARN).build();
+            return;
+        }
+        showOffers(offers, null, draft.resources());
+    }
+
     private void showOffers(List<ResourcePoolModels.Offer> offers, UUID poolId) {
+        showOffers(offers, poolId, null);
+    }
+
+    private void showOffers(List<ResourcePoolModels.Offer> offers, UUID poolId, ResourcePoolModels.Resources draft) {
         if (purchaseFlow != null) purchaseFlow.close();
         try {
             purchaseFlow = new ResourcePurchaseFlow(controller, offers, poolId, width, height,
                     action -> host().application().execute(action), () -> closed, this::submitCheckout);
+            if (draft != null) purchaseFlow.prefill(draft);
             show(purchaseFlow.popup());
         } catch (RuntimeException failure) {
             new Notification.Builder().message("Resource Store Unavailable").description(ResourcePoolController.message(failure)).cause(failure).type(Notification.Type.WARN).build();

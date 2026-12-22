@@ -73,6 +73,7 @@ final class ResourcePurchaseFlow {
     private boolean valid;
     private boolean cpuManual;
     private boolean advancedOpen;
+    private boolean fromStorefront;
     private boolean cpuSurcharge;
     private boolean diskSurcharge;
     private long revision;
@@ -177,9 +178,7 @@ final class ResourcePurchaseFlow {
         offer = selected;
         cpuManual = false;
         applyRate(selectedRate, selectedAvailability);
-        amounts.get(0).text = units(offer.ramMiB(), 1024);
-        amounts.get(1).text = units(offer.cpuQuotaPercent(), 100);
-        amounts.get(2).text = units(offer.diskMiB(), 1024);
+        setAmounts(offer.ramMiB(), offer.cpuQuotaPercent(), offer.diskMiB());
         if (poolId != null) {
             ResourcePoolModels.Pool pool = controller.snapshot().pools().stream().map(ResourcePoolController.PoolView::pool)
                     .filter(value -> value.id().equals(poolId)).findFirst().orElseThrow(() -> new IllegalArgumentException("Refresh This Pool Before Expanding"));
@@ -202,6 +201,20 @@ final class ResourcePurchaseFlow {
         }
         changed();
         updateVisibility();
+    }
+
+    private void setAmounts(String ram, String cpu, String disk) {
+        amounts.get(0).text = units(ram, 1024);
+        amounts.get(1).text = units(cpu, 100);
+        amounts.get(2).text = units(disk, 1024);
+    }
+
+    void prefill(ResourcePoolModels.Resources draft) {
+        fromStorefront = true;
+        setAmounts(draft.ramMiB(), draft.cpuQuotaPercent(), draft.diskMiB());
+        cpuManual = true;
+        advancedOpen = true;
+        changed();
     }
 
     private void applyRate(ResourcePoolModels.Rate selected, ResourcePoolModels.Availability available) {
@@ -385,7 +398,7 @@ final class ResourcePurchaseFlow {
     }
 
     private void updateVisibility() {
-        visible("offer", !reviewing);
+        visible("offer", !reviewing && !fromStorefront);
         for (int index = 0; index < amounts.size(); index++) {
             boolean shown = !reviewing && (index == 0 || advancedOpen);
             visible("resource-" + index, shown);
