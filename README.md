@@ -11,13 +11,39 @@
 
 <h2 align="center"><a href="https://restudiomc.net/remotely">Explore Remotely</a></h2>
 
-| [ReCollab](https://restudiomc.net/remotely#recollab) | [Live Player View](https://restudiomc.net/remotely) |
-| :---: | :---: |
-| [![Follow a friend through Remotely](.github/screenshots/recollab-anywhere.webp)](https://restudiomc.net/remotely#recollab) | [![Watch a player's movements in 3D](.github/screenshots/players-live.webp)](https://restudiomc.net/remotely) |
-| Follow a friend into a file and edit it together in real time. | Watch players move in 3D and see the menus they open. |
-| **[Console and Files](https://restudiomc.net/remotely)** | **[ReSync Studio](https://restudiomc.net/remotely)** |
-| [![Remotely Desktop showing File Explorer over the live server console](.github/screenshots/desktop-console.webp)](https://restudiomc.net/remotely) | [![Editing a hologram in Studio and seeing it in Minecraft](.github/screenshots/resync-save-and-play.webp)](https://restudiomc.net/remotely) |
-| Find and edit server files while keeping the live console in view. | Design a hologram, hit save, and see it change in your world. |
+<table>
+  <tr>
+    <td width="38%"><a href="https://restudiomc.net/remotely#recollab"><img src=".github/screenshots/recollab-anywhere.webp" alt="Two people editing the same file"></a></td>
+    <td valign="middle"><h3><a href="https://restudiomc.net/remotely#recollab">ReCollab</a></h3>Follow a friend into a file and edit it together in real time.</td>
+  </tr>
+</table>
+
+---
+
+<table>
+  <tr>
+    <td valign="middle"><h3><a href="https://restudiomc.net/remotely">Live Player View</a></h3>Follow players in 3D and see the menus they open as they play.</td>
+    <td width="38%"><a href="https://restudiomc.net/remotely"><img src=".github/screenshots/players-live.webp" alt="A player moving through the world in 3D"></a></td>
+  </tr>
+</table>
+
+---
+
+<table>
+  <tr>
+    <td width="38%"><a href="https://restudiomc.net/remotely"><img src=".github/screenshots/desktop-console.webp" alt="Remotely Desktop with File Explorer over the live console"></a></td>
+    <td valign="middle"><h3><a href="https://restudiomc.net/remotely">Console and Files</a></h3>Edit server files with the live console in view.</td>
+  </tr>
+</table>
+
+---
+
+<table>
+  <tr>
+    <td valign="middle"><h3><a href="https://restudiomc.net/remotely">ReSync Studio</a></h3>Design a hologram, hit save, and see it change in your world.</td>
+    <td width="38%"><a href="https://restudiomc.net/remotely"><img src=".github/screenshots/resync-save-and-play.webp" alt="Editing a hologram in Studio and seeing it in Minecraft"></a></td>
+  </tr>
+</table>
 
 <p align="center">
   <strong><a href="https://restudiomc.net/remotely">Explore Remotely and Get the App</a></strong>
