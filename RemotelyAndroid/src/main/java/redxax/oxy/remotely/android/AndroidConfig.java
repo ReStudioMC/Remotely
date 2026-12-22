@@ -26,6 +26,7 @@ import java.util.Properties;
 
 public final class AndroidConfig extends PanoramaConfigManager implements RemotelyConfigStore, SettingsCapabilityProvider {
     private static final RemotelyConfigStore DEFAULTS = new RemotelyDefaults() {
+        @Override public boolean isSfxEnabled() { return true; }
         @Override public float getDefaultGuiScale() { return MobileUiSettings.DEFAULT_SCALE; }
         @Override public BackgroundSource getBackgroundSource() { return BackgroundSource.MINECRAFT_PANORAMA; }
     };
@@ -56,6 +57,7 @@ public final class AndroidConfig extends PanoramaConfigManager implements Remote
     private static final Map<String, CapabilityDescriptor> CAPABILITIES = Map.of(
             APPEARANCE, CapabilityDescriptor.supported(APPEARANCE),
             THEME, CapabilityDescriptor.supported(THEME),
+            SOUNDS, CapabilityDescriptor.supported(SOUNDS),
             SERVERS, CapabilityDescriptor.supported(SERVERS),
             MINECRAFT_ASSETS, CapabilityDescriptor.supported(MINECRAFT_ASSETS),
             ABOUT, CapabilityDescriptor.supported(ABOUT),
@@ -133,6 +135,8 @@ public final class AndroidConfig extends PanoramaConfigManager implements Remote
         return DEFAULTS.getDefaultGuiScale();
     }
 
+    @Override public boolean needsMinecraftSoundIndex() { return true; }
+    @Override public boolean isSfxEnabled() { return bool("sound.sfxEnabled", DEFAULTS.isSfxEnabled()); }
     @Override public float getGuiScale() { return MobileUiSettings.scale(this); }
     @Override public String getCurrentTheme() { return get("ui.theme", "default"); }
 
