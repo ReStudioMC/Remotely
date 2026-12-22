@@ -1225,6 +1225,7 @@ jobs:
       working-directory: ReProjects/Remotely
       shell: bash
       env:
+        JAVA_TOOL_OPTIONS: -Djava.net.preferIPv4Stack=true
         RESTUDIO_RUNTIME_KEYS: ${{ vars.RESTUDIO_RUNTIME_KEYS }}
       run: |
         set -euo pipefail
@@ -1234,9 +1235,14 @@ jobs:
         printf '%s\n' "$RESTUDIO_RUNTIME_KEYS" | tr ',' '\n' > "$pins"
         chmod +x gradlew RemotelyMod/gradlew
         cd RemotelyMod
-        flock /var/lock/restudio-release-build.lock ./gradlew "-Premotely.version=$RELEASE_VERSION" \
-          -Premotely.universalProof=true "-Premotely.releaseChannel=$RELEASE_CHANNEL" "-Premotely.distributionKeys=$pins" \
-          universalProof --no-daemon --max-workers=2 --no-parallel --stacktrace
+        for attempt in 1 2; do
+          if flock /var/lock/restudio-release-build.lock ./gradlew "-Premotely.version=$RELEASE_VERSION" \
+            -Premotely.universalProof=true "-Premotely.releaseChannel=$RELEASE_CHANNEL" "-Premotely.distributionKeys=$pins" \
+            universalProof --no-daemon --max-workers=2 --no-parallel --stacktrace 2>&1 | tee "$RUNNER_TEMP/mod-build.log"; then
+            break
+          fi
+          [[ $attempt == 1 ]] && grep -Eq 'Network is unreachable|Connection reset|Read timed out|Connect timed out' "$RUNNER_TEMP/mod-build.log" || exit 1
+        done
         sha256sum "build/universal/Remotely-$RELEASE_VERSION.jar" build/runtime/Remotely-App.jar > "$RUNNER_TEMP/mod-checksums.txt"
     - id: bundle
       shell: bash
