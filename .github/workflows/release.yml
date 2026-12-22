@@ -658,9 +658,6 @@ jobs:
         choco install innosetup --version=6.5.4 -y --no-progress
         "LAUNCH4J=C:\Program Files (x86)\Launch4j\launch4jc.exe" | Out-File -FilePath $env:GITHUB_ENV -Append
         "ISCC=C:\Program Files (x86)\Inno Setup 6\ISCC.exe" | Out-File -FilePath $env:GITHUB_ENV -Append
-        $signTool = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin' -Filter signtool.exe -Recurse | Where-Object { $_.Directory.Name -eq 'x64' } | Sort-Object FullName -Descending | Select-Object -First 1
-        if ($null -eq $signTool) { throw 'Windows Signing Tool Is Missing' }
-        "SIGNTOOL=$($signTool.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append
       if: steps.reuse.outputs.reused != 'true'
     - name: Package Windows Installer
       working-directory: ReProjects/Remotely
@@ -677,7 +674,12 @@ jobs:
         $certificateFile = Join-Path $tempPath "certificate-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT.pfx"
         $certificate = $null
         try {
+          if ([bool]$env:SIGNING_CERTIFICATE -ne [bool]$env:SIGNING_PASSWORD) { throw 'Incomplete Windows signing credentials' }
           if ($env:SIGNING_CERTIFICATE) {
+            $signTool = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin' -Filter signtool.exe -Recurse | Where-Object { $_.Directory.Name -eq 'x64' } | Sort-Object FullName -Descending | Select-Object -First 1
+            if ($null -eq $signTool) { throw 'Windows Signing Tool Is Missing' }
+            "SIGNTOOL=$($signTool.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append
+            $env:SIGNTOOL = $signTool.FullName
             [IO.File]::WriteAllBytes($certificateFile, [Convert]::FromBase64String($env:SIGNING_CERTIFICATE))
             $password = ConvertTo-SecureString $env:SIGNING_PASSWORD -AsPlainText -Force
             $certificate = Import-PfxCertificate -FilePath $certificateFile -CertStoreLocation Cert:\CurrentUser\My -Password $password
@@ -698,7 +700,7 @@ jobs:
       shell: pwsh
       run: |
         python ../ReStudio/scripts/packaging/desktop.py verify --config packaging/app.json --output build/packaging/windows --release
-        if ($LASTEXITCODE -ne 0) { throw 'Windows Signature Verification Failed' }
+        if ($LASTEXITCODE -ne 0) { throw 'Windows Installer Verification Failed' }
     - uses: actions/attest-build-provenance@43d14bc2b83dec42d39ecae14e916627a18bb661
       if: steps.reuse.outputs.reused != 'true' && (needs.prepare.outputs.operation == 'release' && !github.event.repository.private)
       continue-on-error: true
@@ -806,16 +808,17 @@ jobs:
       run: |
         mkdir -p "$HOME/ReTests/tmp"
         export TMPDIR="$HOME/ReTests/tmp" TMP="$HOME/ReTests/tmp" TEMP="$HOME/ReTests/tmp"
-        signing=$(mktemp -d)
-        keychain="$signing/release.keychain-db"
-        old_keychains=$(security list-keychains -d user)
-        cleanup() {
-          eval "security list-keychains -d user -s $old_keychains"
-          security delete-keychain "$keychain" >/dev/null 2>&1 || true
-          rm -rf "$signing"
-        }
-        trap cleanup EXIT
-        if [[ -n "$MACOS_CERTIFICATE_BASE64" ]]; then
+        if [[ -n "$MACOS_CERTIFICATE_BASE64$MACOS_CERTIFICATE_PASSWORD$MACOS_SIGN_IDENTITY$MACOS_NOTARY_KEY_BASE64$MACOS_NOTARY_KEY_ID$MACOS_NOTARY_ISSUER_ID" ]]; then
+          : "${MACOS_CERTIFICATE_BASE64:?Missing Apple certificate}" "${MACOS_CERTIFICATE_PASSWORD:?Missing Apple password}" "${MACOS_SIGN_IDENTITY:?Missing Apple identity}"
+          signing=$(mktemp -d)
+          keychain="$signing/release.keychain-db"
+          old_keychains=$(security list-keychains -d user)
+          cleanup() {
+            eval "security list-keychains -d user -s $old_keychains"
+            security delete-keychain "$keychain" >/dev/null 2>&1 || true
+            rm -rf "$signing"
+          }
+          trap cleanup EXIT
           printf '%s' "$MACOS_CERTIFICATE_BASE64" | base64 --decode > "$signing/certificate.p12"
           password=$(openssl rand -hex 24)
           security create-keychain -p "$password" "$keychain"
@@ -824,10 +827,13 @@ jobs:
           security import "$signing/certificate.p12" -k "$keychain" -P "$MACOS_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain" >/dev/null
           eval "security list-keychains -d user -s \"$keychain\" $old_keychains"
-          printf '%s' "$MACOS_NOTARY_KEY_BASE64" | base64 --decode > "$signing/notary.p8"
-          xcrun notarytool store-credentials restudio-release --key "$signing/notary.p8" --key-id "$MACOS_NOTARY_KEY_ID" --issuer "$MACOS_NOTARY_ISSUER_ID" --keychain "$keychain"
-          export MACOS_NOTARY_PROFILE=restudio-release
-          export MACOS_NOTARY_KEYCHAIN="$keychain"
+          if [[ -n "$MACOS_NOTARY_KEY_BASE64$MACOS_NOTARY_KEY_ID$MACOS_NOTARY_ISSUER_ID" ]]; then
+            : "${MACOS_NOTARY_KEY_BASE64:?Missing notary key}" "${MACOS_NOTARY_KEY_ID:?Missing notary key ID}" "${MACOS_NOTARY_ISSUER_ID:?Missing notary issuer}"
+            printf '%s' "$MACOS_NOTARY_KEY_BASE64" | base64 --decode > "$signing/notary.p8"
+            xcrun notarytool store-credentials restudio-release --key "$signing/notary.p8" --key-id "$MACOS_NOTARY_KEY_ID" --issuer "$MACOS_NOTARY_ISSUER_ID" --keychain "$keychain"
+            export MACOS_NOTARY_PROFILE=restudio-release
+            export MACOS_NOTARY_KEYCHAIN="$keychain"
+          fi
         fi
         release_args=()
         [[ "$RELEASE_OPERATION" == release ]] && release_args+=(--release)
