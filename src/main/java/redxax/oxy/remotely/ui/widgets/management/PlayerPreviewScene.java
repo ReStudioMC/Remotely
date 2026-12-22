@@ -337,7 +337,7 @@ final class PlayerPreviewScene {
     boolean sounds() { return sounds; }
 
     void sounds(boolean enabled) {
-        if (sounds == enabled || replay != null || controlled) return;
+        if (sounds == enabled || replay != null) return;
         sounds = enabled;
         if (!enabled) media.stop();
         nextRequest = 0;

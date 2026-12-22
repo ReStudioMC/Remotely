@@ -121,14 +121,15 @@ public final class PlayerHudWidget extends AnimatedWidget implements WidgetClean
         publishHud(true);
     }
 
-    int placeExpanded(int x, int y, int width, int height, boolean leftHanded) {
+    int placeExpanded(int x, int y, int width, int height, boolean leftHanded, boolean touch) {
         if (offhandRight != leftHanded) {
             offhandRight = leftHanded;
             publishHud(true);
         }
         float raster = ScreenManager.getInstance().getGuiScale();
         int limit = Math.max(1, (int) Math.min(width * raster / 320, height * raster / 240));
-        float scale = Math.min(Math.min(width / (float) FULL_WIDTH, height / (float) HEIGHT), Math.min(limit, Math.max(2, Math.round(raster))) / raster);
+        float target = Math.min(limit, Math.max(2, Math.round(raster))) / raster;
+        float scale = Math.min(Math.min(width / (float) FULL_WIDTH, height / (float) HEIGHT), touch ? Math.max(1, target) : target);
         int rows = creative ? 24 : preferredHeight();
         float left = x + (width - FULL_WIDTH * scale) * .5f;
         float top = y + height - rows * scale;
@@ -255,7 +256,7 @@ public final class PlayerHudWidget extends AnimatedWidget implements WidgetClean
         int bottom = getY() + getHeight();
         hudPaint.prepare(context, hudRevision, getX(), getY(), getWidth(), getHeight(), paint -> drawHud(paint, x, bottom));
         context.drawFragment(hudPaint, getX(), getY());
-        recordHovered(context, mouseX, mouseY, x, bottom);
+        recordHovered(context, mouseX, mouseY);
     }
 
     private void publishHud(boolean barsChanged) {
@@ -346,19 +347,22 @@ public final class PlayerHudWidget extends AnimatedWidget implements WidgetClean
         hoveredTooltip = null;
     }
 
-    private void recordHovered(IDrawContext context, int mouseX, int mouseY, int x, int bottom) {
-        if (!tooltipsEnabled || !isVisible() || !context.scissorsContains(mouseX, mouseY)) return;
-        float width = renderWidth();
-        float height = renderHeight();
-        if (width <= 0 || height <= 0) return;
-        float localX = getX() + (mouseX - renderX()) * getWidth() / width;
-        float localY = getY() + (mouseY - renderY()) * getHeight() / height;
-        if (localY < bottom - 21 || localY >= bottom - 1) return;
-        int slot;
-        int offhandX = offhandRight ? x + WIDTH + 8 : x - 28;
-        if (expanded && localX >= offhandX && localX < offhandX + 20) slot = OFFHAND;
-        else if (localX >= x + 1 && localX < x + 181) slot = (int) ((localX - x - 1) / 20);
-        else return;
+    int slotAt(double px, double py) {
+        if (data == null || !isVisible() || expanded && spectator || renderWidth() <= 0 || renderHeight() <= 0) return -1;
+        double x = (px - renderX()) * getWidth() / renderWidth() - (getWidth() - WIDTH) / 2;
+        double y = (py - renderY()) * getHeight() / renderHeight() - getHeight();
+        if (y < -21 || y >= -1) return -1;
+        int offhandX = offhandRight ? WIDTH + 8 : -28;
+        if (expanded && x >= offhandX && x < offhandX + 20) return OFFHAND;
+        return x >= 1 && x < 181 ? (int) ((x - 1) / 20) : -1;
+    }
+
+    MinecraftGameAssets gameAssets() { return assets; }
+
+    private void recordHovered(IDrawContext context, int mouseX, int mouseY) {
+        if (!tooltipsEnabled || !context.scissorsContains(mouseX, mouseY)) return;
+        int slot = slotAt(mouseX, mouseY);
+        if (slot < 0) return;
         MinecraftRenderItem item = renderedItems[slot];
         if (item == null || item.isEmpty()) return;
         hoveredSlot = slot;

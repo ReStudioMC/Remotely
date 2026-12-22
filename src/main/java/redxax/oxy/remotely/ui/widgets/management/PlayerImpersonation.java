@@ -17,6 +17,8 @@ import restudio.rescreen.platform.input.ReTextInputEvent;
 import restudio.rescreen.render.FrameSchedule;
 import restudio.rescreen.ui.core.Screen;
 import restudio.rescreen.ui.core.ScreenManager;
+import restudio.rescreen.ui.core.ScreenManager.TouchAction;
+import restudio.rescreen.ui.widgets.IconButton;
 import restudio.resync.protocol.PlayerControl;
 
 import java.util.EnumSet;
@@ -24,7 +26,7 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.function.Consumer;
 
-final class PlayerImpersonation implements ScreenManager.InputCapture {
+final class PlayerImpersonation implements ScreenManager.TouchCapture {
     private final UUID player;
     private final PlayerPreviewScene scene;
     private final PlayerContainerPreview container;
@@ -40,7 +42,22 @@ final class PlayerImpersonation implements ScreenManager.InputCapture {
     private int generation;
     private String lease;
     private long ticket, nextInput, nextAck, lastJump;
-    private int buttons, sequence;
+    private int buttons, mouseButtons, sequence;
+    private final PlayerHudWidget hud;
+    private PlayerTouchControls touch;
+    private IconButton controlButton, soundButton, pressedTool;
+    private int toolPointer = -1;
+
+    void toolbar(IconButton control, IconButton sound) {
+        controlButton = control;
+        soundButton = sound;
+    }
+
+    private IconButton toolAt(double x, double y) {
+        if (controlButton.isVisible() && controlButton.isActive() && controlButton.isMouseOver(x, y)) return controlButton;
+        if (soundButton.isVisible() && soundButton.isActive() && soundButton.isMouseOver(x, y)) return soundButton;
+        return null;
+    }
     private final EnumSet<ReKey> movementKeys = EnumSet.noneOf(ReKey.class);
     private float yaw, pitch;
     private double mouseX, mouseY;
@@ -49,11 +66,12 @@ final class PlayerImpersonation implements ScreenManager.InputCapture {
     private long menuId;
     private double scroll;
 
-    PlayerImpersonation(UUID player, PlayerPreviewScene scene, PlayerContainerPreview container, PlayerControlPreview preview, Consumer<String> message, Runnable swing) {
+    PlayerImpersonation(UUID player, PlayerPreviewScene scene, PlayerContainerPreview container, PlayerControlPreview preview, PlayerHudWidget hud, Consumer<String> message, Runnable swing) {
         this.player = player;
         this.scene = scene;
         this.container = container;
         this.preview = preview;
+        this.hud = hud;
         this.message = message;
         this.swing = swing;
     }
@@ -93,6 +111,7 @@ final class PlayerImpersonation implements ScreenManager.InputCapture {
             message.accept("Focus The Player Preview To Start Control");
             return;
         }
+        if (ScreenManager.getInstance().inputState().touchControls() && touch == null) touch = new PlayerTouchControls(this, hud);
         long request = ++ticket;
         client = source;
         generation = connection;
@@ -161,7 +180,10 @@ final class PlayerImpersonation implements ScreenManager.InputCapture {
         chat.clear();
         chatEnabled = false;
         preview.stop();
-        buttons = sequence = 0;
+        buttons = mouseButtons = sequence = 0;
+        toolPointer = -1;
+        pressedTool = null;
+        if (touch != null) touch.reset();
         queuedSlot = -1;
         nextSelection = 0;
         nextInput = nextAck = lastJump = 0;
@@ -210,7 +232,7 @@ final class PlayerImpersonation implements ScreenManager.InputCapture {
         }
         if (menu || chat.active()) unlock();
         else {
-            if (captured == null && cursor.capturePointer(true)) {
+            if (touch == null && captured == null && cursor.capturePointer(true)) {
                 captured = cursor;
                 mouseX = input.mouseX();
                 mouseY = input.mouseY();
@@ -230,7 +252,7 @@ final class PlayerImpersonation implements ScreenManager.InputCapture {
         return !closing && (open || opening);
     }
 
-    private void openInventory() {
+    void openInventory() {
         if (closing) return;
         resetInput();
         unlock();
@@ -256,7 +278,10 @@ final class PlayerImpersonation implements ScreenManager.InputCapture {
 
     private void resetInput() {
         if ((buttons & PlayerControl.USE) != 0) preview.use(false, System.nanoTime());
-        buttons = 0;
+        buttons = mouseButtons = 0;
+        toolPointer = -1;
+        pressedTool = null;
+        if (touch != null) touch.reset();
         movementKeys.clear();
         lastJump = 0;
         scene.stopBreaking();
@@ -276,7 +301,7 @@ final class PlayerImpersonation implements ScreenManager.InputCapture {
             if (edge.action() == ReKeyEvent.Action.PRESSED) movementKeys.add(edge.key());
             else movementKeys.remove(edge.key());
         }
-        int next = (buttons & (PlayerControl.ATTACK | PlayerControl.USE))
+        int next = mouseButtons | (touch == null ? 0 : touch.buttons())
                 | (down(input, edge, ReKey.W) ? PlayerControl.FORWARD : 0)
                 | (down(input, edge, ReKey.S) ? PlayerControl.BACK : 0)
                 | (down(input, edge, ReKey.A) ? PlayerControl.LEFT : 0)
@@ -294,12 +319,49 @@ final class PlayerImpersonation implements ScreenManager.InputCapture {
         return movementKeys.contains(key) && (edge != null && edge.key() == key || input == ReInputState.NONE || input.isKeyDown(key));
     }
 
-    private void look(double dx, double dy) {
-        if (dx == 0 && dy == 0 || !Double.isFinite(dx) || !Double.isFinite(dy)) return;
-        yaw = (float) ((yaw + dx * .15) % 360);
-        pitch = (float) Math.clamp(pitch + dy * .15, -90, 90);
+    PlayerTouchControls touchControls() { return active() ? touch : null; }
+
+    @Override public boolean acceptsTouches() { return touch != null && !menu && !chat.active(); }
+
+    @Override public void touch(TouchAction action, int pointer, double x, double y) {
+        if (!active()) return;
+        if (action == TouchAction.DOWN) {
+            IconButton tool = toolAt(x, y);
+            if (tool != null) {
+                if (toolPointer < 0) {
+                    pressedTool = tool;
+                    toolPointer = pointer;
+                }
+                return;
+            }
+        } else if (pointer == toolPointer || pointer < 0) {
+            IconButton tool = pressedTool;
+            if (action != TouchAction.MOVE) {
+                toolPointer = -1;
+                pressedTool = null;
+            }
+            if (pointer >= 0) {
+                if (action == TouchAction.UP && tool != null && tool == toolAt(x, y)) tool.onClick(x, y, 0);
+                return;
+            }
+        }
+        int previous = touch.buttons();
+        touch.input(action, pointer, x, y);
+        if (!active() || menu || chat.active()) return;
+        if (action == TouchAction.CANCEL) lastJump = 0;
+        if (previous != touch.buttons()) updateButtons(null, System.nanoTime());
+    }
+
+    void turn(double yawDelta, double pitchDelta) {
+        if (yawDelta == 0 && pitchDelta == 0 || !Double.isFinite(yawDelta) || !Double.isFinite(pitchDelta)) return;
+        yaw = (float) ((yaw + yawDelta) % 360);
+        pitch = (float) Math.clamp(pitch + pitchDelta, -90, 90);
         aiming = true;
         scene.control(true, yaw, pitch);
+    }
+
+    private void look(double dx, double dy) {
+        turn(dx * .15, dy * .15);
     }
 
     void drag(ReMouseEvent event) {
@@ -314,6 +376,15 @@ final class PlayerImpersonation implements ScreenManager.InputCapture {
         if (!active() || chat.active()) return;
         if (menu) {
             if (!down) return;
+            IconButton tool = touch == null ? null : toolAt(event.x(), event.y());
+            if (tool != null) {
+                tool.onClick(event.x(), event.y(), 0);
+                return;
+            }
+            if (touch != null && touch.closeAt(event.x(), event.y())) {
+                closeInventory();
+                return;
+            }
             int raw = container.rawSlot(event.x(), event.y());
             if (raw == -1) return;
             if (event.button() == ReMouseButton.LEFT || event.button() == ReMouseButton.RIGHT) {
@@ -323,20 +394,36 @@ final class PlayerImpersonation implements ScreenManager.InputCapture {
             return;
         }
         int mask = event.button() == ReMouseButton.LEFT ? PlayerControl.ATTACK : event.button() == ReMouseButton.RIGHT ? PlayerControl.USE : 0;
-        int next = down ? buttons | mask : buttons & ~mask;
-        if (next != buttons) {
+        if (mask == 0) return;
+        mouseButtons = down ? mouseButtons | mask : mouseButtons & ~mask;
+        updateButtons(null, event.timestampNanos());
+    }
+
+    private void updateButtons(ReKeyEvent edge, long timestamp) {
+        ReInputState input = ScreenManager.getInstance().inputState();
+        int previous = buttons;
+        int actions = mouseButtons | (touch == null ? 0 : touch.buttons());
+        if (((previous ^ actions) & (PlayerControl.ATTACK | PlayerControl.USE)) != 0) {
             flushSelection();
             if (!active()) return;
-            buttons = next;
-            aim(ScreenManager.getInstance().inputState());
-            boolean strike = mask == PlayerControl.ATTACK && down;
-            if (!strike && mask == PlayerControl.ATTACK) scene.stopBreaking();
-            else if (mask == PlayerControl.USE) preview.use(down, System.nanoTime());
-            send(null, -1, 0, -1, strike, null);
-            if (active() && down && mask == PlayerControl.USE && (buttons & PlayerControl.ATTACK) == 0 && preview.data() != null) {
-                var item = preview.data().mainHand();
-                if (item != null && item.count() > 0 && scene.place(sequence, item.id())) swing.run();
-            }
+        }
+        if (!movement(input, edge)) return;
+        int changed = previous ^ buttons;
+        int pressed = changed & buttons;
+        boolean strike = (pressed & PlayerControl.ATTACK) != 0;
+        boolean use = (pressed & PlayerControl.USE) != 0;
+        if (!strike && (changed & PlayerControl.ATTACK) != 0) scene.stopBreaking();
+        if ((changed & PlayerControl.USE) != 0) preview.use(use, System.nanoTime());
+        aim(input);
+        boolean fly = false;
+        if ((pressed & PlayerControl.JUMP) != 0) {
+            fly = lastJump != 0 && timestamp - lastJump <= 350_000_000L;
+            lastJump = fly ? 0 : timestamp;
+        }
+        send(fly ? "fly" : null, -1, 0, -1, strike, null);
+        if (active() && use && (buttons & PlayerControl.ATTACK) == 0 && preview.data() != null) {
+            var item = preview.data().mainHand();
+            if (item != null && item.count() > 0 && scene.place(sequence, item.id())) swing.run();
         }
     }
 
@@ -349,7 +436,7 @@ final class PlayerImpersonation implements ScreenManager.InputCapture {
         select(Math.floorMod(preview.slot() - steps, 9));
     }
 
-    private void select(int selected) {
+    void select(int selected) {
         if (selected == preview.slot()) return;
         scene.stopBreaking();
         long now = System.nanoTime();
@@ -399,16 +486,7 @@ final class PlayerImpersonation implements ScreenManager.InputCapture {
         if (active() && !menu) {
             switch (key) {
                 case W, A, S, D, SPACE, LEFT_SHIFT, RIGHT_SHIFT, LEFT_CONTROL, RIGHT_CONTROL -> {
-                    ReInputState input = ScreenManager.getInstance().inputState();
-                    if (!movement(input, event)) return;
-                    aim(input);
-                    boolean fly = false;
-                    if (key == ReKey.SPACE && event.action() == ReKeyEvent.Action.PRESSED) {
-                        long now = event.timestampNanos();
-                        fly = lastJump != 0 && now - lastJump <= 350_000_000L;
-                        lastJump = fly ? 0 : now;
-                    }
-                    send(fly ? "fly" : null, -1, 0, -1);
+                    updateButtons(event, event.timestampNanos());
                     return;
                 }
             }
@@ -436,10 +514,13 @@ final class PlayerImpersonation implements ScreenManager.InputCapture {
             }
         } else if (hotbar) select(digit);
         else if (key == ReKey.E) openInventory();
-        else if (key == ReKey.F) {
-            scene.stopBreaking();
-            send("swapHands", -1, 0, -1);
-        } else if (key == ReKey.Q) send(event.modifiers().control() ? "dropStack" : "drop", -1, 0, -1);
+        else if (key == ReKey.F) swapHands();
+        else if (key == ReKey.Q) send(event.modifiers().control() ? "dropStack" : "drop", -1, 0, -1);
+    }
+
+    void swapHands() {
+        scene.stopBreaking();
+        send("swapHands", -1, 0, -1);
     }
 
     private void send(String command, int rawSlot, int button, int hotbar) {

@@ -133,7 +133,7 @@ public final class PlayerModelPreviewWidget extends AnimatedWidget implements Au
         hud = new PlayerHudWidget(controller == null ? "" : controller.getReSyncServerId(), inventory::gameAssets);
         chat = new PlayerChatOverlay(inventory::gameAssets);
         container = new PlayerContainerPreview(inventory::gameAssets, controller == null ? "" : controller.getReSyncServerId());
-        impersonation = new PlayerImpersonation(player.getUuid(), scene, container, preview, this::notice, this::swing);
+        impersonation = new PlayerImpersonation(player.getUuid(), scene, container, preview, hud, this::notice, this::swing);
         control = new IconButton.Builder().size(18, 18).imagePath("brain.png").autoWidthOnTextChange(true).animateElevation(false).entranceAnimation(false)
                 .hint("Control Player")
                 .onClick(this::controlPlayer).build();
@@ -148,6 +148,7 @@ public final class PlayerModelPreviewWidget extends AnimatedWidget implements Au
                 .hint("Switch To First Person (" + SWITCH_PERSPECTIVE.display() + ")").onClick(this::togglePerspective).build();
         worldView.setOnRightClick(this::viewOptions);
         perspective.setOnRightClick(this::viewOptions);
+        impersonation.toolbar(control, audio);
         children = List.of(switchView, expand, worldView, audio, perspective, control, inventory, hud, inventoryState);
         animateElevation = false;
         entranceAnimationEnabled = false;
@@ -177,6 +178,8 @@ public final class PlayerModelPreviewWidget extends AnimatedWidget implements Au
         if (visualWatch == null || visualWatch.generation() < 0 || !drawn && scene.worldView()) return "Waiting For Player View";
         return "";
     }
+
+    void toolbar(IconButton control, IconButton sound) { impersonation.toolbar(control, sound); }
 
     boolean controlling() { return controlUntil != 0 || impersonation.engaged(); }
 
@@ -388,19 +391,20 @@ public final class PlayerModelPreviewWidget extends AnimatedWidget implements Au
         worldView.setVisible(live && !showInventory);
         worldView.setActive(worldAvailable || scene.worldView());
         worldView.setHint(scene.worldView() ? "Show Player Model\nRight Click For View Options" : worldAvailable ? "Show 3D World" : worldUnavailable());
-        audio.setVisible(expanded && live && scene.worldView() && visualClient != null && visualClient.supportsSceneLayers());
+        boolean touchControl = impersonation.touchControls() != null;
+        audio.setVisible(expanded && (live || touchControl) && scene.worldView() && visualClient != null && visualClient.supportsSceneLayers());
         audio.setMessage(scene.sounds() ? "Mute" : "Sound");
         audio.setHint(scene.sounds() ? "Mute World Sounds" : "Play World Sounds");
         perspective.setVisible(expanded && live);
         perspective.setActive(PlayerPreviewScene.supportsFirstPerson(visualClient));
         perspective.setHint(perspectiveHint());
-        control.setVisible(expanded && live);
+        control.setVisible(expanded && (live || touchControl));
         if (control.isVisible()) {
-            String unavailable = controlReason();
+            String unavailable = touchControl ? "" : controlReason();
             control.setActive(unavailable.isEmpty());
-            control.setHint(unavailable.isEmpty()
-                    ? "Control Player\nWASD To Move  ·  E For Inventory  ·  Esc To Release\nT To Chat  ·  / For Commands"
-                    : unavailable);
+            control.setHint(touchControl ? "Release Control" : !unavailable.isEmpty() ? unavailable : ScreenManager.getInstance().inputState().touchControls()
+                    ? "Control Player\nDrag Left Side To Move  ·  Drag Right Side To Look"
+                    : "Control Player\nWASD To Move  ·  E For Inventory  ·  Esc To Release\nT To Chat  ·  / For Commands");
         }
         hud.setTooltipsEnabled(!inventoryView && viewProgress == 0);
         inventory.setVisible(showInventory && hasInventory && !containerView);
@@ -841,10 +845,16 @@ public final class PlayerModelPreviewWidget extends AnimatedWidget implements Au
                 control.setMessage(width >= (audio.isVisible() ? 208 : 136) ? "Control" : "");
                 buttonRight = placeButton(worldView, buttonRight, y + 3, context, mouseX, mouseY, delta);
                 buttonRight = placeButton(perspective, buttonRight, y + 3, context, mouseX, mouseY, delta);
+            } else if (impersonation.touchControls() != null) {
+                control.setMessage(width >= 208 ? "Control" : "");
+            }
+            if (!replaying && (!impersonation.engaged() || impersonation.touchControls() != null)) {
+                control.setSelected(impersonation.engaged());
                 buttonRight = placeButton(audio, buttonRight, y + 3, context, mouseX, mouseY, delta);
                 buttonRight = placeButton(control, buttonRight, y + 3, context, mouseX, mouseY, delta);
             }
-            renderEffects(context, mouseX, mouseY, 0, x, replaying ? y + top : y, Math.max(0, buttonRight - x));
+            int effectsX = x + (impersonation.touchControls() == null ? 0 : PlayerTouchControls.TOOL_WIDTH);
+            renderEffects(context, mouseX, mouseY, 0, effectsX, replaying ? y + top : y, Math.max(0, buttonRight - effectsX));
             if (replaying) replayControls.draw(context, x, y, width, mouseX, mouseY);
             drawNotice(context, x, y, width);
             context.disableScissor();
@@ -858,16 +868,23 @@ public final class PlayerModelPreviewWidget extends AnimatedWidget implements Au
     private boolean drawHud(IDrawContext context, int x, int y, int width, int height, int mouseX, int mouseY, float delta, int top) {
         int right = x + width;
         boolean menu = containerOverlay();
-        int hudY = hud.placeExpanded(x, y, width, height, motion.animation() != null && motion.animation().leftHanded());
+        PlayerTouchControls touch = impersonation.touchControls();
+        int hudY = hud.placeExpanded(x, y, width, height, motion.animation() != null && motion.animation().leftHanded(), touch != null);
+        if (touch != null) top = Math.max(top, PlayerTouchControls.TOOL_HEIGHT);
         chat.draw(context, x + 5, y + top, Math.clamp(width - 10, 1, 320), Math.max(0, hudY - y - top - 5), 1, impersonation.chat.active());
-        hud.setTooltipsEnabled(!menu);
+        hud.setTooltipsEnabled(!menu && touch == null);
         hud.render(context, mouseX, mouseY, delta);
         if (menu) {
             context.fillGradient(x, y, right, y + height, 0xC0101010, 0xD0101010);
-            container.draw(context, x, y, width, height, mouseX, mouseY, hud.expandedScale());
+            int inset = touch == null ? 0 : top;
+            container.draw(context, x, y + inset, width, height - inset, mouseX, mouseY, hud.expandedScale());
         } else if (scene.viewingEyes()) hud.crosshair(context, x, y, width, height);
         if (controlling()) {
             impersonation.chat.draw(context, x, y, width, height);
+            if (touch != null && !impersonation.chat.active()) {
+                touch.draw(context, x, y, width, height, hudY, menu, delta);
+                return menu;
+            }
             String label = impersonation.active() ? "Controlling  ·  Esc To Release" : "Requesting Control";
             context.fill(x + 3, y + 3, x + TextRenderer.tr.getWidth(label) + 15, y + 21, 0xD0201414);
             context.drawText(label, x + 9, y + 8, 0xFFFFAC98, true);

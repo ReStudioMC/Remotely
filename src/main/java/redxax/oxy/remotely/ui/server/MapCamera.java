@@ -5,6 +5,7 @@ import redxax.oxy.remotely.ui.widgets.management.PlayerWorldView;
 import restudio.rebase.minecraft.MinecraftPlayerLocation;
 import restudio.rebase.ui.worldmap.WorldMapViewport;
 import restudio.rescreen.ui.core.Screen;
+import restudio.rescreen.ui.core.ScreenManager;
 import restudio.rescreen.render.FrameSchedule;
 import restudio.rescreen.theme.ThemeManager;
 import restudio.rescreen.ui.widgets.IconButton;
@@ -58,7 +59,9 @@ final class MapCamera {
     void open(MinecraftPlayerLocation target, PlayerManagerController controller, Screen owner) {
         var current = viewport.get();
         if (current == null || !target.online() || controller == null || !WorldHistoryNavigation.playerAccess(controller.getInstance())) return;
-        current.camera(new PlayerWorldView(target, controller, owner, current.features()));
+        var camera = new PlayerWorldView(target, controller, owner, current.features());
+        camera.toolbar(control, sound);
+        current.camera(camera);
         update();
     }
 
@@ -74,8 +77,11 @@ final class MapCamera {
         boolean controlling = view.controlling();
         String reason = view.controlReason();
         control.setActive(controlling || reason.isEmpty());
-        control.setHint(controlling ? "Release Control (Esc)" : !reason.isEmpty() ? reason :
-                "Control Player In First Person\nWASD To Move  ·  E For Inventory  ·  Esc To Release");
+        boolean touch = ScreenManager.getInstance().inputState().touchControls();
+        if (controlling) control.setHint(touch ? "Release Control" : "Release Control (Esc)");
+        else control.setHint(!reason.isEmpty() ? reason : touch
+                ? "Control Player\nDrag Left Side To Move  ·  Drag Right Side To Look"
+                : "Control Player In First Person\nWASD To Move  ·  E For Inventory  ·  Esc To Release");
         control.setAccent(controlling ? ThemeManager.getAccent("danger") : ThemeManager.getDefaultAccent());
         boolean audible = view.soundsSupported();
         boolean sounds = audible && viewport.get().features().sounds;

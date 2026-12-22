@@ -12,6 +12,7 @@ import restudio.rescreen.platform.input.ReScrollEvent;
 import restudio.rescreen.render.FrameSchedule;
 import restudio.rescreen.render.TextRenderer;
 import restudio.rescreen.ui.core.Screen;
+import restudio.rescreen.ui.widgets.IconButton;
 
 public final class PlayerWorldView implements WorldMapViewport.Camera {
     private final PlayerManagerController controller;
@@ -57,6 +58,8 @@ public final class PlayerWorldView implements WorldMapViewport.Camera {
     public boolean soundsSupported() { return online && preview.source() != null && preview.source().supportsSceneLayers(); }
     public boolean controlling() { return preview.controlling(); }
     public String controlReason() { return preview.controlReason(); }
+
+    public void toolbar(IconButton control, IconButton sound) { preview.toolbar(control, sound); }
 
     public void controlPlayer() {
         orbiting = false;
