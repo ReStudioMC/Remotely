@@ -56,7 +56,7 @@ env:
 permissions:
   contents: read
 concurrency:
-  group: release-${{ github.repository }}-${{ github.event.release.tag_name || inputs.version }}
+  group: ${{ inputs.operation || 'release' }}-${{ github.repository }}-${{ github.event.release.tag_name || inputs.version }}
   cancel-in-progress: false
 jobs:
   prepare:
@@ -1044,7 +1044,7 @@ jobs:
         python3 ReProjects/ReStudio/scripts/packaging/release.py download-inputs --config ReProjects/Remotely/packaging/app.json --version "$RELEASE_VERSION" --operation "$RELEASE_OPERATION" --output "$RELEASE_RUN/release-input"
       env:
         RELEASE_RUN: ${{ steps.paths.outputs.run }}
-    - uses: actions/download-artifact@d3f86a106a0bc45b974a628896c90dbdf5c8093
+    - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
       if: needs.prepare.outputs.operation == 'release'
       with:
         pattern: remotely-qualification-*
@@ -1295,11 +1295,11 @@ jobs:
         path: ReProjects/ReStudio
         ref: ${{ needs.prepare.outputs.tools_ref }}
 
-    - uses: actions/download-artifact@d3f86a106a0bc45b974a628896c90dbdf5c8093
+    - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
       with:
         name: remotelymod-checksums-attempt-${{ needs.build-mod.outputs.attempt }}
         path: ${{ runner.temp }}
-    - uses: actions/download-artifact@d3f86a106a0bc45b974a628896c90dbdf5c8093
+    - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
       with:
         name: remotelymod-${{ needs.prepare.outputs.version }}-attempt-${{ needs.build-mod.outputs.attempt }}
         path: ReProjects/Remotely/RemotelyMod/build
