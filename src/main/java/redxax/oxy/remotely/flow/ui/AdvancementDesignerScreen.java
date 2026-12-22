@@ -439,11 +439,11 @@ public class AdvancementDesignerScreen extends StudioScreen implements DesktopWi
         studioCloseNotified = false;
         header().reset();
         if (shouldShowBackButton()) {
-            header().addRight("close.png", this::requestClose, "Back");
+            header().exit("close.png", this::requestClose, "Back");
         }
-        header().addRight("save.png", this::save, "Save");
-        header().addRight("delete.png", this::deleteSelected, "Delete Node");
-        header().addRight("add.png", this::addNode, "Add Node");
+        header().confirm("save.png", this::save, "Save");
+        header().primary("add.png", this::addNode, "Add Node");
+        header().primary("delete.png", this::deleteSelected, "Delete Node");
         header().build();
         if (animateTopHeader) {
             startTopHeaderOpeningAnimation();

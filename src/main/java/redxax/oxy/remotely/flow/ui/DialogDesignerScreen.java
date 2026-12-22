@@ -483,12 +483,12 @@ public class DialogDesignerScreen extends StudioScreen implements DesktopWindowB
     private void buildHeader() {
         header().reset();
         if (shouldShowBackButton()) {
-            header().addRight("close.png", this::requestClose, "Back");
+            header().exit("close.png", this::requestClose, "Back");
         }
-        header().addRight("save.png", this::save, "Save");
-        header().addRight("NewVanillaButton.png", this::addAction, "Add Button");
-        header().addRight("VanillaInput.png", this::addInput, "Add Input");
-        header().addRight("text.png", this::addBody, "Add Text");
+        header().confirm("save.png", this::save, "Save");
+        header().primary("text.png", this::addBody, "Add Text");
+        header().primary("VanillaInput.png", this::addInput, "Add Input");
+        header().primary("NewVanillaButton.png", this::addAction, "Add Button");
         header().build();
     }
 

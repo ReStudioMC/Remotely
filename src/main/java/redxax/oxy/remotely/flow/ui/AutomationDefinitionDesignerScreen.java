@@ -551,9 +551,9 @@ public final class AutomationDefinitionDesignerScreen extends ReScreen implement
         addAction = headerButton("add.png", "New " + singularName(type), () -> requestNew(type));
         primaryAction = headerButton("save.png", "Save Definition", this::requestStudioSave);
         deleteAction = headerButton("delete.png", "Delete Definition", this::showDelete);
-        header().addRight(primaryAction);
-        header().addRight(deleteAction);
-        header().addRight(addAction);
+        header().confirm(primaryAction);
+        header().primary(addAction);
+        header().primary(deleteAction);
         header().build();
     }
 

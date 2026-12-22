@@ -475,9 +475,9 @@ public class ScoreboardDesignerScreen extends StudioScreen implements DesktopWin
     private void buildHeader() {
         header().reset();
         if (shouldShowBackButton()) {
-            header().addRight("close.png", this::close, "Back");
+            header().exit("close.png", this::close, "Back");
         }
-        header().addRight("save.png", this::saveScoreboard, "Save Scoreboard");
+        header().confirm("save.png", this::saveScoreboard, "Save Scoreboard");
         header().build();
     }
 

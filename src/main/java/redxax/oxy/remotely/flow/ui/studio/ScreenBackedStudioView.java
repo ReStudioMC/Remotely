@@ -190,8 +190,8 @@ public class ScreenBackedStudioView implements ReSyncStudioView, ReSyncCollabora
         }
         if (screen instanceof ReScreen reScreen) {
             List<AnimatedWidget> buttons = new ArrayList<>();
-            buttons.addAll(reScreen.header().leftButtons);
             buttons.addAll(reScreen.header().rightButtons);
+            buttons.addAll(reScreen.header().leftButtons.reversed());
             return buttons;
         }
         return ReSyncStudioView.super.headerButtons();

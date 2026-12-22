@@ -472,9 +472,9 @@ public class TabDesignerScreen extends StudioScreen implements DesktopWindowBeha
     private void buildHeader() {
         header().reset();
         if (shouldShowBackButton()) {
-            header().addRight("close.png", this::close, "Back");
+            header().exit("close.png", this::close, "Back");
         }
-        header().addRight("save.png", this::saveTab, "Save Tab");
+        header().confirm("save.png", this::saveTab, "Save Tab");
         header().build();
     }
 

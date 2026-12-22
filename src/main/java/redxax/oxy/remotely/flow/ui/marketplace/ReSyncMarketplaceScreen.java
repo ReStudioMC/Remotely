@@ -169,9 +169,9 @@ public class ReSyncMarketplaceScreen extends ReScreen {
         if (searchFailedMessage == null) {
             searchFailedMessage = new IconMessage(0, 0, 64, 64, "No Results Found", "searchFailed.png");
         }
-        header().addRight("close.png", this::closeScreen, "Back");
-        header().addRight("reload.png", this::refresh, "Refresh");
-        header().addRight("upload.png", this::publishBundle, "Publish");
+        header().exit("close.png", this::closeScreen, "Back");
+        header().utilities("reload.png", this::refresh, "Refresh");
+        header().primary("upload.png", this::publishBundle, "Publish");
         SearchMode discoverSearchMode = createSearchMode("Search Marketplace...");
         SearchMode bundleSearchMode = createSearchMode("Search Bundle...");
         SearchMode installedSearchMode = createSearchMode("Search Installed...");
