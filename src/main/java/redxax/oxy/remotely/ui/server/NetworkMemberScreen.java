@@ -154,7 +154,7 @@ public final class NetworkMemberScreen extends ReScreen implements DesktopWindow
                 .dependsOn(this::editable).resettable(false).build();
         NetworkReSync preferred = NetworkReSync.preferred();
         reSync = ConfigOption.<NetworkReSync>builder("ReSync")
-                .description(provider.reactorNetwork() ? "Enable Live Status And Shared Network Features" : "Reuse ReSync On The Proxy And Server. Dev Includes Network Support")
+                .description(provider.reactorNetwork() ? "Enable Live Status And Shared Network Features" : "Keep Installed Plugins And Choose How To Install Missing Ones")
                 .options(provider.reactorNetwork() ? List.of(NetworkReSync.OFF, preferred) : List.of(NetworkReSync.values()))
                 .display(mode -> provider.reactorNetwork() && mode != NetworkReSync.OFF ? "Enabled" : mode.label())
                 .editor(ConfigOption.Editor.DROPDOWN).bind(() -> preferred, null).defaultValue(preferred).visibleWhen(this::selectedSupportsReSync)

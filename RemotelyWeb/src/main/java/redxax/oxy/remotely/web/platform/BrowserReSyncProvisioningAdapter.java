@@ -11,13 +11,10 @@ import redxax.oxy.remotely.host.ApplicationHost;
 import redxax.oxy.remotely.host.ApplicationHostRegistry;
 import restudio.rescreen.platform.Async;
 import restudio.resync.contract.install.ReSyncInstallationStatus;
-import restudio.rescreen.platform.http.HttpRequest;
-import restudio.rescreen.platform.http.HttpResponse;
 import restudio.rescreen.platform.http.HttpTransport;
 import restudio.rebase.restudio.api.models.ServerModels;
-import restudio.rebase.update.ReVersionUtils;
+import redxax.oxy.remotely.flow.ui.ReSyncRelease;
 
-import java.net.URI;
 import java.time.Duration;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -29,7 +26,6 @@ import java.util.Set;
 import java.util.function.BooleanSupplier;
 
 public final class BrowserReSyncProvisioningAdapter implements ReSyncProvisioningService.Adapter {
-    private static final String LATEST_RELEASE_PATH = "/releases/resync/latest?platform=universal";
 
     private final BrowserApplicationHost owner;
     private final HttpTransport transport;
@@ -215,7 +211,7 @@ public final class BrowserReSyncProvisioningAdapter implements ReSyncProvisionin
             if (!isContextCurrent(fence) || generation != releaseGeneration || !channel.equals(ReSyncProvisioningService.releaseChannel())) return Async.completed(false);
             if (installed == null || installed.isBlank()) return Async.completed(false);
             return latestVersion().thenApply(latest -> isContextCurrent(fence) && generation == releaseGeneration
-                && channel.equals(ReSyncProvisioningService.releaseChannel()) && newer(latest, installed));
+                && channel.equals(ReSyncProvisioningService.releaseChannel()) && ReSyncRelease.newer(latest, installed));
         }).exceptionally(ignored -> false);
     }
 
@@ -612,13 +608,9 @@ public final class BrowserReSyncProvisioningAdapter implements ReSyncProvisionin
         long generation = releaseGeneration;
         Async<String> pending = Async.pending();
         releaseRequest = pending;
-        HttpRequest request = HttpRequest.newBuilder(URI.create(BrowserLaunchSession.apiBaseUrl() + LATEST_RELEASE_PATH + "&channel=" + channel))
-                .timeout(Duration.ofSeconds(8)).GET().build();
         try {
-            transport.sendAsync(request, HttpResponse.BodyHandlers.ofString()).thenApply(response -> {
-                if (response == null || response.statusCode() < 200 || response.statusCode() >= 300
-                        || response.body() == null || response.body().isBlank()) return "";
-                return BrowserJson.string(BrowserJson.object(response.body()), "version").trim();
+            ReSyncRelease.latest(transport, BrowserLaunchSession.apiBaseUrl(), channel).thenApply(release -> {
+                return release == null ? "" : release.version();
             }).whenComplete((version, failure) -> {
                 boolean current = !invalidated && generation == releaseGeneration && channel.equals(releaseChannel)
                     && channel.equals(ReSyncProvisioningService.releaseChannel()) && releaseRequest == pending;
@@ -634,11 +626,6 @@ public final class BrowserReSyncProvisioningAdapter implements ReSyncProvisionin
             pending.complete("");
         }
         return pending;
-    }
-
-    private boolean newer(String latest, String installed) {
-        return latest != null && !latest.isBlank() && installed != null && !installed.isBlank()
-            && ReVersionUtils.isNewer(latest, installed);
     }
 
     private String errorMessage(Throwable error) {

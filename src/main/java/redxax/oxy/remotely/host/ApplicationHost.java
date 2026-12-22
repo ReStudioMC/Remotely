@@ -156,6 +156,10 @@ public interface ApplicationHost {
     }
 
     default String reSyncReleaseChannel() {
+        return updateChannel();
+    }
+
+    default String updateChannel() {
         RemotelyClient client = RemotelyClient.INSTANCE;
         return client == null ? "stable" : client.getComposition().configManager().getUpdateChannel();
     }

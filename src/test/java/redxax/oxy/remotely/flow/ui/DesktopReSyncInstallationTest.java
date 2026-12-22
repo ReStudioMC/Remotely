@@ -1,5 +1,8 @@
 package redxax.oxy.remotely.flow.ui;
 
+import com.sun.net.httpserver.HttpServer;
+import restudio.rebase.platform.jvm.JvmAsyncBridge;
+import restudio.rebase.platform.jvm.JvmHttpTransport;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import restudio.rebase.IRebaseManager;
@@ -16,6 +19,8 @@ import restudio.rebase.instance.Instance;
 import restudio.rebase.instance.InstanceManager;
 
 import java.io.IOException;
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Proxy;
 import java.nio.file.Files;
@@ -32,6 +37,8 @@ import java.util.jar.JarEntry;
 import java.util.jar.JarOutputStream;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -39,6 +46,40 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 class DesktopReSyncInstallationTest {
     @TempDir
     Path directory;
+
+    @Test
+    void previewClientsUseLegacyStableOnlyWhenTheRequestedReSyncReleaseIsMissing() throws Exception {
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/releases/resync/latest", exchange -> {
+            String channel = exchange.getRequestURI().getQuery().split("channel=")[1];
+            boolean missing = channel.equals("beta") || channel.equals("dev");
+            String body = missing ? """
+                    {"message":"No release found for resync (%s/universal)"}
+                    """.formatted(channel) : """
+                    {"projectId":"resync","id":"release-id","version":"1.3.0","channel":"%s","visibility":"PUBLIC",
+                     "platform":"universal","checksum":"%s"}
+                    """.formatted(channel, "a".repeat(64));
+            byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(missing ? 400 : 200, bytes.length);
+            try (var output = exchange.getResponseBody()) {
+                output.write(bytes);
+            }
+        });
+        server.start();
+        try {
+            var transport = new JvmHttpTransport();
+            String api = "http://127.0.0.1:" + server.getAddress().getPort();
+            var fallback = JvmAsyncBridge.toFuture(ReSyncRelease.latest(transport, api, NetworkReSync.BETA.channel())).join();
+            assertEquals("1.3.0", fallback.version());
+            assertFalse(ReSyncRelease.newer(fallback.version(), "1.4.0.16"));
+            assertFalse(ReSyncRelease.newer("1.4.0-beta.16", "1.4.0.16"));
+            assertTrue(ReSyncRelease.newer("1.4.0-beta.17", "1.4.0.16"));
+            assertNull(JvmAsyncBridge.toFuture(ReSyncRelease.latest(transport, api, NetworkReSync.DEV.channel())).join());
+            assertNull(JvmAsyncBridge.toFuture(ReSyncRelease.latest(transport, api, NetworkReSync.ALPHA.channel())).join());
+        } finally {
+            server.stop(0);
+        }
+    }
 
     @Test
     void corruptDownloadsAndFailedPublicationPreserveTheOldPluginAndItsSettings() throws Exception {
@@ -80,7 +121,7 @@ class DesktopReSyncInstallationTest {
             }
             byte[] release = Files.readAllBytes(releaseFile);
             DesktopReSyncProvisioningService service = new DesktopReSyncProvisioningService();
-            DesktopReSyncProvisioningService.ReSyncRelease metadata = new DesktopReSyncProvisioningService.ReSyncRelease("release-id", "1.3.0", "ReSync.jar",
+            ReSyncRelease metadata = new ReSyncRelease("release-id", "1.3.0", "ReSync.jar",
                 HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(release)), "");
             NetworkTransferFeature corrupt = transfer(old);
             assertThrows(IOException.class, () -> service.installVerified(instance, files, corrupt, plugins, metadata));

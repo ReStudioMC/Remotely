@@ -4,6 +4,7 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import redxax.oxy.remotely.host.ApplicationHostRegistry;
 import restudio.rebase.config.RebaseConfigStore;
 import restudio.rebase.controller.ControllerReleaseCatalog;
 import restudio.rebase.controller.ControllerReleaseCatalog.Catalog;
@@ -58,7 +59,9 @@ final class SshControllerInstaller {
         this.environment = environment;
         this.embeddedFallback = embeddedFallback;
         ReStudioEnvironment selected = packageEnvironment == null ? ReStudioEnvironment.valueOf(environment) : packageEnvironment;
-        UpdateChannel configured = Config.configManager instanceof RebaseConfigStore config ? UpdateChannel.from(config.getUpdateChannel()) : UpdateChannel.STABLE;
+        var host = ApplicationHostRegistry.current();
+        UpdateChannel configured = host != null ? UpdateChannel.require(host.updateChannel())
+                : Config.configManager instanceof RebaseConfigStore config ? UpdateChannel.from(config.getUpdateChannel()) : UpdateChannel.STABLE;
         source = new Source(selected, selected == ReStudioEnvironment.DEVELOPMENT ? UpdateChannel.DEV : configured);
     }
 

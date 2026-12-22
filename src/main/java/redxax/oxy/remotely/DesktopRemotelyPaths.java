@@ -63,7 +63,7 @@ public final class DesktopRemotelyPaths {
 
     static Path prepareDesktopApplicationDir() {
         Path appDir = appDir();
-        prepareControllerApplicationAsync(appDir);
+        prepareControllerApplicationAsync(appDir).exceptionally(failure -> null).join();
         organizeApplicationDir(appDir);
         CompletableFuture.runAsync(DesktopRemotelyPaths::initializeInstanceStorage, Thread::startVirtualThread);
         return appDir;

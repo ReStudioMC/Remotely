@@ -471,8 +471,8 @@ public class ReScreenApplicationHost implements ApplicationHost, LocalFiles {
     }
 
     @Override
-    public String reSyncReleaseChannel() {
-        return Rebase.get() == null || Rebase.get().getApplicationUpdateManager() == null ? ApplicationHost.super.reSyncReleaseChannel()
+    public String updateChannel() {
+        return Rebase.get() == null || Rebase.get().getApplicationUpdateManager() == null ? ApplicationHost.super.updateChannel()
             : Rebase.get().getApplicationUpdateManager().updateChannel().id();
     }
 

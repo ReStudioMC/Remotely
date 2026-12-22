@@ -1,7 +1,5 @@
 package redxax.oxy.remotely.flow.ui;
 
-import com.google.gson.JsonObject;
-import com.google.gson.JsonParser;
 import redxax.oxy.remotely.data.flow.FlowManager;
 import redxax.oxy.remotely.network.NetworkHostScope;
 import restudio.rebase.Rebase;
@@ -18,7 +16,6 @@ import restudio.rebase.instance.InstanceState;
 import restudio.rebase.instance.loaders.ModLoader;
 import restudio.rebase.resource.InstanceResource;
 import restudio.rebase.restudio.api.models.ServerModels.ClientServerView;
-import restudio.rebase.update.ReVersionUtils;
 import redxax.oxy.remotely.RemotelyServerApi;
 import redxax.oxy.remotely.data.flow.DesktopReSyncLocalInstances;
 import redxax.oxy.remotely.data.flow.ReSyncFlowClient;
@@ -26,15 +23,13 @@ import restudio.resync.contract.install.ReSyncInstallationStatus;
 import restudio.rescreen.platform.Async;
 import restudio.rebase.platform.jvm.JvmAsyncBridge;
 import restudio.rebase.platform.jvm.JvmHttpClients;
+import restudio.rebase.platform.jvm.JvmHttpTransport;
 import restudio.rebase.util.Executors;
 
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.StringReader;
 import java.io.StringWriter;
-import java.net.URI;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
@@ -61,7 +56,7 @@ import java.util.function.BooleanSupplier;
 public final class DesktopReSyncProvisioningService {
     public static final int RESYNC_PORT = 12441;
     private static final String INSTALL_AUTHORITY = "plugins/ReSync/authority/install.json";
-    private static final String RESYNC_RELEASE_METADATA_URL = "https://restudiomc.net/api/releases/resync/latest?platform=universal";
+    private static final String RELEASE_API = "https://restudiomc.net/api";
     private static final long MAX_JAR_BYTES = 256L * 1024 * 1024;
     private static final Map<String, Installation> installations = new ConcurrentHashMap<>();
     private final Duration publicationTimeout;
@@ -114,9 +109,6 @@ public final class DesktopReSyncProvisioningService {
         static OperationResult failed(String message) {
             return new OperationResult(false, message == null ? "" : message);
         }
-    }
-
-    record ReSyncRelease(String id, String version, String fileName, String checksum, String changelog) {
     }
 
     private record StartupConnection(boolean installed, String issue) { }
@@ -478,7 +470,7 @@ public final class DesktopReSyncProvisioningService {
         if (installedVersion.isBlank() || "N/A".equalsIgnoreCase(installedVersion)) {
             return false;
         }
-        return ReVersionUtils.isNewer(latest.version(), installedVersion);
+        return ReSyncRelease.newer(latest.version(), installedVersion);
     }
 
     private boolean isReSyncUpdateAvailableForReStudio(String serverId) {
@@ -495,7 +487,7 @@ public final class DesktopReSyncProvisioningService {
             if (installedVersion.isBlank()) {
                 return false;
             }
-            return ReVersionUtils.isNewer(latest.version(), installedVersion);
+            return ReSyncRelease.newer(latest.version(), installedVersion);
         } catch (Exception ignored) {
             return false;
         }
@@ -521,23 +513,10 @@ public final class DesktopReSyncProvisioningService {
         if (!fetch) return pending.join();
         ReSyncRelease result = null;
         try {
-            HttpRequest request = HttpRequest.newBuilder()
-                .uri(URI.create(RESYNC_RELEASE_METADATA_URL + "&channel=" + channel))
-                .timeout(Duration.ofSeconds(8))
-                .GET()
-                .build();
-            HttpResponse<String> response = JvmHttpClients.shared().send(request, HttpResponse.BodyHandlers.ofString());
-            if (response.statusCode() < 200 || response.statusCode() >= 300 || response.body() == null || response.body().isBlank()) {
-                return null;
-            }
-            JsonObject json = JsonParser.parseString(response.body()).getAsJsonObject();
-            result = new ReSyncRelease(
-                jsonString(json, "id"),
-                jsonString(json, "version"),
-                jsonString(json, "fileName"),
-                jsonString(json, "checksum"),
-                jsonString(json, "changelog")
-            );
+            result = JvmAsyncBridge.toFuture(ReSyncRelease.latest(new JvmHttpTransport(JvmHttpClients.shared(), 1024 * 1024),
+                    RELEASE_API, channel)).get(17, TimeUnit.SECONDS);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
         } catch (Exception ignored) {
         } finally {
             synchronized (releaseLock) {
@@ -547,13 +526,6 @@ public final class DesktopReSyncProvisioningService {
             pending.complete(result);
         }
         return result;
-    }
-
-    private String jsonString(JsonObject json, String key) {
-        if (json == null || key == null || !json.has(key) || json.get(key).isJsonNull()) {
-            return "";
-        }
-        return json.get(key).getAsString();
     }
 
     private boolean setupForReStudio(String serverId) throws Exception {
@@ -635,7 +607,7 @@ public final class DesktopReSyncProvisioningService {
         Path pluginsPath = serverPath.resolve(resolvePluginsDirectory(instance));
         Path reSyncJarPath = pluginsPath.resolve("ReSync.jar");
         ensureDirectory(fileSystem, pluginsPath);
-        ReSyncRelease release = mode == null ? fetchLatestReSyncRelease() : fetchLatestReSyncRelease(mode == NetworkReSync.DEV ? "dev" : "stable");
+        ReSyncRelease release = mode == null ? fetchLatestReSyncRelease() : fetchLatestReSyncRelease(mode.channel());
         if (release == null) return OperationResult.failed("Release Not Found");
         installVerified(instance, fileSystem, transfer, pluginsPath, release, mode == null);
         registerReSyncResource(instance, reSyncJarPath);
@@ -746,7 +718,7 @@ public final class DesktopReSyncProvisioningService {
             Path stage = plugins.resolve(".resync-install-" + UUID.randomUUID());
             ensureDirectory(files, stage);
             Path candidate = stage.resolve("ReSync.jar");
-            String url = "https://restudiomc.net/api/releases/" + release.id() + "/file";
+            String url = RELEASE_API + "/releases/" + release.id() + "/file";
             BackendConfig backend = instance.getBackendConfig();
             try {
                 if (backend != null && "SSH".equalsIgnoreCase(backend.type) && files instanceof FileSystemProvider.FencedUploads uploads) {
@@ -764,6 +736,9 @@ public final class DesktopReSyncProvisioningService {
             InstanceResource installed = findReSyncResource(instance);
             if (!replace && (installed != null || Boolean.TRUE.equals(files.exists(target).get(10, TimeUnit.SECONDS)))) {
                 throw new IOException("ReSync Changed During Setup. Refresh Resources And Retry");
+            }
+            if (installed != null && ReSyncRelease.newer(installed.getVersion(), release.version())) {
+                throw new IOException("Installed ReSync Is Newer Than The Selected Release");
             }
             Path original = installed == null || installed.getPath() == null ? target : installed.getPath();
             if (!Boolean.TRUE.equals(files.exists(original).get(10, TimeUnit.SECONDS))) original = target;

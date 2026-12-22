@@ -2982,8 +2982,8 @@ public class NetworkOverviewScreen extends ReScreen {
             }
         }
         NetworkReSync[] mode = {missing ? NetworkReSync.preferred() : NetworkReSync.INSTALLED};
-        if (missing) builder.addDropdown("ReSync", "Dev Includes Network Support. Existing Plugins Are Kept",
-                List.of(NetworkReSync.INSTALLED, NetworkReSync.STABLE, NetworkReSync.DEV), mode[0], NetworkReSync::label, value -> mode[0] = value);
+        if (missing) builder.addDropdown("ReSync", "Only Missing Plugins Will Be Installed",
+                NetworkReSync.INSTALL_OPTIONS, mode[0], NetworkReSync::label, value -> mode[0] = value);
         builder.addTitleAction("Enable ReSync", () -> {
             if (selected.isEmpty()) {
                 new Notification("Choose A Server", "Select At Least One Backend For Sharing", Notification.Type.WARN);

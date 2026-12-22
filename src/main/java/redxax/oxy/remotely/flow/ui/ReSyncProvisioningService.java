@@ -9,6 +9,7 @@ import restudio.rescreen.platform.Async;
 import restudio.rescreen.platform.TaskScheduler;
 import restudio.rebase.restudio.api.models.ServerModels;
 import restudio.resync.contract.install.ReSyncInstallationStatus;
+import restudio.rebase.update.UpdateChannel;
 
 import java.util.Locale;
 import java.util.Optional;
@@ -301,10 +302,7 @@ public final class ReSyncProvisioningService {
     }
 
     public static String requireChannel(String channel) {
-        if (!"stable".equals(channel) && !"dev".equals(channel)) {
-            throw new IllegalArgumentException("Release Channel Must Be Stable Or Dev");
-        }
-        return channel;
+        return UpdateChannel.require(channel).id();
     }
 
     private Adapter adapter() {

@@ -395,7 +395,7 @@ public final class DesktopRemotelyComposition {
             }, () -> {
                 if (Rebase.get() instanceof RemotelyManager manager) manager.controller().reviewRecovery();
             });
-            if (client.getHost().managesPrimaryScreen()) {
+            if (client.getHost().managesPrimaryScreen() || client.getComposition().application() == RemotelyApplication.MOD) {
                 client.observeControllerUpdateShortcut(controllerUpdates::handleCheckShortcut);
             }
             if (Rebase.get() instanceof RemotelyManager manager) {
