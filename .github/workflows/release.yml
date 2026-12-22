@@ -1118,7 +1118,9 @@ jobs:
         if [[ -n "${RELEASE_JDK_STAGE:-}" ]]; then
           case "$RELEASE_JDK_STAGE" in "$HOME/ReTests/tmp/"release-jdk-*) rm -rf -- "$RELEASE_JDK_STAGE" ;; *) exit 1 ;; esac
         fi
-  publish-mod:
+  build-mod:
+    outputs:
+      attempt: ${{ steps.bundle.outputs.attempt }}
     needs: prepare
     if: needs.prepare.outputs.target == 'mod'
     runs-on:
@@ -1130,7 +1132,6 @@ jobs:
     environment: production
     permissions:
       contents: read
-      id-token: write
     env:
       GRADLE_USER_HOME: /var/cache/restudio-gradle
       ORG_GRADLE_PROJECT_org.gradle.jvmargs: -Xmx8g -Dfile.encoding=UTF-8
@@ -1241,6 +1242,9 @@ jobs:
           -Premotely.universalProof=true "-Premotely.releaseChannel=$RELEASE_CHANNEL" "-Premotely.distributionKeys=$pins" \
           universalProof --no-daemon --max-workers=2 --no-parallel --stacktrace
         sha256sum "build/universal/Remotely-$RELEASE_VERSION.jar" build/runtime/Remotely-App.jar > "$RUNNER_TEMP/mod-checksums.txt"
+    - id: bundle
+      shell: bash
+      run: echo "attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
     - name: Retain RemotelyMod Checksums
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
       with:
@@ -1258,27 +1262,81 @@ jobs:
           ReProjects/Remotely/RemotelyMod/build/runtime/Remotely-App.jar.json
         if-no-files-found: error
         retention-days: 30
+  publish-mod:
+    needs: [prepare, build-mod]
+    if: needs.prepare.outputs.target == 'mod'
+    runs-on:
+    - self-hosted
+    - node1
+    - linux
+    - release
+    timeout-minutes: 480
+    environment: production
+    permissions:
+      contents: read
+      id-token: write
+      actions: read
+    env:
+      GRADLE_USER_HOME: /var/cache/restudio-gradle
+      ORG_GRADLE_PROJECT_org.gradle.jvmargs: -Xmx8g -Dfile.encoding=UTF-8
+      ORG_GRADLE_PROJECT_org.gradle.workers.max: '2'
+      RELEASE_CHANNEL: ${{ needs.prepare.outputs.channel }}
+      RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+      RELEASE_CHANGELOG: ${{ needs.prepare.outputs.changelog }}
+      RELEASE_VISIBILITY: ${{ needs.prepare.outputs.visibility }}
+    steps:
+    - name: Checkout Remotely
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        path: ReProjects/Remotely
+        ref: ${{ needs.prepare.outputs.source_ref }}
+    - name: Checkout Packaging Tools
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        repository: RedxAx/ReStudio
+        token: ${{ secrets.REDXAX_CONTENTS_READ }}
+        persist-credentials: false
+        path: ReProjects/ReStudio
+        ref: ${{ needs.prepare.outputs.tools_ref }}
+
+    - uses: actions/download-artifact@d3f86a106a0bc45b974a628896c90dbdf5c8093
+      with:
+        name: remotelymod-checksums-attempt-${{ needs.build-mod.outputs.attempt }}
+        path: ${{ runner.temp }}
+    - uses: actions/download-artifact@d3f86a106a0bc45b974a628896c90dbdf5c8093
+      with:
+        name: remotelymod-${{ needs.prepare.outputs.version }}-attempt-${{ needs.build-mod.outputs.attempt }}
+        path: ReProjects/Remotely/RemotelyMod/build
+    - name: Prepare Runtime Verifier
+      shell: bash
+      run: |
+        curl -fsSL --retry 3 https://repo.maven.apache.org/maven2/org/ow2/asm/asm/9.9.1/asm-9.9.1.jar -o "$RUNNER_TEMP/asm.jar"
+        echo "6f3828a215c920059a5efa2fb55c233d6c54ec5cadca99ce1b1bdd10077c7ddd  $RUNNER_TEMP/asm.jar" | sha256sum -c -
     - name: Publish Universal RemotelyMod And Runtime
       working-directory: ReProjects
       shell: bash
       env:
         RESTUDIO_RUNTIME_SIGNING_KEY: ${{ secrets.RESTUDIO_RUNTIME_SIGNING_KEY }}
+        RESTUDIO_RUNTIME_SIGNATURE: ${{ vars[format('RUNTIME_PROOF_{0}', github.run_id)] }}
         RESTUDIO_RUNTIME_SEQUENCE: ${{ github.run_id }}
       run: |
         set -euo pipefail
         case "$RELEASE_VISIBILITY" in PUBLIC|UNLISTED) ;; *) exit 1 ;; esac
-        : "${RESTUDIO_RUNTIME_SIGNING_KEY:?Missing Runtime Signing Key}"
-        umask 077
-        RESTUDIO_RUNTIME_SIGNING_KEY_FILE=$(mktemp "$RUNNER_TEMP/mod-signing.XXXXXX")
-        export RESTUDIO_RUNTIME_SIGNING_KEY_FILE
-        trap 'rm -f "$RESTUDIO_RUNTIME_SIGNING_KEY_FILE"' EXIT
-        printf '%s\n' "$RESTUDIO_RUNTIME_SIGNING_KEY" > "$RESTUDIO_RUNTIME_SIGNING_KEY_FILE"
-        unset RESTUDIO_RUNTIME_SIGNING_KEY
+        if [[ -n "$RESTUDIO_RUNTIME_SIGNING_KEY" ]]; then
+          umask 077
+          RESTUDIO_RUNTIME_SIGNING_KEY_FILE=$(mktemp "$RUNNER_TEMP/mod-signing.XXXXXX")
+          export RESTUDIO_RUNTIME_SIGNING_KEY_FILE
+          trap 'rm -f "$RESTUDIO_RUNTIME_SIGNING_KEY_FILE"' EXIT
+          printf '%s\n' "$RESTUDIO_RUNTIME_SIGNING_KEY" > "$RESTUDIO_RUNTIME_SIGNING_KEY_FILE"
+          unset RESTUDIO_RUNTIME_SIGNING_KEY
+        else
+          : "${RESTUDIO_RUNTIME_SIGNATURE:?Set RUNTIME_PROOF for this run and retry the publication job}"
+        fi
         root=Remotely/RemotelyMod
         (cd "$root" && sha256sum --check "$RUNNER_TEMP/mod-checksums.txt")
         host="$root/build/universal/Remotely-$RELEASE_VERSION.jar"
         app="$root/build/runtime/Remotely-App.jar"
-        python3 ReStudio/scripts/packaging/runtime.py --with-host --host "$host" \
+        python3 ReStudio/scripts/packaging/runtime.py --asm "$RUNNER_TEMP/asm.jar" --with-host --host "$host" \
           --host-sha256 "$(awk 'NR==1 {print $1}' "$RUNNER_TEMP/mod-checksums.txt")" \
           --runtime "$app" --sha256 "$(awk 'NR==2 {print $1}' "$RUNNER_TEMP/mod-checksums.txt")" \
           --channel "$RELEASE_CHANNEL" --version "$RELEASE_VERSION" --sequence "$RESTUDIO_RUNTIME_SEQUENCE" \
