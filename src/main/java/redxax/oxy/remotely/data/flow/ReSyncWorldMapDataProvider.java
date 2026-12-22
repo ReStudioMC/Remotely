@@ -90,6 +90,7 @@ public final class ReSyncWorldMapDataProvider implements WorldMapDataProvider, A
     private String playersWorld = "";
     private List<MinecraftPlayerLocation> playerView = List.of();
     private TaskScheduler.ScheduledTask flushTask;
+    private int sendRetryMillis;
     private final Map<Long, PendingChunk> sentChunks = BrowserSafeState.map();
     private String viewWorld;
     private int minX;
@@ -402,6 +403,7 @@ public final class ReSyncWorldMapDataProvider implements WorldMapDataProvider, A
             }
             closeMapWatch();
             sentChunks.clear();
+            sendRetryMillis = 0;
             queuedChunks.addAll(pendingChunks.keySet());
             chunkCache.clear();
             patches.clear();
@@ -645,11 +647,11 @@ public final class ReSyncWorldMapDataProvider implements WorldMapDataProvider, A
     }
 
     private synchronized void scheduleFlush() {
-        if (closed || flushTask != null || queuedChunks.isEmpty() || sentChunks.size() >= 128) return;
+        if (closed || !active || flushTask != null || queuedChunks.isEmpty() || sentChunks.size() >= 128) return;
         flushTask = TaskSchedulers.current().schedule(() -> {
             synchronized (ReSyncWorldMapDataProvider.this) { flushTask = null; }
             flushRequests();
-        }, Duration.ofMillis(2));
+        }, Duration.ofMillis(Math.max(2, sendRetryMillis)));
     }
 
     private synchronized void flushRequests() {
@@ -697,8 +699,11 @@ public final class ReSyncWorldMapDataProvider implements WorldMapDataProvider, A
             if (!client.sendPluginData(CHUNK_CHANNEL, payload)) {
                 DiagnosticRecorder.count(Row.PROVIDER_FLUSH, "batchSendFailed");
                 for (PendingChunk pending : batch) sentChunks.remove(pending.ticket);
+                sendRetryMillis = Math.min(250, Math.max(16, sendRetryMillis * 2));
+                scheduleFlush();
                 return;
             }
+            sendRetryMillis = 0;
             var recording = DiagnosticRecorder.current();
             if (recording != null) recording.count(Row.PROVIDER_FLUSH, "batches");
             for (PendingChunk pending : batch) {

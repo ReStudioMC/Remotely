@@ -43,6 +43,8 @@ import restudio.rebase.worldmap.ControllerWorldMapSource;
 import restudio.rebase.worldmap.WorldMapCodecs;
 import restudio.rebase.worldmap.WorldMapModels.CatalogRequest;
 import restudio.rebase.worldmap.WorldMapModels.CatalogResponse;
+import restudio.rebase.worldmap.WorldMapModels.SectionBatchRequest;
+import restudio.rebase.worldmap.WorldSectionRange;
 import restudio.rebase.worldmap.WorldMapModels.SectionRangeRequest;
 import restudio.rebase.worldmap.WorldMapModels.SectionRangeResponse;
 import restudio.rebase.worldmap.WorldMapModels.SurfaceBatchRequest;
@@ -335,6 +337,15 @@ public final class CollaborationGuestTarget implements ServerDetailsTarget, Auto
 
         @Override public Async<SectionRangeResponse> sectionRange(SectionRangeRequest request) {
             return readWorldMap(WorldMapCapabilities.SECTION_RANGE_ID, "section-range", request, WorldMapCodecs.sectionRangeRequest(), SectionRangeResponse.class);
+        }
+
+        @Override public boolean supportsSectionBatch() {
+            return worldReader == null && access.supportsSectionBatch() && worldMapAction(WorldMapCapabilities.SECTION_RANGE_ID);
+        }
+
+        @Override public Async<List<WorldSectionRange>> sectionsBatch(SectionBatchRequest request) {
+            if (!supportsSectionBatch()) return Async.failed(new SecurityException("World Map Batch Access Has Ended"));
+            return controller.ready().thenCompose(workspace -> controllerTransport.sectionsBatch(request));
         }
 
         @Override public synchronized long bindingEpoch() {
