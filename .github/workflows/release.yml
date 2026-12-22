@@ -666,11 +666,7 @@ jobs:
         if ($LASTEXITCODE -ne 0) { throw 'Frozen Application Jar Download Failed' }
     - name: Prepare Free Windows Tools
       shell: pwsh
-      run: |
-        choco install launch4j --version=3.50 -y --no-progress
-        choco install innosetup --version=6.5.4 -y --no-progress
-        "LAUNCH4J=C:\Program Files (x86)\Launch4j\launch4jc.exe" | Out-File -FilePath $env:GITHUB_ENV -Append
-        "ISCC=C:\Program Files (x86)\Inno Setup 6\ISCC.exe" | Out-File -FilePath $env:GITHUB_ENV -Append
+      run: ./ReProjects/ReStudio/scripts/packaging/windows-tools.ps1
       if: steps.reuse.outputs.reused != 'true'
     - name: Package Windows Installer
       working-directory: ReProjects/Remotely
