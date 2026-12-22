@@ -412,6 +412,11 @@ jobs:
       shell: bash
       run: |
         python3 ../ReStudio/scripts/packaging/release.py jdk --config packaging/app.json --version "$RELEASE_VERSION" --platform linux --architecture x64 --output build/release-jdk/linux
+    - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+      with:
+        go-version: '1.27.5'
+        cache: false
+      if: steps.reuse.outputs.reused != 'true'
     - name: Build Frozen Application Jar
       working-directory: ReProjects/Remotely
       shell: bash
@@ -1192,6 +1197,10 @@ jobs:
       with:
         distribution: temurin
         java-version: '21'
+    - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+      with:
+        go-version: '1.27.5'
+        cache: false
     - name: Prepare RemotelyMod Sources
       working-directory: ReProjects
       shell: bash
