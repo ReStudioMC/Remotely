@@ -1053,16 +1053,6 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
             header().addLeft(new IconButton.Builder().imagePath(notice.icon()).label(notice.label()).hint(notice.description())
                     .active(false).size(18, 18).autoWidthOnTextChange(true).build());
         }
-        header().addLeft("resources.png", () -> {
-            TerminalSession info = getCurrentInfo();
-            if (info != null && info.getResourceContainer() != null) info.getResourceContainer().openInstanceResources();
-            else {
-                ViewEntry entry = resourceEntry(getActiveContext());
-                if (info != null && entry != null && entry.resourceProvider != null && entry.resourceProvider.instance() != null) {
-                    entry.resourceProvider.openBrowser(this);
-                }
-            }
-        }, "Resources");
         reProxyStartButton = new IconButton.Builder().identifier(REPROXY_CONNECT).hint("Start ReProxy").size(18, 18).onClick(() -> {
             TabContext context = getActiveContext();
             if (context != null) startReProxy(context);
@@ -1075,10 +1065,6 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
             if (context != null) stopReProxy(context);
         }, "Stop ReProxy");
         applyProxyButtons(proxyContext == null ? null : proxyContext.proxyView);
-        header().addLeft("download.png", () -> {
-            TerminalSession info = getCurrentInfo();
-            if (info != null && info.getResourceContainer() != null) info.getResourceContainer().showUpdateAllDialog();
-        }, "Update All Resources");
         headerSearchMode = new SearchMode(false);
         headerSearchMode.setPlaceholder("Search Logs...");
         headerSearchMode.setSearchTarget(this::getActiveTerminalWidget);
@@ -1483,6 +1469,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
             return null;
         }
         if (!lease.current()) {
+                    addResourcesView(ctx, info, inst, server, statusPad);
             releaseSession(info);
             showTerminalMessage(ctx, viewId, "Terminal Access Is Unavailable");
             return null;
@@ -1496,7 +1483,6 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
                 ctx.addView(info.getTerminalWidget(), "terminal.png", "Terminal", null);
                 ServerModels.ClientServerView server = knownServerView(ctx);
                 if (server != null) {
-                    addResourcesView(ctx, info, inst, server, statusPad);
                     addPlayersView(ctx, info, inst, statusPad);
                 }
             }
@@ -1514,6 +1500,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
             terminal.entranceAnimationEnabled = false;
             info.setTerminalWidget(terminal);
             bindImportOperation(terminal, server);
+                    addResourcesView(ctx, info, inst, server, statusPad);
             if (terminal instanceof ServerTerminal serverTerminal) {
                 serverTerminal.ownMaintenance();
                 serverTerminal.bindLease(lease, remotelyClient.getComposition().configManager());
@@ -1527,7 +1514,6 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
             if (ctx.views.isEmpty()) {
                 ctx.addView(terminal, "terminal.png", "Terminal", null);
                 if (server != null) {
-                    addResourcesView(ctx, info, inst, server, statusPad);
                     addPlayersView(ctx, info, inst, statusPad);
                 }
             }
@@ -1634,8 +1620,9 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
     private void addResourcesView(TabContext context, TerminalSession session, Object target, ServerModels.ClientServerView server, int statusPad) {
         ResourceContainerAdapter existing = session.getResourceContainer();
         if (existing != null) {
-            List<AnimatedWidget> tools = existing.selectorsRow() == null ? List.of() : List.of(existing.selectorsRow());
-            context.addView(existing.widget(), "resources.png", "Resources", tools);
+            ViewEntry entry = new ViewEntry(existing.widget(), "resources.png", "Resources", null);
+            entry.bindResources(existing);
+            context.views.add(entry);
             return;
         }
         ResourceContainerProvider provider = screenHost().resourceSearchProvider(target);
@@ -1650,11 +1637,8 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
                 session.setResourceContainer(resources);
             }
             return resources.widget();
-        }, "resources.png", "Resources", () -> {
-            ResourceContainerAdapter resources = session.getResourceContainer();
-            return resources == null || resources.selectorsRow() == null ? List.of() : List.of(resources.selectorsRow());
-        });
-        entry.resourceProvider = source;
+        }, "resources.png", "Resources");
+        entry.toolbarLoader = () -> entry.bindResources(session.getResourceContainer());
         context.views.add(entry);
     }
 
@@ -1815,9 +1799,11 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         }
         boolean resourceView = info != null && info.getResourceContainer() != null && activeView != null
                 && info.getResourceContainer().widget() == activeView.widget();
-        header().setButtonVisible("resources.png", info != null && (guest == null ? server : sharedResources) && resourceEntry(context) != null);
         boolean resourceUpdates = resourceView && info.getResourceContainer().capability(ResourceContainerAdapter.CAPABILITY_UPDATE_SELECTION).available();
-        header().setButtonVisible("download.png", resourceUpdates);
+        if (resourceView && activeView.browse != null) {
+            activeView.browse.setVisible(guest == null ? server : sharedResources);
+            activeView.updateAll.setVisible(resourceUpdates);
+        }
         if (info != null && info.getResourceContainer() != null) {
             info.getResourceContainer().setSelectorsVisible(resourceView);
             if (resourceView) info.getResourceContainer().ensureSelectorsSynced();
@@ -3933,28 +3919,11 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         }
 
         TabContext ctx = getActiveContext();
-        if (ctx == null) return;
-
-        int topY = 36;
-        int rightX = width - 5;
-        if (viewSwitcher != null && viewSwitcher.getWidget() != null) {
-            rightX -= viewSwitcher.getWidget().getWidth();
-            viewSwitcher.setPosition(rightX, topY);
-            rightX--;
-        }
-
-        if (ctx.selectedViewIndex >= 0 && ctx.selectedViewIndex < ctx.views.size()) {
-            for (AnimatedWidget toolbarWidget : ctx.views.get(ctx.selectedViewIndex).loadedToolbarWidgets()) {
-                if (toolbarWidget == null || !toolbarWidget.isVisible()) continue;
-                rightX -= toolbarWidget.getWidth();
-                toolbarWidget.setPosition(rightX, topY);
-                rightX--;
-            }
-            if (!getGroupManager().isManaged(ctx.mainContainer)) {
-                tabs().setWidth(Math.max(100, rightX - 10));
-                tabs().updateLayout();
-            }
-        }
+        if (tabsManager == null) return;
+        ViewEntry active = ctx != null && ctx.selectedViewIndex >= 0 && ctx.selectedViewIndex < ctx.views.size()
+                ? ctx.views.get(ctx.selectedViewIndex) : null;
+        tabs().toolbar(active == null || viewSwitcher == null ? null : viewSwitcher.getWidget(),
+                active == null ? List.of() : active.loadedToolbarWidgets());
     }
 
     @Override
@@ -4653,7 +4622,20 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         private AnimatedWidget widget;
         private Supplier<AnimatedWidget> loader;
         private Supplier<List<AnimatedWidget>> toolbarLoader;
-        private ResourceContainerProvider resourceProvider;
+        private SquareButtonWidget browse;
+        private SquareButtonWidget updateAll;
+
+        private List<AnimatedWidget> bindResources(ResourceContainerAdapter resources) {
+            browse = new SquareButtonWidget.Builder().imagePath("resources.png").hint("Browse Resources")
+                    .onClick(resources::openInstanceResources).build();
+            updateAll = new SquareButtonWidget.Builder().imagePath("download.png").hint("Update All Resources")
+                    .onClick(resources::showUpdateAllDialog).build();
+            browse.setPriority(100);
+            updateAll.setPriority(100);
+            toolbarWidgets = resources.selectorsRow() == null ? List.of(updateAll, browse) : List.of(resources.selectorsRow(), updateAll, browse);
+            return toolbarWidgets;
+        }
+
         private final String icon;
         private final String hint;
         private List<AnimatedWidget> toolbarWidgets;
