@@ -24,6 +24,7 @@ import redxax.oxy.remotely.ui.settings.controllers.ReProxyPicker;
 import redxax.oxy.remotely.ui.server.containers.PlayersContainer;
 import redxax.oxy.remotely.ui.widgets.InstanceResourceWidget;
 import restudio.rebase.backend.FileExplorerProviders;
+import restudio.rebase.collaboration.CollaborationChannel;
 import restudio.rebase.collaboration.CollaborationService.Identity;
 import restudio.rebase.collaboration.CollaborationService.Presence;
 import restudio.rebase.content.ContentModels.PackDraft;
@@ -4715,6 +4716,7 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         private IconButton cpuWidget;
         private IconButton ramWidget;
         private IconButton networkWidget;
+        private CollaborationChannel.Connection guestConnection;
         private Object statusTarget;
         private String connectionInfo = "Loading...";
         private long copiedUntilMs;
@@ -4888,7 +4890,15 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         }
 
         private void refreshNetworkInfo(long nowMs) {
-            if (access() != null || CollaborationComposition.isGuest(target())) {
+            if (CollaborationComposition.isGuest(target())) {
+                if (network != null || networkRequestInFlight) clearNetwork();
+                if (nowMs >= nextNetworkRequestAtMs) {
+                    nextNetworkRequestAtMs = nowMs + 500;
+                    updateNetworkWidget();
+                }
+                return;
+            }
+            if (access() != null) {
                 if (network != null || networkRequestInFlight) clearNetwork();
                 return;
             }
@@ -4909,6 +4919,18 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
 
         private void updateNetworkWidget() {
             if (networkWidget == null) return;
+            if (CollaborationComposition.isGuest(target())) {
+                CollaborationGuestTarget guest = screenHost().collaborationGuest(target());
+                CollaborationChannel.Connection connection = guest == null ? CollaborationChannel.Connection.OFFLINE : guest.connection();
+                if (connection == guestConnection) return;
+                guestConnection = connection;
+                networkWidget.setVisible(connection != CollaborationChannel.Connection.OFFLINE);
+                networkWidget.setCompact(false);
+                networkWidget.setMessage(connection.label());
+                networkWidget.setHint("Copy ReCollab Connection Details");
+                return;
+            }
+            guestConnection = null;
             networkWidget.setVisible(network != null);
             if (network == null) return;
             networkWidget.setMessage(network.name());
@@ -4918,7 +4940,17 @@ public class ServerDetailsScreen extends ReScreen implements IDebugInfoProvider,
         }
 
         private void showNetworkMenu() {
-            if (closed || getActiveContext() != this || network == null) return;
+            if (closed || getActiveContext() != this) return;
+            if (CollaborationComposition.isGuest(target())) {
+                CollaborationGuestTarget guest = screenHost().collaborationGuest(target());
+                if (guest == null || !guest.active()) return;
+                String report = guest.connectionReport();
+                if (report.isEmpty()) return;
+                screenHost().application().setClipboard(report);
+                screenHost().application().notify("ReCollab", "Connection Details Copied", ReSyncNotificationLevel.SUCCESS);
+                return;
+            }
+            if (network == null) return;
             String id = network.id();
             Object target = target();
             long account = serverHealthAccountGeneration;

@@ -7,6 +7,7 @@ import restudio.rebase.collaboration.CollaborationWire;
 import restudio.rebase.collaboration.CollaborationService;
 import restudio.rebase.collaboration.GuestConnection;
 import restudio.rebase.collaboration.CollaborationGuestAccess;
+import restudio.rebase.collaboration.CollaborationChannel;
 import restudio.rebase.collaboration.ServerCollaborationRuntime.Failure;
 import com.google.gson.JsonElement;
 import java.util.function.BiFunction;
@@ -249,6 +250,14 @@ public final class CollaborationGuestTarget implements ServerDetailsTarget, Auto
     public ControllerScheduleClient schedules() { return schedules; }
     public ControllerProxyClient proxy() { return proxy; }
     public ControllerSettingsClient settings() { return settings; }
+    public CollaborationChannel.Connection connection() {
+        return access.connection();
+    }
+
+    public String connectionReport() {
+        return access.connectionReport();
+    }
+
     public boolean pluginController() { return server.plugin(); }
     public RemoteServerConfigurationTarget configuration() { return configuration; }
     public ServerSettingsFeature.Access configurationAccess() {
