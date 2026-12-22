@@ -55,7 +55,7 @@ public final class AdminUsersScreen extends ReScreen {
     public void init() {
         super.init();
         closed = false;
-        header().addLeft("close.png", this::close, "Back").addRight("reload.png", () -> load(0), "Search Users").build();
+        header().navigation("goback.png", this::close, "Back").utilities("reload.png", () -> load(0), "Search Users").build();
         container = createContainer("admin_users", 6, 38, width - 12, Math.max(80, height - 44))
                 .columns(1).padding(8).layout(new ManagedLayout()).scrolling(true).backgroundDrawing(false);
         setActiveContainer(container);

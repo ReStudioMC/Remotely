@@ -260,9 +260,9 @@ public final class LuckPermsDashboardScreen extends ReScreen {
         searchMode = new SearchMode(false);
         searchMode.setPlaceholder("Search Permissions");
         searchMode.setOnTextChange(this::search);
-        header().addRight("close.png", this::close, "Close");
-        header().addRight("create.png", this::showCreateMenu, "Create User, Group, Or Track");
-        header().addRight("add.png", this::addForActive, "Add Permission");
+        header().tools("add.png", this::addForActive, "Add Permission");
+        header().tools("create.png", this::showCreateMenu, "Create User, Group, Or Track");
+        header().exit("close.png", this::close, "Close");
         header().setSearchMode(searchMode, true);
         header().build();
         buildWorkTree();
