@@ -4,6 +4,7 @@ import com.google.gson.JsonObject;
 import redxax.oxy.remotely.data.flow.ReSyncFlowClient;
 import redxax.oxy.remotely.data.player.management.PlayerContainerSnapshot;
 import redxax.oxy.remotely.flow.data.FlowJson;
+import restudio.rescreen.debug.DiagnosticRecorder;
 import restudio.rescreen.platform.CursorHandler;
 import restudio.rescreen.platform.input.ReInputEvent;
 import restudio.rescreen.platform.input.ReInputState;
@@ -96,7 +97,7 @@ final class PlayerImpersonation implements ScreenManager.InputCapture {
         client = source;
         generation = connection;
         String view = scene.viewId();
-        source.requestPlayerControl(PlayerControl.START, player, Map.of("viewId", view)).whenComplete((reply, failure) ->
+        source.requestPlayerControl(PlayerControl.START, player, Map.of("viewId", view, "motion", request)).whenComplete((reply, failure) ->
                 ScreenManager.getInstance().execute(() -> {
                     String token = failure == null && reply != null && FlowJson.bool(reply, "success", false) ? FlowJson.string(reply, "lease", "") : "";
                     if (ticket != request || !view.equals(scene.viewId()) || !source.isPlayerStreamCurrent(connection) || !scene.viewingEyes()) {
@@ -114,7 +115,7 @@ final class PlayerImpersonation implements ScreenManager.InputCapture {
                     preview.start(Math.clamp(FlowJson.integer(reply, "selectedSlot", selected), 0, 8));
                     yaw = (float) FlowJson.decimal(reply, "yaw", 0);
                     pitch = (float) FlowJson.decimal(reply, "pitch", 0);
-                    scene.control(true, yaw, pitch);
+                    scene.startControl(request, yaw, pitch);
                     FrameSchedule.request();
                 }));
     }
@@ -332,6 +333,10 @@ final class PlayerImpersonation implements ScreenManager.InputCapture {
             if (!strike && mask == PlayerControl.ATTACK) scene.stopBreaking();
             else if (mask == PlayerControl.USE) preview.use(down, System.nanoTime());
             send(null, -1, 0, -1, strike, null);
+            if (active() && down && mask == PlayerControl.USE && (buttons & PlayerControl.ATTACK) == 0 && preview.data() != null) {
+                var item = preview.data().mainHand();
+                if (item != null && item.count() > 0 && scene.place(sequence, item.id())) swing.run();
+            }
         }
     }
 
@@ -409,6 +414,10 @@ final class PlayerImpersonation implements ScreenManager.InputCapture {
             }
         }
         if (event.action() != ReKeyEvent.Action.PRESSED) return;
+        if (key == ReKey.X && !menu && !chat.active()) {
+            scene.xray(!scene.xray());
+            return;
+        }
         if (key == ReKey.ESCAPE && !menu) {
             stop();
             return;
@@ -443,7 +452,7 @@ final class PlayerImpersonation implements ScreenManager.InputCapture {
         long now = System.nanoTime();
         boolean ack = strike || hotbar >= 0 || now >= nextAck || command != null;
         boolean click = menu && rawSlot != -1;
-        nextInput = now + PlayerPreviewScene.CONTROL_TICK - Math.clamp(now - nextInput, 0L, 10_000_000L);
+        nextInput = now + 20_000_000L;
         aiming = false;
         JsonObject request = new JsonObject();
         request.addProperty("type", "player_control");
@@ -474,7 +483,11 @@ final class PlayerImpersonation implements ScreenManager.InputCapture {
         long owner = ticket;
         nextAck = now + 500_000_000L;
         request.addProperty("requestId", UUID.randomUUID().toString());
+        var recording = DiagnosticRecorder.current();
         var response = client.requestPlayerControl(request);
+        if (recording != null) response.whenComplete((reply, failure) -> {
+            if (failure == null) recording.sample(DiagnosticRecorder.Row.CAMERA, "controlReplyMs", (System.nanoTime() - now) / 1e6);
+        });
         if (strike) {
             swing.run();
             scene.attack(serial, preview.data() != null && "creative".equalsIgnoreCase(preview.data().gameMode()));

@@ -35,6 +35,7 @@ final class PlayerPreviewStream implements AutoCloseable {
 
     private void enqueue(PlayerVisualEvent event) {
         if (event.scene() != null && !event.scene().viewId().equals(scene.viewId())) return;
+        if (event.motion() != null && !event.motion().view().equals(scene.viewId())) return;
         synchronized (pending) {
             if (closed) return;
             PlayerVisualEvent tail = pending.peekLast();
@@ -105,7 +106,7 @@ final class PlayerPreviewStream implements AutoCloseable {
             generation = event.connectionGeneration();
             sequence = 0;
         }
-        if (event.scene() == null) {
+        if (event.scene() == null && event.motion() == null) {
             if (event.sequence() <= sequence) return;
             sequence = event.sequence();
         }

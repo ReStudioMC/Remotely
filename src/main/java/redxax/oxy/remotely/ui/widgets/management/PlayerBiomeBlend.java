@@ -33,6 +33,7 @@ final class PlayerBiomeBlend {
     private final boolean[] resolved = new boolean[positions.length];
     private Tile last;
     private WorldMapRenderer renderer;
+    private boolean deep;
     private long surface = Long.MIN_VALUE;
     private long revision, observation;
 
@@ -42,6 +43,11 @@ final class PlayerBiomeBlend {
         renderer = next;
         releaseSurface();
         revision++;
+    }
+
+    void depth(boolean enabled) {
+        deep = enabled;
+        resetSurface(Long.MIN_VALUE);
     }
 
     void clear() {
@@ -97,9 +103,9 @@ final class PlayerBiomeBlend {
         for (Block block : blocks) {
             Biome biome = at(block.x(), block.z(), block.biome());
             Node node = scene.terrainAt(block.x() - ox, block.y() - oy, block.z() - oz);
-            if (node == null || !(node.content() instanceof MinecraftScene.Block previous) || previous.light() != block.light()
+            if (node == null || !(node.content() instanceof MinecraftScene.Block previous) || previous.light() != block.light() || previous.sides() != block.sides()
                     || previous.faces() != block.faces() || !previous.state().equals(block.state()) || !previous.biome().equals(biome)) {
-                node = MinecraftScene.terrainBlock(block.state(), biome, block.faces(), block.x(), block.y(), block.z(), ox, oy, oz, block.light());
+                node = MinecraftScene.terrainBlock(block.state(), biome, block.faces(), block.x(), block.y(), block.z(), ox, oy, oz, block.light(), block.sides());
                 dirty = true;
             }
             next.add(node);
@@ -176,7 +182,7 @@ final class PlayerBiomeBlend {
         if (surface < 0) return null;
         if (!resolved[i]) {
             ChunkCoord pos = positions[i];
-            WorldSurfaceChunk chunk = renderer.residentChunk(pos.chunkX(), pos.chunkZ());
+            WorldSurfaceChunk chunk = deep ? renderer.uncutChunk(pos.chunkX(), pos.chunkZ()) : renderer.residentChunk(pos.chunkX(), pos.chunkZ());
             resident[i] = chunk != null && chunk.state().hasTerrain() ? chunk : null;
             resolved[i] = true;
         }

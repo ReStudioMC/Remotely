@@ -164,7 +164,7 @@ final class SceneActors {
                 }
             }
             long start = last != null && time == last.time ? last.start : observed;
-            if (!reset && samples.isEmpty() && start < presented && time > presented && (projected || time - start <= 2 * CONTROL_TICK + CONTROL_TICK / 2)) {
+            if (!reset && samples.isEmpty() && start < presented && time > presented && (projected || time - start <= 4 * CONTROL_TICK + CONTROL_TICK / 2)) {
                 if (projected) previous = new Sample(this.x, this.y, this.z, 0, 0, 0, presented, presented);
                 start = presented;
             }
@@ -182,18 +182,6 @@ final class SceneActors {
                 if (samples.size() == 5) previous = samples.removeFirst();
                 samples.addLast(next);
             }
-        }
-
-        void takeControl(long now) {
-            steady = projected = false;
-            velocityX = velocityZ = 0;
-            observed = now;
-            if (samples.isEmpty()) return;
-            Sample latest = samples.getLast();
-            samples.clear();
-            previous = new Sample(x, y, z, 0, 0, 0, now, now);
-            observed = now + CONTROL_TICK;
-            samples.add(new Sample(latest.x, latest.y, latest.z, 0, 0, 0, now, observed));
         }
 
         boolean advance(long now) { return advance(now, 2 * CONTROL_TICK, false); }
@@ -226,7 +214,7 @@ final class SceneActors {
             pitch = previous.pitch;
             if (next != null) {
                 long span = next.time - next.start;
-                if (span > 2 * cadence + CONTROL_TICK / 2) span = cadence;
+                if (span > (live ? 4 : 2) * cadence + CONTROL_TICK / 2) span = cadence;
                 float t = span <= 0 ? 1 : Math.clamp(1f - (float) (next.time - now) / span, 0, 1);
                 nx += (next.x - nx) * t;
                 ny += (next.y - ny) * t;
@@ -235,7 +223,7 @@ final class SceneActors {
                 headYaw += wrap(next.headYaw - headYaw) * t;
                 pitch += (next.pitch - pitch) * t;
             } else if (live && steady && observed == previous.time && now > observed) {
-                float lead = Math.min(.5f, (float) (now - observed) / CONTROL_TICK);
+                float lead = Math.min(1f, (float) (now - observed) / CONTROL_TICK);
                 nx += velocityX * lead;
                 nz += velocityZ * lead;
                 projected = true;

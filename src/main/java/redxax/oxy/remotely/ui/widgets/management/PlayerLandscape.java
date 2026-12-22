@@ -3,6 +3,7 @@ package redxax.oxy.remotely.ui.widgets.management;
 import redxax.restudio.Remodel.minecraft.MinecraftRenderPlatform;
 import redxax.restudio.Remodel.minecraft.MinecraftScene;
 import redxax.restudio.Remodel.minecraft.MinecraftScene.Camera;
+import redxax.restudio.Remodel.minecraft.MinecraftScene.Highlight;
 import redxax.restudio.Remodel.minecraft.MinecraftScene.Tile;
 import restudio.rebase.ui.worldmap.WorldMapRenderer;
 import restudio.rebase.ui.worldmap.WorldMapSession;
@@ -18,6 +19,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.WeakHashMap;
 
 import static restudio.resync.protocol.PlayerSceneView.FAR;
 
@@ -39,6 +41,9 @@ final class PlayerLandscape {
     private long revision = -1, tintRevision = -1;
     private List<ChunkCoord> visible = List.of();
     private boolean pending;
+    private PlayerTerrainMesh local;
+    private final Map<WorldSurfaceChunk, List<Highlight>> resources = new WeakHashMap<>();
+    private boolean deep;
     private int ox, oy, oz;
     private int range = RANGE;
     private int capacity = CACHE_SIZE;
@@ -55,6 +60,31 @@ final class PlayerLandscape {
         renderer = next;
     }
 
+    void resources(boolean enabled) {
+        enabled = enabled && renderer != null && renderer.sliceBounds() != null;
+        if (deep == enabled) return;
+        deep = enabled;
+        renderer.fullDepth(enabled);
+        blend.depth(enabled);
+        last = null;
+        pending = true;
+        if (!enabled) {
+            resources.clear();
+            if (local != null) scene.highlights(local.highlights);
+        }
+    }
+
+    private void targets() {
+        var found = new ArrayList<>(local.highlights);
+        for (ChunkCoord pos : visible) {
+            var chunk = renderer.residentChunk(pos.chunkX(), pos.chunkZ());
+            if (chunk == null || !chunk.state().hasTerrain()) continue;
+            List<Highlight> saved = resources.computeIfAbsent(chunk, value -> WorldMapTerrainMesh.highlights(value, ox, oy, oz));
+            local.addDistant(pos, saved, found);
+        }
+        scene.highlights(found);
+    }
+
     private void cancel() {
         for (Job job : building.values()) job.result.cancel();
         building.clear();
@@ -62,24 +92,25 @@ final class PlayerLandscape {
 
     void suspend() {
         if (last == null) return;
-        suspend(range < RANGE);
+        pause(capacity);
     }
 
-    private void suspend(boolean release) {
-        if (last != null) {
-            cancel();
-            renderer.requestSurface(world, List.of());
-            visible = List.of();
-            scan.clear();
-            last = null;
-            pending = false;
-        }
-        if (release) releaseTiles();
+    private void pause(int limit) {
+        cancel();
+        renderer.requestSurface(world, List.of(), limit);
+        visible = List.of();
+        scan.clear();
+        last = null;
+        pending = false;
     }
 
     void clear() {
+        if (local != null) scene.highlights(null);
+        local = null;
+        resources(false);
         if (world == null) return;
-        suspend(true);
+        pause(0);
+        releaseTiles();
         world = null;
         revision = -1;
     }
@@ -96,13 +127,24 @@ final class PlayerLandscape {
         return Math.max(1, count * range * range / (RANGE * RANGE));
     }
 
-    float update(String name, int x, int y, int z, Camera camera, float aspect, PlayerPreviewSurface surface) {
-        if (renderer == null) return FAR;
-        if (!Objects.equals(name, world)) clear();
+    float update(String name, int x, int y, int z, Camera camera, float aspect, PlayerPreviewSurface surface, PlayerTerrainMesh volume) {
+        boolean changed = local != volume;
+        if (changed && !deep) scene.highlights(volume == null ? null : volume.highlights);
+        if (renderer == null) {
+            if (changed) {
+                local = volume;
+                tiles.clear();
+                publish();
+            }
+            return local == null ? FAR : 32;
+        }
+        if (world != null && !Objects.equals(name, world)) clear();
+        local = volume;
         boolean reset = world == null || x != ox || y != oy || z != oz;
         if (reset) {
             cancel();
             patches.clear();
+            resources.clear();
             far = FAR;
             last = null;
             world = name;
@@ -110,7 +152,7 @@ final class PlayerLandscape {
             oy = y;
             oz = z;
         }
-        int limit = Math.clamp(MinecraftRenderPlatform.terrainRange(), (int) FAR, RANGE);
+        int limit = Math.clamp(MinecraftRenderPlatform.terrainRange(), (int) FAR, deep ? MinecraftScene.XRAY_RANGE : RANGE);
         boolean resized = limit != range;
         boolean reduced = limit < range;
         if (reduced) {
@@ -123,8 +165,9 @@ final class PlayerLandscape {
         boolean moved = resized || !hadCamera || aspect != lastAspect || Math.abs(camera.yaw() - last.yaw()) >= 2
                 || Math.abs(camera.pitch() - last.pitch()) >= 2 || Math.abs(camera.fov() - last.fov()) >= 1 || Math.abs(camera.distance() - last.distance()) >= .5
                 || Math.abs(camera.x() - last.x()) >= 1 || Math.abs(camera.y() - last.y()) >= 1 || Math.abs(camera.z() - last.z()) >= 1;
-        boolean stateChanged = revision != next || tintRevision != blend.revision() || !Objects.equals(biome, surface.biome());
-        if (!moved && !pending && !stateChanged) return far;
+        boolean updateTargets = deep && (changed || !hadCamera || revision != next);
+        boolean stateChanged = changed || revision != next || tintRevision != blend.revision() || !Objects.equals(biome, surface.biome());
+        if (!moved && !pending && !stateChanged) return local == null ? far : Math.max(far, 32);
         biome = surface.biome();
         tintRevision = blend.revision();
         boolean resumed = revision < 0 && next >= 0;
@@ -141,15 +184,22 @@ final class PlayerLandscape {
             if (selectionChanged || resumed || resized) {
                 capacity = Math.max(scaled(CACHE_SIZE), visible.size() + scaled(64));
                 blend.capacity(capacity + scaled(128));
+                if (deep) renderer.projection((int) Math.floor(cx) >> 4, (int) Math.floor(cz) >> 4, 0, Double.POSITIVE_INFINITY, false);
                 renderer.requestSurface(name, visible, capacity);
             }
         }
         if (next < 0) {
+            if (deep) scene.highlights(local.highlights);
             cancel();
             if (reduced) releaseTiles();
             pending = false;
-            return far = Math.max(far, FAR);
+            if (changed || reset || reduced) {
+                tiles.clear();
+                publish();
+            }
+            return far = local == null ? Math.max(far, FAR) : Math.max(far, 32);
         }
+        if (deep && (updateTargets || selectionChanged)) targets();
         if (hadCamera && !reset && !selectionChanged && !resumed && !resized && !pending && !stateChanged && building.isEmpty() && far >= range) {
             return far;
         }
@@ -212,8 +262,13 @@ final class PlayerLandscape {
                 oldest.remove();
             }
         }
+        publish();
+        return local == null ? far : Math.max(far, 32);
+    }
+
+    private void publish() {
+        if (local != null) local.overlay(tiles);
         if (!tiles.equals(scene.landscape())) scene.landscape(tiles);
-        return far;
     }
 
     private boolean select(double cx, double cz, double sin, double cos, double run, double rise, float fov, float aspect) {
@@ -233,9 +288,11 @@ final class PlayerLandscape {
                 if (gapX * gapX + gapZ * gapZ > (range + 2) * (range + 2)) continue;
                 double forward = dx * sin - dz * cos, side = Math.abs(dx * cos + dz * sin);
                 double pad = half + 2 + Math.sqrt(dx * dx + dz * dz) * .045;
-                if (forward > max + pad || forward < min - pad) continue;
-                if (spread > 0 && (side - pad) * spread > (forward + pad) * width) continue;
-                if (side - pad > ((forward + pad) * run + rise * range) * width) continue;
+                if (!deep && gapX * gapX + gapZ * gapZ > 32 * 32) {
+                    if (forward > max + pad || forward < min - pad) continue;
+                    if (spread > 0 && (side - pad) * spread > (forward + pad) * width) continue;
+                    if (side - pad > ((forward + pad) * run + rise * range) * width) continue;
+                }
                 if (count == scan.size()) {
                     scan.add(blend.position(i, j));
                     changed = true;

@@ -43,11 +43,15 @@ final class PlayerPreviewMotion {
     void cancelSwing() { pendingSwing = null; }
 
     void accept(PlayerVisualEvent event, boolean replaying, boolean controlled) {
+        if (event.motion() != null) {
+            if (controlled && !replaying) scene.motion(event);
+            return;
+        }
         if (event.scene() != null) {
             if (event.motionEpoch() < epoch || !event.scene().viewId().equals(scene.viewId())) return;
             if (replaying || epoch < 0) epoch = event.motionEpoch();
             long time = replaying ? event.receivedNanos() : clock.sample(event.serverTick(), event.receivedNanos(), true, controlled);
-            scene.update(event.scene(), event.motionEpoch(), time, replaying ? -1 : event.connectionGeneration());
+            scene.update(event.scene(), event.motionEpoch(), time, replaying ? -1 : event.connectionGeneration(), event.receivedNanos());
             return;
         }
         if ("breakStop".equals(event.action())) {
