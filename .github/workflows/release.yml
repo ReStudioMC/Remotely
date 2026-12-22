@@ -16,6 +16,8 @@ name: Release Remotely
         default: stable
         options:
         - stable
+        - beta
+        - alpha
         - dev
       visibility:
         description: Release Visibility
@@ -111,6 +113,10 @@ jobs:
           channel=stable
           [[ "$RELEASE_PRERELEASE" == "true" ]] && channel=dev
           visibility=PUBLIC
+          case "$version" in
+            *-alpha.*) channel=alpha; visibility=UNLISTED ;;
+            *-beta.*) channel=beta ;;
+          esac
           changelog=$RELEASE_BODY
           source_ref=$GITHUB_SHA
           operation=release
@@ -124,12 +130,18 @@ jobs:
           operation=$INPUT_OPERATION
           target=$INPUT_TARGET
         fi
-        if [[ "$target" == "mod" && "$channel" != "dev" ]]; then
-          printf 'RemotelyMod Public Releases Require The Dev Channel\n' >&2
-          exit 1
-        fi
         if [[ "$target" == "mod" && "$INPUT_OPERATION" == "verify" ]]; then
           printf 'RemotelyMod Does Not Support The App Verification Operation\n' >&2
+          exit 1
+        fi
+        if [[ "$channel" == alpha || "$channel" == beta || "$version" == *-alpha.* || "$version" == *-beta.* ]]; then
+          if [[ ! "$channel" =~ ^(alpha|beta)$ || ! "$version" =~ ^[0-9]+[.][0-9]+[.][0-9]+-${channel}[.][1-9][0-9]*$ ]]; then
+            echo "Expected a matching Alpha or Beta version" >&2
+            exit 1
+          fi
+        fi
+        if [[ "$channel" == alpha && "$visibility" != UNLISTED ]]; then
+          echo "Alpha releases must be unlisted" >&2
           exit 1
         fi
         if [[ ${#version} -gt 64 || ! "$version" =~ ^[0-9]+([.][0-9A-Za-z]+|[-+_][0-9A-Za-z]+)*$ ]]; then
@@ -1002,14 +1014,9 @@ jobs:
         mkdir -p "$HOME/ReTests/tmp"
         export TMPDIR="$HOME/ReTests/tmp" TMP="$HOME/ReTests/tmp" TEMP="$HOME/ReTests/tmp"
         python3 ReProjects/ReStudio/scripts/packaging/release.py prepare --config ReProjects/Remotely/packaging/app.json --input "$RELEASE_RUN/release-input" --output "$RELEASE_RUN/coordinated-release" --version "$RELEASE_VERSION" --channel "$RELEASE_CHANNEL" --visibility "$RELEASE_VISIBILITY" --operation "$RELEASE_OPERATION"
-        if [[ "$RELEASE_OPERATION" == release ]]; then
-          qa_archives=$(python3 -B ReProjects/ReStudio/scripts/packaging/qualification-release.py archives --app remotely --input "$RELEASE_RUN/qualification-receipts")
-          export RESTUDIO_QUALIFICATION_ARCHIVES="$qa_archives"
-          python3 ReProjects/ReStudio/scripts/packaging/release.py publish --config ReProjects/Remotely/packaging/app.json --manifest "$RELEASE_RUN/coordinated-release/manifest.json" --confirm "remotely:$RELEASE_VERSION:$RELEASE_CHANNEL"
-        fi
       env:
         RELEASE_RUN: ${{ steps.paths.outputs.run }}
-    - name: Publish Frozen Desktop Runtime
+    - name: Activate Qualified Desktop Release
       if: needs.prepare.outputs.operation == 'release'
       shell: bash
       env:
@@ -1025,8 +1032,25 @@ jobs:
         trap 'rm -f "$RESTUDIO_RUNTIME_SIGNING_KEY_FILE"' EXIT
         printf '%s\n' "$RESTUDIO_RUNTIME_SIGNING_KEY" > "$RESTUDIO_RUNTIME_SIGNING_KEY_FILE"
         unset RESTUDIO_RUNTIME_SIGNING_KEY
-        python3 -B ReProjects/ReStudio/scripts/packaging/release.py publish-runtime --config ReProjects/Remotely/packaging/app.json \
-          --manifest "$RELEASE_RUN/coordinated-release/manifest.json" --confirm "remotely:$RELEASE_VERSION:$RELEASE_CHANNEL"
+        qa_archives=$(python3 -B ReProjects/ReStudio/scripts/packaging/qualification-release.py archives --app remotely --input "$RELEASE_RUN/qualification-receipts")
+        export RESTUDIO_QUALIFICATION_ARCHIVES="$qa_archives"
+        python3 ReProjects/ReStudio/scripts/packaging/release.py publish --config ReProjects/Remotely/packaging/app.json --manifest "$RELEASE_RUN/coordinated-release/manifest.json" --confirm "remotely:$RELEASE_VERSION:$RELEASE_CHANNEL"
+    - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      if: failure() && needs.prepare.outputs.operation == 'release'
+      with:
+        name: remotely-recovery-attempt-${{ github.run_attempt }}
+        include-hidden-files: true
+        compression-level: 0
+        retention-days: 1
+        path: |
+          ${{ steps.paths.outputs.run }}/coordinated-release/.release-owner.json
+          ${{ steps.paths.outputs.run }}/coordinated-release/manifest.json
+          ${{ steps.paths.outputs.run }}/coordinated-release/verified.json
+          ${{ steps.paths.outputs.run }}/coordinated-release/candidate.json
+          ${{ steps.paths.outputs.run }}/coordinated-release/activation.json
+          ${{ steps.paths.outputs.run }}/coordinated-release/published.json
+          ${{ steps.paths.outputs.run }}/coordinated-release/publication.json
+          ${{ steps.paths.outputs.run }}/coordinated-release/artifacts/
     - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
       if: always()
       with:
@@ -1035,6 +1059,7 @@ jobs:
           ${{ steps.paths.outputs.run }}/coordinated-release/manifest.json
           ${{ steps.paths.outputs.run }}/coordinated-release/verified.json
           ${{ steps.paths.outputs.run }}/coordinated-release/published.json
+          ${{ steps.paths.outputs.run }}/coordinated-release/publication.json
           ${{ steps.paths.outputs.run }}/coordinated-release/published-manifest.json
           ${{ steps.paths.outputs.run }}/coordinated-release/channel-results.json
           ${{ steps.paths.outputs.run }}/coordinated-release/jreleaser/checksums/
@@ -1065,6 +1090,7 @@ jobs:
       GRADLE_USER_HOME: /var/cache/restudio-gradle
       ORG_GRADLE_PROJECT_org.gradle.jvmargs: -Xmx8g -Dfile.encoding=UTF-8
       ORG_GRADLE_PROJECT_org.gradle.workers.max: '2'
+      RELEASE_CHANNEL: ${{ needs.prepare.outputs.channel }}
       RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
       RELEASE_CHANGELOG: ${{ needs.prepare.outputs.changelog }}
       RELEASE_VISIBILITY: ${{ needs.prepare.outputs.visibility }}
@@ -1149,7 +1175,7 @@ jobs:
         chmod +x gradlew RemotelyMod/gradlew
         cd RemotelyMod
         flock /var/lock/restudio-release-build.lock ./gradlew "-Premotely.version=$RELEASE_VERSION" \
-          -Premotely.universalProof=true -Premotely.devBuild=true "-Premotely.distributionKeys=$pins" \
+          -Premotely.universalProof=true "-Premotely.releaseChannel=$RELEASE_CHANNEL" "-Premotely.distributionKeys=$pins" \
           universalProof --no-daemon --max-workers=2 --no-parallel --stacktrace
         sha256sum "build/universal/Remotely-$RELEASE_VERSION.jar" build/runtime/Remotely-App.jar > "$RUNNER_TEMP/mod-checksums.txt"
     - name: Retain RemotelyMod Checksums
@@ -1192,6 +1218,6 @@ jobs:
         python3 ReStudio/scripts/packaging/runtime.py --with-host --host "$host" \
           --host-sha256 "$(awk 'NR==1 {print $1}' "$RUNNER_TEMP/mod-checksums.txt")" \
           --runtime "$app" --sha256 "$(awk 'NR==2 {print $1}' "$RUNNER_TEMP/mod-checksums.txt")" \
-          --channel dev --version "$RELEASE_VERSION" --sequence "$RESTUDIO_RUNTIME_SEQUENCE" \
+          --channel "$RELEASE_CHANNEL" --version "$RELEASE_VERSION" --sequence "$RESTUDIO_RUNTIME_SEQUENCE" \
           --visibility "$RELEASE_VISIBILITY" --output "$RUNNER_TEMP/mod-runtime-$GITHUB_RUN_ATTEMPT" \
-          --publish --confirm "remotely:$RELEASE_VERSION:dev"
+          --publish --confirm "remotely:$RELEASE_VERSION:$RELEASE_CHANNEL"
