@@ -901,7 +901,6 @@ jobs:
         persist-credentials: false
         path: ReProjects/Remotely
         ref: ${{ needs.prepare.outputs.source_ref }}
-        persist-credentials: false
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         repository: RedxAx/ReStudio
@@ -909,7 +908,6 @@ jobs:
         persist-credentials: false
         path: ReProjects/ReStudio
         ref: ${{ needs.prepare.outputs.tools_ref }}
-        persist-credentials: false
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         repository: RedxAx/ReMeta
@@ -918,7 +916,6 @@ jobs:
         path: ReProjects/ReMeta
         ref: ${{ needs.prepare.outputs.qualification_ref }}
         sparse-checkout: scripts/testing
-        persist-credentials: false
     - name: Run Native Qualification
       shell: bash
       env:
@@ -1016,7 +1013,6 @@ jobs:
         path: ReProjects/ReMeta
         ref: ${{ needs.prepare.outputs.qualification_ref }}
         sparse-checkout: scripts/testing
-        persist-credentials: false
     - name: Preflight Channel Publication
       shell: bash
       run: |
